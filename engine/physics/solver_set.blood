@@ -1,0 +1,305 @@
+/// Putting islands to sleep and waking them.
+/// Ported from Box3D (MIT, Erin Catto): src/solver_set.c (b3WakeSolverSet, b3TrySleepIsland), body.c (b3WakeBody,
+/// b3RefreshBodyContactIndices). The awake set is `World.sims` and `World.states`; a sleeping island gets a set of its own.
+/// Bodies move between them by swapping the last one in, so the order they come back in is the order Box3D has.
+namespace be.physics
+
+/// The next contact key of a body's list, after `key`.
+pub fn contact_key_next(w: World, key: u64) -> u64 {
+    if (key & 1) == 0 { w.contacts[key >> 1].next_a } else { w.contacts[key >> 1].next_b }
+}
+
+fn set_encoded(mut w: World, key: u64, code: i64) {
+    if (key & 1) == 0 { w.contacts[key >> 1].encoded_a = code } else { w.contacts[key >> 1].encoded_b = code }
+}
+
+/// b3RefreshBodyContactIndices: the body moved in its set.
+pub fn refresh_body_contact_indices(mut w: World, bid: u64) {
+    let code = encode_sim(w.bodies[bid])
+    let key = w.bodies[bid].head_contact_key
+    while key != NULL_INDEX {
+        set_encoded(mut w, key, code)
+        key = contact_key_next(w, key)
+    }
+}
+
+fn alloc_set(mut w: World) -> u64 {
+    let id = w.sets.len()
+    if w.set_free.len() > 0 {
+        id = w.set_free[w.set_free.len() - 1]
+        w.set_free.truncate(w.set_free.len() - 1)
+    }
+    if id == w.sets.len() { w.sets.push(SolverSet {}) }
+    id
+}
+
+fn destroy_set(mut w: World, set: u64) {
+    w.sets[set] = SolverSet {}
+    w.set_free.push(set)
+}
+
+/// Removes `local` from a list of ids by swapping the last one in; returns the id that moved, or NULL_INDEX.
+fn remove_swap(mut v: Vec<u64>, local: u64) -> u64 {
+    let last = v.len() - 1
+    let moved = NULL_INDEX
+    if local != last {
+        moved = v[last]
+        v[local] = moved
+    }
+    v.truncate(last)
+    moved
+}
+
+/// b3WakeSolverSet: the bodies, touching contacts and joints of a sleeping set go back in the awake set. Islands are not merged.
+pub fn wake_set(mut w: World, set: u64) {
+    let count = w.sets[set].body_sims.len()
+    for i in 0..count {
+        let sim = w.sets[set].body_sims[i]
+        let bid = sim.body_id
+        let index = w.sims.len()
+        w.bodies[bid].set_index = SET_AWAKE
+        w.bodies[bid].local_index = index
+        w.bodies[bid].sleep_time = 0.0
+        w.sims.push(sim)
+        w.states.push(BodyState { flags: w.bodies[bid].flags })
+        let key = w.bodies[bid].head_contact_key
+        while key != NULL_INDEX {
+            let cid = key >> 1
+            let next = contact_key_next(w, key)
+            let cset = w.contacts[cid].set_index
+            if cset != SET_DISABLED {
+                // an awake contact that does not touch: only the index of this body changes
+                if cset == SET_AWAKE { set_encoded(mut w, key, index.to_i64()) }
+                key = next
+                continue
+            }
+            let local = w.contacts[cid].local_index
+            w.contacts[cid].set_index = SET_AWAKE
+            w.contacts[cid].local_index = w.non_touching.len()
+            w.non_touching.push(cid)
+            set_encoded(mut w, key, index.to_i64())
+            let moved = remove_swap(mut w.sets[SET_DISABLED].contacts, local)
+            if moved != NULL_INDEX { w.contacts[moved].local_index = local }
+            key = next
+        }
+    }
+    for i in 0..w.sets[set].contacts.len() {
+        let cid = w.sets[set].contacts[i]
+        add_contact_to_graph(mut w, cid)
+        w.contacts[cid].set_index = SET_AWAKE
+    }
+    for i in 0..w.sets[set].joints.len() {
+        let js = w.sets[set].joints[i]
+        add_joint_to_graph(mut w, js)
+        w.joints[js.joint_id].set_index = SET_AWAKE
+    }
+    for i in 0..w.sets[set].islands.len() {
+        let iid = w.sets[set].islands[i]
+        w.islands[iid].set_index = SET_AWAKE
+        w.islands[iid].local_index = w.sets[SET_AWAKE].islands.len()
+        w.sets[SET_AWAKE].islands.push(iid)
+    }
+    destroy_set(mut w, set)
+}
+
+/// b3WakeBody
+pub fn wake_body(mut w: World, bid: u64) -> bool {
+    let set = w.bodies[bid].set_index
+    if set >= FIRST_SLEEPING_SET {
+        wake_set(mut w, set)
+        return true
+    }
+    false
+}
+
+/// b3TrySleepIsland: the island's bodies, contacts and joints move to a new sleeping set, unless it has to be split first.
+pub fn try_sleep_island(mut w: World, iid: u64) {
+    if w.islands[iid].constraint_remove_count > 0 && w.islands[iid].bodies.len() > 1 { return }
+    let sleep = alloc_set(mut w)
+    for i in 0..w.islands[iid].bodies.len() {
+        let bid = w.islands[iid].bodies[i]
+        let awake_index = w.bodies[bid].local_index
+        let sleep_index = w.sets[sleep].body_sims.len()
+        let sim = w.sims[awake_index]
+        w.sets[sleep].body_sims.push(sim)
+        let last = w.sims.len() - 1
+        if awake_index != last {
+            w.sims[awake_index] = w.sims[last]
+            w.states[awake_index] = w.states[last]
+            let moved = w.sims[awake_index].body_id
+            w.bodies[moved].local_index = awake_index
+            if w.bodies[moved].island_id != iid { refresh_body_contact_indices(mut w, moved) }
+        }
+        w.sims.truncate(last)
+        w.states.truncate(last)
+        w.bodies[bid].set_index = sleep
+        w.bodies[bid].local_index = sleep_index
+        // contacts that do not touch go to the disabled set once both bodies sleep
+        let key = w.bodies[bid].head_contact_key
+        while key != NULL_INDEX {
+            let cid = key >> 1
+            let next = contact_key_next(w, key)
+            if w.contacts[cid].color_index == NULL_INDEX {
+                set_encoded(mut w, key, -1)
+                let other = if (key & 1) == 0 { w.contacts[cid].body_b } else { w.contacts[cid].body_a }
+                if w.bodies[other].set_index != SET_AWAKE {
+                    let local = w.contacts[cid].local_index
+                    w.contacts[cid].set_index = SET_DISABLED
+                    w.contacts[cid].local_index = w.sets[SET_DISABLED].contacts.len()
+                    w.sets[SET_DISABLED].contacts.push(cid)
+                    let moved = remove_swap(mut w.non_touching, local)
+                    if moved != NULL_INDEX { w.contacts[moved].local_index = local }
+                }
+            }
+            key = next
+        }
+    }
+    for i in 0..w.islands[iid].contacts.len() {
+        let cid = w.islands[iid].contacts[i]
+        let color = w.contacts[cid].color_index
+        let local = w.contacts[cid].local_index
+        if color != OVERFLOW_INDEX {
+            color_set(mut w, color, w.contacts[cid].body_a, false)
+            color_set(mut w, color, w.contacts[cid].body_b, false)
+        }
+        let sleep_contact = w.sets[sleep].contacts.len()
+        w.sets[sleep].contacts.push(cid)
+        let moved = remove_swap(mut w.colors[color].convex, local)
+        if moved != NULL_INDEX { w.contacts[moved].local_index = local }
+        w.contacts[cid].set_index = sleep
+        w.contacts[cid].color_index = NULL_INDEX
+        w.contacts[cid].local_index = sleep_contact
+        if w.contacts[cid].encoded_a >= 0 { w.contacts[cid].encoded_a = -1 }
+        if w.contacts[cid].encoded_b >= 0 { w.contacts[cid].encoded_b = -1 }
+    }
+    for i in 0..w.islands[iid].joints.len() {
+        let jid = w.islands[iid].joints[i]
+        sleep_joint(mut w, jid, sleep)
+    }
+    let local = w.islands[iid].local_index
+    w.sets[sleep].islands.push(iid)
+    let moved = remove_swap(mut w.sets[SET_AWAKE].islands, local)
+    if moved != NULL_INDEX { w.islands[moved].local_index = local }
+    w.islands[iid].set_index = sleep
+    w.islands[iid].local_index = 0
+    if w.split_island_id == iid { w.split_island_id = NULL_INDEX }
+}
+
+pub fn World.is_awake(w: World, id: u64) -> bool { w.bodies[id].set_index == SET_AWAKE }
+
+pub fn World.island_count(w: World) -> u64 { w.islands.len() - w.island_free.len() }
+
+/// b3Body_SetAwake: waking is a touch of the body's set; putting one to sleep splits its island first if it needs it.
+pub fn World.set_awake(mut w: World, id: u64, awake: bool) {
+    let set = w.bodies[id].set_index
+    if awake && set >= FIRST_SLEEPING_SET {
+        let _ = wake_body(mut w, id)
+        return
+    }
+    if awake == false && set == SET_AWAKE {
+        let iid = w.bodies[id].island_id
+        if w.islands[iid].constraint_remove_count > 0 { split_island(mut w, iid) }
+        try_sleep_island(mut w, w.bodies[id].island_id)
+    }
+}
+
+/// b3Body_SetLinearVelocity: a body that is given a velocity wakes up.
+pub fn World.set_linear_velocity(mut w: World, id: u64, v: be.core.Vec3) {
+    if w.bodies[id].kind == BODY_STATIC { return }
+    if length_squared(v) > 0.0 { let _ = wake_body(mut w, id) }
+    if w.bodies[id].set_index == SET_AWAKE { w.states[w.bodies[id].local_index].v = v }
+}
+
+/// b3Body_ApplyLinearImpulseToCenter
+pub fn World.apply_linear_impulse_to_center(mut w: World, id: u64, impulse: be.core.Vec3, wake: bool) {
+    if wake { let _ = wake_body(mut w, id) }
+    if w.bodies[id].set_index != SET_AWAKE { return }
+    let i = w.bodies[id].local_index
+    let v = mul_add(w.states[i].v, w.sims[i].inv_mass, impulse)
+    if length_squared(v) > w.max_linear_speed * w.max_linear_speed { v = mul_sv(w.max_linear_speed, normalize(v)) }
+    w.states[i].v = v
+}
+
+/// b3ValidateSolverSets and b3ValidateIsland, as a check for tests: "" when the sets, islands, contact lists and the indices that
+/// point into them agree, else what is wrong.
+pub fn World.validate(w: World) -> str {
+    for bid in 0..w.bodies.len() {
+        let b = w.bodies[bid]
+        if b.set_index == SET_AWAKE && w.sims[b.local_index].body_id != bid { return "body $bid is not where its index says in the awake set" }
+        if b.set_index >= FIRST_SLEEPING_SET && w.sets[b.set_index].body_sims[b.local_index].body_id != bid { return "body $bid is not where its index says in its sleeping set" }
+        if b.kind != BODY_STATIC {
+            if b.island_id == NULL_INDEX || w.islands[b.island_id].bodies[b.island_index] != bid { return "body $bid is not in its island" }
+            if w.islands[b.island_id].set_index != b.set_index { return "island of body $bid is in another set" }
+        }
+    }
+    for iid in 0..w.islands.len() {
+        let isl = w.islands[iid]
+        if isl.island_id == NULL_INDEX { continue }
+        if w.sets[isl.set_index].islands[isl.local_index] != iid { return "island $iid is not where its index says" }
+        for i in 0..isl.contacts.len() {
+            let c = w.contacts[isl.contacts[i]]
+            if c.island_id != iid || c.island_index != i || c.set_index != isl.set_index { return "contact ${isl.contacts[i]} is not in island $iid" }
+            if c.color_index == NULL_INDEX && isl.set_index == SET_AWAKE { return "touching contact ${isl.contacts[i]} has no colour" }
+        }
+        for i in 0..isl.joints.len() {
+            let j = w.joints[isl.joints[i]]
+            if j.island_id != iid || j.island_index != i || j.set_index != isl.set_index { return "joint ${isl.joints[i]} is not in island $iid" }
+        }
+    }
+    for ci in 0..w.contacts.len() {
+        let c = w.contacts[ci]
+        if c.live == false { continue }
+        let set = c.set_index
+        let code_a = encode_sim(w.bodies[c.body_a])
+        let code_b = encode_sim(w.bodies[c.body_b])
+        if c.color_index != NULL_INDEX {
+            if set != SET_AWAKE || w.colors[c.color_index].convex[c.local_index] != ci { return "colored contact $ci is not where its index says" }
+            if c.encoded_a != code_a || c.encoded_b != code_b { return "contact $ci has a stale body index" }
+        } else {
+            if set == SET_AWAKE {
+                if w.non_touching[c.local_index] != ci { return "non-touching contact $ci is not where its index says" }
+                if w.bodies[c.body_a].set_index != SET_AWAKE && w.bodies[c.body_b].set_index != SET_AWAKE { return "contact $ci is awake between two bodies that are not" }
+                if c.encoded_a != code_a || c.encoded_b != code_b { return "awake contact $ci has a stale body index" }
+            } else {
+                if w.sets[set].contacts[c.local_index] != ci { return "contact $ci is not where its index says in set $set" }
+                if set == SET_DISABLED && (w.bodies[c.body_a].set_index == SET_AWAKE || w.bodies[c.body_b].set_index == SET_AWAKE) { return "contact $ci is disabled beside an awake body" }
+                if set >= FIRST_SLEEPING_SET && (c.encoded_a >= 0 || c.encoded_b >= 0) { return "sleeping contact $ci has an awake index" }
+            }
+        }
+        // the lists of the two bodies hold it
+        for e in 0..2 {
+            let key = w.bodies[if e == 0 { c.body_a } else { c.body_b }].head_contact_key
+            let found = false
+            while key != NULL_INDEX {
+                if key == (ci << 1) | e { found = true }
+                key = contact_key_next(w, key)
+            }
+            if found == false { return "contact $ci is missing from the list of a body" }
+        }
+    }
+    for jid in 0..w.joints.len() {
+        let j = w.joints[jid]
+        if j.joint_id != jid { continue }
+        if j.set_index == SET_AWAKE {
+            if j.color_index == NULL_INDEX || w.colors[j.color_index].joints[j.local_index].joint_id != jid { return "awake joint $jid is not where its index says" }
+            if j.color_index != OVERFLOW_INDEX {
+                let dyn = if w.bodies[j.body_a].kind == BODY_DYNAMIC { j.body_a } else { j.body_b }
+                if color_has(w, j.color_index, dyn) == false { return "joint $jid has not marked its colour" }
+            }
+            if w.bodies[j.body_a].set_index != SET_AWAKE && w.bodies[j.body_b].set_index != SET_AWAKE { return "joint $jid is awake between two bodies that are not" }
+        } else {
+            if j.color_index != NULL_INDEX || w.sets[j.set_index].joints[j.local_index].joint_id != jid { return "joint $jid is not where its index says in set ${j.set_index}" }
+            if j.set_index >= FIRST_SLEEPING_SET && (w.bodies[j.body_a].set_index == SET_AWAKE || w.bodies[j.body_b].set_index == SET_AWAKE) { return "joint $jid sleeps beside an awake body" }
+        }
+        for e in 0..2 {
+            let key = w.bodies[if e == 0 { j.body_a } else { j.body_b }].head_joint_key
+            let found = false
+            while key != NULL_INDEX {
+                if key == (jid << 1) | e { found = true }
+                key = if (key & 1) == 0 { w.joints[key >> 1].next_a } else { w.joints[key >> 1].next_b }
+            }
+            if found == false { return "joint $jid is missing from the list of a body" }
+        }
+    }
+    ""
+}

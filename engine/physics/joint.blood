@@ -1,0 +1,805 @@
+/// Joints: the revolute and the spherical joint, how they are created, put in the constraint graph, and solved.
+/// Ported from Box3D (MIT, Erin Catto): src/joint.c, revolute_joint.c, spherical_joint.c, and the joint parts of
+/// constraint_graph.c and solver.c. A joint keeps its impulses in its `JointSim`, which lives in a graph colour while the joint
+/// is awake and in the set of its island while it sleeps. Left out: the other joint types, drives (a Cheetah addition),
+/// destroying joints and the force and torque thresholds.
+namespace be.physics
+
+pub const JOINT_REVOLUTE: u64 = 1
+pub const JOINT_SPHERICAL: u64 = 2
+
+/// Both joint types in one record, so that colours and sleeping sets can hold them in one array. A field with an `r_` or `s_`
+/// is the revolute joint's or the spherical joint's alone.
+@derive(Copy)
+pub struct JointSim {
+    pub joint_id: u64 = 0
+    pub body_a: u64 = 0
+    pub body_b: u64 = 0
+    pub kind: u64 = 0
+    pub local_frame_a: Transform = IDENTITY
+    pub local_frame_b: Transform = IDENTITY
+    pub inv_mass_a: f32 = 0.0
+    pub inv_mass_b: f32 = 0.0
+    pub inv_ia: Mat3 = Mat3 {}
+    pub inv_ib: Mat3 = Mat3 {}
+    pub constraint_hertz: f32 = 60.0
+    pub constraint_damping_ratio: f32 = 2.0
+    pub constraint_softness: Softness = Softness { mass_scale: 1.0 }
+    pub fixed_rotation: bool = false
+    pub index_a: u64 = NULL_INDEX
+    pub index_b: u64 = NULL_INDEX
+    pub frame_a: Transform = IDENTITY
+    pub frame_b: Transform = IDENTITY
+    pub delta_center: be.core.Vec3 = be.core.Vec3 {}
+    pub spring_softness: Softness = Softness {}
+    pub enable_spring: bool = false
+    pub enable_motor: bool = false
+    pub hertz: f32 = 0.0
+    pub damping_ratio: f32 = 0.0
+    pub max_motor_torque: f32 = 0.0
+    pub linear_impulse: be.core.Vec3 = be.core.Vec3 {}
+    pub rotation_mass: Mat3 = Mat3 {}
+    pub enable_limit: bool = false
+    pub r_perp_impulse_x: f32 = 0.0
+    pub r_perp_impulse_y: f32 = 0.0
+    pub r_spring_impulse: f32 = 0.0
+    pub r_motor_impulse: f32 = 0.0
+    pub r_lower_impulse: f32 = 0.0
+    pub r_upper_impulse: f32 = 0.0
+    pub r_motor_speed: f32 = 0.0
+    pub r_target_angle: f32 = 0.0
+    pub r_lower_angle: f32 = 0.0
+    pub r_upper_angle: f32 = 0.0
+    pub r_axis_z: be.core.Vec3 = be.core.Vec3 {}
+    pub r_perp_axis_x: be.core.Vec3 = be.core.Vec3 {}
+    pub r_perp_axis_y: be.core.Vec3 = be.core.Vec3 {}
+    pub r_axial_mass: f32 = 0.0
+    pub s_spring_impulse: be.core.Vec3 = be.core.Vec3 {}
+    pub s_motor_impulse: be.core.Vec3 = be.core.Vec3 {}
+    pub s_lower_twist_impulse: f32 = 0.0
+    pub s_upper_twist_impulse: f32 = 0.0
+    pub s_swing_impulse: f32 = 0.0
+    pub s_motor_velocity: be.core.Vec3 = be.core.Vec3 {}
+    pub s_lower_twist_angle: f32 = 0.0
+    pub s_upper_twist_angle: f32 = 0.0
+    pub s_cone_angle: f32 = 0.0
+    pub s_target_rotation: be.core.Quat = be.core.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub s_enable_cone_limit: bool = false
+    pub s_enable_twist_limit: bool = false
+    pub s_swing_axis: be.core.Vec3 = be.core.Vec3 {}
+    pub s_twist_jacobian: be.core.Vec3 = be.core.Vec3 {}
+    pub s_swing_mass: f32 = 0.0
+    pub s_twist_mass: f32 = 0.0
+}
+
+/// The record of the world's joint array: where the joint is, and the two lists it is in.
+pub struct Joint {
+    pub set_index: u64 = NULL_INDEX
+    pub color_index: u64 = NULL_INDEX
+    pub local_index: u64 = NULL_INDEX
+    pub joint_id: u64 = NULL_INDEX
+    pub island_id: u64 = NULL_INDEX
+    pub island_index: u64 = NULL_INDEX
+    pub body_a: u64 = 0
+    pub body_b: u64 = 0
+    pub prev_a: u64 = NULL_INDEX
+    pub next_a: u64 = NULL_INDEX
+    pub prev_b: u64 = NULL_INDEX
+    pub next_b: u64 = NULL_INDEX
+    pub kind: u64 = 0
+    pub collide_connected: bool = false
+}
+
+@derive(Copy)
+pub struct JointDef {
+    pub body_a: u64 = 0
+    pub body_b: u64 = 0
+    pub local_frame_a: Transform = IDENTITY
+    pub local_frame_b: Transform = IDENTITY
+    pub collide_connected: bool = false
+    pub constraint_hertz: f32 = 60.0
+    pub constraint_damping_ratio: f32 = 2.0
+}
+
+@derive(Copy)
+pub struct RevoluteDef {
+    pub base: JointDef = JointDef {}
+    pub target_angle: f32 = 0.0
+    pub enable_spring: bool = false
+    pub hertz: f32 = 0.0
+    pub damping_ratio: f32 = 0.0
+    pub enable_limit: bool = false
+    pub lower_angle: f32 = 0.0
+    pub upper_angle: f32 = 0.0
+    pub enable_motor: bool = false
+    pub max_motor_torque: f32 = 0.0
+    pub motor_speed: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct SphericalDef {
+    pub base: JointDef = JointDef {}
+    pub enable_spring: bool = false
+    pub hertz: f32 = 0.0
+    pub damping_ratio: f32 = 0.0
+    pub target_rotation: be.core.Quat = be.core.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub enable_cone_limit: bool = false
+    pub cone_angle: f32 = 0.0
+    pub enable_twist_limit: bool = false
+    pub lower_twist_angle: f32 = 0.0
+    pub upper_twist_angle: f32 = 0.0
+    pub enable_motor: bool = false
+    pub max_motor_torque: f32 = 0.0
+    pub motor_velocity: be.core.Vec3 = be.core.Vec3 {}
+}
+
+// ---------------------------------------------------------------------------
+// The constraint graph
+
+/// b3AssignJointColor: dynamic pairs take the first colour that neither body has, joints to static ones build from the end.
+fn assign_joint_color(mut w: World, ba: u64, bb: u64) -> u64 {
+    let ta = w.bodies[ba].kind
+    let tb = w.bodies[bb].kind
+    if ta == BODY_DYNAMIC && tb == BODY_DYNAMIC {
+        for i in 0..DYNAMIC_COLOR_COUNT {
+            if color_has(w, i, ba) || color_has(w, i, bb) { continue }
+            color_set(mut w, i, ba, true)
+            color_set(mut w, i, bb, true)
+            return i
+        }
+        return OVERFLOW_INDEX
+    }
+    let one = if ta == BODY_DYNAMIC { ba } else { bb }
+    let i = OVERFLOW_INDEX - 1
+    while i >= 1 {
+        if color_has(w, i, one) == false {
+            color_set(mut w, i, one, true)
+            return i
+        }
+        i = i - 1
+    }
+    OVERFLOW_INDEX
+}
+
+/// b3AddJointToGraph
+fn add_joint_to_graph(mut w: World, js: JointSim) {
+    let jid = js.joint_id
+    let color = assign_joint_color(mut w, js.body_a, js.body_b)
+    w.joints[jid].color_index = color
+    w.joints[jid].local_index = w.colors[color].joints.len()
+    w.colors[color].joints.push(js)
+}
+
+/// What b3TrySleepIsland does with an awake joint: out of its colour, into the sleeping set.
+fn sleep_joint(mut w: World, jid: u64, sleep: u64) {
+    let color = w.joints[jid].color_index
+    let local = w.joints[jid].local_index
+    let js = w.colors[color].joints[local]
+    if color != OVERFLOW_INDEX {
+        color_set(mut w, color, w.joints[jid].body_a, false)
+        color_set(mut w, color, w.joints[jid].body_b, false)
+    }
+    w.joints[jid].set_index = sleep
+    w.joints[jid].color_index = NULL_INDEX
+    w.joints[jid].local_index = w.sets[sleep].joints.len()
+    w.sets[sleep].joints.push(js)
+    let last = w.colors[color].joints.len() - 1
+    if local != last {
+        let moved = w.colors[color].joints[last]
+        w.colors[color].joints[local] = moved
+        w.joints[moved.joint_id].local_index = local
+    }
+    w.colors[color].joints.truncate(last)
+}
+
+/// b3MergeSolverSets: two sleeping sets that a joint connects become one; the smaller one is moved into the bigger.
+fn merge_solver_sets(mut w: World, s1: u64, s2: u64) {
+    let a = s1
+    let b = s2
+    if w.sets[a].body_sims.len() < w.sets[b].body_sims.len() {
+        a = s2
+        b = s1
+    }
+    for i in 0..w.sets[b].body_sims.len() {
+        let sim = w.sets[b].body_sims[i]
+        w.bodies[sim.body_id].set_index = a
+        w.bodies[sim.body_id].local_index = w.sets[a].body_sims.len()
+        w.sets[a].body_sims.push(sim)
+    }
+    for i in 0..w.sets[b].contacts.len() {
+        let cid = w.sets[b].contacts[i]
+        w.contacts[cid].set_index = a
+        w.contacts[cid].local_index = w.sets[a].contacts.len()
+        w.sets[a].contacts.push(cid)
+    }
+    for i in 0..w.sets[b].joints.len() {
+        let js = w.sets[b].joints[i]
+        w.joints[js.joint_id].set_index = a
+        w.joints[js.joint_id].local_index = w.sets[a].joints.len()
+        w.sets[a].joints.push(js)
+    }
+    for i in 0..w.sets[b].islands.len() {
+        let iid = w.sets[b].islands[i]
+        w.islands[iid].set_index = a
+        w.islands[iid].local_index = w.sets[a].islands.len()
+        w.sets[a].islands.push(iid)
+    }
+    destroy_set(mut w, b)
+}
+
+fn joint_sim(w: World, jid: u64) -> JointSim {
+    let j = w.joints[jid]
+    if j.set_index == SET_AWAKE { w.colors[j.color_index].joints[j.local_index] } else { w.sets[j.set_index].joints[j.local_index] }
+}
+
+fn put_joint_sim(mut w: World, jid: u64, js: JointSim) {
+    let j = w.joints[jid]
+    if j.set_index == SET_AWAKE { w.colors[j.color_index].joints[j.local_index] = js } else { w.sets[j.set_index].joints[j.local_index] = js }
+}
+
+// ---------------------------------------------------------------------------
+// Creating joints
+
+/// b3DestroyContactsBetweenBodies: a joint that keeps its bodies from colliding takes the contacts they already have.
+fn destroy_contacts_between(mut w: World, ba: u64, bb: u64) {
+    let key = w.bodies[bb].head_contact_key
+    let other = ba
+    if w.bodies[ba].contact_count >= w.bodies[bb].contact_count {
+        key = w.bodies[ba].head_contact_key
+        other = bb
+    }
+    while key != NULL_INDEX {
+        let cid = key >> 1
+        let next = contact_key_next(w, key)
+        let far = if (key & 1) == 0 { w.contacts[cid].body_b } else { w.contacts[cid].body_a }
+        if far == other { destroy_contact(mut w, cid, false) }
+        key = next
+    }
+}
+
+fn joint_set_next(mut w: World, key: u64, next: u64) {
+    if (key & 1) == 0 { w.joints[key >> 1].next_a = next } else { w.joints[key >> 1].next_b = next }
+}
+
+fn joint_set_prev(mut w: World, key: u64, prev: u64) {
+    if (key & 1) == 0 { w.joints[key >> 1].prev_a = prev } else { w.joints[key >> 1].prev_b = prev }
+}
+
+/// b3CreateJoint: the joint goes in the set its bodies are in, waking a sleeping one, and links the islands.
+fn create_joint(mut w: World, def: JointDef, kind: u64) -> u64 {
+    let ba = def.body_a
+    let bb = def.body_b
+    if def.collide_connected == false { destroy_contacts_between(mut w, ba, bb) }
+    let max_set = if w.bodies[ba].set_index > w.bodies[bb].set_index { w.bodies[ba].set_index } else { w.bodies[bb].set_index }
+    let jid = w.joints.len()
+    if w.joint_free.len() > 0 {
+        jid = w.joint_free[w.joint_free.len() - 1]
+        w.joint_free.truncate(w.joint_free.len() - 1)
+    }
+    let joint = Joint { joint_id: jid, body_a: ba, body_b: bb, kind, collide_connected: def.collide_connected }
+    joint.next_a = w.bodies[ba].head_joint_key
+    joint.next_b = w.bodies[bb].head_joint_key
+    if jid == w.joints.len() { w.joints.push(joint) } else { w.joints[jid] = joint }
+    let key_a = jid << 1
+    if w.bodies[ba].head_joint_key != NULL_INDEX { joint_set_prev(mut w, w.bodies[ba].head_joint_key, key_a) }
+    w.bodies[ba].head_joint_key = key_a
+    w.bodies[ba].joint_count = w.bodies[ba].joint_count + 1
+    let key_b = (jid << 1) | 1
+    if w.bodies[bb].head_joint_key != NULL_INDEX { joint_set_prev(mut w, w.bodies[bb].head_joint_key, key_b) }
+    w.bodies[bb].head_joint_key = key_b
+    w.bodies[bb].joint_count = w.bodies[bb].joint_count + 1
+    let js = JointSim {
+        joint_id: jid, body_a: ba, body_b: bb, kind, local_frame_a: def.local_frame_a, local_frame_b: def.local_frame_b
+        constraint_hertz: def.constraint_hertz, constraint_damping_ratio: def.constraint_damping_ratio
+    }
+    let kind_a = w.bodies[ba].kind
+    let kind_b = w.bodies[bb].kind
+    if kind_a != BODY_DYNAMIC && kind_b != BODY_DYNAMIC {
+        w.joints[jid].set_index = SET_STATIC
+        w.joints[jid].local_index = w.sets[SET_STATIC].joints.len()
+        w.sets[SET_STATIC].joints.push(js)
+        return jid
+    }
+    if w.bodies[ba].set_index == SET_AWAKE || w.bodies[bb].set_index == SET_AWAKE {
+        if max_set >= FIRST_SLEEPING_SET { wake_set(mut w, max_set) }
+        w.joints[jid].set_index = SET_AWAKE
+        add_joint_to_graph(mut w, js)
+    } else {
+        // joint between sleeping bodies: it sleeps with them, and two sleeping sets become one
+        w.joints[jid].set_index = max_set
+        w.joints[jid].local_index = w.sets[max_set].joints.len()
+        w.sets[max_set].joints.push(js)
+        let sa = w.bodies[ba].set_index
+        let sb = w.bodies[bb].set_index
+        if sa != sb && sa >= FIRST_SLEEPING_SET && sb >= FIRST_SLEEPING_SET { merge_solver_sets(mut w, sa, sb) }
+    }
+    link_joint(mut w, jid)
+    jid
+}
+
+pub fn World.create_revolute_joint(mut w: World, def: RevoluteDef) -> u64 {
+    let jid = create_joint(mut w, def.base, JOINT_REVOLUTE)
+    let js = joint_sim(w, jid)
+    js.hertz = def.hertz
+    js.damping_ratio = def.damping_ratio
+    js.r_target_angle = clampf(def.target_angle, -PI, PI)
+    let lower = minf(def.lower_angle, def.upper_angle)
+    let upper = maxf(def.lower_angle, def.upper_angle)
+    js.r_lower_angle = clampf(lower, -0.99 * PI, 0.99 * PI)
+    js.r_upper_angle = clampf(upper, -0.99 * PI, 0.99 * PI)
+    js.max_motor_torque = def.max_motor_torque
+    js.r_motor_speed = def.motor_speed
+    js.enable_spring = def.enable_spring
+    js.enable_limit = def.enable_limit
+    js.enable_motor = def.enable_motor
+    put_joint_sim(mut w, jid, js)
+    jid
+}
+
+pub fn World.create_spherical_joint(mut w: World, def: SphericalDef) -> u64 {
+    let jid = create_joint(mut w, def.base, JOINT_SPHERICAL)
+    let js = joint_sim(w, jid)
+    js.hertz = def.hertz
+    js.damping_ratio = def.damping_ratio
+    js.s_target_rotation = def.target_rotation
+    js.s_cone_angle = clampf(def.cone_angle, 0.0, 0.5 * PI)
+    let lower = minf(def.lower_twist_angle, def.upper_twist_angle)
+    let upper = maxf(def.lower_twist_angle, def.upper_twist_angle)
+    js.s_lower_twist_angle = clampf(lower, -0.99 * PI, 0.99 * PI)
+    js.s_upper_twist_angle = clampf(upper, -0.99 * PI, 0.99 * PI)
+    js.max_motor_torque = def.max_motor_torque
+    js.s_motor_velocity = def.motor_velocity
+    js.enable_spring = def.enable_spring
+    js.s_enable_cone_limit = def.enable_cone_limit
+    js.s_enable_twist_limit = def.enable_twist_limit
+    js.enable_motor = def.enable_motor
+    put_joint_sim(mut w, jid, js)
+    jid
+}
+
+/// b3ShouldBodiesCollide's joint part: a joint that does not let its bodies collide.
+fn joints_forbid_collision(w: World, a: u64, b: u64) -> bool {
+    let key = w.bodies[b].head_joint_key
+    let other = a
+    if w.bodies[a].joint_count < w.bodies[b].joint_count {
+        key = w.bodies[a].head_joint_key
+        other = b
+    }
+    while key != NULL_INDEX {
+        let j = w.joints[key >> 1]
+        let edge = key & 1
+        let far = if edge == 0 { j.body_b } else { j.body_a }
+        if j.collide_connected == false && far == other { return true }
+        key = if edge == 0 { j.next_a } else { j.next_b }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Reading a joint
+
+/// b3Joint_GetConstraintForce
+pub fn World.joint_force(w: World, jid: u64) -> be.core.Vec3 { mul_sv(w.inv_h, joint_sim(w, jid).linear_impulse) }
+
+/// b3Joint_GetConstraintTorque
+pub fn World.joint_torque(w: World, jid: u64) -> be.core.Vec3 {
+    let j = joint_sim(w, jid)
+    if j.kind == JOINT_REVOLUTE {
+        let ta = sim_of(w, j.body_a).transform
+        let axis = rotate(ta.q, rotate(j.local_frame_a.q, v3(0.0, 0.0, 1.0)))
+        let rel = inv_mul_quat(j.frame_a.q, j.frame_b.q)
+        let px = mul_sv(0.5, rotate(j.frame_a.q, perp_axis_term(rel, v3(1.0, 0.0, 0.0))))
+        let py = mul_sv(0.5, rotate(j.frame_a.q, perp_axis_term(rel, v3(0.0, 1.0, 0.0))))
+        let axial = j.r_spring_impulse + j.r_motor_impulse + j.r_lower_impulse - j.r_upper_impulse
+        let angular = mul_sv(j.r_perp_impulse_x, px).add(mul_sv(j.r_perp_impulse_y, py))
+        angular = mul_add(angular, axial, j.r_axis_z)
+        let impulse = mul_add(angular, j.r_spring_impulse + j.r_motor_impulse + j.r_lower_impulse - j.r_upper_impulse, axis)
+        return mul_sv(w.inv_h, impulse)
+    }
+    let xa = sim_of(w, j.body_a).transform
+    let xb = sim_of(w, j.body_b).transform
+    let qa = mul_quat(xa.q, j.local_frame_a.q)
+    let qb = mul_quat(xb.q, j.local_frame_b.q)
+    let cone_axis = rotate(qa, v3(0.0, 0.0, 1.0))
+    let twist_axis = rotate(qb, v3(0.0, 0.0, 1.0))
+    let swing_axis = normalize(cone_axis.cross(twist_axis))
+    let impulse = j.s_spring_impulse.add(j.s_motor_impulse)
+    impulse = mul_add(impulse, j.s_lower_twist_impulse - j.s_upper_twist_impulse, twist_axis)
+    impulse = mul_add(impulse, j.s_swing_impulse, swing_axis)
+    mul_sv(w.inv_h, impulse)
+}
+
+/// b3GetJointReaction: how hard the joint pulls and turns, as a force and a torque.
+pub fn World.joint_reaction(w: World, jid: u64) -> (f32, f32) {
+    let j = joint_sim(w, jid)
+    let linear = length(j.linear_impulse)
+    if j.kind == JOINT_REVOLUTE {
+        let impulse = v3(j.r_perp_impulse_x, j.r_perp_impulse_y, j.r_motor_impulse + j.r_lower_impulse - j.r_upper_impulse)
+        return (linear * w.inv_h, length(impulse) * w.inv_h)
+    }
+    let xa = sim_of(w, j.body_a).transform
+    let xb = sim_of(w, j.body_b).transform
+    let qa = mul_quat(xa.q, j.local_frame_a.q)
+    let qb = mul_quat(xb.q, j.local_frame_b.q)
+    let cone_axis = rotate(qa, v3(0.0, 0.0, 1.0))
+    let twist_axis = rotate(qb, v3(0.0, 0.0, 1.0))
+    let swing_axis = normalize(cone_axis.cross(twist_axis))
+    let impulse = j.s_spring_impulse.add(j.s_motor_impulse)
+    impulse = mul_add(impulse, j.s_lower_twist_impulse - j.s_upper_twist_impulse, twist_axis)
+    impulse = mul_add(impulse, j.s_swing_impulse, swing_axis)
+    (linear * w.inv_h, length(impulse) * w.inv_h)
+}
+
+// ---------------------------------------------------------------------------
+// The solver
+
+fn skew(v: be.core.Vec3) -> Mat3 {
+    Mat3 { cx: v3(0.0, v.z, -v.y), cy: v3(-v.z, 0.0, v.x), cz: v3(v.y, -v.x, 0.0) }
+}
+
+fn neg_mat(a: Mat3) -> Mat3 {
+    Mat3 { cx: v3(-a.cx.x, -a.cx.y, -a.cx.z), cy: v3(-a.cy.x, -a.cy.y, -a.cy.z), cz: v3(-a.cz.x, -a.cz.y, -a.cz.z) }
+}
+
+fn neg_quat(q: be.core.Quat) -> be.core.Quat { be.core.Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w } }
+
+/// s * x + cross(v, x), where `rel` = (v, s): what the perpendicular axes of a joint are made of.
+fn perp_axis_term(rel: be.core.Quat, x: be.core.Vec3) -> be.core.Vec3 {
+    mul_sv(rel.w, x).add(v3(rel.x, rel.y, rel.z).cross(x))
+}
+
+/// b3Solve2 for the symmetric matrix { { kxx, kxy }, { kxy, kyy } }
+fn solve2(kxx: f32, kxy: f32, kyy: f32, bx: f32, by: f32) -> (f32, f32) {
+    let det = kxx * kyy - kxy * kxy
+    if det > 1000.0 * FLT_MIN {
+        let inv = 1.0 / det
+        return (inv * kyy * bx - inv * kxy * by, -inv * kxy * bx + inv * kxx * by)
+    }
+    (0.0, 0.0)
+}
+
+/// b3DeltaQuatToRotation
+fn delta_quat_to_rotation(q: be.core.Quat, target: be.core.Quat) -> be.core.Vec3 {
+    let s = q
+    if dot_quat(q, target) < 0.0 { s = neg_quat(q) }
+    let diff = be.core.Quat { x: target.x - s.x, y: target.y - s.y, z: target.z - s.z, w: target.w - s.w }
+    let product = mul_quat(diff, conjugate(s))
+    mul_sv(2.0, v3(product.x, product.y, product.z))
+}
+
+fn state_of(states: Vec<BodyState>, index: u64) -> BodyState {
+    if index == NULL_INDEX { BodyState {} } else { states[index] }
+}
+
+fn put_states(mut states: Vec<BodyState>, j: JointSim, sa: BodyState, sb: BodyState, va: be.core.Vec3, wa: be.core.Vec3, vb: be.core.Vec3, wb: be.core.Vec3) {
+    if (sa.flags & DYNAMIC_FLAG) != 0 {
+        states[j.index_a].v = va
+        states[j.index_a].w = wa
+    }
+    if (sb.flags & DYNAMIC_FLAG) != 0 {
+        states[j.index_b].v = vb
+        states[j.index_b].w = wb
+    }
+}
+
+/// b3PrepareJoint and the prepare of the type: constants for the step from the bodies' poses.
+fn prepare_joint(w: World, j0: JointSim, h: f32, inv_h: f32) -> JointSim {
+    let j = j0
+    let hertz = minf(j.constraint_hertz, 0.25 * inv_h)
+    j.constraint_softness = make_soft(hertz, j.constraint_damping_ratio, h)
+    let ba = w.bodies[j.body_a]
+    let bb = w.bodies[j.body_b]
+    let sim_a = sim_of(w, j.body_a)
+    let sim_b = sim_of(w, j.body_b)
+    j.inv_mass_a = sim_a.inv_mass
+    j.inv_mass_b = sim_b.inv_mass
+    j.inv_ia = sim_a.inv_inertia_world
+    j.inv_ib = sim_b.inv_inertia_world
+    let inv_inertia_sum = add_mm(j.inv_ia, j.inv_ib)
+    j.fixed_rotation = det(inv_inertia_sum) < 1000.0 * FLT_MIN
+    j.index_a = if ba.set_index == SET_AWAKE { ba.local_index } else { NULL_INDEX }
+    j.index_b = if bb.set_index == SET_AWAKE { bb.local_index } else { NULL_INDEX }
+    j.frame_a = Transform { p: rotate(sim_a.transform.q, j.local_frame_a.p.sub(sim_a.local_center)), q: mul_quat(sim_a.transform.q, j.local_frame_a.q) }
+    j.frame_b = Transform { p: rotate(sim_b.transform.q, j.local_frame_b.p.sub(sim_b.local_center)), q: mul_quat(sim_b.transform.q, j.local_frame_b.q) }
+    j.delta_center = sim_b.center.sub(sim_a.center)
+    j.spring_softness = make_soft(j.hertz, j.damping_ratio, h)
+    if w.enable_warm_starting == false {
+        j.linear_impulse = zero3()
+        j.r_perp_impulse_x = 0.0
+        j.r_perp_impulse_y = 0.0
+        j.r_spring_impulse = 0.0
+        j.r_motor_impulse = 0.0
+        j.r_lower_impulse = 0.0
+        j.r_upper_impulse = 0.0
+        j.s_spring_impulse = zero3()
+        j.s_motor_impulse = zero3()
+        j.s_swing_impulse = 0.0
+        j.s_lower_twist_impulse = 0.0
+        j.s_upper_twist_impulse = 0.0
+    }
+    let axis_z = v3(0.0, 0.0, 1.0)
+    if j.kind == JOINT_REVOLUTE {
+        let rotation_axis_z = rotate(j.frame_a.q, axis_z)
+        let k = rotation_axis_z.dot(mul_mv(inv_inertia_sum, rotation_axis_z))
+        j.r_axial_mass = if k > 0.0 { 1.0 / k } else { 0.0 }
+        j.r_axis_z = rotation_axis_z
+        let rel = inv_mul_quat(j.frame_a.q, j.frame_b.q)
+        j.r_perp_axis_x = mul_sv(0.5, rotate(j.frame_a.q, perp_axis_term(rel, v3(1.0, 0.0, 0.0))))
+        j.r_perp_axis_y = mul_sv(0.5, rotate(j.frame_a.q, perp_axis_term(rel, v3(0.0, 1.0, 0.0))))
+        return j
+    }
+    let cone_axis = rotate(j.frame_a.q, axis_z)
+    let twist_axis = rotate(j.frame_b.q, axis_z)
+    if j.s_enable_cone_limit {
+        let swing_axis = normalize(cone_axis.cross(twist_axis))
+        let k = swing_axis.dot(mul_mv(inv_inertia_sum, swing_axis))
+        j.s_swing_mass = if k > 0.0 { 1.0 / k } else { 0.0 }
+        j.s_swing_axis = swing_axis
+    }
+    if j.s_enable_twist_limit {
+        let rel = inv_mul_quat(j.frame_a.q, j.frame_b.q)
+        let tan_half = std.f32.sqrt((rel.x * rel.x + rel.y * rel.y) / (rel.z * rel.z + rel.w * rel.w))
+        let swing_axis = normalize(cone_axis.cross(twist_axis))
+        let perp_axis = swing_axis.cross(cone_axis)
+        let twist_jacobian = mul_add(cone_axis, tan_half, perp_axis)
+        let k = twist_jacobian.dot(mul_mv(inv_inertia_sum, twist_jacobian))
+        j.s_twist_mass = if k > 0.0 { 1.0 / k } else { 0.0 }
+        j.s_twist_jacobian = twist_jacobian
+    }
+    j.rotation_mass = if j.fixed_rotation == false { invert_matrix(inv_inertia_sum) } else { MAT3_ZERO }
+    j
+}
+
+fn warm_start_joint(mut states: Vec<BodyState>, j: JointSim) {
+    let sa = state_of(states, j.index_a)
+    let sb = state_of(states, j.index_b)
+    let ra = rotate(sa.dq, j.frame_a.p)
+    let rb = rotate(sb.dq, j.frame_b.p)
+    let angular = zero3()
+    if j.kind == JOINT_REVOLUTE {
+        let axial = j.r_spring_impulse + j.r_motor_impulse + j.r_lower_impulse - j.r_upper_impulse
+        angular = mul_sv(j.r_perp_impulse_x, j.r_perp_axis_x).add(mul_sv(j.r_perp_impulse_y, j.r_perp_axis_y))
+        angular = mul_add(angular, axial, j.r_axis_z)
+    } else {
+        angular = j.s_spring_impulse.add(j.s_motor_impulse)
+        angular = mul_sub(angular, j.s_swing_impulse, j.s_swing_axis)
+        angular = mul_add(angular, j.s_lower_twist_impulse - j.s_upper_twist_impulse, j.s_twist_jacobian)
+    }
+    let va = mul_sub(sa.v, j.inv_mass_a, j.linear_impulse)
+    let wa = sa.w.sub(mul_mv(j.inv_ia, ra.cross(j.linear_impulse).add(angular)))
+    let vb = mul_add(sb.v, j.inv_mass_b, j.linear_impulse)
+    let wb = sb.w.add(mul_mv(j.inv_ib, rb.cross(j.linear_impulse).add(angular)))
+    put_states(mut states, j, sa, sb, va, wa, vb, wb)
+}
+
+/// The point-to-point constraint both joints end with.
+fn solve_point(mut j: JointSim, sa: BodyState, sb: BodyState, use_bias: bool, mut va: be.core.Vec3, mut wa: be.core.Vec3, mut vb: be.core.Vec3, mut wb: be.core.Vec3) {
+    let ra = rotate(sa.dq, j.frame_a.p)
+    let rb = rotate(sb.dq, j.frame_b.p)
+    let cdot = vb.add(wb.cross(rb)).sub(va).sub(wa.cross(ra))
+    let bias = zero3()
+    let mass_scale: f32 = 1.0
+    let impulse_scale: f32 = 0.0
+    if use_bias {
+        let separation = sb.dp.sub(sa.dp).add(rb.sub(ra))
+        separation = separation.add(j.delta_center)
+        bias = mul_sv(j.constraint_softness.bias_rate, separation)
+        mass_scale = j.constraint_softness.mass_scale
+        impulse_scale = j.constraint_softness.impulse_scale
+    }
+    let s_a = skew(ra)
+    let s_b = skew(rb)
+    let ka = mul_mm(s_a, mul_mm(j.inv_ia, s_a))
+    let kb = mul_mm(s_b, mul_mm(j.inv_ib, s_b))
+    let k = neg_mat(add_mm(ka, kb))
+    k.cx.x = k.cx.x + (j.inv_mass_a + j.inv_mass_b)
+    k.cy.y = k.cy.y + (j.inv_mass_a + j.inv_mass_b)
+    k.cz.z = k.cz.z + (j.inv_mass_a + j.inv_mass_b)
+    let b = solve3(k, cdot.add(bias))
+    let impulse = mul_sub(mul_sv(-mass_scale, b), impulse_scale, j.linear_impulse)
+    j.linear_impulse = j.linear_impulse.add(impulse)
+    va = mul_sub(va, j.inv_mass_a, impulse)
+    wa = wa.sub(mul_mv(j.inv_ia, ra.cross(impulse)))
+    vb = mul_add(vb, j.inv_mass_b, impulse)
+    wb = wb.add(mul_mv(j.inv_ib, rb.cross(impulse)))
+}
+
+/// One limit of an angle with a Jacobian `axis`: the lower one when `lower`, else the upper one, which has the signs flipped.
+/// Returns the new impulse and the two angular velocities.
+fn solve_limit(c: f32, use_bias: bool, soft: Softness, inv_h: f32, mass: f32, old_impulse: f32, cdot: f32) -> f32 {
+    let bias: f32 = 0.0
+    let mass_scale: f32 = 1.0
+    let impulse_scale: f32 = 0.0
+    if c > 0.0 {
+        bias = c * inv_h
+    } else {
+        if use_bias {
+            bias = soft.bias_rate * c
+            mass_scale = soft.mass_scale
+            impulse_scale = soft.impulse_scale
+        }
+    }
+    let delta = -mass_scale * mass * (cdot + bias) - impulse_scale * old_impulse
+    maxf(old_impulse + delta, 0.0)
+}
+
+fn solve_revolute(mut states: Vec<BodyState>, mut j: JointSim, use_bias: bool, h: f32, inv_h: f32) {
+    let sa = state_of(states, j.index_a)
+    let sb = state_of(states, j.index_b)
+    let ia = j.inv_ia
+    let ib = j.inv_ib
+    let va = sa.v
+    let wa = sa.w
+    let vb = sb.v
+    let wb = sb.w
+    let fixed = j.fixed_rotation
+    let quat_a = mul_quat(sa.dq, j.frame_a.q)
+    let quat_b = mul_quat(sb.dq, j.frame_b.q)
+    if dot_quat(quat_a, quat_b) < 0.0 { quat_b = neg_quat(quat_b) }
+    let rel = inv_mul_quat(quat_a, quat_b)
+    let axis_z = j.r_axis_z
+    if j.enable_spring && fixed == false {
+        let angle = twist_angle(rel)
+        let c = angle - j.r_target_angle
+        let bias = j.spring_softness.bias_rate * c
+        let mass_scale = j.spring_softness.mass_scale
+        let impulse_scale = j.spring_softness.impulse_scale
+        let cdot = wb.sub(wa).dot(axis_z)
+        let delta = -mass_scale * j.r_axial_mass * (cdot + bias) - impulse_scale * j.r_spring_impulse
+        j.r_spring_impulse = j.r_spring_impulse + delta
+        wa = mul_sub(wa, delta, mul_mv(ia, axis_z))
+        wb = mul_add(wb, delta, mul_mv(ib, axis_z))
+    }
+    if j.enable_motor && fixed == false {
+        let cdot = wb.sub(wa).dot(axis_z) - j.r_motor_speed
+        let delta = -j.r_axial_mass * cdot
+        let new_impulse = j.r_motor_impulse + delta
+        let max_impulse = j.max_motor_torque * h
+        new_impulse = clampf(new_impulse, -max_impulse, max_impulse)
+        delta = new_impulse - j.r_motor_impulse
+        j.r_motor_impulse = new_impulse
+        wa = mul_sub(wa, delta, mul_mv(ia, axis_z))
+        wb = mul_add(wb, delta, mul_mv(ib, axis_z))
+    }
+    if j.enable_limit && fixed == false {
+        let angle = twist_angle(rel)
+        let old_lower = j.r_lower_impulse
+        let cdot_l = wb.sub(wa).dot(axis_z)
+        j.r_lower_impulse = solve_limit(angle - j.r_lower_angle, use_bias, j.constraint_softness, inv_h, j.r_axial_mass, old_lower, cdot_l)
+        let dl = j.r_lower_impulse - old_lower
+        wa = mul_sub(wa, dl, mul_mv(ia, axis_z))
+        wb = mul_add(wb, dl, mul_mv(ib, axis_z))
+        let old_upper = j.r_upper_impulse
+        let cdot_u = wa.sub(wb).dot(axis_z)
+        j.r_upper_impulse = solve_limit(j.r_upper_angle - angle, use_bias, j.constraint_softness, inv_h, j.r_axial_mass, old_upper, cdot_u)
+        let du = j.r_upper_impulse - old_upper
+        wa = mul_add(wa, du, mul_mv(ia, axis_z))
+        wb = mul_sub(wb, du, mul_mv(ib, axis_z))
+    }
+    if fixed == false {
+        let bias_x: f32 = 0.0
+        let bias_y: f32 = 0.0
+        let mass_scale: f32 = 1.0
+        let impulse_scale: f32 = 0.0
+        if use_bias {
+            bias_x = j.constraint_softness.bias_rate * rel.x
+            bias_y = j.constraint_softness.bias_rate * rel.y
+            mass_scale = j.constraint_softness.mass_scale
+            impulse_scale = j.constraint_softness.impulse_scale
+        }
+        let px = mul_sv(0.5, rotate(quat_a, perp_axis_term(rel, v3(1.0, 0.0, 0.0))))
+        let py = mul_sv(0.5, rotate(quat_a, perp_axis_term(rel, v3(0.0, 1.0, 0.0))))
+        j.r_perp_axis_x = px
+        j.r_perp_axis_y = py
+        let inv_sum = add_mm(ia, ib)
+        let kxx = px.dot(mul_mv(inv_sum, px))
+        let kyy = py.dot(mul_mv(inv_sum, py))
+        let kxy = px.dot(mul_mv(inv_sum, py))
+        let w_rel = wb.sub(wa)
+        let cdot_x = w_rel.dot(px)
+        let cdot_y = w_rel.dot(py)
+        let sol = solve2(kxx, kxy, kyy, cdot_x + bias_x, cdot_y + bias_y)
+        let dx = -mass_scale * sol.0 - impulse_scale * j.r_perp_impulse_x
+        let dy = -mass_scale * sol.1 - impulse_scale * j.r_perp_impulse_y
+        j.r_perp_impulse_x = j.r_perp_impulse_x + dx
+        j.r_perp_impulse_y = j.r_perp_impulse_y + dy
+        let angular = mul_sv(dx, px).add(mul_sv(dy, py))
+        wa = wa.sub(mul_mv(ia, angular))
+        wb = wb.add(mul_mv(ib, angular))
+    }
+    solve_point(mut j, sa, sb, use_bias, mut va, mut wa, mut vb, mut wb)
+    put_states(mut states, j, sa, sb, va, wa, vb, wb)
+}
+
+fn solve_spherical(mut states: Vec<BodyState>, mut j: JointSim, use_bias: bool, h: f32, inv_h: f32) {
+    let sa = state_of(states, j.index_a)
+    let sb = state_of(states, j.index_b)
+    let ia = j.inv_ia
+    let ib = j.inv_ib
+    let va = sa.v
+    let wa = sa.w
+    let vb = sb.v
+    let wb = sb.w
+    let fixed = j.fixed_rotation
+    let quat_a = mul_quat(sa.dq, j.frame_a.q)
+    let quat_b = mul_quat(sb.dq, j.frame_b.q)
+    let rel = inv_mul_quat(quat_a, quat_b)
+    if j.enable_spring && fixed == false {
+        let delta_rotation = delta_quat_to_rotation(rel, j.s_target_rotation)
+        let c = neg(rotate(quat_a, delta_rotation))
+        let bias = mul_sv(j.spring_softness.bias_rate, c)
+        let mass_scale = j.spring_softness.mass_scale
+        let impulse_scale = j.spring_softness.impulse_scale
+        let cdot = wb.sub(wa)
+        let impulse = mul_sub(mul_sv(-mass_scale, mul_mv(j.rotation_mass, cdot.add(bias))), impulse_scale, j.s_spring_impulse)
+        j.s_spring_impulse = j.s_spring_impulse.add(impulse)
+        wa = wa.sub(mul_mv(ia, impulse))
+        wb = wb.add(mul_mv(ib, impulse))
+    }
+    if j.enable_motor && fixed == false {
+        let cdot = wb.sub(wa)
+        let lambda = neg(mul_mv(j.rotation_mass, cdot.sub(j.s_motor_velocity)))
+        let new_impulse = j.s_motor_impulse.add(lambda)
+        let len = length(new_impulse)
+        let max_impulse = j.max_motor_torque * h
+        if len > max_impulse { new_impulse = mul_sv(max_impulse / len, new_impulse) }
+        lambda = new_impulse.sub(j.s_motor_impulse)
+        j.s_motor_impulse = new_impulse
+        wa = wa.sub(mul_mv(ia, lambda))
+        wb = wb.add(mul_mv(ib, lambda))
+    }
+    if j.s_enable_twist_limit && fixed == false {
+        let angle = twist_angle(rel)
+        let tj = j.s_twist_jacobian
+        let old_lower = j.s_lower_twist_impulse
+        let cdot_l = wb.sub(wa).dot(tj)
+        j.s_lower_twist_impulse = solve_limit(angle - j.s_lower_twist_angle, use_bias, j.constraint_softness, inv_h, j.s_twist_mass, old_lower, cdot_l)
+        let dl = j.s_lower_twist_impulse - old_lower
+        wa = mul_sub(wa, dl, mul_mv(ia, tj))
+        wb = mul_add(wb, dl, mul_mv(ib, tj))
+        let old_upper = j.s_upper_twist_impulse
+        let cdot_u = wa.sub(wb).dot(tj)
+        j.s_upper_twist_impulse = solve_limit(j.s_upper_twist_angle - angle, use_bias, j.constraint_softness, inv_h, j.s_twist_mass, old_upper, cdot_u)
+        let du = j.s_upper_twist_impulse - old_upper
+        wa = mul_add(wa, du, mul_mv(ia, tj))
+        wb = mul_sub(wb, du, mul_mv(ib, tj))
+    }
+    if j.s_enable_cone_limit && fixed == false {
+        let swing = swing_angle(rel)
+        let swing_axis = j.s_swing_axis
+        let old = j.s_swing_impulse
+        let cdot = wa.sub(wb).dot(swing_axis)
+        j.s_swing_impulse = solve_limit(j.s_cone_angle - swing, use_bias, j.constraint_softness, inv_h, j.s_swing_mass, old, cdot)
+        let d = j.s_swing_impulse - old
+        wa = mul_add(wa, d, mul_mv(ia, swing_axis))
+        wb = mul_sub(wb, d, mul_mv(ib, swing_axis))
+    }
+    solve_point(mut j, sa, sb, use_bias, mut va, mut wa, mut vb, mut wb)
+    put_states(mut states, j, sa, sb, va, wa, vb, wb)
+}
+
+pub fn joints_prepare(mut w: World, color: u64, h: f32, inv_h: f32) {
+    for i in 0..w.colors[color].joints.len() {
+        let j = prepare_joint(w, w.colors[color].joints[i], h, inv_h)
+        w.colors[color].joints[i] = j
+    }
+}
+
+pub fn joints_warm_start(mut states: Vec<BodyState>, js: Vec<JointSim>) {
+    for i in 0..js.len() { warm_start_joint(mut states, js[i]) }
+}
+
+pub fn joints_solve(mut states: Vec<BodyState>, mut js: Vec<JointSim>, use_bias: bool, h: f32, inv_h: f32) {
+    for i in 0..js.len() {
+        let j = js[i]
+        if j.kind == JOINT_REVOLUTE { solve_revolute(mut states, mut j, use_bias, h, inv_h) } else { solve_spherical(mut states, mut j, use_bias, h, inv_h) }
+        js[i] = j
+    }
+}
+
+/// Where a joint is, as Box3D's index numbers: the set, and the colour (all ones for a joint that is not in a colour).
+pub fn World.joint_set(w: World, jid: u64) -> u32 { w.joints[jid].set_index.to_u32() }
+
+pub fn World.joint_color(w: World, jid: u64) -> u32 {
+    if w.joints[jid].color_index == NULL_INDEX { 0xffffffff } else { w.joints[jid].color_index.to_u32() }
+}

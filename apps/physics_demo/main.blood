@@ -1,17 +1,21 @@
-/// Run with `blood run --release physics_demo.main`. A tower of boxes is hit by a fast ball. The frames go to out/physics_N.obj.
-/// The chain on spherical joints is not here yet: joints are the next piece of the port (docs/PHYSICS.md).
+/// Run with `blood run --release physics_demo.main`. A ball hits a chain that hangs on spherical joints (cone and twist limits) and
+/// flies on to a hinged door (a revolute joint with a limit and a spring); a second ball hits the door again. The frames go to
+/// out/physics_N.obj.
 namespace physics_demo
 
-priv const STEPS: u64 = 240
-priv const FRAME_EVERY: u64 = 30
+priv const STEPS: u64 = 300
+priv const FRAME_EVERY: u64 = 10
+priv const LINKS: u64 = 6
 
 priv fn millis(start: u64, end: u64) -> f64 { (end - start).to_f64() / 1000000.0 }
 
-priv struct Box_ {
+/// What to draw for one body: a box, a sphere or a capsule along the body's y axis.
+priv struct Part {
     pub body: u64
-    pub hx: f32
-    pub hy: f32
-    pub hz: f32
+    pub kind: u64
+    pub a: f32
+    pub b: f32
+    pub c: f32
 }
 
 priv fn add_obj_box(mut out: std.bytes.Bytes, base: u64, p: be.core.Vec3, q: be.core.Quat, hx: f32, hy: f32, hz: f32) -> u64 {
@@ -31,6 +35,35 @@ priv fn add_obj_box(mut out: std.bytes.Bytes, base: u64, p: be.core.Vec3, q: be.
         out.push_str("f $a $b $c\nf $a $c $d\n")
     }
     base + 8
+}
+
+/// An eight-sided prism between the two ends of the capsule, with a point on each end.
+priv fn add_obj_capsule(mut out: std.bytes.Bytes, base: u64, p: be.core.Vec3, q: be.core.Quat, r: f32, half: f32) -> u64 {
+    for end in 0..2 {
+        let y: f32 = if end == 0 { -half } else { half }
+        for k in 0..8 {
+            let a = 0.785398163 * k.to_f32()
+            let c = be.physics.cos_sin(a)
+            let v = p.add(be.physics.rotate(q, be.core.Vec3 { x: r * c.cosine, y, z: r * c.sine }))
+            out.push_str("v ${v.x} ${v.y} ${v.z}\n")
+        }
+    }
+    for tip in 0..2 {
+        let y: f32 = if tip == 0 { -half - r } else { half + r }
+        let v = p.add(be.physics.rotate(q, be.core.Vec3 { x: 0.0, y, z: 0.0 }))
+        out.push_str("v ${v.x} ${v.y} ${v.z}\n")
+    }
+    for k in 0..8 {
+        let k1 = (k + 1) % 8
+        let a = base + k + 1
+        let b = base + k1 + 1
+        let c = base + 8 + k1 + 1
+        let d = base + 8 + k + 1
+        out.push_str("f $a $b $c\nf $a $c $d\n")
+        out.push_str("f ${base + 17} $b $a\n")
+        out.push_str("f ${base + 18} $d $c\n")
+    }
+    base + 18
 }
 
 priv fn add_obj_sphere(mut out: std.bytes.Bytes, base: u64, p: be.core.Vec3, r: f32) -> u64 {
@@ -53,37 +86,80 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError 
     let w = be.physics.World.new(be.physics.WorldDef { gravity: be.core.Vec3 { x: 0.0, y: -10.0, z: 0.0 } })
     let ground = w.create_body(be.physics.BodyDef { position: be.core.Vec3 { x: 0.0, y: -1.0, z: 0.0 } })
     let _ = w.add_hull(ground, be.physics.ShapeDef {}, be.physics.Hull.box(20.0, 1.0, 20.0))
-    let boxes: Vec<Box_> = []
-    for row in 0..5 {
-        for col in 0..3 {
-            let p = be.core.Vec3 { x: 0.0, y: 0.5 + row.to_f32() * 1.0, z: -1.05 + col.to_f32() * 1.05 }
-            let b = w.create_body(be.physics.BodyDef { kind: be.physics.BODY_DYNAMIC, position: p })
-            let _ = w.add_hull(b, be.physics.ShapeDef {}, be.physics.Hull.box(0.5, 0.5, 0.5))
-            boxes.push(Box_ { body: b, hx: 0.5, hy: 0.5, hz: 0.5 })
+    let parts: Vec<Part> = []
+    let ident = be.physics.quat_identity()
+
+    // the chain: links hang from a fixed block, the joint frames have their z axis down the chain
+    let anchor = w.create_body(be.physics.BodyDef { position: be.core.Vec3 { x: 0.0, y: 6.0, z: 0.0 } })
+    let _ = w.add_hull(anchor, be.physics.ShapeDef {}, be.physics.Hull.box(0.2, 0.2, 0.2))
+    parts.push(Part { body: anchor, kind: 0, a: 0.2, b: 0.2, c: 0.2 })
+    let down = be.physics.quat_from_axis_angle(be.core.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, 0.5 * be.physics.PI)
+    let prev = anchor
+    for i in 0..LINKS {
+        let link = w.create_body(be.physics.BodyDef { kind: be.physics.BODY_DYNAMIC, position: be.core.Vec3 { x: 0.0, y: 5.65 - 0.7 * i.to_f32(), z: 0.0 } })
+        let _ = w.add_capsule(link, be.physics.ShapeDef {}, be.physics.Capsule { center1: be.core.Vec3 { x: 0.0, y: -0.25, z: 0.0 }, center2: be.core.Vec3 { x: 0.0, y: 0.25, z: 0.0 }, radius: 0.12 })
+        parts.push(Part { body: link, kind: 2, a: 0.12, b: 0.25, c: 0.0 })
+        let pa = if i == 0 { be.core.Vec3 { x: 0.0, y: -0.2, z: 0.0 } } else { be.core.Vec3 { x: 0.0, y: -0.35, z: 0.0 } }
+        let def = be.physics.SphericalDef {
+            base: be.physics.JointDef {
+                body_a: prev, body_b: link
+                local_frame_a: be.physics.Transform { p: pa, q: down }
+                local_frame_b: be.physics.Transform { p: be.core.Vec3 { x: 0.0, y: 0.35, z: 0.0 }, q: down }
+            }
+            enable_cone_limit: true, cone_angle: 1.1
+            enable_twist_limit: true, lower_twist_angle: -0.5, upper_twist_angle: 0.5
         }
+        let _ = w.create_spherical_joint(def)
+        prev = link
     }
-    let ball = w.create_body(be.physics.BodyDef { kind: be.physics.BODY_DYNAMIC, position: be.core.Vec3 { x: -12.0, y: 2.0, z: 0.0 }, linear_velocity: be.core.Vec3 { x: 90.0, y: 0.0, z: 0.0 } })
-    let _ = w.add_sphere(ball, be.physics.ShapeDef {}, be.physics.Sphere { center: be.core.Vec3 {}, radius: 0.6 })
+
+    // the door: a slab that hangs on a hinge at one edge, with a limit and a spring back to closed
+    let up = be.physics.quat_from_axis_angle(be.core.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, -0.5 * be.physics.PI)
+    let door = w.create_body(be.physics.BodyDef { kind: be.physics.BODY_DYNAMIC, position: be.core.Vec3 { x: 4.0, y: 1.5, z: 0.0 } })
+    let _ = w.add_hull(door, be.physics.ShapeDef {}, be.physics.Hull.box(0.06, 1.5, 0.7))
+    parts.push(Part { body: door, kind: 0, a: 0.06, b: 1.5, c: 0.7 })
+    let hinge = be.physics.RevoluteDef {
+        base: be.physics.JointDef {
+            body_a: ground, body_b: door
+            local_frame_a: be.physics.Transform { p: be.core.Vec3 { x: 4.0, y: 2.5, z: -0.7 }, q: up }
+            local_frame_b: be.physics.Transform { p: be.core.Vec3 { x: 0.0, y: 0.0, z: -0.7 }, q: up }
+        }
+        enable_limit: true, lower_angle: -0.1, upper_angle: 1.4
+        enable_spring: true, hertz: 1.0, damping_ratio: 0.5
+    }
+    let _ = w.create_revolute_joint(hinge)
+
+    let ball = w.create_body(be.physics.BodyDef { kind: be.physics.BODY_DYNAMIC, position: be.core.Vec3 { x: -3.0, y: 2.45, z: 0.05 }, linear_velocity: be.core.Vec3 { x: 14.0, y: 0.0, z: 0.0 } })
+    let _ = w.add_sphere(ball, be.physics.ShapeDef {}, be.physics.Sphere { center: be.core.Vec3 {}, radius: 0.4 })
+    parts.push(Part { body: ball, kind: 1, a: 0.4, b: 0.0, c: 0.0 })
 
     std.sys.Fs.make_dir_all("out")?
     let start = std.perf.now_ns()
     let frames: u64 = 0
     for step in 1..STEPS + 1 {
+        if step == 120 {
+            let second = w.create_body(be.physics.BodyDef { kind: be.physics.BODY_DYNAMIC, position: be.core.Vec3 { x: -2.0, y: 2.4, z: 0.0 }, linear_velocity: be.core.Vec3 { x: 12.0, y: 0.0, z: 0.0 } })
+            let _ = w.add_sphere(second, be.physics.ShapeDef {}, be.physics.Sphere { center: be.core.Vec3 {}, radius: 0.4 })
+            parts.push(Part { body: second, kind: 1, a: 0.4, b: 0.0, c: 0.0 })
+        }
         w.step(1.0 / 60.0, 4)
         if step % FRAME_EVERY == 0 {
             let out = std.bytes.Bytes.new()
             let base: u64 = 0
-            base = add_obj_box(mut out, base, be.core.Vec3 { x: 0.0, y: -1.0, z: 0.0 }, be.core.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, 20.0, 1.0, 20.0)
-            for b in boxes {
-                base = add_obj_box(mut out, base, w.body_position(b.body), w.body_rotation(b.body), b.hx, b.hy, b.hz)
+            base = add_obj_box(mut out, base, be.core.Vec3 { x: 0.0, y: -1.0, z: 0.0 }, ident, 20.0, 1.0, 20.0)
+            for part in parts {
+                let p = w.body_position(part.body)
+                let q = w.body_rotation(part.body)
+                if part.kind == 0 { base = add_obj_box(mut out, base, p, q, part.a, part.b, part.c) }
+                if part.kind == 1 { base = add_obj_sphere(mut out, base, p, part.a) }
+                if part.kind == 2 { base = add_obj_capsule(mut out, base, p, q, part.a, part.b) }
             }
-            base = add_obj_sphere(mut out, base, w.body_position(ball), 0.6)
             std.sys.Fs.write("out/physics_${frames}.obj", out.into_vec())?
             frames = frames + 1
         }
     }
     let end = std.perf.now_ns()
     let total = end - start
-    std.sys.Stdio.write_out("${STEPS} steps of ${boxes.len() + 2} bodies in ${millis(start, end)} ms, ${total / STEPS / 1000} us a step; saved ${frames} frames to out/physics_N.obj\n")?
+    std.sys.Stdio.write_out("${STEPS} steps of ${parts.len() + 1} bodies in ${millis(start, end)} ms, ${total / STEPS / 1000} us a step; saved ${frames} frames to out/physics_N.obj\n")?
     0
 }

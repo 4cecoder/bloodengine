@@ -182,6 +182,18 @@ static void math(void)
 #include "physics_world.inc"
 #define HAVE_WORLD
 #endif
+#if __has_include("physics_sleep.inc")
+#include "physics_sleep.inc"
+#define HAVE_SLEEP
+#endif
+#if __has_include("physics_joint.inc")
+#include "physics_joint.inc"
+#define HAVE_JOINT
+#endif
+#if __has_include("physics_query.inc")
+#include "physics_query.inc"
+#define HAVE_QUERY
+#endif
 #if __has_include("physics_tree.inc")
 #include "physics_tree.inc"
 #define HAVE_TREE
@@ -207,6 +219,15 @@ int main(int argc, char** argv)
 #endif
 #ifdef HAVE_WORLD
     world();
+#endif
+#ifdef HAVE_SLEEP
+    sleep_tests();
+#endif
+#ifdef HAVE_JOINT
+    joint_tests();
+#endif
+#ifdef HAVE_QUERY
+    query_tests();
 #endif
     return 0;
 }

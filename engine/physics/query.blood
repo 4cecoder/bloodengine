@@ -1,0 +1,339 @@
+/// Ray casts and overlap tests against the world, and against single shapes.
+/// Ported from Box3D (MIT, Erin Catto): src/physics_world.c (b3World_CastRay, b3World_CastRayClosest, b3World_OverlapShape,
+/// b3World_OverlapAABB), shape.c (b3RayCastShape, b3OverlapShape), sphere.c, capsule.c and hull.c (the ray casts and overlaps of
+/// each). Left out: shape casts, movers, meshes, compounds, height fields, materials. The hits come in the order the trees give them.
+namespace be.physics
+
+pub const OVERLAP_SLOP: f32 = 0.1 * LINEAR_SLOP
+
+/// What a query may hit: a shape is hit when its category is in `mask` and, unless `category` is all ones, the query's category is in
+/// the shape's mask.
+@derive(Copy, Eq)
+pub struct QueryFilter {
+    pub category: u64 = 0xffffffffffffffff
+    pub mask: u64 = 0xffffffffffffffff
+}
+
+@derive(Copy)
+pub struct CastOutput {
+    pub hit: bool = false
+    pub point: be.core.Vec3 = be.core.Vec3 {}
+    pub normal: be.core.Vec3 = be.core.Vec3 {}
+    pub fraction: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct RayHit {
+    pub shape: u64 = 0
+    pub point: be.core.Vec3 = be.core.Vec3 {}
+    pub normal: be.core.Vec3 = be.core.Vec3 {}
+    pub fraction: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct RayResult {
+    pub hit: bool = false
+    pub shape: u64 = 0
+    pub point: be.core.Vec3 = be.core.Vec3 {}
+    pub normal: be.core.Vec3 = be.core.Vec3 {}
+    pub fraction: f32 = 0.0
+    pub node_visits: u64 = 0
+    pub leaf_visits: u64 = 0
+}
+
+/// b3RayCastSphere
+pub fn ray_cast_sphere(sphere: Sphere, input: TreeRayInput) -> CastOutput {
+    let output = CastOutput {}
+    let p = sphere.center
+    let s = input.origin.sub(p)
+    let r = sphere.radius
+    let rr = r * r
+    let ld = length_and_normalize(input.translation)
+    let len = ld.0
+    let d = ld.1
+    if len == 0.0 {
+        if length_squared(s) < rr {
+            output.point = input.origin
+            output.hit = true
+        }
+        return output
+    }
+    let t = -s.dot(d)
+    let c = mul_add(s, t, d)
+    let cc = c.dot(c)
+    if cc > rr { return output }
+    let h = std.f32.sqrt(rr - cc)
+    let fraction = t - h
+    if fraction < 0.0 || input.max_fraction * len < fraction {
+        if length_squared(s) < rr {
+            output.point = input.origin
+            output.hit = true
+        }
+        return output
+    }
+    let hit_point = mul_add(s, fraction, d)
+    output.fraction = fraction / len
+    if output.fraction > input.max_fraction { output.fraction = input.max_fraction }
+    output.normal = normalize(hit_point)
+    output.point = mul_add(p, sphere.radius, output.normal)
+    output.hit = true
+    output
+}
+
+/// b3RayCastCapsule
+pub fn ray_cast_capsule(capsule: Capsule, input: TreeRayInput) -> CastOutput {
+    let c1 = capsule.center1
+    let c2 = capsule.center2
+    let r = capsule.radius
+    let output = CastOutput {}
+    let d = c2.sub(c1)
+    let tol = 0.01 * LINEAR_SLOP
+    let length_sq = length_squared(d)
+    if length_sq < tol * tol {
+        let center = mul_sv(0.5, c1.add(c2))
+        return ray_cast_sphere(Sphere { center, radius: r }, input)
+    }
+    let s = input.origin.sub(c1)
+    let length = std.f32.sqrt(length_sq)
+    let axis = mul_sv(1.0 / length, d)
+    let u = s.dot(axis)
+    let c = mul_sv(u, axis)
+    let sc = s.sub(c)
+    let sc2 = length_squared(sc)
+    if sc2 < r * r {
+        let u_clamped = clampf(u, 0.0, length)
+        let cp = mul_sv(u_clamped, axis)
+        let scp = s.sub(cp)
+        let scp2 = length_squared(scp)
+        if scp2 < r * r {
+            output.hit = true
+            output.point = input.origin
+            return output
+        }
+        return ray_cast_sphere(Sphere { center: c1.add(cp), radius: r }, input)
+    }
+    let dr = input.translation
+    let ld = length_and_normalize(dr)
+    let ray_length = ld.0
+    let ray_axis = ld.1
+    if ray_length == 0.0 { return output }
+    let v = u + input.max_fraction * dr.dot(axis)
+    if (u < -r && v < -r) || (length + r < u && length + r < v) { return output }
+    let a1 = axis
+    let a2 = ray_axis
+    let a12 = a1.dot(a2)
+    let tr: f32 = 0.0
+    let det = 1.0 - a12 * a12
+    if det < FLT_EPSILON {
+        let perp = mul_sub(a2, a12, a1)
+        let perp2 = length_squared(perp)
+        let beta = sc.dot(perp)
+        let gamma = sc2 - r * r
+        let disc = beta * beta - perp2 * gamma
+        if beta >= 0.0 || disc < 0.0 { return output }
+        tr = gamma / (-beta + std.f32.sqrt(disc))
+    } else {
+        let inv_det = 1.0 / det
+        let sa1 = u
+        let sa2 = s.dot(a2)
+        let t1 = (sa1 - a12 * sa2) * inv_det
+        let t2 = (a12 * sa1 - sa2) * inv_det
+        let p1 = mul_sv(t1, a1)
+        let p2 = mul_add(s, t2, a2)
+        let g = p2.sub(p1)
+        let g2 = length_squared(g)
+        if g2 > r * r { return output }
+        let h = std.f32.sqrt((r * r - g2) * inv_det)
+        tr = t2 - h
+    }
+    if tr < 0.0 || input.max_fraction * ray_length < tr { return output }
+    let tc = u + tr * a12
+    if tc < 0.0 { return ray_cast_sphere(Sphere { center: c1, radius: r }, input) }
+    if length < tc { return ray_cast_sphere(Sphere { center: c2, radius: r }, input) }
+    let p = mul_add(s, tr, ray_axis)
+    let normal = normalize(mul_sub(p, tc, axis))
+    output.point = c1.add(p)
+    output.normal = normal
+    output.fraction = clampf(tr / ray_length, 0.0, input.max_fraction)
+    output.hit = true
+    output
+}
+
+/// b3RayCastHull
+pub fn ray_cast_hull(hull: Hull, input: TreeRayInput) -> CastOutput {
+    let output = CastOutput {}
+    let lower: f32 = 0.0
+    let upper = input.max_fraction
+    let best_face = NULL_INDEX
+    for face in 0..hull.planes.len() {
+        let plane = hull.planes[face]
+        let distance = plane.offset - plane.normal.dot(input.origin)
+        let denominator = plane.normal.dot(input.translation)
+        if denominator == 0.0 {
+            if distance < 0.0 { return output }
+        } else {
+            let fraction = distance / denominator
+            if denominator < 0.0 {
+                if fraction > lower {
+                    best_face = face
+                    lower = fraction
+                }
+            } else {
+                if fraction < upper { upper = fraction }
+            }
+            if upper < lower { return output }
+        }
+    }
+    if best_face != NULL_INDEX {
+        output.point = input.origin.add(mul_sv(lower, input.translation))
+        output.normal = hull.planes[best_face].normal
+        output.fraction = lower
+        output.hit = true
+    } else {
+        output.point = input.origin
+        output.hit = true
+    }
+    output
+}
+
+/// b3RayCastShape: the ray is moved into the shape's frame and the hit moved back.
+pub fn shape_ray_cast(w: World, shape: Shape, xf: Transform, input: TreeRayInput) -> CastOutput {
+    let local = TreeRayInput { origin: inv_transform_point(xf, input.origin), translation: inv_rotate(xf.q, input.translation), max_fraction: input.max_fraction }
+    let output = CastOutput {}
+    if shape.kind == SHAPE_CAPSULE { output = ray_cast_capsule(shape.capsule, local) }
+    if shape.kind == SHAPE_SPHERE { output = ray_cast_sphere(shape.sphere, local) }
+    if shape.kind == SHAPE_HULL { output = ray_cast_hull(w.hulls[shape.hull_index], local) }
+    output.point = transform_point(xf, output.point)
+    output.normal = rotate(xf.q, output.normal)
+    output
+}
+
+/// b3OverlapShape: the shape against a point cloud with a radius, in the same frame as `xf`.
+pub fn shape_overlap(w: World, shape: Shape, xf: Transform, proxy: ShapeProxy) -> bool {
+    let input = DistanceInput { proxy_b: proxy.clone(), transform: inv_mul_transforms(xf, IDENTITY), use_radii: true }
+    if shape.kind == SHAPE_CAPSULE { input.proxy_a = ShapeProxy { points: [shape.capsule.center1, shape.capsule.center2], radius: shape.capsule.radius } }
+    if shape.kind == SHAPE_SPHERE { input.proxy_a = ShapeProxy { points: [shape.sphere.center], radius: shape.sphere.radius } }
+    if shape.kind == SHAPE_HULL { input.proxy_a = ShapeProxy { points: w.hulls[shape.hull_index].points.clone(), radius: 0.0 } }
+    let cache = SimplexCache {}
+    let output = shape_distance(input, mut cache)
+    output.distance < OVERLAP_SLOP
+}
+
+/// b3ShouldQueryCollide
+pub fn should_query_collide(shape: Filter, query: QueryFilter) -> bool {
+    (shape.category & query.mask) != 0 && (query.category == 0xffffffffffffffff || (shape.mask & query.category) != 0)
+}
+
+fn query_transform(w: World, shape: Shape, origin: be.core.Vec3) -> Transform {
+    let t = sim_of(w, shape.body_id).transform
+    Transform { p: t.p.sub(origin), q: t.q }
+}
+
+/// b3World_CastRay: `fcn` gets every hit and says what to do: -1 skips the shape, 0 stops, a fraction clips the ray to it, 1 goes on.
+pub fn World.cast_ray(w: World, origin: be.core.Vec3, translation: be.core.Vec3, filter: QueryFilter, fcn: (RayHit) -> f32) -> TreeStats {
+    let stats = TreeStats {}
+    let input = TreeRayInput { origin, translation, max_fraction: 1.0 }
+    let fraction: Vec<f32> = [1.0]
+    for i in 0..3 {
+        let r = tree_ray_cast(w.trees[i], input, filter.mask, false, { inp, _id, ud =>
+            let shape = w.shapes[ud]
+            let value = inp.max_fraction
+            if should_query_collide(shape.filter, filter) {
+                let local = TreeRayInput { origin: zero3(), translation: inp.translation, max_fraction: inp.max_fraction }
+                let out = shape_ray_cast(w, shape, query_transform(w, shape, origin), local)
+                if out.hit {
+                    value = fcn(RayHit { shape: ud, point: origin.add(out.point), normal: out.normal, fraction: out.fraction })
+                    if 0.0 <= value && value <= 1.0 { fraction[0] = value }
+                }
+            }
+            value
+        })
+        stats.node_visits += r.node_visits
+        stats.leaf_visits += r.leaf_visits
+        if fraction[0] == 0.0 { break }
+        input.max_fraction = fraction[0]
+    }
+    stats
+}
+
+/// b3World_CastRayClosest: a hit at fraction 0 (the ray starts inside) is skipped.
+pub fn World.cast_ray_closest(w: World, origin: be.core.Vec3, translation: be.core.Vec3, filter: QueryFilter) -> RayResult {
+    let result = RayResult {}
+    let stats = w.cast_ray(origin, translation, filter, { hit =>
+        if hit.fraction == 0.0 { return -1.0 }
+        result.hit = true
+        result.shape = hit.shape
+        result.point = hit.point
+        result.normal = hit.normal
+        result.fraction = hit.fraction
+        hit.fraction
+    })
+    result.node_visits = stats.node_visits
+    result.leaf_visits = stats.leaf_visits
+    result
+}
+
+/// Is there anything on the ray: the first hit stops it.
+pub fn World.cast_ray_any(w: World, origin: be.core.Vec3, translation: be.core.Vec3, filter: QueryFilter) -> RayResult {
+    let result = RayResult {}
+    let stats = w.cast_ray(origin, translation, filter, { hit =>
+        result.hit = true
+        result.shape = hit.shape
+        result.point = hit.point
+        result.normal = hit.normal
+        result.fraction = hit.fraction
+        0.0
+    })
+    result.node_visits = stats.node_visits
+    result.leaf_visits = stats.leaf_visits
+    result
+}
+
+/// Every hit along the ray, in the order the trees give them (not sorted).
+pub fn World.cast_ray_all(w: World, origin: be.core.Vec3, translation: be.core.Vec3, filter: QueryFilter) -> Vec<RayHit> {
+    let hits: Vec<RayHit> = []
+    let _ = w.cast_ray(origin, translation, filter, { hit =>
+        hits.push(hit)
+        1.0
+    })
+    hits
+}
+
+/// b3World_OverlapShape: the shapes that touch a point cloud (a sphere, capsule or hull proxy) placed at `origin`.
+pub fn World.overlap_shape(w: World, origin: be.core.Vec3, proxy: ShapeProxy, filter: QueryFilter, fcn: (u64) -> bool) -> TreeStats {
+    let stats = TreeStats {}
+    let lo = proxy.points[0]
+    let hi = proxy.points[0]
+    for i in 1..proxy.points.len() {
+        lo = vmin(lo, proxy.points[i])
+        hi = vmax(hi, proxy.points[i])
+    }
+    let r = v3(proxy.radius, proxy.radius, proxy.radius)
+    let aabb = Aabb { lo: origin.add(lo.sub(r)), hi: origin.add(hi.add(r)) }
+    for i in 0..3 {
+        let s = tree_query(w.trees[i], aabb, filter.mask, false, { _id, ud =>
+            let shape = w.shapes[ud]
+            if should_query_collide(shape.filter, filter) == false { return true }
+            if shape_overlap(w, shape, query_transform(w, shape, origin), proxy) == false { return true }
+            fcn(ud)
+        })
+        stats.node_visits += s.node_visits
+        stats.leaf_visits += s.leaf_visits
+    }
+    stats
+}
+
+/// b3World_OverlapAABB: the shapes whose fat boxes in the trees overlap the box.
+pub fn World.overlap_aabb(w: World, aabb: Aabb, filter: QueryFilter, fcn: (u64) -> bool) -> TreeStats {
+    let stats = TreeStats {}
+    for i in 0..3 {
+        let s = tree_query(w.trees[i], aabb, filter.mask, false, { _id, ud =>
+            let shape = w.shapes[ud]
+            if should_query_collide(shape.filter, filter) == false { return true }
+            fcn(ud)
+        })
+        stats.node_visits += s.node_visits
+        stats.leaf_visits += s.leaf_visits
+    }
+    stats
+}

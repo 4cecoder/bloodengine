@@ -36,6 +36,21 @@ Not decided yet: how carrying things works. A suggestion that needs no screen: y
 pockets, a belt and a bag, each with room for so much. Open the bag and the things themselves are in it, to look through and
 take out. Weight shows in how someone walks. NPCs carry the same way, and people can see what you hold.
 
+## First playable: a small map with a hospital
+
+One street with a few homes and a shop, and a small hospital you can walk all through: waiting room, triage, treatment rooms,
+theatre, ward, ambulance bay. About twenty people live and work there. It's done when you can walk about as one of them, open
+the doors, watch an ordinary day, and see someone hurt in the street be found, fetched, treated and put to bed, by people who
+decide for themselves. In order:
+
+1. Minds and the hospital's day, as text (`engine/mind`).
+2. The place in 3D from the same file: floors, walls, doors, windows, beds, lamps, daylight inside.
+3. Twenty bodies at once at 60 frames a second: skinning on the card, simpler bodies further off.
+4. Clothes: scrubs, a coat, day clothes, shoes.
+5. Walking about in it: walls that stop you, doors that open, things to pick up and use.
+6. Voices, or at first the words said shown as sound from where they come. (Words on screen are for making the game only.)
+7. Two people on two machines, neither knowing who's who.
+
 ## People
 
 | Part | State | From |
@@ -47,7 +62,7 @@ take out. Weight shows in how someone walks. NPCs carry the same way, and people
 | Make-up, nails, beards, freckles, moles, veins | Next: layers in the skin, and more strands | `neural-shaders` |
 | Clothes: each piece a thing of its own, worn in layers and slots (shirt, jacket, coat, trousers, socks, shoes, hat, gloves, bag), put on, taken off, dropped, traded, on any body shape. Underwear always stays on. Skin under them isn't drawn | After the cloth | `open-cloth-sim`, `human-gen` |
 | Cloth that hangs, folds and swings | In progress | `nedo`, `tiny-nedo` |
-| Feet with five toes and their nails: Google's body has none, and its mesh is too coarse there to push into shape, so a new forefoot is joined on | Next | `human-gen` |
+| Feet with five toes and their nails: Google's body has none, and carving them out of its mesh looked bad, so a properly sculpted foot is joined on, with bones for the toes | Next | `human-gen` |
 | A muscle and fat layer over Google's body: calves, thighs, seat, back, chest, arms, collarbones and knuckles closer to real anatomy, by build, and moving as muscles tighten | After the nails | Ours |
 | Beards and stubble that grow by the day; fine hair on arms and legs | With the strands | Ours |
 | Freckles, moles, scars and tan lines | After the nails | Ours |
@@ -147,6 +162,19 @@ See [PORTING.md](PORTING.md).
   what happens to someone slowly shifts who they are. Traits weigh what they want and choose, how they stand, look, walk and
   speak, and whom they like. It has to show: two people in the same scene with different traits do visibly different things,
   and a test checks that they do.
+- **Learn from the games that did this well**, in ideas only: Dwarf Fortress (personality, memories, grudges and wounds to each
+  part of the body, from which stories come by themselves), RimWorld (a storyteller that paces events, moods with reasons),
+  Prison Architect (daily routine, staff with roles, needs that build up, trouble that spreads), The Sims (things say what
+  they offer).
+- **From the Arma games**, again in ideas only:
+  - Bullets and arrows really fly: drop, drag, wind, going through thin walls, glancing off. A shot is heard after it lands.
+  - A body has weight to carry, breath and a pulse, and they show in how steady its hands are.
+  - Map, compass, watch and radio are things you hold. Voices carry as far as they would, and are muffled behind a door.
+  - Groups work together: one leads, others cover, spread out, and take over when someone falls. People in danger take cover,
+    run or freeze by who they are.
+  - Someone can be the director live, as in Zeus: place people, things and trouble while others play. It's the same tool that
+    makers use to build scenes.
+  - Big distances and long views, and minds that can run on a machine of their own.
 - **The director** sees the whole and never forces an outcome. It chooses what gets computing time, keeps the city's services
   going, and nudges chances (who happens to walk by), never what someone knows or decides.
 - **Movement for all this** comes from generated animation (`ardy` and the like, made ahead of time or on the card), then goes
@@ -154,12 +182,17 @@ See [PORTING.md](PORTING.md).
 
 ## Every world has a seed
 
-As in Minecraft, a world grows from one number: the streets, the people with their personalities, families, jobs and pasts, and
-what is about to happen. A place on your own machine can have its own seed; everyone on a shared server is in the same one.
+The land and the city are most likely the same in every game, made once and made well, so players can come to know them. What the
+seed changes is the life in it, as Minecraft's changes the land: who lives there, with their personalities, families, homes, jobs
+and pasts, who owns which shop, what lies where, the weather to come, and what is about to happen. A place on your own machine can have its own seed; everyone on a shared server is in the same one.
 
 - The director makes people and situations as they're needed, from the seed, the place and what has happened so far. Whoever
   goes there first finds the same as they would have later.
-- Only what has changed since is saved, so a whole city's save stays small.
+- People come from the seed too: traits, values, looks, voice, family, job, past. When a game is made they're all written into
+  its save, and from then on the save is what counts. A later version of the engine may make people differently, but nobody in
+  a game already begun changes.
+- After that a person's record grows with what they live through: memories, grudges, friends, skills, wounds, and how these
+  shifted who they are. Places and things keep only what has changed since the seed made them, so a city's save stays small.
 - What the seed decides is made by the engine's own exact maths. Anything an AI model writes on the fly, such as a line of talk
   or a movement, can differ between machines, so the server makes it once, and it's saved and sent like any other event.
 

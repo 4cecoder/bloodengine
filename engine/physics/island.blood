@@ -1,0 +1,251 @@
+/// Islands: the connected groups of awake bodies that fall asleep together, and their split.
+/// Ported from Box3D (MIT, Erin Catto): src/island.c. Contacts and joints are kept in the order Box3D keeps them, because the
+/// order a sleeping island is put back in the constraint graph is part of the result.
+namespace be.physics
+
+pub struct Island {
+    pub set_index: u64 = NULL_INDEX
+    pub local_index: u64 = NULL_INDEX
+    pub island_id: u64 = NULL_INDEX
+    /// How many contacts and joints left the island: above 0 it may have to be split before it can sleep.
+    pub constraint_remove_count: u64 = 0
+    pub bodies: Vec<u64> = []
+    pub contacts: Vec<u64> = []
+    pub joints: Vec<u64> = []
+}
+
+/// b3CreateIsland, in the awake set or a sleeping one.
+pub fn create_island(mut w: World, set_index: u64) -> u64 {
+    let id = w.islands.len()
+    if w.island_free.len() > 0 {
+        id = w.island_free[w.island_free.len() - 1]
+        w.island_free.truncate(w.island_free.len() - 1)
+    }
+    if id == w.islands.len() { w.islands.push(Island {}) }
+    w.islands[id] = Island { set_index, local_index: w.sets[set_index].islands.len(), island_id: id }
+    w.sets[set_index].islands.push(id)
+    id
+}
+
+/// b3DestroyIsland, for an island with nothing left in it.
+pub fn destroy_island(mut w: World, id: u64) {
+    if w.split_island_id == id { w.split_island_id = NULL_INDEX }
+    let set = w.islands[id].set_index
+    let local = w.islands[id].local_index
+    let last = w.sets[set].islands.len() - 1
+    let moved = w.sets[set].islands[last]
+    w.sets[set].islands[local] = moved
+    w.islands[moved].local_index = local
+    w.sets[set].islands.truncate(last)
+    w.islands[id] = Island {}
+    w.island_free.push(id)
+}
+
+fn merge_islands(mut w: World, a: u64, b: u64) -> u64 {
+    if a == b { return a }
+    if a == NULL_INDEX { return b }
+    if b == NULL_INDEX { return a }
+    let big = b
+    let small = a
+    if w.islands[a].bodies.len() >= w.islands[b].bodies.len() {
+        big = a
+        small = b
+    }
+    for i in 0..w.islands[small].bodies.len() {
+        let bid = w.islands[small].bodies[i]
+        w.bodies[bid].island_id = big
+        w.bodies[bid].island_index = w.islands[big].bodies.len()
+        w.islands[big].bodies.push(bid)
+    }
+    for i in 0..w.islands[small].contacts.len() {
+        let cid = w.islands[small].contacts[i]
+        w.contacts[cid].island_id = big
+        w.contacts[cid].island_index = w.islands[big].contacts.len()
+        w.islands[big].contacts.push(cid)
+    }
+    for i in 0..w.islands[small].joints.len() {
+        let jid = w.islands[small].joints[i]
+        w.joints[jid].island_id = big
+        w.joints[jid].island_index = w.islands[big].joints.len()
+        w.islands[big].joints.push(jid)
+    }
+    w.islands[big].constraint_remove_count = w.islands[big].constraint_remove_count + w.islands[small].constraint_remove_count
+    // the small island is emptied by the moves, so destroying it does not touch the other
+    w.islands[small].bodies.clear()
+    w.islands[small].contacts.clear()
+    w.islands[small].joints.clear()
+    destroy_island(mut w, small)
+    big
+}
+
+fn add_contact_to_island(mut w: World, iid: u64, cid: u64) {
+    w.contacts[cid].island_id = iid
+    w.contacts[cid].island_index = w.islands[iid].contacts.len()
+    w.islands[iid].contacts.push(cid)
+}
+
+/// Wakes the sleeping body of a pair of which the other is awake.
+fn wake_sleeper_of(mut w: World, ba: u64, bb: u64) {
+    if w.bodies[ba].set_index == SET_AWAKE && w.bodies[bb].set_index >= FIRST_SLEEPING_SET {
+        let s = w.bodies[bb].set_index
+        wake_set(mut w, s)
+        return
+    }
+    if w.bodies[bb].set_index == SET_AWAKE && w.bodies[ba].set_index >= FIRST_SLEEPING_SET {
+        let s = w.bodies[ba].set_index
+        wake_set(mut w, s)
+    }
+}
+
+/// b3LinkContact: a contact that starts touching wakes the sleeper it touches and merges the islands of its bodies.
+pub fn link_contact(mut w: World, cid: u64) {
+    let ba = w.contacts[cid].body_a
+    let bb = w.contacts[cid].body_b
+    wake_sleeper_of(mut w, ba, bb)
+    let ia = w.bodies[ba].island_id
+    let ib = w.bodies[bb].island_id
+    let fin = merge_islands(mut w, ia, ib)
+    add_contact_to_island(mut w, fin, cid)
+}
+
+/// b3UnlinkContact: the island may have to be split now.
+pub fn unlink_contact(mut w: World, cid: u64) {
+    let iid = w.contacts[cid].island_id
+    let at = w.contacts[cid].island_index
+    let last = w.islands[iid].contacts.len() - 1
+    if at != last {
+        let moved = w.islands[iid].contacts[last]
+        w.islands[iid].contacts[at] = moved
+        w.contacts[moved].island_index = at
+    }
+    w.islands[iid].contacts.truncate(last)
+    w.contacts[cid].island_id = NULL_INDEX
+    w.contacts[cid].island_index = NULL_INDEX
+    w.islands[iid].constraint_remove_count = w.islands[iid].constraint_remove_count + 1
+}
+
+/// b3LinkJoint
+pub fn link_joint(mut w: World, jid: u64) {
+    let ba = w.joints[jid].body_a
+    let bb = w.joints[jid].body_b
+    wake_sleeper_of(mut w, ba, bb)
+    let ia = w.bodies[ba].island_id
+    let ib = w.bodies[bb].island_id
+    let fin = merge_islands(mut w, ia, ib)
+    w.joints[jid].island_id = fin
+    w.joints[jid].island_index = w.islands[fin].joints.len()
+    w.islands[fin].joints.push(jid)
+}
+
+fn find_parent(mut parents: Vec<u64>, node: u64) -> u64 {
+    let n = node
+    while parents[n] != n {
+        let grand = parents[parents[n]]
+        parents[n] = grand
+        n = grand
+    }
+    n
+}
+
+fn island_union(mut parents: Vec<u64>, mut ranks: Vec<u64>, n1: u64, n2: u64, mut contact_counts: Vec<u64>, mut joint_counts: Vec<u64>) {
+    let r1 = find_parent(mut parents, n1)
+    let r2 = find_parent(mut parents, n2)
+    if r1 == r2 { return }
+    if ranks[r1] < ranks[r2] {
+        parents[r1] = r2
+        contact_counts[r2] = contact_counts[r2] + contact_counts[r1]
+        joint_counts[r2] = joint_counts[r2] + joint_counts[r1]
+    } else {
+        parents[r2] = r1
+        if ranks[r1] == ranks[r2] { ranks[r1] = ranks[r1] + 1 }
+        contact_counts[r1] = contact_counts[r1] + contact_counts[r2]
+        joint_counts[r1] = joint_counts[r1] + joint_counts[r2]
+    }
+}
+
+/// The index in the base island of a body, NULL_INDEX for a body that is not in it (static).
+fn base_index(w: World, bid: u64, base: u64) -> u64 {
+    if w.bodies[bid].island_id == base { w.bodies[bid].island_index } else { NULL_INDEX }
+}
+
+/// b3SplitIsland: union-find over the island's contacts and joints, one new island for each component.
+pub fn split_island(mut w: World, base: u64) {
+    let body_ids = w.islands[base].bodies.clone()
+    let contact_ids = w.islands[base].contacts.clone()
+    let joint_ids = w.islands[base].joints.clone()
+    let n = body_ids.len()
+    let parents: Vec<u64> = []
+    let ranks: Vec<u64> = Vec.filled(n, 0)
+    let contact_counts: Vec<u64> = Vec.filled(n, 0)
+    let joint_counts: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n { parents.push(i) }
+    for i in 0..contact_ids.len() {
+        let ia = base_index(w, w.contacts[contact_ids[i]].body_a, base)
+        let ib = base_index(w, w.contacts[contact_ids[i]].body_b, base)
+        if ia != NULL_INDEX && ib != NULL_INDEX {
+            island_union(mut parents, mut ranks, ia, ib, mut contact_counts, mut joint_counts)
+            let root = find_parent(mut parents, ia)
+            contact_counts[root] = contact_counts[root] + 1
+        } else {
+            let root = find_parent(mut parents, if ia != NULL_INDEX { ia } else { ib })
+            contact_counts[root] = contact_counts[root] + 1
+        }
+    }
+    for i in 0..joint_ids.len() {
+        let ia = base_index(w, w.joints[joint_ids[i]].body_a, base)
+        let ib = base_index(w, w.joints[joint_ids[i]].body_b, base)
+        if ia != NULL_INDEX && ib != NULL_INDEX {
+            island_union(mut parents, mut ranks, ia, ib, mut contact_counts, mut joint_counts)
+            let root = find_parent(mut parents, ia)
+            joint_counts[root] = joint_counts[root] + 1
+        } else {
+            let root = find_parent(mut parents, if ia != NULL_INDEX { ia } else { ib })
+            joint_counts[root] = joint_counts[root] + 1
+        }
+    }
+    let components: u64 = 0
+    for i in 0..n {
+        parents[i] = find_parent(mut parents, i)
+        if parents[i] == i { components = components + 1 }
+    }
+    if components == 1 {
+        w.islands[base].constraint_remove_count = 0
+        return
+    }
+    w.islands[base].bodies.clear()
+    w.islands[base].contacts.clear()
+    w.islands[base].joints.clear()
+    let root_map: Vec<u64> = Vec.filled(n, NULL_INDEX)
+    let island_ids: Vec<u64> = []
+    for i in 0..n {
+        let root = parents[i]
+        if root_map[root] == NULL_INDEX {
+            root_map[root] = island_ids.len()
+            island_ids.push(create_island(mut w, SET_AWAKE))
+        }
+    }
+    for i in 0..n {
+        let bid = body_ids[i]
+        let nid = island_ids[root_map[find_parent(mut parents, i)]]
+        w.bodies[bid].island_id = nid
+        w.bodies[bid].island_index = w.islands[nid].bodies.len()
+        w.islands[nid].bodies.push(bid)
+    }
+    for i in 0..contact_ids.len() {
+        let cid = contact_ids[i]
+        let ba = w.contacts[cid].body_a
+        let bb = w.contacts[cid].body_b
+        let target = if w.bodies[ba].island_id != NULL_INDEX && w.bodies[ba].set_index == SET_AWAKE { w.bodies[ba].island_id } else { w.bodies[bb].island_id }
+        add_contact_to_island(mut w, target, cid)
+    }
+    for i in 0..joint_ids.len() {
+        let jid = joint_ids[i]
+        let ba = w.joints[jid].body_a
+        let bb = w.joints[jid].body_b
+        let target = if w.bodies[ba].island_id != NULL_INDEX { w.bodies[ba].island_id } else { w.bodies[bb].island_id }
+        w.joints[jid].island_id = target
+        w.joints[jid].island_index = w.islands[target].joints.len()
+        w.islands[target].joints.push(jid)
+    }
+    destroy_island(mut w, base)
+}

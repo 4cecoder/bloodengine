@@ -8,10 +8,10 @@ fn shape_should_collide(a: Filter, b: Filter) -> bool {
     (a.mask & b.category) != 0 && (a.category & b.mask) != 0
 }
 
-/// b3ShouldBodiesCollide (no joints yet: the joint pass adds the collide-connected test)
+/// b3ShouldBodiesCollide
 fn bodies_should_collide(w: World, a: u64, b: u64) -> bool {
     if w.bodies[a].kind != BODY_DYNAMIC && w.bodies[b].kind != BODY_DYNAMIC { return false }
-    true
+    joints_forbid_collision(w, a, b) == false
 }
 
 fn pair_key(a: u64, b: u64) -> u64 {
@@ -43,11 +43,12 @@ fn create_contact(mut w: World, sa: u64, sb: u64) {
         w.contact_free.truncate(w.contact_free.len() - 1)
     }
     let c = Contact {}
+    let awake = body_a.set_index == SET_AWAKE || body_b.set_index == SET_AWAKE
     c.live = true
     c.contact_id = id
-    c.set_index = SET_AWAKE
+    c.set_index = if awake { SET_AWAKE } else { SET_DISABLED }
     c.color_index = NULL_INDEX
-    c.local_index = w.non_touching.len()
+    c.local_index = if awake { w.non_touching.len() } else { w.sets[SET_DISABLED].contacts.len() }
     c.body_a = shape_a.body_id
     c.body_b = shape_b.body_id
     c.shape_a = shape_a.id
@@ -66,11 +67,45 @@ fn create_contact(mut w: World, sa: u64, sb: u64) {
     c.rolling_resistance = maxf(shape_a.rolling_resistance, shape_b.rolling_resistance) * maxf(ra, rb)
     if reuse { w.contacts[id] = c } else { w.contacts.push(c) }
     w.pair_set.insert(pair_key(sa, sb))
-    w.non_touching.push(id)
+    if awake { w.non_touching.push(id) } else { w.sets[SET_DISABLED].contacts.push(id) }
+    // the contact heads the list of each body
+    let key_a = id << 1
+    let head_a = w.bodies[c.body_a].head_contact_key
+    w.contacts[id].next_a = head_a
+    if head_a != NULL_INDEX { set_prev(mut w, head_a, key_a) }
+    w.bodies[c.body_a].head_contact_key = key_a
+    w.bodies[c.body_a].contact_count = w.bodies[c.body_a].contact_count + 1
+    let key_b = (id << 1) | 1
+    let head_b = w.bodies[c.body_b].head_contact_key
+    w.contacts[id].next_b = head_b
+    if head_b != NULL_INDEX { set_prev(mut w, head_b, key_b) }
+    w.bodies[c.body_b].head_contact_key = key_b
+    w.bodies[c.body_b].contact_count = w.bodies[c.body_b].contact_count + 1
+}
+
+fn set_prev(mut w: World, key: u64, prev: u64) {
+    if (key & 1) == 0 { w.contacts[key >> 1].prev_a = prev } else { w.contacts[key >> 1].prev_b = prev }
+}
+
+fn set_next(mut w: World, key: u64, next: u64) {
+    if (key & 1) == 0 { w.contacts[key >> 1].next_a = next } else { w.contacts[key >> 1].next_b = next }
+}
+
+/// Takes the contact out of the contact list of one of its bodies. `edge` is 0 for body A and 1 for body B.
+fn unlink_from_body(mut w: World, ci: u64, edge: u64) {
+    let key = (ci << 1) | edge
+    let prev = if edge == 0 { w.contacts[ci].prev_a } else { w.contacts[ci].prev_b }
+    let next = if edge == 0 { w.contacts[ci].next_a } else { w.contacts[ci].next_b }
+    let bid = if edge == 0 { w.contacts[ci].body_a } else { w.contacts[ci].body_b }
+    if prev != NULL_INDEX { set_next(mut w, prev, next) }
+    if next != NULL_INDEX { set_prev(mut w, next, prev) }
+    if w.bodies[bid].head_contact_key == key { w.bodies[bid].head_contact_key = next }
+    w.bodies[bid].contact_count = w.bodies[bid].contact_count - 1
 }
 
 /// b3UpdateBroadPhasePairs: the pairs where a proxy moved and the boxes overlap, made in order of their keys.
 fn update_pairs(mut w: World) {
+    if tree_has_moved(w.trees[BODY_STATIC]) == false && tree_needs_rebuild(w.trees[BODY_KINEMATIC]) == false && tree_needs_rebuild(w.trees[BODY_DYNAMIC]) == false { return }
     let keys: Vec<u64> = []
     let moved: Vec<u64> = []
     for t in 0..3 {
@@ -102,7 +137,10 @@ fn update_pairs(mut w: World) {
             }
         }
     }
-    for t in 0..3 { tree_clear_moved(mut w.trees[t]) }
+    // the static tree is never rebuilt; the other two are, which also clears their marks, so queries see the tree Box3D has
+    tree_clear_moved(mut w.trees[BODY_STATIC])
+    let _ = tree_rebuild(mut w.trees[BODY_DYNAMIC], false)
+    let _ = tree_rebuild(mut w.trees[BODY_KINEMATIC], false)
     keys.sort()
     for i in 0..keys.len() {
         if i > 0 && keys[i] == keys[i - 1] { continue }
@@ -197,18 +235,35 @@ fn remove_non_touching(mut w: World, local: u64) {
     w.non_touching.truncate(last)
 }
 
-/// b3DestroyContact (without waking bodies)
-fn destroy_contact(mut w: World, ci: u64) {
-    let c = w.contacts[ci]
-    w.pair_set.remove(pair_key(c.shape_a, c.shape_b))
-    if c.color_index != NULL_INDEX {
-        remove_contact_from_graph(mut w, c.body_a, c.body_b, c.color_index, c.local_index)
+/// b3DestroyContact
+fn destroy_contact(mut w: World, ci: u64, wake: bool) {
+    w.pair_set.remove(pair_key(w.contacts[ci].shape_a, w.contacts[ci].shape_b))
+    let touching = (w.contacts[ci].flags & C_TOUCHING) != 0
+    let body_a = w.contacts[ci].body_a
+    let body_b = w.contacts[ci].body_b
+    unlink_from_body(mut w, ci, 0)
+    unlink_from_body(mut w, ci, 1)
+    if w.contacts[ci].island_id != NULL_INDEX { unlink_contact(mut w, ci) }
+    let color = w.contacts[ci].color_index
+    let local = w.contacts[ci].local_index
+    if color != NULL_INDEX {
+        remove_contact_from_graph(mut w, body_a, body_b, color, local)
     } else {
-        remove_non_touching(mut w, c.local_index)
+        let set = w.contacts[ci].set_index
+        if set == SET_AWAKE {
+            remove_non_touching(mut w, local)
+        } else {
+            let moved = remove_swap(mut w.sets[set].contacts, local)
+            if moved != NULL_INDEX { w.contacts[moved].local_index = local }
+        }
     }
     w.contacts[ci].live = false
     w.contacts[ci].color_index = NULL_INDEX
     w.contact_free.push(ci)
+    if wake && touching {
+        let _ = wake_body(mut w, body_a)
+        let _ = wake_body(mut w, body_b)
+    }
 }
 
 fn sim_by_code(w: World, code: i64, body_id: u64) -> BodySim {
@@ -399,10 +454,12 @@ fn collide(mut w: World) {
         let f = flagged[ci]
         if f == 0 { continue }
         if f == 1 {
-            destroy_contact(mut w, ci)
+            destroy_contact(mut w, ci, false)
         }
         if f == 2 {
             w.contacts[ci].flags = (w.contacts[ci].flags & ~C_SIM_STARTED) | C_TOUCHING
+            // linking wakes a sleeping body, which moves the awake set around
+            link_contact(mut w, ci)
             let old_local = w.contacts[ci].local_index
             add_contact_to_graph(mut w, ci)
             remove_non_touching(mut w, old_local)
@@ -411,6 +468,7 @@ fn collide(mut w: World) {
             w.contacts[ci].flags = w.contacts[ci].flags & ~C_TOUCHING
             let color = w.contacts[ci].color_index
             let local = w.contacts[ci].local_index
+            unlink_contact(mut w, ci)
             add_non_touching(mut w, ci)
             remove_contact_from_graph(mut w, w.contacts[ci].body_a, w.contacts[ci].body_b, color, local)
         }

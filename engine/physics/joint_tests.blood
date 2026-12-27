@@ -1,0 +1,112 @@
+/// Hand-checked behaviour of joints: the golden tests say the numbers equal Box3D's, these say the joints hold what they should.
+namespace be.physics
+
+priv fn jt_checked(name: str) {
+    let g = be.physics.golden.G { check: true }
+    assert be.physics.golden.run_named(name, mut g)
+}
+
+test "every joint scene keeps sets, colours and joint lists consistent after each step" {
+    jt_checked("joint_chain")
+    jt_checked("joint_door")
+    jt_checked("joint_hub")
+    jt_checked("joint_collide")
+    jt_checked("joint_sleep")
+}
+
+priv fn jt_world(sleep: bool) -> World {
+    let w = World.new(WorldDef { gravity: be.core.Vec3 { x: 0.0, y: -10.0, z: 0.0 }, enable_sleep: sleep })
+    let g = w.create_body(BodyDef { position: be.core.Vec3 { x: 0.0, y: -1.0, z: 0.0 } })
+    let _ = w.add_hull(g, ShapeDef {}, Hull.box(20.0, 1.0, 20.0))
+    w
+}
+
+priv fn jt_box(mut w: World, p: be.core.Vec3) -> u64 {
+    let b = w.create_body(BodyDef { kind: BODY_DYNAMIC, position: p })
+    let _ = w.add_hull(b, ShapeDef {}, Hull.box(0.5, 0.5, 0.5))
+    b
+}
+
+priv fn jt_frame(p: be.core.Vec3) -> Transform { Transform { p, q: quat_identity() } }
+
+test "a box on a spherical joint hangs at the length of its arm and swings" {
+    let w = jt_world(false)
+    let anchor = w.create_body(BodyDef { position: be.core.Vec3 { x: 0.0, y: 6.0, z: 0.0 } })
+    let b = jt_box(mut w, be.core.Vec3 { x: 2.0, y: 6.0, z: 0.0 })
+    let _ = w.create_spherical_joint(SphericalDef { base: JointDef { body_a: anchor, body_b: b, local_frame_b: jt_frame(be.core.Vec3 { x: -2.0, y: 0.0, z: 0.0 }) } })
+    let lowest: f32 = 100.0
+    for i in 0..180 {
+        w.step(1.0 / 60.0, 4)
+        let p = w.body_position(b)
+        let arm = distance(p, be.core.Vec3 { x: 0.0, y: 6.0, z: 0.0 })
+        assert absf(arm - 2.0) < 0.05
+        lowest = minf(lowest, p.y)
+    }
+    assert lowest < 4.5
+}
+
+test "a hinge limit stops a door that a ball pushes, and the door stays on its hinge" {
+    let w = jt_world(false)
+    let up = quat_from_axis_angle(be.core.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, -0.5 * PI)
+    let ground = 0
+    let door = w.create_body(BodyDef { kind: BODY_DYNAMIC, position: be.core.Vec3 { x: 0.6, y: 1.0, z: 0.0 } })
+    let _ = w.add_hull(door, ShapeDef {}, Hull.box(0.6, 1.0, 0.08))
+    let _ = w.create_revolute_joint(RevoluteDef {
+        base: JointDef { body_a: ground, body_b: door, local_frame_a: Transform { p: be.core.Vec3 { x: 0.0, y: 2.0, z: 0.0 }, q: up }, local_frame_b: Transform { p: be.core.Vec3 { x: -0.6, y: 0.0, z: 0.0 }, q: up } }
+        enable_limit: true, lower_angle: -0.3, upper_angle: 0.7
+    })
+    let ball = w.create_body(BodyDef { kind: BODY_DYNAMIC, position: be.core.Vec3 { x: 0.8, y: 1.0, z: 4.0 }, linear_velocity: be.core.Vec3 { x: 0.0, y: 0.0, z: -12.0 } })
+    let _ = w.add_sphere(ball, ShapeDef {}, Sphere { center: zero3(), radius: 0.4 })
+    let top: f32 = 0.0
+    for i in 0..200 {
+        w.step(1.0 / 60.0, 4)
+        let q = w.body_rotation(door)
+        let angle = 2.0 * atan2(q.y, q.w)
+        top = maxf(top, angle)
+        assert angle < 0.7 + 0.1
+        assert absf(distance(w.body_position(door), be.core.Vec3 { x: 0.0, y: 1.0, z: 0.0 }) - 0.6) < 0.03
+    }
+    assert top > 0.55
+}
+
+test "joined boxes that may not collide are pulled through each other, and ones that may are kept apart by their contact" {
+    let w = jt_world(false)
+    let a = jt_box(mut w, be.core.Vec3 { x: -3.0, y: 0.5, z: 0.0 })
+    let b = jt_box(mut w, be.core.Vec3 { x: -2.6, y: 0.5, z: 0.0 })
+    let c = jt_box(mut w, be.core.Vec3 { x: 3.0, y: 0.5, z: 0.0 })
+    let d = jt_box(mut w, be.core.Vec3 { x: 3.4, y: 0.5, z: 0.0 })
+    let at_centres = Transform { p: zero3(), q: quat_identity() }
+    let _ = w.create_spherical_joint(SphericalDef { base: JointDef { body_a: a, body_b: b, local_frame_a: at_centres, local_frame_b: at_centres } })
+    let _ = w.create_spherical_joint(SphericalDef { base: JointDef { body_a: c, body_b: d, local_frame_a: at_centres, local_frame_b: at_centres, collide_connected: true } })
+    for i in 0..120 { w.step(1.0 / 60.0, 4) }
+    assert distance(w.body_position(a), w.body_position(b)) < 0.05
+    assert distance(w.body_position(c), w.body_position(d)) > 0.08
+}
+
+test "a chain that hangs from the world falls asleep with its joints and wakes when it is hit" {
+    let w = jt_world(true)
+    let anchor = w.create_body(BodyDef { position: be.core.Vec3 { x: 0.0, y: 4.0, z: 0.0 } })
+    let down = quat_from_axis_angle(be.core.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, 0.5 * PI)
+    let prev = anchor
+    let last: u64 = 0
+    for i in 0..3 {
+        let link = w.create_body(BodyDef { kind: BODY_DYNAMIC, position: be.core.Vec3 { x: 0.0, y: 3.5 - i.to_f32(), z: 0.0 } })
+        let _ = w.add_capsule(link, ShapeDef {}, Capsule { center1: be.core.Vec3 { x: 0.0, y: -0.35, z: 0.0 }, center2: be.core.Vec3 { x: 0.0, y: 0.35, z: 0.0 }, radius: 0.15 })
+        let pa = if i == 0 { zero3() } else { be.core.Vec3 { x: 0.0, y: -0.5, z: 0.0 } }
+        let _ = w.create_spherical_joint(SphericalDef { base: JointDef { body_a: prev, body_b: link, local_frame_a: Transform { p: pa, q: down }, local_frame_b: Transform { p: be.core.Vec3 { x: 0.0, y: 0.5, z: 0.0 }, q: down } } })
+        prev = link
+        last = link
+    }
+    for i in 0..200 { w.step(1.0 / 60.0, 4) }
+    assert w.is_awake(last) == false
+    assert w.validate() == ""
+    let ball = w.create_body(BodyDef { kind: BODY_DYNAMIC, position: be.core.Vec3 { x: -3.0, y: 1.5, z: 0.0 }, linear_velocity: be.core.Vec3 { x: 12.0, y: 0.0, z: 0.0 } })
+    let _ = w.add_sphere(ball, ShapeDef {}, Sphere { center: zero3(), radius: 0.4 })
+    let woke = false
+    for i in 0..40 {
+        w.step(1.0 / 60.0, 4)
+        if w.is_awake(last) { woke = true }
+        assert w.validate() == ""
+    }
+    assert woke
+}

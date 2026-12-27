@@ -2,7 +2,7 @@
 /// Ported from Box3D (MIT, Erin Catto): src/physics_world.c, body.c, shape.c, contact.c, constraint_graph.c, solver.c,
 /// broad_phase.c. What is kept is the data order Box3D keeps: ids come from the same free lists, the awake set is an array
 /// of body sims in creation order, contacts are added to the graph colours in the order of their ids, and removal swaps
-/// the last item in. Left out: sleeping and islands, compound, mesh and height field shapes, events, sensors.
+/// the last item in. Left out: compound, mesh and height field shapes, events, sensors.
 namespace be.physics
 
 pub const SHAPE_SPHERE: u64 = 0
@@ -10,7 +10,9 @@ pub const SHAPE_CAPSULE: u64 = 1
 pub const SHAPE_HULL: u64 = 2
 
 pub const SET_STATIC: u64 = 0
+pub const SET_DISABLED: u64 = 1
 pub const SET_AWAKE: u64 = 2
+pub const FIRST_SLEEPING_SET: u64 = 3
 
 pub const BODY_RECYCLE_FLAG: u32 = 0x4000
 pub const BODY_DIRTY_MASS: u32 = 0x8000
@@ -23,7 +25,7 @@ pub const HUGE: f32 = 100000.0
 
 @derive(Copy, Eq)
 pub struct Filter {
-    pub category: u64 = 1
+    pub category: u64 = 0xffffffffffffffff
     pub mask: u64 = 0xffffffffffffffff
     pub group: i64 = 0
 }
@@ -97,6 +99,16 @@ pub struct WorldDef {
 pub struct GraphColor {
     pub body_set: Vec<bool> = []
     pub convex: Vec<u64> = []
+    pub joints: Vec<JointSim> = []
+}
+
+/// A solver set that is not the static or the awake one (those are `World.static_sims` and `World.sims`): the disabled set
+/// (index 1, only contacts) and the sleeping ones (index 3 up, one per island that fell asleep). Set 2 only keeps its islands.
+pub struct SolverSet {
+    pub body_sims: Vec<BodySim> = []
+    pub contacts: Vec<u64> = []
+    pub joints: Vec<JointSim> = []
+    pub islands: Vec<u64> = []
 }
 
 pub struct World {
@@ -125,6 +137,14 @@ pub struct World {
     pub colors: Vec<GraphColor> = []
     pub trees: Vec<DynamicTree> = []
     pub pair_set: Set<u64> = []
+    pub sets: Vec<SolverSet> = []
+    pub set_free: Vec<u64> = []
+    pub joints: Vec<Joint> = []
+    pub joint_free: Vec<u64> = []
+    pub inv_h: f32 = 0.0
+    pub islands: Vec<Island> = []
+    pub island_free: Vec<u64> = []
+    pub split_island_id: u64 = NULL_INDEX
 }
 
 pub fn World.new(def: WorldDef) -> World {
@@ -132,7 +152,10 @@ pub fn World.new(def: WorldDef) -> World {
     for i in 0..GRAPH_COLOR_COUNT { colors.push(GraphColor {}) }
     let trees: Vec<DynamicTree> = []
     for i in 0..3 { trees.push(DynamicTree.new(16)) }
+    let sets: Vec<SolverSet> = []
+    for i in 0..FIRST_SLEEPING_SET { sets.push(SolverSet {}) }
     World {
+        sets
         gravity: def.gravity, restitution_threshold: def.restitution_threshold
         restitution_iterations: if def.restitution_iterations > 4 { 4 } else { def.restitution_iterations }
         contact_speed: def.contact_speed, contact_hertz: def.contact_hertz
@@ -146,12 +169,10 @@ pub fn World.new(def: WorldDef) -> World {
 /// b3SyncBodyFlags
 fn sync_body_flags(mut w: World, id: u64) {
     let b = w.bodies[id]
-    if b.set_index == SET_AWAKE {
-        w.sims[b.local_index].flags = (w.sims[b.local_index].flags & (IS_FAST | HAD_TIME_OF_IMPACT)) | (b.flags & ~BODY_TRANSIENT_FLAGS)
-        w.states[b.local_index].flags = b.flags & ~BODY_TRANSIENT_FLAGS
-    } else {
-        w.static_sims[b.local_index].flags = (w.static_sims[b.local_index].flags & (IS_FAST | HAD_TIME_OF_IMPACT)) | (b.flags & ~BODY_TRANSIENT_FLAGS)
-    }
+    let sim = sim_of(w, id)
+    sim.flags = (sim.flags & (IS_FAST | HAD_TIME_OF_IMPACT)) | (b.flags & ~BODY_TRANSIENT_FLAGS)
+    set_sim(mut w, id, sim)
+    if b.set_index == SET_AWAKE { w.states[b.local_index].flags = b.flags & ~BODY_TRANSIENT_FLAGS }
 }
 
 pub fn World.create_body(mut w: World, def: BodyDef) -> u64 {
@@ -181,12 +202,29 @@ pub fn World.create_body(mut w: World, def: BodyDef) -> u64 {
         w.states.push(BodyState { v: def.linear_velocity, w: def.angular_velocity, flags })
     }
     w.bodies.push(body)
+    if def.kind != BODY_STATIC {
+        let iid = create_island(mut w, SET_AWAKE)
+        w.islands[iid].bodies.push(id)
+        w.bodies[id].island_id = iid
+        w.bodies[id].island_index = 0
+    }
     id
 }
 
 fn sim_of(w: World, id: u64) -> BodySim {
     let b = w.bodies[id]
-    if b.set_index == SET_AWAKE { w.sims[b.local_index] } else { w.static_sims[b.local_index] }
+    if b.set_index == SET_AWAKE { return w.sims[b.local_index] }
+    if b.set_index == SET_STATIC { return w.static_sims[b.local_index] }
+    w.sets[b.set_index].body_sims[b.local_index]
+}
+
+fn set_sim(mut w: World, id: u64, sim: BodySim) {
+    let b = w.bodies[id]
+    if b.set_index == SET_AWAKE {
+        w.sims[b.local_index] = sim
+    } else {
+        if b.set_index == SET_STATIC { w.static_sims[b.local_index] = sim } else { w.sets[b.set_index].body_sims[b.local_index] = sim }
+    }
 }
 
 fn shape_mass(w: World, s: Shape) -> MassData {
@@ -289,7 +327,7 @@ pub fn World.update_body_mass(mut w: World, id: u64) {
     sim.max_extent = zero3()
     let awake = body.set_index == SET_AWAKE
     if body.head_shape_id == NULL_INDEX {
-        if awake { w.sims[body.local_index] = sim } else { w.static_sims[body.local_index] = sim }
+        set_sim(mut w, id, sim)
         return
     }
     if body.kind != BODY_DYNAMIC {
@@ -305,7 +343,7 @@ pub fn World.update_body_mass(mut w: World, id: u64) {
                 sid = s.next_shape_id
             }
         }
-        if awake { w.sims[body.local_index] = sim } else { w.static_sims[body.local_index] = sim }
+        set_sim(mut w, id, sim)
         return
     }
     let masses: Vec<MassData> = []
@@ -363,7 +401,7 @@ pub fn World.update_body_mass(mut w: World, id: u64) {
         sim.inv_inertia_local = MAT3_ZERO
         sim.inv_inertia_world = MAT3_ZERO
     }
-    if awake { w.sims[body.local_index] = sim } else { w.static_sims[body.local_index] = sim }
+    set_sim(mut w, id, sim)
     // contacts of the body lose their cached relative pose
     for ci in 0..w.contacts.len() {
         if w.contacts[ci].live && (w.contacts[ci].body_a == id || w.contacts[ci].body_b == id) {

@@ -217,8 +217,16 @@ fn solve_continuous(mut w: World, index: u64, dt: f32) {
     }
 }
 
+/// What b3FinalizeBodiesTask finds out about sleep: the islands that stay awake, and the sleepiest island that needs a split.
+struct SleepScan {
+    awake: Vec<bool> = []
+    split_id: u64 = NULL_INDEX
+    split_time: f32 = 0.0
+}
+
 /// b3FinalizeBodiesTask
-fn finalize_bodies(mut w: World, dt: f32, inv_dt: f32) {
+fn finalize_bodies(mut w: World, dt: f32, inv_dt: f32) -> SleepScan {
+    let scan = SleepScan { awake: Vec.filled(w.sets[SET_AWAKE].islands.len(), false) }
     for i in 0..w.sims.len() {
         let state = w.states[i]
         let sim = w.sims[i]
@@ -267,19 +275,39 @@ fn finalize_bodies(mut w: World, dt: f32, inv_dt: f32) {
         let rot = matrix_from_quat(sim.transform.q)
         sim.inv_inertia_world = mul_mm(mul_mm(rot, sim.inv_inertia_local), transpose(rot))
         w.sims[i] = sim
+        // any single body can keep its island awake
+        let iid = w.bodies[bid].island_id
+        let sleep_time = w.bodies[bid].sleep_time
+        if sleep_time < TIME_TO_SLEEP {
+            scan.awake[w.islands[iid].local_index] = true
+        } else {
+            if w.islands[iid].constraint_remove_count > 0 && (sleep_time > scan.split_time || (sleep_time == scan.split_time && iid > scan.split_id)) {
+                scan.split_id = iid
+                scan.split_time = sleep_time
+            }
+        }
         if (sim.flags & IS_FAST) == 0 {
             update_body_proxies(mut w, bid, sim.transform)
         }
     }
+    scan
 }
 
 fn solve(mut w: World, dt: f32, inv_dt: f32, h: f32, inv_h: f32, sub_steps: u64, dynamic: Softness, stat: Softness) {
     w.step_index = w.step_index + 1
     if w.sims.len() == 0 { return }
+    // b3SplitIslandTask runs beside the stages: it only touches islands, which they leave alone
+    if w.split_island_id != NULL_INDEX {
+        let sid = w.split_island_id
+        split_island(mut w, sid)
+        w.split_island_id = NULL_INDEX
+    }
     let active: Vec<u64> = []
     for i in 0..OVERFLOW_INDEX {
-        if w.colors[i].convex.len() > 0 { active.push(i) }
+        if w.colors[i].convex.len() + w.colors[i].joints.len() > 0 { active.push(i) }
     }
+    for a in 0..active.len() { joints_prepare(mut w, active[a], h, inv_h) }
+    joints_prepare(mut w, OVERFLOW_INDEX, h, inv_h)
     let wcs: Vec<Vec<WC>> = []
     let any_restitution = false
     for a in 0..active.len() {
@@ -293,13 +321,25 @@ fn solve(mut w: World, dt: f32, inv_dt: f32, h: f32, inv_h: f32, sub_steps: u64,
     if over.1 { any_restitution = true }
     for s in 0..sub_steps {
         integrate_velocities(mut w, h)
+        joints_warm_start(mut w.states, w.colors[OVERFLOW_INDEX].joints)
         overflow_warm_start(mut w.states, extra)
-        for a in 0..active.len() { wc_warm_start(mut w.states, mut wcs[a]) }
+        for a in 0..active.len() {
+            joints_warm_start(mut w.states, w.colors[active[a]].joints)
+            wc_warm_start(mut w.states, mut wcs[a])
+        }
+        joints_solve(mut w.states, mut w.colors[OVERFLOW_INDEX].joints, true, h, inv_h)
         overflow_push(mut w.states, mut extra, inv_h, w.contact_speed)
-        for a in 0..active.len() { wc_push(mut w.states, mut wcs[a], inv_h, w.contact_speed, dynamic, stat) }
+        for a in 0..active.len() {
+            joints_solve(mut w.states, mut w.colors[active[a]].joints, true, h, inv_h)
+            wc_push(mut w.states, mut wcs[a], inv_h, w.contact_speed, dynamic, stat)
+        }
         integrate_positions(mut w, h, inv_dt)
+        joints_solve(mut w.states, mut w.colors[OVERFLOW_INDEX].joints, false, h, inv_h)
         overflow_relax(mut w.states, mut extra, inv_h)
-        for a in 0..active.len() { wc_relax(mut w.states, mut wcs[a], inv_h) }
+        for a in 0..active.len() {
+            joints_solve(mut w.states, mut w.colors[active[a]].joints, false, h, inv_h)
+            wc_relax(mut w.states, mut wcs[a], inv_h)
+        }
     }
     if w.restitution_iterations > 0 && any_restitution {
         for j in 0..w.restitution_iterations {
@@ -309,9 +349,20 @@ fn solve(mut w: World, dt: f32, inv_dt: f32, h: f32, inv_h: f32, sub_steps: u64,
     }
     overflow_store(extra, mut w.contacts)
     for a in 0..active.len() { wc_store(wcs[a], mut w.contacts) }
-    finalize_bodies(mut w, dt, inv_dt)
+    let scan = finalize_bodies(mut w, dt, inv_dt)
     tree_refit(mut w.trees[BODY_KINEMATIC])
     tree_refit(mut w.trees[BODY_DYNAMIC])
+    if w.enable_sleep {
+        w.split_island_id = scan.split_id
+        // islands that moved are put to sleep from the back, so the swap that removes one never moves one still to be seen
+        let k = scan.awake.len()
+        while k > 0 {
+            k = k - 1
+            if scan.awake[k] { continue }
+            let iid = w.sets[SET_AWAKE].islands[k]
+            try_sleep_island(mut w, iid)
+        }
+    }
 }
 
 /// b3World_Step
@@ -326,6 +377,7 @@ pub fn World.step(mut w: World, dt: f32, sub_steps: u64) {
         h = dt / n.to_f32()
         inv_h = n.to_f32() * inv_dt
     }
+    w.inv_h = inv_h
     let hertz = minf(w.contact_hertz, 0.125 * inv_h)
     let dynamic = make_soft(hertz, w.contact_damping_ratio, h)
     let stat = make_soft(2.0 * hertz, 0.5 * w.contact_damping_ratio, h)
