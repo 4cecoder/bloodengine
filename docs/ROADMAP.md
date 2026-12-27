@@ -141,6 +141,10 @@ the mountain behind it stands a hospital laid out like Mission Hospital in Ashev
 helipad and ring road. Outlines and shores come from OpenStreetMap, whose licence (ODbL) asks for credit and that map data made
 from it stays under the same terms, so those files are kept apart from the code. The rooms inside are our own.
 
+This map is permanent: every game has the same one, and detail is added to it over time. The hospital is close to life size, and
+people and players can go everywhere in it; it gets close detail from the start. The land around it is made from height maps, with
+varied ground textures, and filled in later.
+
 ## Bodies that act and get hurt
 
 - **Nothing passes through anything.** Each body part has a solid shape. An animation is only a wish: before it's drawn, hands,
