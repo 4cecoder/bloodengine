@@ -5,6 +5,21 @@ you can't tell who is a player. No HUD, no hand-holding, no fast travel. Read [d
 One permanent map: Rio around Barra da Tijuca, with a hospital on the mountain (`assets/world/hospital.txt`) as the showpiece and
 Windsor Tower second. The seed varies people and situations, never the map.
 
+## Two buildings, two places: never mix them up
+
+| | Mission Hospital | Windsor Tower |
+|---|---|---|
+| What it's like in life | A hospital in Asheville, North Carolina | An apartment tower in Barra da Tijuca, Rio de Janeiro |
+| Where it is in the game | **Moved** to a mountain in Rio: 2,681 m east and 2,329 m north of Windsor Tower, about 80 m up | **Stays where it really is**: 23.0116 S, 43.3219 W, by the shore. It's the map's origin (0, 0) |
+| What stands round it | The garages, lots, roads and buildings of its own campus, which move with it as one piece | Its real neighbours in Barra |
+| Work on it | First | Second |
+| Files | `assets/world/hospital.txt`, `assets/world/grounds.txt` | None yet: it'll have files of its own |
+
+- The hospital never stands on or replaces Windsor Tower, and neither borrows the other's rooms, looks or neighbours.
+- `hospital.txt` and `grounds.txt` are in the hospital's own metres: (0, 0) there is a corner of the hospital, not the map's origin.
+- The land is all Rio. Only the hospital's campus is shaped like Asheville, blended into the mountainside.
+- "The tower" in the hospital's files means the hospital's own north tower. In writing, say "Windsor Tower" or "the hospital's north tower".
+
 ## Rules
 
 - Blood's own guide: `~/.blood/default/share/skill/SKILL.md`. Put `~/.blood/bin` on the PATH.

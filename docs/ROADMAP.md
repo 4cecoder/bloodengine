@@ -150,6 +150,8 @@ game needs. Check each one's own licence file. Other NVIDIA sets differ: Digital
 
 ## The first place
 
+Windsor Tower and the hospital are two buildings in two places, about 3.5 km apart: the table in [AGENTS.md](../AGENTS.md) says which is which.
+
 The land is Rio around Windsor Tower in Barra da Tijuca: its real shoreline, flat city, lagoons and mountains. On a shelf of
 the mountain behind it stands a hospital laid out like Mission Hospital in Asheville, North Carolina: its main building, garages,
 helipad and ring road. Outlines and shores come from OpenStreetMap, whose licence (ODbL) asks for credit and that map data made
