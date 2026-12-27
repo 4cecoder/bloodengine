@@ -153,6 +153,20 @@ varied ground textures, and filled in later.
   plaster. Made from patterns in the shader, varied from place to place, so nothing repeats and little is stored.
 - **Small things:** bevelled edges that catch the light, joints, screws, hinges, sockets, switches, vents, scuffs, dust, stains.
 
+## Sky, weather and light
+
+- **Bounced light** (global illumination): light from a window or a lamp goes on from floor to wall to ceiling, and changes when a
+  door opens or a lamp goes out. Rooms are boxes, so start with light probes in each room, worked out ahead and blended by what's
+  open and lit; then update them a few at a time as the game runs.
+- **Sun, moon and stars where they really are** over Rio (22.9 degrees south, 43.3 west) for any date and hour, by the usual
+  astronomical formulas, with the moon's phase, and the southern stars from a public catalogue.
+- **Weather that moves through:** humid heat, haze, sea breeze, cloud building up over the mountains, sudden summer storms, wet
+  streets that dry, cold fronts. It follows from the date and the game's seed, so every player in a game has the same weather.
+  People react to it: they sweat, shelter, hurry, and carry umbrellas.
+- **Storms from research, not a loop of rain:** a cell grows, matures and dies as published studies of Rio's summer storms
+  describe: heat and sea air rising against the mountains, an anvil, a cold gust ahead of the rain, rain and wind by distance from
+  the core, lightning by the cell's strength, thunder late by its distance, then flooding in low streets and slides on steep ones.
+
 ## Bodies that act and get hurt
 
 - **Nothing passes through anything.** Each body part has a solid shape. An animation is only a wish: before it's drawn, hands,

@@ -1,0 +1,25 @@
+# Working on Blood Engine
+
+A multiplayer-first 3D engine in [Blood](https://github.com/anomalyco/blood), and the game it's for: an ordinary-looking city where
+you can't tell who is a player. No HUD, no hand-holding, no fast travel. Read [docs/ROADMAP.md](docs/ROADMAP.md) before choosing work.
+One permanent map: Rio around Barra da Tijuca, with a hospital on the mountain (`assets/world/hospital.txt`) as the showpiece and
+Windsor Tower second. The seed varies people and situations, never the map.
+
+## Rules
+
+- Blood's own guide: `~/.blood/default/share/skill/SKILL.md`. Put `~/.blood/bin` on the PATH.
+- Before a commit: `blood check`, `blood lint <packages you changed>` with no findings, and `blood test --release` in full. A second
+  `blood test` in the same folder cancels the first.
+- Tests come with the code. Try a few planted bugs in a scratch copy, and see that the tests catch them.
+- Play must give the same bits on every machine: use `be.core` for maths (`be.core.sin`, not the system's), its hashes and its random
+  numbers, and no clocks, addresses or map order. Pictures may differ; anything that players share may not.
+- Right-handed, +Y up, metres; bodies face +Z. Place files write plan points as `x,y`, where y is the world's z.
+- Port only from code whose licence allows it (MIT, Apache 2.0, BSD, CC0, CC BY). Put the licence in `licenses/`, a row in
+  `README.md`, and check the port against the original's own output. No GPL, no non-commercial, no unlicensed code.
+- Papers may be implemented from their formulas; name the paper beside the formula.
+- Drawing is Metal, so it's drawn and judged on a Mac. Elsewhere `engine/gfx/native/none.c` stands in and those tests pass over; a new
+  `bg_` function goes in both.
+- Comments say what a reader can't see from the code. Documents are short, and say what doesn't work.
+- No names, emails, home folders or keys in anything committed. The hospital and the hotel get invented names in the game.
+- Characters' clothes come off in layers down to underwear, which stays.
+- One package a commit where possible. Stage files by name.
