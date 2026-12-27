@@ -57,4 +57,5 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | NeDO | Cloth, and the weights of its network | [Apache 2.0](licenses/NeDO-Apache-2.0.txt) |
 | Warp | Two routines in the cloth | [Apache 2.0](licenses/Warp-Apache-2.0.txt) |
 | Box3D | Physics | [MIT](licenses/Box3D-MIT.txt) |
+| NASA HEASARC BSC5P | 300 brightest stars | [Public-domain catalogue facts](licenses/BSC5P.txt) |
 | OpenStreetMap | The outline of the hospital in `assets/world` | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/), © OpenStreetMap contributors |

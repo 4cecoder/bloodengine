@@ -1,0 +1,115 @@
+namespace be.sky
+
+priv const RAD: f64 = 0.017453292519943295
+
+@derive(Copy)
+pub struct Site {
+    pub lat: f64 = -22.9
+    pub lon: f64 = -43.3
+}
+
+/// Gregorian date to days from 2000 Jan 1 midnight UTC. Fractional hours allowed.
+pub fn utc(year: i64, month: i64, day: i64, hour: f64) -> f64 {
+    let a = (14 - month) / 12
+    let y = year + 4800 - a
+    let m = month + 12 * a - 3
+    (day + (153 * m + 2) / 5 + 365 * y + y / 4 - y / 100 + y / 400 - 32045 - 2451545).to_f64() + hour / 24.0
+}
+
+priv fn s(a: f64) -> f64 { be.core.sin_f64(a * RAD) }
+priv fn c(a: f64) -> f64 { be.core.cos_f64(a * RAD) }
+
+priv fn sphere(l: f64, b: f64) -> be.core.Double3 {
+    be.core.Double3.new(c(l) * c(b), s(l) * c(b), s(b))
+}
+
+// Meeus, Astronomical Algorithms ch. 12–13. East, up, south.
+priv fn local(v: be.core.Double3, d: f64, site: Site) -> be.core.Double3 {
+    let t = 280.46061837 + 360.98564736629 * d + site.lon
+    let r = v.x * c(t) + v.y * s(t)
+    be.core.Double3.new(v.y * c(t) - v.x * s(t), r * c(site.lat) + v.z * s(site.lat), r * s(site.lat) - v.z * c(site.lat))
+}
+
+pub fn direction(star: Star, time: f64, site: Site) -> be.core.Double3 {
+    // Meeus ch. 21, linear precession from J2000.
+    let t = (time - 0.5) / 36525.0
+    let a = 0.640616 * t
+    let b = 0.556753 * t
+    let p = sphere(star.ra + a, star.dec)
+    let x = p.x * c(b) - p.z * s(b)
+    local(be.core.Double3.new(x * c(a) - p.y * s(a), x * s(a) + p.y * c(a), p.z * c(b) + p.x * s(b)), time - 0.5, site)
+}
+
+priv fn equator(l: f64, b: f64, e: f64) -> be.core.Double3 {
+    let p = sphere(l, b)
+    be.core.Double3.new(p.x, p.y * c(e) - p.z * s(e), p.y * s(e) + p.z * c(e))
+}
+
+@derive(Copy)
+pub struct Sky {
+    pub sun: be.core.Double3
+    pub moon: be.core.Double3
+    pub phase: f64
+    pub lit: f64
+}
+
+pub fn at(time: f64, site: Site) -> Sky {
+    // USNO Computing Approximate Solar Coordinates.
+    let d = time - 0.5
+    let g = 357.529 + 0.98560028 * d
+    let sun = 280.459 + 0.98564736 * d + 1.915 * s(g) + 0.020 * s(2.0 * g)
+    let e = 23.439 - 0.00000036 * d
+    // Meeus ch. 47 tables A/B, largest periodic terms. Approximate TT for modern dates.
+    let t = d + 0.0008
+    let m = 134.9634 + 13.06499295 * t
+    let h = 297.8502 + 12.19074912 * t
+    let f = 93.2721 + 13.22935024 * t
+    let q = 2.0 * h - m
+    let l = 218.31645 + 13.17639648 * t + 6.289 * s(m) + 1.274 * s(q) + 0.658 * s(2.0 * h)
+        + 0.214 * s(2.0 * m) - 0.185 * s(g) - 0.114 * s(2.0 * f) + 0.059 * s(q - m)
+        + 0.057 * s(q - g) + 0.053 * s(2.0 * h + m) + 0.046 * s(2.0 * h - g)
+    let b = 5.128 * s(f) + 0.281 * s(m + f) + 0.278 * s(m - f) + 0.173 * s(2.0 * h - f)
+        + 0.055 * s(q + f) + 0.046 * s(q - f) + 0.033 * s(2.0 * h + f)
+    let km = 385001.0 - 20905.0 * c(m) - 3699.0 * c(q) - 2956.0 * c(2.0 * h)
+    let moon = local(equator(l, b, e), d, site)
+    moon.y -= 6371.0 / km
+    let cosine = c(l - sun) * c(b)
+    let ratio = km / 149597870.0
+    let angle = be.core.atan2_f64(std.f64.sqrt(1.0 - cosine * cosine), ratio - cosine)
+    Sky { sun: local(equator(sun, 0.0, e), d, site), moon: moon.normalize(),
+        phase: be.core.frac_f64((l - sun) / 360.0), lit: (1.0 + be.core.cos_f64(angle)) * 0.5 }
+}
+
+@derive(Copy)
+pub struct Events {
+    pub rise: Option<f64> = .None
+    pub set: Option<f64> = .None
+}
+
+/// UTC hours on this day. Use -0.833 for sun, -0.83 for topocentric moon,
+/// or solar centre -6, -12, -18 for civil, nautical and astronomical twilight.
+pub fn crossings(time: f64, site: Site, lunar: bool, altitude: f64) -> Events {
+    let day = be.core.floor_f64(time)
+    let result = Events {}
+    let prev = above(day, site, lunar, altitude)
+    for i in 1..=144 {
+        let end = i.to_f64() / 6.0
+        let next = above(day + end / 24.0, site, lunar, altitude)
+        if next != prev {
+            let lo = end - 1.0 / 6.0
+            let hi = end
+            for _ in 0..12 {
+                let mid = (lo + hi) * 0.5
+                if above(day + mid / 24.0, site, lunar, altitude) == prev { lo = mid } else { hi = mid }
+            }
+            if next { result.rise = .Some(hi) } else { result.set = .Some(hi) }
+        }
+        prev = next
+    }
+    result
+}
+
+priv fn above(time: f64, site: Site, lunar: bool, altitude: f64) -> bool {
+    let sky = at(time, site)
+    (if lunar { sky.moon.y } else { sky.sun.y }) >= s(altitude)
+}
