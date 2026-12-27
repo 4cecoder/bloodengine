@@ -1,0 +1,84 @@
+/// Tests of the pieces that are not compared with the C++ line by line: data, refusals and what the settings do.
+namespace be.trees
+
+priv fn files() -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    (std.sys.Fs.read_text("assets/trees/species.betrees")?, std.sys.Fs.read_text("assets/trees/refused.betrees")?)
+}
+
+priv fn top(m: Mesh) -> f64 {
+    let y = 0.0
+    for i in 0..m.corners() { y = fmax(y, m.position(i).y) }
+    y
+}
+
+priv fn refusal(r: Result<Plant, str>) -> str {
+    match r { .Ok(_) => "grown", .Err(why) => why.clone() }
+}
+
+test "a row reads numbers, words and lists" {
+    let r = Row.parse("a=1.5\tb='two words\tc.0=1\tc.1=2")
+    assert r.number("a", 0.0) == 1.5
+    assert r.text("b") == "two words"
+    assert r.has("c.1") && !r.has("d")
+    assert r.number("d", 7.0) == 7.0
+    assert r.list("c").len() == 2
+    assert r.sub("c.").number("1", 0.0) == 2.0
+}
+
+test "the data holds the four species, and says why the others are left out" {
+    provide { std.sys.Host } {
+        let (species, refused) = files()?
+        let c = Catalogue.load(species, refused)
+        assert c.species.len() > 300
+        let names = c.names()
+        for want in ["English Oak", "Silver Birch", "Norway Spruce", "Scots Pine"] { assert one_of(want, names) }
+        assert c.refused.len() > 1000
+        assert refusal(c.grow("Weeping Willow", [])).contains("willow")
+        assert refusal(c.grow("Rose Quartz", [])).contains("no species")
+    }
+}
+
+test "settings that the code cannot honour are refused, not ignored" {
+    provide { std.sys.Host } {
+        let (species, refused) = files()?
+        let c = Catalogue.load_one(species, refused, "English Oak")
+        assert refusal(c.grow("English Oak", [setting_word("shape", "maple")])).contains("shape")
+        assert refusal(c.grow("English Oak", [setting_word("habit", "dead")])).contains("habit dead")
+        assert refusal(c.grow("English Oak", [setting("autumn", 0.5)])).contains("autumn")
+        assert refusal(c.grow("English Oak", [setting_word("detail", "closeup")])).contains("detail")
+        assert refusal(c.grow("English Oak", [setting("noSuchSetting", 1.0)])).contains("unknown setting")
+    }
+}
+
+test "the same recipe gives the same tree, and a new seed another" {
+    provide { std.sys.Host } {
+        let (species, refused) = files()?
+        let c = Catalogue.load_one(species, refused, "Silver Birch")
+        let a = c.grow("Silver Birch", [setting("height", 5.0), setting("seed", 3.0)])
+        let b = c.grow("Silver Birch", [setting("height", 5.0), setting("seed", 3.0)])
+        let d = c.grow("Silver Birch", [setting("height", 5.0), setting("seed", 4.0)])
+        match (a, b, d) {
+            (.Ok(x), .Ok(y), .Ok(z)) => {
+                assert mesh_hash(x.parts[0]) == mesh_hash(y.parts[0])
+                assert mesh_hash(x.parts[1]) == mesh_hash(y.parts[1])
+                assert mesh_hash(x.parts[0]) != mesh_hash(z.parts[0])
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "height scales the tree, and a bare winter tree has no leaves" {
+    provide { std.sys.Host } {
+        let (species, refused) = files()?
+        let c = Catalogue.load_one(species, refused, "English Oak")
+        match (c.grow("English Oak", [setting("height", 4.0)]), c.grow("English Oak", [setting("height", 8.0)]), c.grow("English Oak", [setting("height", 4.0), setting_word("habit", "winter")])) {
+            (.Ok(small), .Ok(big), .Ok(bare)) => {
+                let ratio = top(big.parts[0]) / top(small.parts[0])
+                assert ratio > 1.6 && ratio < 2.2
+                assert small.parts.len() == 2 && bare.parts.len() == 1
+            }
+            _ => assert false
+        }
+    }
+}

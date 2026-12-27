@@ -1,0 +1,197 @@
+/// Bark as a field that repeats: how far it stands out at any spot of a trunk. Of the patterns, those of furrowed and
+/// plated bark (`splitBark`), of spruces and larches' kin (`spruceBark`) and of scales (`scaly`) are here; the pictures
+/// that the same field paints are not. Ported from TreeGen, native (MIT): src/trees/bark.cpp (`BarkField`),
+/// src/trees/bark_patterns.cpp.
+namespace be.trees
+
+/// How a bark is cut, from the generator: `split` (furrowed, plate, reticulate...), `spruce` or `scaly`.
+pub struct BarkSpec {
+    pub kind: str
+    /// For split bark: how often the splits repeat across, along and forks; their width, checks and roughness.
+    pub across: i64
+    pub along: i64
+    pub forks: i64
+    pub width: f64
+    pub checks: f64
+    pub rough: f64
+    /// The pattern is the one of this species: Douglas Fir, Northern Red Oak or Ginkgo have their own marks.
+    pub pattern: str
+}
+
+@derive(Copy)
+struct Socket { x: f64, y: f64, size: f64, slant: f64, stretch: f64 }
+
+pub struct BarkField {
+    pub spec: BarkSpec
+    sockets: Vec<Socket>
+    has_sockets: bool
+    is_aspen: bool
+    lean: f64
+    face_columns: i64
+    face_rows: i64
+    groove_scale: f64
+    groove_depth: f64
+    type_: str
+    species: str
+}
+
+@inline
+priv fn eased(x: f64) -> f64 { smooth(clamp01(x)) }
+@inline
+priv fn fade(distance: f64, width: f64) -> f64 { eased(1.0 - fabs(distance) / width) }
+@inline
+priv fn ridge(t: f64) -> f64 { fabs(t - rounded(t)) * 2.0 }
+
+/// How often something repeats around or along a tile: a whole number, and no more than the noise has room for.
+priv fn period(n: f64, groove_scale: f64) -> i64 { clamp(rounded(n / groove_scale), 2.0, 255.0).to_i64() }
+
+pub fn BarkField.new(spec: BarkSpec, noise: Noise, scars: f64, p: Recipe) -> BarkField {
+    let is_plate = p.bark_type == "plate"
+    let f = BarkField {
+        spec: spec.clone(),
+        sockets: [],
+        has_sockets: false,
+        is_aspen: p.bark_type == "lenticel" && p.species == "Quaking Aspen",
+        lean: p.grain_lean,
+        face_columns: period(if is_plate { 11.0 } else { 24.0 }, p.groove_scale),
+        face_rows: period(if is_plate { 12.0 } else { 5.0 }, p.groove_scale),
+        groove_scale: p.groove_scale,
+        groove_depth: p.groove_depth,
+        type_: p.bark_type.clone(),
+        species: p.species.clone(),
+    }
+    if scars != 0.0 && p.bark_type != "ringed" { f.add_sockets(noise, scars) }
+    f
+}
+
+/// A few healed sockets of branches. Each fits inside a cell of its own.
+priv fn BarkField.add_sockets(mut f: BarkField, noise: Noise, amount: f64) {
+    f.has_sockets = true
+    for j in 0..3 {
+        for i in 0..4 {
+            let r2 = noise.at((i + 2 * 5).to_f64() / 89.0, (j + 2 * 7).to_f64() / 67.0, 89, 67)
+            let r3 = noise.at((i + 3 * 5).to_f64() / 89.0, (j + 3 * 7).to_f64() / 67.0, 89, 67)
+            let r4 = noise.at((i + 4 * 5).to_f64() / 89.0, (j + 4 * 7).to_f64() / 67.0, 89, 67)
+            let r1 = noise.at((i + 1 * 5).to_f64() / 89.0, (j + 1 * 7).to_f64() / 67.0, 89, 67)
+            let r5 = noise.at((i + 5 * 5).to_f64() / 89.0, (j + 5 * 7).to_f64() / 67.0, 89, 67)
+            let r6 = noise.at((i + 6 * 5).to_f64() / 89.0, (j + 6 * 7).to_f64() / 67.0, 89, 67)
+            f.sockets.push(Socket {
+                x: 0.36 + r2 * 0.28,
+                y: 0.38 + r3 * 0.24,
+                size: (0.38 + 0.62 * r4) * eased((amount - r1) * 6.0),
+                slant: (r5 - 0.5) * 0.7,
+                stretch: 0.81 + r6 * 0.34,
+            })
+        }
+    }
+}
+
+/// What the bark is like at one spot: only what shapes the corners of a trunk.
+@derive(Copy)
+priv struct Sample {
+    x: f64
+    y: f64
+    drift: f64
+    grain: f64
+    chip: f64
+    grit: f64
+    face: f64
+    scar: f64
+}
+
+/// How far the surface stands out at (u, v).
+pub fn BarkField.relief(f: BarkField, noise: Noise, u: f64, v: f64) -> f64 {
+    let drift = noise.at(u, v, 5, 3) - 0.5
+    let grain = noise.at(u, v, 15, 8) - 0.5
+    let chip = noise.at(u, v, 47, 31) - 0.5
+    let grit = noise.at(u, v, 133, 119) - 0.5
+    let sx = u + 0.061 * drift + 0.024 * grain + 0.009 * chip + 0.003 * grit
+    if f.lean != 0.0 { sx += f.lean * sin(2.0 * PI * v) / 6.283185 }
+    let sy = v + 0.058 * grain + 0.016 * chip + 0.005 * grit
+    let s = Sample { x: sx, y: sy, drift, grain, chip, grit, face: 0.0, scar: 0.0 }
+    if f.has_sockets { f.heal_socket(noise, mut s, u, v) }
+    s.face = noise.at(s.x, s.y, f.face_columns, f.face_rows)
+    if f.spec.kind == "split" { f.split_relief(noise, s) } else if f.spec.kind == "spruce" { f.spruce_relief(noise, s) } else { f.scaly_relief(s) }
+}
+
+/// Bends the grain around the socket near by, if there is one.
+priv fn BarkField.heal_socket(f: BarkField, noise: Noise, mut s: Sample, u: f64, v: f64) {
+    let sx = (u - std.f64.floor(u)) * (if f.is_aspen { 2.0 } else { 4.0 })
+    let sy = (v - std.f64.floor(v)) * 3.0
+    let at = fmin(sy.to_u64().to_f64() * 4.0 + sx.to_u64().to_f64(), 11.0).to_u64()
+    let socket = f.sockets[at]
+    if socket.size <= 0.0 { return }
+    let dy = (sy - std.f64.floor(sy) - socket.y) / socket.size
+    let dx = (sx - std.f64.floor(sx) - socket.x) / socket.size + dy * socket.slant
+    let d2 = if f.is_aspen { sqr(0.94 * fabs(dx) + 1.24 * fabs(dy + 0.57 * dx * dx)) } else { 1.44 * dx * dx + socket.stretch * dy * dy }
+    if d2 >= 0.105 { return }
+    let bend = 1.0 - eased(d2 / 0.105)
+    s.x -= dx * bend * socket.size * 0.188
+    s.y += dy * bend * socket.size * 0.054
+    let d = fmax(0.0, std.f64.sqrt(d2) * 7.6 + s.chip * 0.29 + s.grit * 0.17)
+    let core = 1.0 - eased((d - 0.27) * 2.6)
+    let wound = 1.0 - eased(fabs(d - 0.53) * 6.0)
+    let collar = (1.0 - eased(fabs(d - 0.86) * 2.75)) * (0.91 + s.grain)
+    s.scar = 0.41 * collar - 0.39 * wound - 0.32 * core
+}
+
+priv fn BarkField.split_relief(f: BarkField, noise: Noise, s: Sample) -> f64 {
+    let t = f.type_
+    let is_block = t == "block"
+    let is_cork = t == "cork"
+    let is_shaggy = t == "shaggy"
+    let is_diamond = t == "diamond"
+    let is_net = is_diamond || t == "reticulate"
+    let is_ginkgo = f.spec.pattern == "Ginkgo"
+    let is_douglas = f.spec.pattern == "Douglas Fir"
+    let columns = period(f.spec.across.to_f64(), f.groove_scale)
+    let forks = period(f.spec.forks.to_f64(), f.groove_scale)
+    let rows = period(if is_ginkgo { 9.0 } else { f.spec.along.to_f64() }, f.groove_scale)
+    let splinter = noise.at(s.x, s.y, 83, 14) - 0.5
+    let ragged = f.spec.rough * (0.15 * s.chip + 0.078 * s.grit + 0.16 * splinter)
+    let bend = noise.at(s.x, s.y, columns, rows) - 0.5
+    let lean = if is_diamond { 3.0 * s.y } else if is_net { 2.0 * s.y } else { 0.0 }
+    let axis = s.x * columns.to_f64() + 0.94 * bend + ragged + lean + 0.33 * s.grain
+    let gap = fabs(axis - rounded(axis))
+    let width = f.spec.width * (1.13 + 0.78 * s.grain + 0.52 * s.chip + 0.6 * splinter)
+    let open = clamp01(0.78 + 1.55 * (s.face - 0.5) + 0.75 * s.chip)
+    let seam = fade(gap, width) * open
+    let lip = fade(gap - width, width) * open
+    let fork = s.x * forks.to_f64() - lean + 1.54 * s.grain - 0.83 * bend + ragged
+    let branch = fade(ridge(fork), if is_diamond { 0.53 } else { 0.41 }) * clamp01((if is_net { 0.8 } else { 0.54 }) - 1.23 * (s.face - 0.5) + 0.62 * s.chip)
+    let cross = noise.at(s.x, s.y + 0.016 * bend, columns, if is_block { 19 } else { 32 }) + 0.097 * s.grit + 0.09 * splinter
+    let check = fade(cross - 0.48, if is_block { 0.15 } else { 0.105 }) * clamp01((if is_block { 0.82 } else { 0.64 }) + 1.08 * s.chip - 0.63 * s.grain)
+    let split = fmax(fmax(seam, (if is_net { 0.97 } else { 0.63 }) * branch), f.spec.checks * check)
+    let splinters = fade(splinter + 0.19 * s.grit, 0.127) * clamp01(0.5 + s.grain + s.chip)
+    let lift = (if is_shaggy { 0.43 } else { 0.18 }) * lip + 0.23 * splinter + 0.19 * bend + 0.17 * f.spec.rough * s.chip
+    let groove = clamp01(split + (if is_cork { 0.42 } else { 0.2 }) * splinters)
+    let relief = s.scar + f.groove_depth * (lift + 0.18 * (s.face - 0.5) - 0.64 * groove)
+    if is_douglas { relief += f.groove_depth * (0.17 * lip - 0.21 * seam) }
+    relief
+}
+
+priv fn BarkField.spruce_relief(f: BarkField, noise: Noise, s: Sample) -> f64 {
+    let is_flat = f.species == "Paraná Pine"
+    let columns = period(if is_flat { 12.0 } else { 24.0 }, f.groove_scale)
+    let rows = period(if is_flat { 31.0 } else { 22.0 }, f.groove_scale)
+    let scale_columns = period(39.0, f.groove_scale)
+    let scale_rows = period(51.0, f.groove_scale)
+    let layer = noise.at(s.x, s.y, columns, rows)
+    let scale = noise.at(s.x, s.y, scale_columns, scale_rows) - 0.5
+    let margin = layer + 0.32 * scale + 0.16 * s.chip + 0.06 * s.grit - 0.49
+    let worn = clamp01(0.47 + 1.46 * s.grain + 1.27 * scale + 0.84 * s.chip)
+    let groove = clamp01(0.73 * fade(margin, 0.11) * worn + 0.21 * fade(scale, 0.1))
+    let lift = 0.23 * fade(margin - 0.14, 0.16) * worn + 0.34 * scale
+    s.scar + f.groove_depth * (lift - 0.56 * groove + 0.1 * (s.face - 0.5))
+}
+
+priv fn BarkField.scaly_relief(f: BarkField, s: Sample) -> f64 {
+    let columns = period(13.0, f.groove_scale)
+    let rows = period(9.0, f.groove_scale)
+    let v = s.y * rows.to_f64()
+    let side = ridge(s.x * columns.to_f64() + 0.26 * sin(v * 2.0 * PI))
+    let lip = ridge(v + 0.39 * sqr(side) + 0.22 * s.chip)
+    let groove = clamp01(fmax(fade(lip, 0.26), 0.62 * fade(side, 0.23)))
+    let lift = 0.19 * s.face + 0.17 * fade(lip - 0.32, 0.31)
+    s.scar + f.groove_depth * (lift - 0.56 * groove + 0.1 * (s.face - 0.5))
+}

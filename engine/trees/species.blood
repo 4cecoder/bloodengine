@@ -1,0 +1,133 @@
+/// The species that can be grown, from the data files that tools/trees/build.sh makes out of the tables of TreeGen: a
+/// recipe for each, with what the growth code needs to know about its crown, leaves and bark. A species that needs
+/// code which is not ported is refused with the reason.
+/// Ported from TreeGen, native (MIT): src/data/*.cpp (as data), src/recipe.cpp (`recipeOf`, `change`).
+namespace be.trees
+
+pub struct Species {
+    pub name: str
+    pub recipe: Recipe
+    pub flags: Vec<str>
+    pub crown: Option<Crown>
+    pub broadleaf: Option<Broadleaf>
+    pub profile: LeafProfile
+    pub bark: Option<BarkSpec>
+}
+
+pub struct Refusal { pub name: str, pub reason: str }
+
+pub struct Catalogue { pub species: Vec<Species>, pub refused: Vec<Refusal> }
+
+/// One setting: a number, or a word if `word` is not empty. The names are those of the JavaScript version.
+pub struct Setting { pub name: str, pub number: f64, pub word: str }
+
+pub fn setting(name: str, number: f64) -> Setting { Setting { name: name.clone(), number, word: "" } }
+pub fn setting_word(name: str, word: str) -> Setting { Setting { name: name.clone(), number: 0.0, word: word.clone() } }
+
+priv fn parse_bark(text: str) -> Option<BarkSpec> {
+    if text == "" { return .None }
+    let cells: Vec<str> = []
+    for c in text.split(" ") { cells.push(c.clone()) }
+    if cells[0] == "split" {
+        return .Some(BarkSpec {
+            kind: "split",
+            across: std.num.parse_i64(cells[1]) ?? 0, along: std.num.parse_i64(cells[2]) ?? 0, forks: std.num.parse_i64(cells[3]) ?? 0,
+            width: std.num.parse_f64(cells[4]) ?? 0.0, checks: std.num.parse_f64(cells[5]) ?? 0.0, rough: std.num.parse_f64(cells[6]) ?? 0.0,
+            pattern: if cells[7] == "-" { "" } else { cells[7].clone() },
+        })
+    }
+    .Some(BarkSpec { kind: cells[0].clone(), across: 0, along: 0, forks: 0, width: 0.0, checks: 0.0, rough: 0.0, pattern: "" })
+}
+
+pub fn Species.parse(text: str) -> Species {
+    let at = text.find("\t") ?? text.len()
+    let name = text[0..at].clone()
+    let row = Row.parse(text[at..].clone())
+    let recipe = Recipe {}
+    recipe.species = name.clone()
+    let r = row.sub("r.")
+    for i in 0..r.names.len() {
+        if r.is_text[i] { let _ = recipe.set_text(r.names[i], r.words[i]) } else { let _ = recipe.set_number(r.names[i], r.numbers[i]) }
+    }
+    let l = row.sub("l.")
+    let shoot_kind = l.text("shoot")
+    let shoot: Option<Shoot> = if shoot_kind != "" { .Some(Shoot { scale: l.number("scale", 1.0), aspect: l.number("aspect", 1.0), burst: l.number("burst", 0.0) != 0.0, weep: l.number("weep", 0.0) }) } else { .None }
+    let flags: Vec<str> = []
+    for f in row.text("k").split(",") { if f != "" { flags.push(f.clone()) } }
+    Species {
+        name,
+        recipe,
+        flags,
+        crown: if row.has("c.stem") { .Some(crown_of_row(row.sub("c."))) } else { .None },
+        broadleaf: if row.has("b.lower") { .Some(Broadleaf { lower: row.number("b.lower", 1.0), upper: row.number("b.upper", 1.0), fork: row.number("b.fork", 1.0), tip: row.number("b.tip", 0.0) }) } else { .None },
+        profile: LeafProfile {
+            width: l.number("width", 0.4), dense: l.number("dense", 1.0), upright: l.number("upright", 0.0), turned: l.number("turned", 0.0).to_i64(),
+            sun_tile: l.maybe("sunTile"), juvenile: l.number("juvenile", 0.0) != 0.0, length_scale: l.number("lengthScale", 1.0),
+            tip_spray: l.number("tipSpray", 0.0) != 0.0, shoot, is_pine: shoot_kind == "pine", is_spruce: shoot_kind == "spruce",
+            has_native_boughs: l.number("native", 0.0) != 0.0, gum_scale: l.number("gumScale", 0.0), spray_share: l.number("sprayShare", 0.0),
+            span: l.number("span", 0.0), twigs: l.number("twigs", 1.0),
+        },
+        bark: parse_bark(row.text("bark")),
+    }
+}
+
+pub fn Catalogue.load(species_text: str, refused_text: str) -> Catalogue {
+    let c = Catalogue { species: [], refused: [] }
+    for line in species_text.split("\n") {
+        if line == "" || line.starts_with("#") { continue }
+        c.species.push(Species.parse(line))
+    }
+    for line in refused_text.split("\n") {
+        if line == "" || line.starts_with("#") { continue }
+        let at = line.find("\t") ?? line.len()
+        c.refused.push(Refusal { name: line[0..at].clone(), reason: if at < line.len() { line[at + 1..].clone() } else { "" } })
+    }
+    c
+}
+
+/// The same, but only with the species of that name: much quicker to read.
+pub fn Catalogue.load_one(species_text: str, refused_text: str, name: str) -> Catalogue {
+    let c = Catalogue { species: [], refused: [] }
+    let start = "${name}\t"
+    for line in species_text.split("\n") {
+        if line.starts_with(start) { c.species.push(Species.parse(line)) }
+    }
+    for line in refused_text.split("\n") {
+        if !line.starts_with(start) { continue }
+        c.refused.push(Refusal { name: name.clone(), reason: line[start.len()..].clone() })
+    }
+    c
+}
+
+pub fn Catalogue.names(c: Catalogue) -> Vec<str> {
+    let names: Vec<str> = []
+    for s in c.species { names.push(s.name.clone()) }
+    names
+}
+
+/// What a setting may change: only what the growth code reads at run time. The rest decides which code runs, and
+/// belongs to the species.
+priv fn apply_setting(mut p: Recipe, s: Setting) -> Result<(), str> {
+    if s.word != "" {
+        let allowed = one_of(s.name, ["habit", "heightMode", "leaf", "tips", "autumnColour", "organ", "bark", "youngBark"])
+        if !allowed { return .Err("setting ${s.name} changes the code that grows the species, which is not supported") }
+        if !p.set_text(s.name, s.word) { return .Err("unknown setting ${s.name}") }
+    } else if !p.set_number(s.name, s.number) {
+        return .Err("unknown setting ${s.name}")
+    }
+    .Ok(())
+}
+
+/// Grows a tree of a species with some settings changed.
+pub fn Catalogue.grow(c: Catalogue, name: str, settings: [Setting]) -> Result<Plant, str> {
+    for s in c.species {
+        if s.name != name { continue }
+        let recipe = s.recipe.clone()
+        for set in settings { apply_setting(mut recipe, set)? }
+        return grow_from(recipe, s.recipe.height, s.flags.clone(), s.crown, s.broadleaf, s.profile.clone(), s.bark)
+    }
+    for r in c.refused {
+        if r.name == name { return .Err("${name} is refused: it ${r.reason}") }
+    }
+    .Err("there is no species called ${name}")
+}

@@ -1,0 +1,374 @@
+/// Ordinary branches: each with forks, shoots on the forks and leaves on the shoots. Most trees are made of these.
+/// Only the shapes of crown that the generator allows are here: rounded and spired crowns, one trunk, no scaffolds.
+/// Ported from TreeGen, native (MIT): src/trees/branches.cpp, src/trees/crowns.hpp (`CrownShell`).
+namespace be.trees
+
+/// What a tree is made of while it grows. The names follow `Tree` in trees.cpp.
+pub struct Grove {
+    pub p: Recipe
+    pub kind: Kind
+    pub resp: HeightResponse
+    pub lateral_height: f64
+    pub stem: f64
+    pub wood: Wood
+    pub leaves: Foliage
+    pub trunk: Limb
+    pub storeys: Vec<Storey>
+    pub dome: f64
+    pub shell: Option<CrownShell>
+    pub crown_top: f64
+    pub is_spired: bool
+    pub is_native: bool
+    pub is_norway: bool
+}
+
+/// The yearly storeys of a conifer, with a different number of branches in each.
+@derive(Copy)
+pub struct Storey { pub t: f64, pub angle: f64 }
+
+pub fn branch_storeys(p: Recipe) -> Vec<Storey> {
+    // From a stream of its own, so that a missing branch does not turn its neighbours.
+    let random = Rng.seeded(p.seed + 2639.0)
+    let storeys: Vec<Storey> = []
+    while storeys.len().to_f64() < p.branches {
+        let start = storeys.len().to_f64()
+        let count = fmin(p.branches - start, 4.0 + std.f64.floor(3.0 * random.next())).to_i64()
+        let phase = 2.0 * PI * random.next()
+        for i in 0..count {
+            let f = (i.to_f64() + 0.5) / count.to_f64()
+            // Climbs to the far side each time, or the branches would wind up a narrow crown like a staircase.
+            let t = (start + count.to_f64() * (0.38 + 0.19 * f + 0.09 * random.next())) / p.branches
+            let angle = phase + ((i % 2 * ((count + 1) / 2) + i / 2)).to_f64() * 2.0 * PI / count.to_f64()
+            storeys.push(Storey { t, angle })
+        }
+    }
+    storeys
+}
+
+pub fn shoots_per_fork(kind: Kind) -> i64 { if kind.spruce { 4 } else if kind.oak { 9 } else { 6 } }
+
+/// The outline of a rounded crown: points outside of an egg are drawn back to its surface.
+@derive(Copy)
+pub struct CrownShell { axis: V3, top: f64, middle: f64, wide: f64, depth: f64, is_flat: bool }
+
+pub fn CrownShell.new(p: Recipe, trunk: Limb, is_flat: bool) -> CrownShell {
+    let foot = p.height * p.start
+    let top = p.height * 0.965
+    let middle = foot + (top - foot) * (if is_flat { 0.68 } else { 0.4 })
+    CrownShell {
+        axis: trunk.points[rounded((trunk.points.len() - 1).to_f64() * 0.7).to_u64()],
+        top, middle, wide: p.height * p.spread, depth: 1.5 * (middle - foot), is_flat,
+    }
+}
+
+/// Where a branch in the direction `a` ends. Spreads them evenly, from the skirt to the top.
+pub fn CrownShell.limb(c: CrownShell, a: f64, u: f64, jitter_in: f64) -> V3 {
+    let jitter = clamp(jitter_in, 0.84, 1.08)
+    if c.is_flat {
+        return V3 { x: c.axis.x, y: c.top * (0.85 + 0.1 * u), z: c.axis.z }.add(radial(a).mul(c.wide * 0.86 * jitter * pow(1.0 - u, 0.6)))
+    }
+    let s = fmin(0.97, 1.4 * u - 0.42)
+    // The lowest branch stands alone and must not be the longest. The highest ones close the crown over the middle.
+    let peak = fmax(0.0, (u - 0.75) / 0.25)
+    let k = 0.77 * jitter * (1.0 - 0.24 * pow(1.0 - u, 7.0)) * (1.0 - peak) + 0.9 * peak
+    V3 { x: c.axis.x, y: c.middle + s * k * (if s > 0.0 { c.top - c.middle } else { c.depth }), z: c.axis.z }.add(radial(a).mul(c.wide * std.f64.sqrt(1.0 - s * s) * k * (1.0 - 0.55 * peak)))
+}
+
+pub fn CrownShell.trim(c: CrownShell, point: V3, limit: f64) -> V3 {
+    let centre = V3 { x: c.axis.x, y: c.middle, z: c.axis.z }
+    let d = point.sub(centre)
+    let far = hypot3(d.x / c.wide, d.z / c.wide, d.y / (if d.y > 0.0 { c.top - c.middle } else { c.depth }))
+    if far > limit { centre.add(d.mul(limit / far)) } else { point }
+}
+
+/// Creates what branches need to know before the first one grows.
+pub fn Grove.start_branches(mut g: Grove) {
+    let k = g.kind
+    let p = g.p
+    g.crown_top = g.trunk.last().y
+    g.dome = match k.crown {
+        .Some(c) => if k.swept { 0.0 } else { crown_dome(c, p) }
+        .None => 0.0
+    }
+    g.is_native = g.leaves.profile.has_native_boughs
+    let is_pointed = match k.crown { .Some(c) => c.is_pointed, .None => false }
+    g.is_spired = (g.is_native || is_pointed) && !k.domed && p.habit != "pollarded"
+    g.is_norway = p.species == "Norway Spruce"
+    let has_tiers = match k.crown { .Some(c) => c.tiers != 0, .None => false }
+    let has_storeys = g.leaves.profile.is_spruce || k.spruce
+    if g.is_native && has_storeys && !has_tiers { g.storeys = branch_storeys(p) }
+    if g.dome != 0.0 {
+        let is_flat = match k.crown { .Some(c) => c.flat != 0.0, .None => false }
+        g.shell = .Some(CrownShell.new(p, g.trunk, is_flat))
+    }
+}
+
+/// How far a branch reaches at a height, as a share of the widest part of the crown.
+priv fn Grove.reach_share(g: Grove, u: f64) -> f64 {
+    let k = g.kind
+    let s = sin(PI * u)
+    let left = 1.0 - u
+    let share = if k.spruce { pow(left, 0.82) } else { pow(left, if k.oak { 0.3 } else { 0.47 }) * (0.84 + 0.27 * sin(u * PI)) }
+    if k.silver_birch { share = pow(left, 0.47) * (0.68 + 0.45 * s) }
+    if k.tulip { share = pow(left, 0.43) * (0.64 + 0.43 * s) }
+    if k.oak { share = pow(left, 0.43) * (0.99 + 0.195 * s) }
+    if k.ginkgo { share = (0.65 + 0.41 * s) * pow(left, 0.52) }
+    if k.aspen { share = (0.88 + 0.55 * s) * pow(left, 0.43) }
+    if k.beech { share = 0.58 + 0.49 * sin(PI * (u + 0.05)) - 0.39 * u }
+    if k.crown is .Some(c) { share = branch_reach(c.widths, u) }
+    if k.broadleaf is .Some(b) { share *= b.lower + (b.upper - b.lower) * u }
+    share
+}
+
+/// How much higher a branch ends than it starts. Draws random numbers only for the kinds that apply.
+priv fn Grove.rise(mut g: Grove, u: f64, base: f64, reach: f64) -> f64 {
+    let k = g.kind
+    let h = g.p.height
+    let lift = g.p.lift
+    let above = h - base
+    let y = if k.spruce { h * (0.025 + (lift - 0.14) * 0.16 + 0.022 * g.wood.r()) } else { above * (lift * (0.71 + 0.27 * u) + 0.15 * u + 0.115 * g.wood.r()) }
+    if k.oak { y = above * (lift * (0.26 + 0.92 * u) + 0.1 * g.wood.r()) }
+    if k.silver_birch { y = above * (lift * (0.54 + 0.36 * u) + 0.145 * g.wood.r()) }
+    if k.aspen { y = above * (0.38 * lift + 0.22 * u + 0.086 * g.wood.r()) }
+    if k.ginkgo { y = above * (0.41 * lift + 0.047 * g.wood.r() + 0.29 * u) }
+    // Old low branches can hang, while the upper ones still reach for the light.
+    if k.crown is .Some(c) { y -= reach * c.lower_drop * sqr(1.0 - u) }
+    if g.dome != 0.0 { y *= 1.0 - 0.52 * g.dome * pow(1.0 - u, 1.4) }
+    y
+}
+
+priv fn Grove.arch(mut g: Grove, u: f64) -> f64 {
+    let k = g.kind
+    if k.silver_birch { return 0.13 + 0.16 * (1.0 - u) * g.p.droop }
+    if k.ginkgo { return -0.093 * (1.0 - u) }
+    if k.crown is .Some(c) { return c.arch * (1.0 - 0.55 * u) + 0.027 * g.wood.r() }
+    if k.spruce { return -0.09 }
+    (if k.oak { 0.094 - 0.123 * u } else { 0.0 }) - 0.012 + 0.087 * g.wood.r()
+}
+
+/// Conifers with one straight trunk narrow to its tip. The last branches, their shoots and their needles all get
+/// smaller, so that the crown closes in a point.
+priv fn Grove.tip_scale(g: Grove, y: f64) -> f64 {
+    if !g.is_spired { return 1.0 }
+    let is_pointed = match g.kind.crown { .Some(c) => c.is_pointed, .None => false }
+    let share = if is_pointed { 0.5 } else if g.leaves.profile.is_pine || g.kind.narrow { 0.27 } else { 0.2 }
+    fmin(1.0, 0.16 + (g.crown_top - y) / (share * g.p.height))
+}
+
+@derive(Copy)
+priv struct Branch { i: i64, u: f64, a: f64, length: f64, radius: f64, tip_scale: f64 }
+
+/// From where on a branch carries forks.
+priv fn Grove.fork_start(g: Grove) -> f64 {
+    let k = g.kind
+    if k.crown is .Some(c) && c.fork_start is .Some(s) { return s }
+    if k.oak { 0.35 } else { 0.17 }
+}
+
+/// Grows branch `i` in direction `a`. `u` is its height in the crown.
+pub fn Grove.branch(mut g: Grove, i: i64, u: f64, a: f64) {
+    let p = g.p
+    let k = g.kind
+    let h = p.height
+    let tiers = match k.crown { .Some(c) => c.tiers, .None => 0 }
+    let tier = if g.storeys.len() > 0 { g.storeys[i.to_u64()].t } else if tiers != 0 { (std.f64.floor(u * tiers.to_f64()) + 0.45 + 0.17 * g.wood.r()) / tiers.to_f64() } else { u }
+    // Some branches stand between the storeys, so that no bare rings of trunk are left.
+    let level = if g.is_native { u + (tier - u) * (if g.storeys.len() == 0 { 0.26 } else { 0.2 }) } else { tier }
+    let t = p.start + (0.986 - p.start) * level
+    let base = g.trunk.at(t)
+    let share = g.reach_share(u)
+    let tip_scale = g.tip_scale(base.p.y)
+    let room = g.crown_top - base.p.y
+    let reach = h * p.spread * share * (0.87 + (0.11 + 0.28 * p.irregularity) * g.wood.r())
+    if g.is_spired { reach = fmin(reach, 0.006 * h + 0.5 * room) }
+    let y = g.rise(u, base.p.y, reach)
+    // The youngest branches still point up, but stay below the top together with their twigs.
+    if g.is_spired { y = fmin(fmin(y, 1.3 * room) + (1.0 - tip_scale) * reach * 0.7, fmax(y * tip_scale, 0.8 * room)) }
+    let d = radial(a).mul(reach * 0.77).add(UP.mul(y * 0.83))
+    if k.swept { d.x += reach * 0.56 }
+    if g.shell is .Some(shell) {
+        // A single stem: the highest of its branches are those of the top of the crown.
+        d = d.lerp(shell.limb(a, u, reach / (h * p.spread * share)).sub(base.p), g.dome)
+    }
+    if g.shell is .Some(shell) { d = shell.trim(d.add(base.p), 1.0).sub(base.p) }
+    let radius = p.radius * (0.48 - 0.405 * u) * (if k.spruce { 0.44 } else if k.oak { 1.04 } else { 1.0 })
+    let bend = g.arch(u)
+    let main = g.wood.limb(base, d, radius, 12, if p.is_closeup() { 24 } else { 16 }, 1, bend, 0.0)
+    let forks = p.forks.to_i64()
+    let is_highest = i + 1 >= p.branches.to_i64()
+    let br = Branch { i, u, a, length: hypot2(reach, y * g.resp.lateral), radius, tip_scale }
+    for f in 0..forks { g.fork(br, main, f, forks, is_highest) }
+}
+
+/// A fork of a branch: a limb of its own, with shoots on it.
+priv fn Grove.fork(mut g: Grove, br: Branch, main: Limb, f: i64, forks: i64, is_highest: bool) {
+    let p = g.p
+    let k = g.kind
+    let u = br.u
+    let v = (f.to_f64() + 0.6 + g.wood.r() * 0.31) / forks.to_f64()
+    let start = g.fork_start()
+    let t = start + (1.0 - start) * v
+    let anchor = main.at(t)
+    // The last fork goes on in the direction of the branch. The others grow to both sides.
+    let turn = if g.is_native { if f == p.forks.to_i64() - 1 { g.wood.r() * 0.12 } else { 0.48 + (1.0 - v) * 0.82 + g.wood.r() * 0.21 } } else { 0.32 + (1.0 - v) * 1.19 + g.wood.r() * 0.35 }
+    let phi = br.a + (if f % 2 == 0 { -1.0 } else { 1.0 }) * turn
+    let shortest = g.lateral_height * 0.046
+    let base_length = if k.spruce { g.lateral_height * (0.012 + 0.096 * (1.0 - u)) } else { fmax(shortest, br.length * (0.21 + 0.17 * (1.0 - v))) }
+    let extension = base_length * br.tip_scale * (0.98 + 0.28 * g.wood.r())
+    if g.is_spired && k.spruce && f == forks - 1 { extension = fmin(extension, 0.5 * br.length) }
+    let step = g.fork_step(br, f, v, phi, extension, anchor.p)
+    let radius = fmin(br.radius * (0.46 - 0.26 * v), child_cap(taper_radius(br.radius, t, 1, p.tip_radius), 0.9))
+    let bend = -0.047 + g.wood.r() * 0.13
+    let fork = g.wood.limb(anchor, step, radius, 6, 7, 2, bend, 0.0)
+    g.shoots(br, fork, f, forks, v, phi, extension, radius)
+}
+
+priv fn Grove.fork_step(mut g: Grove, br: Branch, f: i64, v: f64, phi: f64, extension: f64, anchor: V3) -> V3 {
+    let p = g.p
+    let k = g.kind
+    let u = br.u
+    let d = radial(phi).mul(extension * (if k.spruce { 1.0 } else if k.narrow { 0.42 } else { 0.87 }))
+    if k.spruce { d.y = extension * (0.1 + g.wood.r() * 0.18) } else { d.y = extension * (0.47 + p.lift * 0.55 + g.wood.r() * 0.52) }
+    if k.crown is .Some(c) { d.y *= c.fork_lift }
+    if k.broadleaf is .Some(b) { d.y *= b.fork + (1.0 - b.fork) * u * v }
+    if g.dome != 0.0 {
+        let is_flat = match k.crown { .Some(c) => c.flat != 0.0, .None => false }
+        d.y *= if is_flat { 0.4 } else { 1.0 - 0.55 * g.dome * (1.0 - u) }
+    }
+    // Beeches hold their leaves in level plates with air between them.
+    if k.crown is .Some(c) && c.plates != 0.0 { d.y = extension * (c.plates * (0.5 + g.wood.r()) + 0.9 * pow(u, 5.0)) }
+    if k.silver_birch { d.y *= 0.89 - 0.81 * v * p.droop }
+    if k.aspen { d.y *= 0.69 }
+    if k.ginkgo { d.y *= 0.37 + 0.71 * v }
+    if g.is_native && k.spruce { d.y += extension * (0.26 * v - 0.26 + 0.24 * sin(8.0 * f.to_f64() + br.a * 1.43)) }
+    if k.oak { d.y = extension * (0.15 + 0.68 * u + 0.54 * g.wood.r() * 0.95 + 0.17 * sin(v * PI)) }
+    if k.swept { d.x += extension * 0.64 }
+    if g.is_spired && d.y > 0.0 { d.y *= 0.25 + 0.75 * br.tip_scale }
+    if g.shell is .Some(shell) {
+        // A steep fork would outgrow its shoots and lift one tuft over the crown.
+        let long_ = d.length()
+        if long_ > 1.25 * extension { d = d.mul(1.25 * extension / long_) }
+        d = shell.trim(anchor.add(d), 0.95).sub(anchor)
+    }
+    d
+}
+
+priv fn Grove.twig_step(mut g: Grove, br: Branch, v: f64, q: f64, heading: f64, length: f64, origin: V3) -> V3 {
+    let p = g.p
+    let k = g.kind
+    let u = br.u
+    let d = radial(heading).mul(length * (if k.narrow { 0.56 } else { 1.0 }))
+    d.y = length * (0.48 + 0.8 * g.wood.r() - p.droop * 1.8)
+    if g.is_native {
+        d.y *= 0.73
+        d.y += length * (0.21 * q - (if g.leaves.profile.is_pine { 0.0 } else { 0.19 }))
+    }
+    if g.is_norway { d.y -= length * (0.77 - 0.61 * v) }
+    if k.silver_birch {
+        d = d.mul(0.68)
+        d.y = length * (0.39 * u + 0.47 * g.wood.r() - p.droop * (0.46 + 2.48 * v * q))
+    }
+    if k.aspen { d.y -= length * 0.16 }
+    if k.broadleaf is .Some(b) { d.y += length * b.tip * (0.38 + 0.62 * v) * (1.0 - 0.63 * u) }
+    if k.crown is .Some(c) && c.plates != 0.0 { d.y = length * (c.plates * (0.4 + 1.6 * g.wood.r()) + 0.6 * pow(u, 5.0)) }
+    if k.oak { d.y += length * (u * 0.39 - 0.175) }
+    if k.swept { d.x += length * 0.64 }
+    if g.shell is .Some(shell) { d = shell.trim(d.add(origin), 1.0).sub(origin) }
+    d
+}
+
+priv fn Grove.shoots(mut g: Grove, br: Branch, fork: Limb, f: i64, forks: i64, v: f64, phi: f64, extension: f64, radius: f64) {
+    let p = g.p
+    let k = g.kind
+    let u = br.u
+    let h = p.height
+    let cluster = fork.at(0.59).p
+    let light = 0.68 + 0.39 * g.wood.random.next() + 0.27 * u
+    let shoots = shoots_per_fork(k)
+    // Shoots stand far apart on the long outer forks of a tall conifer. Without needles on the wood between them
+    // the last ones would float beside the crown.
+    if g.is_spired && k.spruce && f >= forks - 2 && extension > 1.1 * shoots.to_f64() * g.leaves.shoot_len() {
+        let saved_wood = g.wood.random
+        let saved_leaves = g.leaves.random
+        g.wood.random = Rng.seeded(p.seed + 71993.0 * (br.i + 1).to_f64() + 577.0 * f.to_f64())
+        g.leaves.random = Rng.seeded(p.seed + 72911.0 * (br.i + 1).to_f64() + 577.0 * f.to_f64())
+        g.leaves.spray(fork, cluster, light, 0.9, 0.04, 0.9 * br.tip_scale)
+        g.wood.random = saved_wood
+        g.leaves.random = saved_leaves
+    }
+    // Taller trees get more shoots. These come last and have streams of their own, so that the others stay as they
+    // are when one is added.
+    let seed = p.seed + 104729.0 * (br.i + 1).to_f64() + 4441.0 * (f + 1).to_f64()
+    let extra: i64 = if g.resp.buds != 0.0 {
+        let bud_stream = Rng { state: seed.to_i64().to_u32() ^ 0x52ca2b }
+        (shoots.to_f64() * g.resp.buds + bud_stream.next()).to_i64()
+    } else { 0 }
+    let saved_wood = g.wood.random
+    let saved_leaves = g.leaves.random
+    let after_wood = saved_wood
+    let after_leaves = saved_leaves
+    let is_pine = g.leaves.profile.is_pine
+    for m in 0..shoots + extra {
+        let is_added = m >= shoots
+        if m == shoots {
+            after_wood = g.wood.random
+            after_leaves = g.leaves.random
+        }
+        let slot: i64 = if is_added { ((m - shoots).to_f64() * (if shoots == 5 { 2.0 } else { 5.0 }) + seed) % shoots.to_f64() } else { m.to_f64() }.to_i64()
+        if is_added {
+            let bud = seed + 199.0 * (m + 1).to_f64()
+            g.wood.random = Rng.seeded(bud)
+            g.leaves.random = Rng.seeded(bud + 893.0)
+        }
+        // The candles of a pine come from buds near the end of a year's growth.
+        let along = (slot.to_f64() + (if is_added { 0.39 } else { 0.88 }) + g.wood.r() * 0.115) / shoots.to_f64()
+        let q = if g.is_native && is_pine { if m == shoots - 1 { 1.0 } else { 0.38 * along + 0.62 * ((slot / 2).to_f64() + (if is_added { 0.34 } else { 0.76 })) / std.f64.ceil(shoots.to_f64() / 2.0) } } else { along }
+        let origin = fork.at(q)
+        let turn = if g.is_native { if m == shoots - 1 { g.wood.r() * 0.12 } else { 0.62 + 0.46 * (1.0 - q) + g.wood.r() * 0.25 } } else { 1.2 + g.wood.r() * 0.95 }
+        let heading = phi + (if m % 2 != 0 { -1.0 } else { 1.0 }) * turn
+        let length = (0.029 * g.lateral_height + 0.28 * extension) * (1.0 + 0.42 * g.wood.r()) * (if k.spruce { 0.18 + 0.69 * (1.0 - u) } else { br.tip_scale })
+        let step = g.twig_step(br, v, q, heading, length, origin.p)
+        // A shoot with leaves to its very end has a wooden tip instead of a point.
+        let conifer = g.leaves.profile.shoot is .Some(_)
+        let wanted = fmax(if conifer { 0.009 * fmin(1.0, h / 13.0) } else { 0.0011 * g.leaves.scale }, br.radius * 0.061)
+        let thickness = fmin(wanted, child_cap(taper_radius(radius, q, 2, p.tip_radius), 0.9))
+        let shoot = g.wood.limb(origin, step, thickness, if k.silver_birch { 8 } else { 3 }, 3, 3, if k.silver_birch { 0.21 } else if g.is_native { -0.055 } else { 0.16 }, if conifer { 0.49 } else { 0.0 })
+        g.dress(br, shoot, cluster, light)
+    }
+    if extra != 0 {
+        g.wood.random = after_wood
+        g.leaves.random = after_leaves
+    }
+}
+
+/// Leaves of one shoot.
+priv fn Grove.dress(mut g: Grove, br: Branch, shoot: Limb, cluster: V3, light: f64) {
+    let number = if g.leaves.profile.tip_spray { 0.59 } else { 1.0 }
+    g.leaves.spray(shoot, cluster, light, number * (0.4 + 0.6 * br.tip_scale), 0.0, br.tip_scale)
+}
+
+/// Closes a crown that ends in a point with one upright shoot, after all branches.
+pub fn Grove.grow_tip(mut g: Grove) {
+    if !g.is_spired { return }
+    let p = g.p
+    // On streams of its own, which leaves the branches as they were.
+    g.wood.random = Rng.seeded(p.seed + 60493.0)
+    g.leaves.random = Rng.seeded(p.seed + 61381.0)
+    let nod = 0.06
+    let size = p.height * (0.056 + 0.01 * g.wood.random.next())
+    let step = radial(g.wood.random.next() * 2.0 * PI).mul(size * nod)
+    step.y = size
+    let top = g.trunk.last()
+    let line = g.wood.limb(g.trunk.at(0.97), step, fmax(p.radius * 0.025, 0.004), 4, 4, 3, nod * 0.4, 0.3)
+    g.leaves.spray(line, top, 1.05, 1.1, 0.0, 0.36)
+    // Short shoots join it to the branches below.
+    let turn = g.wood.random.next() * 2.0 * PI
+    for i in 0..9 {
+        let t = i.to_f64() / 9.0
+        let twig = radial(turn + i.to_f64() * 2.39996).mul(size * (0.46 - 0.36 * t) * (0.9 + 0.2 * g.wood.random.next()))
+        twig.y = size * 0.12
+        let origin = if i < 3 { g.trunk.at(0.955 + 0.014 * i.to_f64()) } else { line.at(t - 0.3) }
+        let side = g.wood.limb(origin, twig, fmax(p.radius * 0.012, 0.002), 3, 3, 3, 0.0, 0.3)
+        g.leaves.spray(side, top, 1.02, 0.55, 0.0, 0.42 - 0.18 * t)
+    }
+}

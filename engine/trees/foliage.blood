@@ -1,0 +1,279 @@
+/// The leaves of a tree as cards: single blades, and how they sit on shoots. Needles of conifers sit in banks along
+/// both flanks of a shoot. Flowers, fruit, plumes, palms' fans and autumn colours are not here.
+/// Ported from TreeGen, native (MIT): src/trees/foliage.cpp (`blade`, `spray`, `bank`, `place`, `burst`),
+/// src/trees/leaves.hpp (`Shoot`, `shootLength`).
+namespace be.trees
+
+/// A shoot of a conifer fills one card.
+@derive(Copy)
+pub struct Shoot { pub scale: f64, pub aspect: f64, pub burst: bool, pub weep: f64 }
+
+/// The parts of a leaf profile that shape the card of a leaf and the way it sits.
+pub struct LeafProfile {
+    pub width: f64
+    pub dense: f64
+    pub upright: f64
+    pub turned: i64
+    pub sun_tile: Option<f64>
+    pub juvenile: bool
+    pub length_scale: f64
+    pub tip_spray: bool
+    pub shoot: Option<Shoot>
+    pub is_pine: bool
+    pub is_spruce: bool
+    pub has_native_boughs: bool
+    pub gum_scale: f64
+    pub spray_share: f64
+    pub span: f64
+    pub twigs: f64
+}
+
+/// How a tree answers when somebody makes it taller or smaller than usual: `heightResponse` in height.js.
+@derive(Copy)
+pub struct HeightResponse { pub lateral: f64, pub blade: f64, pub spacing: f64, pub buds: f64 }
+
+pub fn shoot_length(height: f64, leaf_size: f64, shoot: Shoot) -> f64 { fmin(0.14 * height, leaf_size * shoot.scale) }
+
+pub struct Foliage {
+    pub p: Recipe
+    pub kind: Kind
+    pub resp: HeightResponse
+    pub profile: LeafProfile
+    pub random: Rng
+    pub batch: Mesh
+    pub leaves: i64
+    pub scale: f64
+    pub width: f64
+    pub blade_rows: i64
+    pub has_bank: bool
+    spray_random: Rng
+    youth: f64
+    leaf_size: f64
+    leaf_colour: V3
+    tip_colour: V3
+}
+
+pub fn Foliage.new(p: Recipe, kind: Kind, resp: HeightResponse, move profile: LeafProfile, leaf_size: f64) -> Foliage {
+    let rows: i64 = if p.is_closeup() { 3 } else { 2 }
+    let rows_of_crown = match kind.crown {
+        .Some(c) => if c.blade_rows[0] != 0 { c.blade_rows[(rows - 2).to_u64()] } else { rows }
+        .None => rows
+    }
+    // Young leaves are narrower.
+    let maturity = p.leaf_age * (if profile.juvenile && p.habit == "sapling" { 0.15 } else { 1.0 })
+    let youth = if maturity < 1.0 { 1.0 - maturity } else { 0.0 }
+    let width = if youth != 0.0 && profile.width != 0.0 { profile.width * (1.0 - youth * (if profile.juvenile { 0.68 } else { 0.24 })) } else { profile.width }
+    Foliage {
+        random: Rng.seeded(p.seed + 893.0),
+        spray_random: Rng.seeded(p.seed + 93133.0),
+        scale: p.height / 10.0,
+        width,
+        youth,
+        blade_rows: rows_of_crown,
+        has_bank: profile.shoot is .Some(_) && p.arrangement == "native",
+        leaf_size,
+        leaf_colour: colour_hex(p.leaf),
+        tip_colour: colour_hex(p.tips),
+        leaves: 0,
+        batch: Mesh.new(),
+        p: p.clone(), kind: kind.clone(), resp, profile,
+    }
+}
+
+@inline
+pub fn Foliage.j(mut f: Foliage) -> f64 { f.random.next() * 2.0 - 1.0 }
+
+pub fn Foliage.shoot_len(f: Foliage) -> f64 {
+    match f.profile.shoot { .Some(s) => shoot_length(f.p.height, f.leaf_size, s), .None => 0.0 }
+}
+
+/// One card with a crease along its middle. Its normal leans away from `cluster`, the middle of its spray.
+pub fn Foliage.blade(mut f: Foliage, base: V3, dir_in: V3, side_in: V3, size_in: f64, cluster: V3, tint: f64, half_width: f64) {
+    let p = f.p
+    let size = size_in
+    let dir = dir_in
+    let side = side_in
+    let w = half_width
+    if f.profile.juvenile && f.youth != 0.0 {
+        dir = dir.add(UP.mul(-f.youth * 1.38)).normalized()
+        size *= 1.0 + 1.18 * f.youth
+    }
+    let end = base.add(dir.mul(size * 0.58))
+    let is_twig = f.profile.shoot is .Some(_)
+    let shoot_normal = ZERO
+    let n = ZERO
+    if is_twig {
+        shoot_normal = side.cross(dir).normalized()
+        n = shoot_normal.mul(0.43).add(UP.mul(0.77)).add(dir.mul(0.29)).normalized()
+        if f.profile.shoot is .Some(s) && s.burst {
+            n = n.mul(0.45).add(end.sub(cluster).normalized().mul(0.5)).add(UP.mul(0.3)).normalized()
+        }
+    } else {
+        n = end.sub(cluster).normalized().add(UP.mul(0.65)).add(dir.mul(0.32)).normalized()
+    }
+    if f.profile.turned != 0 {
+        // Large soft leaves face out of the crown. Now and then one turns over and shows its pale side.
+        let facing = (side.y * dir.z - side.z * dir.y) * base.x + (side.x * dir.y - side.y * dir.x) * base.z + (side.z * dir.x - side.x * dir.z) * 0.08 * p.height
+        if (facing < 0.0) != (f.leaves % f.profile.turned == 2) { side = side.neg() }
+    }
+    let shade = (0.945 + (f.random.next() * 2.0 - 1.0) * (if is_twig { 0.074 } else { 0.22 })) * tint
+    let ratio = (if is_twig { 0.25 + f.random.next() * 0.23 } else { f.random.next() * 0.63 + 0.06 }) * p.variation
+    let mixed = f.leaf_colour.lerp(f.tip_colour, ratio)
+    let colour = V3 {
+        x: fmin(4.2, mixed.x / fmax(0.012, f.leaf_colour.x * 0.7 + f.tip_colour.x * 0.3)) * shade,
+        y: fmin(4.2, mixed.y / fmax(0.012, f.leaf_colour.y * 0.7 + f.tip_colour.y * 0.3)) * shade,
+        z: fmin(4.2, mixed.z / fmax(0.012, f.leaf_colour.z * 0.7 + f.tip_colour.z * 0.3)) * shade,
+    }
+    if is_twig {
+        // The needles of one tree have the same hue, with a trace of the colour of the tips.
+        let mean = 0.2126 * colour.x + 0.7152 * colour.y + 0.0722 * colour.z
+        colour = V3 { x: mean + (colour.x - mean) * 0.22, y: mean + (colour.y - mean) * 0.22, z: mean + (colour.z - mean) * 0.22 }
+    }
+    let roll = f.random.next()
+    let curl = (roll * 2.0 - 1.0) * 0.12 + 0.085
+    let variant: i64 = f.leaves % 4
+    if p.organ == "none" { variant = variant % 2 }
+    if is_twig { variant = (roll * (if p.organ == "none" { 2.0 } else { 4.0 })).to_i64() }
+    if f.profile.gum_scale != 0.0 {
+        // Always keep the first blade on its own, even in a sparse crown.
+        variant = if f.leaves > 0 && f.spray_random.next() < f.profile.spray_share { 1 } else { 0 }
+        if variant != 0 {
+            size *= f.profile.gum_scale
+            w = 0.42
+        } else if f.profile.span != 0.0 {
+            size *= f.profile.span / f.profile.twigs
+        }
+    }
+    if f.profile.sun_tile is .Some(tile) && variant < 2 {
+        let sun = base.y / p.height + 0.7 * hypot2(base.x, base.z) / (p.height * p.spread) + 0.3 * (roll - 0.5)
+        variant = if sun > tile { 1 } else { 0 }
+    }
+    let first = f.batch.corners()
+    let rows = f.blade_rows
+    for row in 0..rows {
+        for column in 0..=2 {
+            let y = row.to_f64() / (rows - 1).to_f64()
+            let x = 2.0 * column.to_f64() / 2.0 - 1.0
+            let wide = fabs(x)
+            let at = base.add(dir.mul(size * y)).add(side.mul(size * w * x))
+            if is_twig {
+                // Both flanks fold around the shoot. The middle of its foot stays on the twig.
+                let lift = w * y * (wide * (0.32 + p.leaf_fold + p.leaf_cup * y) + p.leaf_twist * x)
+                at = at.add(shoot_normal.mul(size * (lift - p.leaf_curl * y * y)))
+            } else {
+                let lift = w * (p.leaf_fold * wide + p.leaf_cup * x * x * (0.5 + y) + p.leaf_twist * x * y) - p.leaf_curl * y * y
+                at = at.add(n.mul(lift * size))
+            }
+            if !is_twig { at.y += size * (wide * w * (0.21 + 0.1 * y) - y * curl + sin(PI * y) * (0.087 + curl * 0.22)) }
+            let normal = n.add(side.mul(x * ((if is_twig { 0.29 } else { 0.41 }) + p.leaf_fold + p.leaf_cup * y) + p.leaf_twist * y)).add(dir.mul((y - 0.5) * 0.38))
+            f.batch.vertex(at, normal.normalized(), ((variant % 2).to_f64() + 0.5 + x * 0.495) * 0.5, ((variant / 2).to_f64() + 0.005 + y * 0.99) * 0.5, colour)
+        }
+    }
+    let stride: u64 = 3
+    let row = first
+    while row + stride < f.batch.corners() {
+        for i in row..row + 2 { f.batch.quad(i.to_u32(), (i + 1).to_u32(), (i + stride + 1).to_u32(), (i + stride).to_u32()) }
+        row += stride
+    }
+    f.leaves += 1
+}
+
+priv struct Bank { flank: V3, normal: V3, chord: V3, size: f64, phase: f64 }
+
+/// Needles of a conifer stand along both flanks of a shoot.
+priv fn Foliage.bank(f: Foliage, line: Limb, chord: V3, phase: f64) -> Bank {
+    let length = f.shoot_len()
+    let flank = chord.cross(if fabs(chord.y) > 0.95 { V3 { x: 0.0, y: 0.0, z: 1.0 } } else { UP }).normalized().turned(chord, 0.37 * sin(phase))
+    let span = line.points[0].distance_to(line.last())
+    let size = fmin(length * (if f.profile.is_pine { 1.12 } else { 1.24 }), length * 0.86 + span * 0.72) * (0.96 + 0.12 * cos(phase))
+    Bank { flank, normal: flank.cross(chord), chord, size, phase }
+}
+
+/// Some pines carry their needles in brushes at the ends of the twigs, with shoots that turn right around the tip.
+priv fn Foliage.burst(mut f: Foliage, bank: Bank, tangent: V3, i: i64, t: f64) -> (f64, V3, V3) {
+    let turn = bank.phase + i.to_f64() * 2.39996 + 0.3 * f.j()
+    let open = if t == 1.0 { 0.08 * f.j() } else { 1.42 - 0.72 * t + 0.42 * f.j() }
+    let dir = tangent.mul(cos(open)).add(bank.flank.mul(sin(open) * cos(turn))).add(bank.normal.mul(sin(open) * sin(turn)))
+    let weep = match f.profile.shoot { .Some(s) => s.weep, .None => 0.0 }
+    // The shoots of this year turn to the light, unless long limp needles pull them down.
+    dir.y += 0.3 - 0.75 * f.p.droop - 1.25 * weep
+    dir = dir.normalized()
+    let around = if fabs(dir.dot(bank.normal)) < 0.9 { bank.normal } else { bank.flank }
+    let side = dir.cross(around).normalized().turned(dir, 1.1 * i.to_f64() + 0.4 * f.j())
+    // The lit face of the card stays on top.
+    if side.z * dir.x < side.x * dir.z { side = side.neg() }
+    (bank.size * (0.8 + 0.12 * t) * (1.0 + 0.21 * f.j()), dir, side)
+}
+
+/// Only single needles spiral around a shoot. The shoots themselves lie to both sides of the bough.
+priv fn Foliage.place(mut f: Foliage, bank: Bank, line: Limb, k: u64, i: i64, t: f64) -> (f64, V3, V3) {
+    let tangent = line.points[k + 1].sub(line.points[k]).normalized().lerp(bank.chord, 0.36).normalized()
+    if f.profile.shoot is .Some(s) && s.burst { return f.burst(bank, tangent, i, t) }
+    let is_pine = f.profile.is_pine
+    let is_leader = t == 1.0
+    let jitter = f.j()
+    let sign = (if i % 2 != 0 { -1.0 } else { 1.0 }) * (if cos(bank.phase) < 0.0 { -1.0 } else { 1.0 })
+    let sweep = if is_leader { jitter * 0.07 } else { sign * (1.12 - 0.54 * t + 0.32 * jitter) }
+    let lift = (if is_pine { 0.39 - 0.55 * f.p.droop } else { 0.31 * t - 0.53 * f.p.droop }) + f.j() * (if is_pine { 0.36 } else { 0.37 })
+    let dir = tangent.add(bank.flank.mul(sweep)).add(bank.normal.mul(lift)).normalized()
+    // A little twist shows the sides of a shoot without turning whole cards over.
+    let side = dir.cross(bank.normal).normalized().turned(dir, (if is_pine { 0.84 } else { 0.64 }) * sin(bank.phase + i.to_f64() * 2.4) + (if is_pine { 0.19 } else { 0.24 }) * f.j())
+    (bank.size * (if is_leader { 1.06 } else { 0.83 + 0.11 * t }) * (1.0 + 0.21 * f.j()), dir, side)
+}
+
+/// Leaves along a shoot. `extent` makes the shoots of a conifer smaller, for the top of its crown.
+pub fn Foliage.spray(mut f: Foliage, line: Limb, cluster: V3, tint: f64, multiplier: f64, start: f64, extent: f64) {
+    let p = f.p
+    let kind = f.kind
+    let is_native = p.arrangement == "native"
+    let number = if kind.spruce { 9.0 } else if kind.oak { 19.0 } else { 17.0 }
+    let count = rounded(p.density / p.leaf_spacing * f.resp.spacing * number * multiplier * f.profile.dense * (1.0 + f.j() * 0.25)).to_i64()
+    let phase = f.random.next() * 6.28
+    let group: i64 = if p.arrangement == "opposite" { 2 } else if p.arrangement == "whorled" { p.whorl_size.to_i64() } else if is_native && kind.ginkgo && p.shape == "fan" { 4 } else { 1 }
+    let is_alternate = p.arrangement == "alternate"
+    let tangent = line.last().sub(line.points[0]).normalized()
+    let has_shoot = f.profile.shoot is .Some(_)
+    let bank = Bank { flank: ZERO, normal: ZERO, chord: ZERO, size: 0.0, phase: 0.0 }
+    let u = ZERO
+    let v = ZERO
+    if f.has_bank {
+        bank = f.bank(line, tangent, phase)
+    } else if has_shoot {
+        u = tangent.cross(if fabs(tangent.y) > 0.95 { V3 { x: 0.0, y: 0.0, z: 1.0 } } else { UP }).normalized()
+        v = tangent.cross(u)
+    }
+    let local_tint = tint * (1.0 + f.j() * (if has_shoot { 0.09 } else { 0.21 }))
+    let burst = match f.profile.shoot { .Some(s) => s.burst, .None => false }
+    let weep = match f.profile.shoot { .Some(s) => s.weep, .None => 0.0 }
+    let aspect = match f.profile.shoot { .Some(s) => s.aspect, .None => 1.0 }
+    let first = fmax(start, if f.profile.tip_spray { 0.86 } else if f.has_bank && burst { 0.5 - 0.35 * weep } else { 0.045 })
+    let has_plates = match kind.crown { .Some(c) => c.plates != 0.0, .None => false }
+    for i in 0..count {
+        let along = if group == 1 { i.to_f64() + f.random.next() } else { ((i / group).to_f64() + 0.5) * count.to_f64() / std.f64.ceil(count.to_f64() / group.to_f64()) }
+        let t = if f.has_bank && i == count - 1 { 1.0 } else { first + (1.0 - first) * along / count.to_f64() }
+        let s = t * (line.points.len() - 1).to_f64()
+        let k = fmin((line.points.len() - 2).to_f64(), s.to_u64().to_f64()).to_u64()
+        let base = line.points[k].lerp(line.points[k + 1], s - k.to_f64())
+        if f.has_bank {
+            let (size_raw, dir, side) = f.place(bank, line, k, i, t)
+            f.blade(base, dir, side, size_raw * extent, cluster, local_tint * (0.91 + 0.16 * t), f.width * aspect)
+            continue
+        }
+        let a = if group > 1 { phase + (i / group).to_f64() * PI * 0.5 + (i % group).to_f64() * 2.0 * PI / group.to_f64() } else { (if is_alternate { i.to_f64() * PI } else { i.to_f64() * 2.39996 }) + phase + f.j() * (if is_native { 0.45 } else { 0.072 }) }
+        if has_shoot {
+            let dir = tangent.mul(0.6 + 0.23 * f.j() + 0.45 * t).add(u.mul(cos(a) * 0.8)).add(v.mul(sin(a) * 0.8))
+            dir.y -= p.droop * (1.0 - t * 0.54)
+            dir = dir.normalized()
+            let side = u.mul(-sin(a)).add(v.mul(cos(a)))
+            side = side.add(dir.mul(-side.dot(dir))).normalized().turned(dir, f.j() * 0.79)
+            let size = f.shoot_len() * (1.0 + f.j() * 0.14)
+            f.blade(base, dir, side, size, cluster, local_tint, f.width * aspect)
+            continue
+        }
+        let dir = V3 { x: cos(a), y: f.j() * 0.74 + 0.39 - p.droop, z: sin(a) }.add(tangent.mul(0.47)).add(UP.mul(f.profile.upright)).normalized()
+        if has_plates { dir = V3 { x: dir.x, y: dir.y * 0.45, z: dir.z }.normalized() }
+        let side = V3 { x: -sin(a), y: 0.0, z: cos(a) }.turned(dir, f.j() * (if has_plates { 0.6 } else { 0.97 }))
+        let size = p.leaf_size * f.scale * f.profile.length_scale * (1.0 + f.j() * 0.31) * (if kind.spruce || kind.pine { 1.36 } else { 1.0 })
+        f.blade(base, dir, side, size, cluster, local_tint, f.width)
+    }
+}
