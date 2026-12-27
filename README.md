@@ -26,6 +26,7 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `engine/anim` | Animation clips, blended and layered: see [docs/ANIMATION.md](docs/ANIMATION.md) |
 | `engine/ik` | Feet on any ground, eyes and head that follow, hands that reach: see [docs/ANIMATION.md](docs/ANIMATION.md) |
 | `engine/physics` | Rigid bodies, exactly as Box3D moves them, with joints, sleep and ray casts: see [docs/PHYSICS.md](docs/PHYSICS.md) |
+| `engine/cloth` | Cloth that can't pass through a body or itself; on the processor so far, so a reference and not yet fast: see [docs/CLOTH.md](docs/CLOTH.md) |
 | `engine/life` | What makes people seem alive: moods, blinks, breathing, small eye movements, walk to sprint |
 | `engine/trees` | 406 kinds of tree, grown from a seed exactly as TreeGen grows them: see [docs/TREES.md](docs/TREES.md) |
 | `engine/gfx` | A window and the graphics card, on Metal so far: see [docs/RENDERING.md](docs/RENDERING.md) |
@@ -50,5 +51,7 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | MakeHuman | The toes, from its body mesh | [CC0](licenses/MakeHuman-assets-CC0-1.0.txt) |
 | NeuralShaders | Skin, sweat and water on it | [Apache 2.0](licenses/NeuralShaders-Apache-2.0.txt) |
 | VROOOM | The rasterizer in `engine/raster` | [Apache 2.0](licenses/VROOOM-Apache-2.0.txt) |
+| NeDO | Cloth, and the weights of its network | [Apache 2.0](licenses/NeDO-Apache-2.0.txt) |
+| Warp | Two routines in the cloth | [Apache 2.0](licenses/Warp-Apache-2.0.txt) |
 | Box3D | Physics | [MIT](licenses/Box3D-MIT.txt) |
 | OpenStreetMap | The outline of the hospital in `assets/world` | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/), © OpenStreetMap contributors |

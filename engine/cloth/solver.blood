@@ -1,0 +1,127 @@
+/// One step of the cloth: guess where momentum takes it, truncate that so nothing passes through anything, then let
+/// the network improve the guess for `iterations` rounds, truncating each.
+/// Ported from NeDO (Apache 2.0, Jingyu Zhou et al.): nedo/solver/solver.py (Solver.predict, prepare, iterate,
+/// evaluate_update, finish, step). Changed: no energy values; the body is capsules and a floor; contacts are found
+/// by `Cloth.detect`.
+namespace be.cloth
+
+/// What the world does during one step: the body before and after, and where each pinned vertex goes.
+pub struct Control {
+    pub body_now: Vec<Shape>
+    pub body_next: Vec<Shape>
+    /// One for each of `Cloth.pins`, in order.
+    pub pins: Vec<be.core.Vec3>
+}
+
+pub fn Control.none() -> Control { Control { body_now: [], body_next: [], pins: [] } }
+
+/// Everything that carries from one step to the next.
+pub struct State {
+    pub positions: Vec<be.core.Vec3>
+    pub velocity: Vec<be.core.Vec3>
+    pub previous_velocity: Vec<be.core.Vec3>
+    pub history: History
+    /// Where the contacts were last found, and what they were.
+    pub reference: Vec<be.core.Vec3>
+    pub pairs: Pairs
+    pub has_contacts: bool
+    pub frame: u64
+}
+
+/// The cloth at rest, not moving.
+pub fn State.new(c: Cloth) -> State {
+    let n = c.vertex_count()
+    State {
+        positions: c.rest.clone(), velocity: Vec.filled(n, ZERO), previous_velocity: Vec.filled(n, ZERO)
+        history: History.new(n), reference: [], pairs: Pairs.none(), has_contacts: false, frame: 0
+    }
+}
+
+/// The guess for the end of the step: where velocity takes each vertex, and a little lower where it was falling.
+pub struct Guess { pub inertial: Vec<be.core.Vec3>, pub target: Vec<be.core.Vec3> }
+
+pub fn Cloth.predict(c: Cloth, s: State, control: Control) -> Guess {
+    let dt = c.settings.dt
+    let gravity_step = (c.settings.gravity.to_f64() * (dt.to_f64() * dt.to_f64())).to_f32()
+    let inertial: Vec<be.core.Vec3> = []
+    let target: Vec<be.core.Vec3> = []
+    for i in 0..s.positions.len() {
+        let inert = add(s.positions[i], mul(s.velocity[i], dt))
+        inertial.push(inert)
+        let dy = clamp((s.previous_velocity[i].y - s.velocity[i].y) * dt, 0.0, gravity_step)
+        target.push(v3(inert.x, inert.y - dy, inert.z))
+    }
+    for k in 0..c.pins.len() {
+        let p = c.pins[k].to_u64()
+        inertial[p] = control.pins[k]
+        target[p] = control.pins[k]
+    }
+    Guess { inertial, target }
+}
+
+/// `x` with each pinned vertex put where the control says.
+pub fn Cloth.constrain(c: Cloth, x: [be.core.Vec3], control: Control) -> Vec<be.core.Vec3> {
+    let out = x.to_vec()
+    for k in 0..c.pins.len() { out[c.pins[k].to_u64()] = control.pins[k] }
+    out
+}
+
+/// Finds the contacts at `x` and remembers them.
+priv fn Cloth.remember(c: Cloth, mut s: State, x: [be.core.Vec3]) {
+    s.reference = x.to_vec()
+    s.pairs = c.detect(x)
+    s.has_contacts = true
+}
+
+/// Starts a step: the body's planes, the guess, and the first truncated candidate.
+pub struct Prepared { pub planes: Planes, pub inertial: Vec<be.core.Vec3>, pub candidate: Vec<be.core.Vec3> }
+
+pub fn Cloth.prepare(c: Cloth, mut s: State, control: Control) -> Prepared {
+    let planes = if control.body_next.len() > 0 { c.planes(s.positions, control.body_now, control.body_next) } else { Planes.none() }
+    let guess = c.predict(s, control)
+    if !s.has_contacts { c.remember(mut s, s.positions) }
+    let candidate = s.positions.clone()
+    for _ in 0..8 {
+        let p = c.truncate(s.reference, s.pairs, guess.target, candidate)
+        candidate = p.positions
+        if !p.refresh { break }
+        c.remember(mut s, candidate)
+    }
+    Prepared { planes, inertial: guess.inertial, candidate }
+}
+
+/// One round: the gradient at the candidate, the network's step, the truncated result.
+pub fn Cloth.iterate(c: Cloth, net: Net, mut s: State, p: Prepared, control: Control) -> Vec<be.core.Vec3> {
+    let g = c.gradient(p.candidate, p.inertial, s.positions, p.planes, s.pairs)
+    let m = net.step(c, g, s.history)
+    let moved: Vec<be.core.Vec3> = []
+    for i in 0..p.candidate.len() { moved.push(add(p.candidate[i], m.update[i])) }
+    let proposed = c.constrain(moved, control)
+    let proj = c.truncate(s.reference, s.pairs, proposed, p.candidate)
+    if proj.refresh { c.remember(mut s, proj.positions) }
+    let taken: Vec<be.core.Vec3> = []
+    for i in 0..p.candidate.len() { taken.push(sub(proj.positions[i], p.candidate[i])) }
+    let ls = m.history.log_scale
+    let cap = c.settings.max_log_scale()
+    s.history = History { last_gradient: m.history.last_gradient, last_update: taken, log_scale: v3(lo(ls.x, cap), lo(ls.y, cap), lo(ls.z, cap)) }
+    proj.positions
+}
+
+/// Ends a step: the velocity is how far the cloth went, and it is where it is.
+pub fn Cloth.finish(c: Cloth, mut s: State, candidate: [be.core.Vec3]) {
+    let dt = c.settings.dt
+    let velocity: Vec<be.core.Vec3> = []
+    for i in 0..candidate.len() { velocity.push(div(sub(candidate[i], s.positions[i]), dt)) }
+    s.previous_velocity = s.velocity.clone()
+    s.velocity = velocity
+    s.positions = candidate.to_vec()
+    s.frame += 1
+}
+
+/// A whole step of `settings.dt` seconds.
+pub fn Cloth.step(c: Cloth, net: Net, mut s: State, control: Control) {
+    if s.frame == 0 { s.previous_velocity = s.velocity.clone() }
+    let p = c.prepare(mut s, control)
+    for _ in 0..c.settings.iterations { p.candidate = c.iterate(net, mut s, p, control) }
+    c.finish(mut s, p.candidate)
+}

@@ -1,0 +1,125 @@
+/// Finding the vertex-triangle and edge-edge pairs that are close enough to matter, for contact and for truncation.
+/// Original code with NeDO's meaning (nedo/collision/counting.py): a pair counts if the two pieces are nearer than the
+/// query radius and are not so close in the mesh that they are neighbours (see `Cloth.skip_vertex_face`).
+/// Changed: NeDO does this with a GPU spatial hash and Triton; this is a hashed uniform grid on one thread, and the
+/// pairs come out in order (by vertex or edge, then by triangle or second edge).
+namespace be.cloth
+
+/// A hashed grid: each cell of side `size` maps to one of `mask + 1` buckets, and each bucket lists the items whose
+/// box touches one of its cells.
+priv struct Grid { size: f32, mask: u64, start: Vec<u32>, items: Vec<u32> }
+
+priv fn cell_of(v: f32, size: f32) -> i64 { be.core.floor(v / size).to_i64() }
+
+@overflow(wrap)
+priv fn Grid.bucket(g: Grid, x: i64, y: i64, z: i64) -> u64 {
+    let h = (x.to_u64() * 73856093) ^ (y.to_u64() * 19349663) ^ (z.to_u64() * 83492791)
+    (h ^ (h >> 17)) & g.mask
+}
+
+/// Fills the grid from boxes (one for each item).
+priv fn Grid.build(size: f32, lo: [be.core.Vec3], hi: [be.core.Vec3]) -> Grid {
+    let n = lo.len()
+    let bits: u64 = 4
+    while (1 << bits) < n * 2 && bits < 24 { bits += 1 }
+    let g = Grid { size, mask: (1 << bits) - 1, start: Vec.filled((1 << bits) + 1, 0), items: [] }
+    for pass in 0..2 {
+        if pass == 1 {
+            for b in 0..(1 << bits) { g.start[b + 1] = g.start[b + 1] + g.start[b] }
+            g.items = Vec.filled(g.start[1 << bits].to_u64(), 0)
+        }
+        let fill: Vec<u32> = if pass == 1 { Vec.filled(1 << bits, 0) } else { [] }
+        for i in 0..n {
+            for x in cell_of(lo[i].x, size)..=cell_of(hi[i].x, size) {
+                for y in cell_of(lo[i].y, size)..=cell_of(hi[i].y, size) {
+                    for z in cell_of(lo[i].z, size)..=cell_of(hi[i].z, size) {
+                        let b = g.bucket(x, y, z)
+                        if pass == 0 { g.start[b + 1] += 1 } else {
+                            g.items[(g.start[b] + fill[b]).to_u64()] = i.to_u32()
+                            fill[b] += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g
+}
+
+/// The items whose boxes may touch the box `lo` to `hi`, sorted, each once.
+priv fn Grid.query(g: Grid, lo: be.core.Vec3, hi: be.core.Vec3) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Vec<u64> = []
+    for x in cell_of(lo.x, g.size)..=cell_of(hi.x, g.size) {
+        for y in cell_of(lo.y, g.size)..=cell_of(hi.y, g.size) {
+            for z in cell_of(lo.z, g.size)..=cell_of(hi.z, g.size) {
+                let b = g.bucket(x, y, z)
+                if !seen.contains(b) {
+                    seen.push(b)
+                    for k in g.start[b].to_u64()..g.start[b + 1].to_u64() { out.push(g.items[k]) }
+                }
+            }
+        }
+    }
+    out.sort()
+    let unique: Vec<u32> = []
+    for item in out { if unique.len() == 0 || unique[unique.len() - 1] != item { unique.push(item) } }
+    unique
+}
+
+/// All pairs nearer than the query radius, for the cloth at `x`.
+pub fn Cloth.detect(c: Cloth, x: [be.core.Vec3]) -> Pairs {
+    let r = c.settings.query_radius
+    let r2 = r * r
+    let pairs = Pairs.none()
+    let pad = v3(r, r, r)
+
+    // Vertices and triangles.
+    let grid = Grid.build(r, x, x)
+    for f in 0..c.face_count() {
+        let a = x[c.faces[f * 3].to_u64()]
+        let b = x[c.faces[f * 3 + 1].to_u64()]
+        let d = x[c.faces[f * 3 + 2].to_u64()]
+        let lo = sub(vmin(a, vmin(b, d)), pad)
+        let hi = add(vmax(a, vmax(b, d)), pad)
+        for v in grid.query(lo, hi) {
+            if c.skip_vertex_face(v.to_u64(), f) { continue }
+            let near = triangle_closest_point(a, b, d, x[v.to_u64()])
+            if len_sq(sub(x[v.to_u64()], near.point)) < r2 {
+                pairs.vertices.push(v)
+                pairs.faces.push(f.to_u32())
+            }
+        }
+    }
+
+    // Edges: each is in every cell its box (grown by half the radius) touches, so two edges nearer than the radius
+    // share a cell.
+    let ne = c.edge_count()
+    let elo: Vec<be.core.Vec3> = []
+    let ehi: Vec<be.core.Vec3> = []
+    let half = v3(r * 0.5, r * 0.5, r * 0.5)
+    for e in 0..ne {
+        let a = x[c.edges[e * 2].to_u64()]
+        let b = x[c.edges[e * 2 + 1].to_u64()]
+        elo.push(sub(vmin(a, b), half))
+        ehi.push(add(vmax(a, b), half))
+    }
+    let egrid = Grid.build(r, elo, ehi)
+    for e in 0..ne {
+        let pa = x[c.edges[e * 2].to_u64()]
+        let pb = x[c.edges[e * 2 + 1].to_u64()]
+        for other in egrid.query(elo[e], ehi[e]) {
+            let o = other.to_u64()
+            if o <= e || c.skip_edge_edge(e, o) { continue }
+            let pc = x[c.edges[o * 2].to_u64()]
+            let pd = x[c.edges[o * 2 + 1].to_u64()]
+            let st = closest_point_edge_edge(pa, pb, pc, pd, c.settings.edge_eps)
+            let sep = sub(add(pa, mul(sub(pb, pa), st.s)), add(pc, mul(sub(pd, pc), st.t)))
+            if len_sq(sep) < r2 {
+                pairs.edge_a.push(e.to_u32())
+                pairs.edge_b.push(other)
+            }
+        }
+    }
+    pairs
+}

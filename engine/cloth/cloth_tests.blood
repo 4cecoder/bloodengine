@@ -1,0 +1,449 @@
+/// Against what NeDO's own code gives: tools/cloth/reference.py runs it on small meshes and writes the answers into
+/// engine/cloth/fixtures. The tolerances below come from the errors measured when the tests were written (the
+/// largest is printed with `--show-output`); docs/CLOTH.md has the table.
+namespace be.cloth.tests
+
+priv const FIXTURES: str = "engine/cloth/fixtures"
+
+priv fn load(name: str) -> be.cloth.Bundle needs { std.sys.Fs } fails { std.sys.IoError, be.cloth.BadWeights } {
+    be.cloth.Bundle.load(std.sys.Fs.read("$FIXTURES/$name.becloth")?)?
+}
+
+/// The largest difference between two lists.
+priv fn worst(got: [f32], want: [f32]) -> f32 {
+    assert got.len() == want.len()
+    let m: f32 = 0.0
+    for i in 0..got.len() {
+        let d = be.cloth.abs(got[i] - want[i])
+        if !(d <= m) { m = d }
+    }
+    m
+}
+
+/// The largest difference, each taken against how big its own number is, or `floor` if that is bigger.
+priv fn worst_relative(got: [f32], want: [f32], floor: f32) -> f32 {
+    assert got.len() == want.len()
+    let m: f32 = 0.0
+    for i in 0..got.len() {
+        let d = be.cloth.abs(got[i] - want[i]) / be.cloth.hi(be.cloth.abs(want[i]), floor)
+        if !(d <= m) { m = d }
+    }
+    m
+}
+
+priv fn flat(points: [be.core.Vec3]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for p in points {
+        out.push(p.x)
+        out.push(p.y)
+        out.push(p.z)
+    }
+    out
+}
+
+priv fn report(what: str, error: f32, limit: f32) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$what: error $error (limit $limit)")
+}
+
+priv fn settings() -> be.cloth.Settings { be.cloth.Settings {} }
+
+priv fn cloth_of(t: be.cloth.Bundle) -> be.cloth.Cloth fails { be.cloth.BadWeights, be.cloth.BadMesh } {
+    be.cloth.Cloth.new(settings(), t.points("rest")?, t.ints("faces")?, t.ints("pinned")?)?
+}
+
+test "the mesh gets the edges, hinges, shapes, masses and rings NeDO's model builder gives" {
+    provide { std.sys.Host } {
+        let t = load("mesh")?
+        let c = cloth_of(t)?
+        assert flat_u(c.edges) == t.get("edges", 0)?
+        assert flat_u(c.hinges) == t.get("hinges", 0)?
+        // NeDO's lists end with the vertex itself; ours leave it out and the network adds it.
+        let start = t.get("ring_start", 0)?
+        let ring = t.get("ring", 0)?
+        for v in 0..c.vertex_count() {
+            let first = start[v].to_u64()
+            let last = start[v + 1].to_u64() - 1
+            assert ring[last] == v.to_f32()
+            assert (c.ring_start[v + 1] - c.ring_start[v]).to_u64() == last - first
+            for k in 0..last - first { assert c.ring[c.ring_start[v].to_u64() + k].to_f32() == ring[first + k] }
+        }
+        let dm = worst_relative(c.dm, t.get("dm", 0)?, 1.0)
+        let area = worst_relative(c.area, t.get("area", 0)?, 1.0e-9)
+        let mass = worst_relative(c.mass, t.get("mass", 0)?, 1.0e-9)
+        let bend = worst_relative(c.bend, t.get("bend", 0)?, 1.0e-9)
+        report("shape matrix", dm, 2.0e-6)
+        report("area", area, 2.0e-7)
+        report("mass", mass, 2.0e-7)
+        report("bend weight", bend, 1.0e-7)
+        assert dm <= 2.0e-6 && area <= 2.0e-7 && mass <= 2.0e-7 && bend <= 1.0e-7
+    }
+}
+
+priv fn flat_u(x: [u32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for v in x { out.push(v.to_f32()) }
+    out
+}
+
+test "the contact filters skip the pairs NeDO's filters list, and only those" {
+    provide { std.sys.Host } {
+        let t = load("mesh")?
+        let c = cloth_of(t)?
+        let vt = t.get("vt_filter", 0)?
+        let ee = t.get("ee_filter", 0)?
+        let nf = c.face_count()
+        let ne = c.edge_count()
+        let n = c.vertex_count()
+        let listed: u64 = 0
+        for v in 0..n {
+            for f in 0..nf {
+                let key = (v * nf + f).to_f32()
+                assert vt.contains(key) == c.skip_vertex_face(v, f)
+                if vt.contains(key) { listed += 1 }
+            }
+        }
+        for a in 0..ne {
+            for b in 0..ne {
+                if a != b { assert ee.contains((a * ne + b).to_f32()) == c.skip_edge_edge(a, b) }
+            }
+        }
+        assert listed == vt.len()
+    }
+}
+
+priv fn pairs_of(t: be.cloth.Bundle, prefix: str) -> be.cloth.Pairs fails { be.cloth.BadWeights } {
+    be.cloth.Pairs { vertices: t.ints("${prefix}pair_v")?, faces: t.ints("${prefix}pair_f")?, edge_a: t.ints("${prefix}pair_ea")?, edge_b: t.ints("${prefix}pair_eb")? }
+}
+
+priv fn shapes_of(rows: [f32]) -> Vec<be.cloth.Shape> {
+    let out: Vec<be.cloth.Shape> = []
+    for i in 0..rows.len() / 8 {
+        let r = i * 8
+        let a = be.cloth.v3(rows[r], rows[r + 1], rows[r + 2])
+        let b = be.cloth.v3(rows[r + 3], rows[r + 4], rows[r + 5])
+        out.push(be.cloth.Shape { a, b, radius: rows[r + 6], floor: rows[r + 7] > 0.5 })
+    }
+    out
+}
+
+priv fn planes_of(t: be.cloth.Bundle, k: u64) -> be.cloth.Planes fails { be.cloth.BadWeights } {
+    let points = t.points("plane_points$k")?
+    be.cloth.Planes { shapes: 3, points, motion: t.points("plane_motion$k")?, normals: t.points("plane_normals$k")? }
+}
+
+/// One term of NeDO's gradient table: `grad` is [8, vertices, 3], the term is the `i`th.
+priv fn term(grad: [f32], i: u64, n: u64) -> Vec<f32> { grad[i * n * 3..(i + 1) * n * 3].to_vec() }
+
+priv const TERMS: [str; 8] = ["inertia", "stretching", "bending", "gravity", "body contact", "body friction", "cloth contact", "cloth friction"]
+
+test "each term of the gradient matches NeDO's, on three samples" {
+    provide { std.sys.Host } {
+        let t = load("terms")?
+        let c = be.cloth.Cloth.new(settings(), t.points("rest")?, t.ints("faces")?, t.ints("pinned")?)?
+        let n = c.vertex_count()
+        let worst_of: Vec<f32> = Vec.filled(8, 0.0)
+        let scale_of: Vec<f32> = Vec.filled(8, 0.0)
+        for k in 0..3 {
+            let x = t.points("x$k")?
+            let inertial = t.points("inertial$k")?
+            let current = t.points("current$k")?
+            let planes = planes_of(t, k)?
+            let pairs = pairs_of(t, "s${k}_")?
+            let want = t.get("grad$k", 8 * n * 3)?
+            let inertia = zeros(n)
+            c.inertia_gradient(x, inertial, mut inertia)
+            let stretch = zeros(n)
+            c.stretch_gradient(x, mut stretch)
+            let bend = zeros(n)
+            c.bend_gradient(x, mut bend)
+            let gravity = zeros(n)
+            c.gravity_gradient(mut gravity)
+            let body = zeros(n)
+            let body_slip = zeros(n)
+            for v in 0..n {
+                let push = c.body_push(v, x[v], current[v], planes)
+                body[v] = push.contact
+                body_slip[v] = push.slip
+            }
+            let cloth = zeros(n)
+            let cloth_slip = zeros(n)
+            c.cloth_gradient(x, current, pairs, mut cloth, mut cloth_slip)
+            let got = [inertia, stretch, bend, gravity, body, body_slip, cloth, cloth_slip]
+            for i in 0..8 {
+                let w = term(want, i, n)
+                let big = be.cloth.hi(peak_of(w), 0.05)
+                let e = worst(flat(got[i]), w) / big
+                if e > worst_of[i] { worst_of[i] = e }
+                if big > scale_of[i] { scale_of[i] = big }
+            }
+            // The sum of all of them, which is what the solver uses.
+            let total = c.gradient(x, inertial, current, planes, pairs)
+            let sum: Vec<f32> = Vec.filled(n * 3, 0.0)
+            for i in 0..8 { for j in 0..n * 3 { sum[j] += want[i * n * 3 + j] } }
+            let e = worst(flat(total), sum) / be.cloth.hi(peak_of(sum), 1.0e-12)
+            report("total gradient, sample $k", e, TOTAL_LIMIT)
+            assert e <= TOTAL_LIMIT
+        }
+        for i in 0..8 {
+            report("gradient term ${TERMS[i]} (largest value ${scale_of[i]})", worst_of[i], TERM_LIMIT[i])
+            assert worst_of[i] <= TERM_LIMIT[i]
+        }
+    }
+}
+
+priv const TOTAL_LIMIT: f32 = 1.2e-6
+/// Inertia, stretching, bending, gravity, body contact, body friction, cloth contact, cloth friction.
+priv const TERM_LIMIT: [f32; 8] = [1.5e-7, 2.0e-5, 1.0e-7, 1.0e-7, 1.0e-7, 1.0e-7, 1.0e-7, 1.0e-7]
+
+priv fn zeros(n: u64) -> Vec<be.core.Vec3> { Vec.filled(n, be.cloth.ZERO) }
+
+priv fn peak_of(x: [f32]) -> f32 {
+    let m: f32 = 0.0
+    for v in x { if be.cloth.abs(v) > m { m = be.cloth.abs(v) } }
+    m
+}
+
+test "the body planes match NeDO's" {
+    provide { std.sys.Host } {
+        let t = load("terms")?
+        let c = be.cloth.Cloth.new(settings(), t.points("rest")?, t.ints("faces")?, t.ints("pinned")?)?
+        let now = shapes_of(t.get("body_now", 0)?)
+        let next = shapes_of(t.get("body_next", 0)?)
+        for k in 0..3 {
+            let p = c.planes(t.points("current$k")?, now, next)
+            let e1 = worst(flat(p.points), t.get("plane_points$k", 0)?)
+            let e2 = worst(flat(p.motion), t.get("plane_motion$k", 0)?)
+            let e3 = worst(flat(p.normals), t.get("plane_normals$k", 0)?)
+            report("plane points $k", e1, 1.0e-7)
+            report("plane motion $k", e2, 1.0e-7)
+            report("plane normals $k", e3, 3.0e-7)
+            assert e1 <= 1.0e-7 && e2 <= 1.0e-7 && e3 <= 3.0e-7
+        }
+    }
+}
+
+test "the closest point on a triangle is inside it, on an edge, or at a corner" {
+    let a = be.cloth.v3(0.0, 0.0, 0.0)
+    let b = be.cloth.v3(1.0, 0.0, 0.0)
+    let c = be.cloth.v3(0.0, 1.0, 0.0)
+    let inside = be.cloth.triangle_closest_point(a, b, c, be.cloth.v3(0.25, 0.25, 0.5))
+    assert inside.point == be.cloth.v3(0.25, 0.25, 0.0)
+    assert inside.weights == be.cloth.v3(0.5, 0.25, 0.25)
+    let edge = be.cloth.triangle_closest_point(a, b, c, be.cloth.v3(0.75, 0.75, 0.2))
+    assert edge.point == be.cloth.v3(0.5, 0.5, 0.0)
+    assert edge.weights == be.cloth.v3(0.0, 0.5, 0.5)
+    let corner = be.cloth.triangle_closest_point(a, b, c, be.cloth.v3(-1.0, -1.0, 0.1))
+    assert corner.point == a && corner.weights == be.cloth.v3(1.0, 0.0, 0.0)
+}
+
+test "two edges: crossing, parallel, and end to end" {
+    let cross = be.cloth.closest_point_edge_edge(be.cloth.v3(-1.0, 0.0, 0.0), be.cloth.v3(1.0, 0.0, 0.0), be.cloth.v3(0.0, 1.0, 1.0), be.cloth.v3(0.0, -1.0, 1.0), 0.0)
+    assert cross.s == 0.5 && cross.t == 0.5
+    let end = be.cloth.closest_point_edge_edge(be.cloth.v3(0.0, 0.0, 0.0), be.cloth.v3(1.0, 0.0, 0.0), be.cloth.v3(2.0, 1.0, 0.0), be.cloth.v3(3.0, 1.0, 0.0), 0.0)
+    assert end.s == 1.0 && end.t == 0.0
+    let apart = be.cloth.closest_point_edge_edge(be.cloth.v3(0.0, 0.0, 0.0), be.cloth.v3(1.0, 0.0, 0.0), be.cloth.v3(0.5, 1.0, 0.0), be.cloth.v3(1.5, 1.0, 0.0), 0.0)
+    assert apart.s >= 0.0 && apart.s <= 1.0 && apart.t >= 0.0 && apart.t <= 1.0
+}
+
+test "erf, tanh, silu and gelu at known values" {
+    assert std.f64.abs(be.cloth.erf_f64(0.5) - 0.5204998778130465) < 1.0e-14
+    assert std.f64.abs(be.cloth.erf_f64(-2.0) + 0.9953222650189527) < 1.0e-14
+    assert std.f64.abs(be.cloth.erf_f64(3.0) - 0.9999779095030014) < 1.0e-14
+    assert std.f64.abs(be.cloth.erf_f64(5.0) - 0.9999999999984626) < 1.0e-14
+    assert be.cloth.tanh(0.0) == 0.0
+    assert be.cloth.abs(be.cloth.tanh(1.0) - 0.76159415595) < 1.0e-7
+    assert be.cloth.abs(be.cloth.silu(1.0) - 0.7310585786) < 1.0e-7
+    assert be.cloth.abs(be.cloth.gelu(1.0) - 0.8413447461) < 1.0e-7
+}
+
+priv fn network() -> be.cloth.Net needs { std.sys.Fs } fails { std.sys.IoError, be.cloth.BadWeights } {
+    be.cloth.Net.load(std.sys.Fs.read("assets/cloth/nedo.becloth")?)?
+}
+
+priv fn point3(x: [f32]) -> be.core.Vec3 { be.cloth.v3(x[0], x[1], x[2]) }
+
+test "the activation functions match PyTorch's" {
+    provide { std.sys.Host } {
+        let t = load("net")?
+        let x = t.get("act_x", 0)?
+        let s: Vec<f32> = []
+        let g: Vec<f32> = []
+        let h: Vec<f32> = []
+        for v in x {
+            s.push(be.cloth.silu(v))
+            g.push(be.cloth.gelu(v))
+            h.push(be.cloth.tanh(v))
+        }
+        let silu = worst_relative(s, t.get("act_silu", 0)?, 1.0e-2)
+        let gelu = worst_relative(g, t.get("act_gelu", 0)?, 1.0e-2)
+        let tanh = worst_relative(h, t.get("act_tanh", 0)?, 1.0e-2)
+        report("silu", silu, ACT_LIMIT)
+        report("gelu", gelu, ACT_LIMIT)
+        report("tanh", tanh, ACT_LIMIT)
+        assert silu <= ACT_LIMIT && gelu <= ACT_LIMIT && tanh <= ACT_LIMIT
+    }
+}
+
+/// GELU is looser: PyTorch computes 1 + erf in f32, which loses digits for negative x; ours is done in f64.
+priv const ACT_LIMIT: f32 = 1.5e-5
+
+test "one network step gives NeDO's update, history and scale, with pins, without, and with an old history" {
+    provide { std.sys.Host } {
+        let t = load("net")?
+        let net = network()?
+        let pins = t.ints("pinned")?
+        let none: Vec<u32> = []
+        for k in 0..3 {
+            let held: [u32] = if k == 1 { none } else { pins }
+            let c = be.cloth.Cloth.new(settings(), t.points("rest")?, t.ints("faces")?, held)?
+            let n = c.vertex_count()
+            let h = be.cloth.History { last_gradient: t.points("last_gradient$k")?, last_update: t.points("last_update$k")?, log_scale: point3(t.get("log_scale$k", 3)?) }
+            let m = net.step(c, t.points("gradient$k")?, h)
+            let update = worst_relative(flat(m.update), t.get("update$k", n * 3)?, 1.0e-6)
+            let last = worst_relative(flat(m.history.last_gradient), t.get("new_last_gradient$k", n * 3)?, 1.0e-6)
+            let scale = worst(flat([m.history.log_scale]), t.get("new_log_scale$k", 3)?)
+            report("network case $k update (relative, to 1e-6 at least)", update, NET_LIMIT)
+            report("network case $k kept gradient", last, 1.0e-7)
+            report("network case $k log scale (absolute)", scale, 4.0e-6)
+            assert update <= NET_LIMIT && last <= 1.0e-7 && scale <= 4.0e-6
+        }
+    }
+}
+
+priv const NET_LIMIT: f32 = 1.5e-4
+
+test "truncation holds back the same vertices as NeDO's, by the same amounts" {
+    provide { std.sys.Host } {
+        let t = load("truncate")?
+        for k in 0..3 {
+            let c = be.cloth.Cloth.new(settings(), t.points("rest")?, t.ints("faces")?, [])?
+            let pairs = pairs_of(t, "t${k}_")?
+            let proposed = t.points("proposed$k")?
+            let p = c.truncate(t.points("reference$k")?, pairs, proposed, t.points("current$k")?)
+            let want = t.get("result$k", 0)?
+            let e = worst(flat(p.positions), want)
+            let moved = worst(flat(p.positions), flat(proposed))
+            report("truncation case $k (largest hold-back $moved)", e, TRUNCATE_LIMIT)
+            assert e <= TRUNCATE_LIMIT
+            assert p.refresh == (t.get("refresh$k", 1)?[0] > 0.5)
+            assert moved > 0.001
+        }
+    }
+}
+
+priv const TRUNCATE_LIMIT: f32 = 1.0e-7
+
+/// How many of the `want` pairs `got` lacks, and how many it has that `want` lacks, as (vertex, face) and (edge, edge).
+priv fn differ(got: be.cloth.Pairs, want: be.cloth.Pairs) -> [u64; 2] {
+    let missing: u64 = 0
+    let extra: u64 = 0
+    for p in 0..want.vertices.len() {
+        let found = false
+        for q in 0..got.vertices.len() { if got.vertices[q] == want.vertices[p] && got.faces[q] == want.faces[p] { found = true } }
+        if !found { missing += 1 }
+    }
+    for q in 0..got.vertices.len() {
+        let found = false
+        for p in 0..want.vertices.len() { if got.vertices[q] == want.vertices[p] && got.faces[q] == want.faces[p] { found = true } }
+        if !found { extra += 1 }
+    }
+    for p in 0..want.edge_a.len() {
+        let found = false
+        for q in 0..got.edge_a.len() { if got.edge_a[q] == want.edge_a[p] && got.edge_b[q] == want.edge_b[p] { found = true } }
+        if !found { missing += 1 }
+    }
+    for q in 0..got.edge_a.len() {
+        let found = false
+        for p in 0..want.edge_a.len() { if got.edge_a[q] == want.edge_a[p] && got.edge_b[q] == want.edge_b[p] { found = true } }
+        if !found { extra += 1 }
+    }
+    [missing, extra]
+}
+
+test "the contact search finds the pairs NeDO's finds (here, the brute-force version of it)" {
+    provide { std.sys.Host } {
+        let t = load("terms")?
+        let c = be.cloth.Cloth.new(settings(), t.points("rest")?, t.ints("faces")?, t.ints("pinned")?)?
+        // Samples 0 and 1 are searched at the query radius; sample 2 used a smaller one.
+        for k in 0..2 {
+            let want = pairs_of(t, "s${k}_")?
+            let got = c.detect(t.points("x$k")?)
+            let d = differ(got, want)
+            report("contact pairs, sample $k: ${want.vertices.len()} vertex-face and ${want.edge_a.len()} edge-edge; missing, extra", d[0].to_f32(), 0.0)
+            report("  extra", d[1].to_f32(), 0.0)
+            assert d[0] == 0 && d[1] == 0
+        }
+        let u = load("truncate")?
+        let c = be.cloth.Cloth.new(settings(), u.points("rest")?, u.ints("faces")?, [])?
+        for k in 0..3 {
+            let want = pairs_of(u, "t${k}_")?
+            let d = differ(c.detect(u.points("reference$k")?), want)
+            report("contact pairs, truncation case $k: missing", d[0].to_f32(), 0.0)
+            report("  extra", d[1].to_f32(), 0.0)
+            assert d[0] == 0 && d[1] == 0
+        }
+    }
+}
+
+priv fn sheet_control(t: be.cloth.Bundle) -> be.cloth.Control fails { be.cloth.BadWeights } {
+    let shapes = shapes_of(t.get("shapes", 0)?)
+    be.cloth.Control { body_now: shapes.clone(), body_next: shapes, pins: [] }
+}
+
+test "the first step of the sheet on the sphere, in pieces" {
+    provide { std.sys.Host } {
+        let t = load("frames")?
+        let net = network()?
+        let c = be.cloth.Cloth.new(settings(), t.points("rest")?, t.ints("faces")?, [])?
+        let n = c.vertex_count()
+        let control = sheet_control(t)?
+        let s = be.cloth.State.new(c)
+        s.positions = t.points("rest")?
+        let p = c.prepare(mut s, control)
+        let e_in = worst(flat(p.inertial), t.get("p_inertial", n * 3)?)
+        let e_cand = worst(flat(p.candidate), t.get("p_candidate", n * 3)?)
+        let e_plane = worst(flat(p.planes.points), t.get("p_plane_points", 0)?)
+        let g = c.gradient(p.candidate, p.inertial, s.positions, p.planes, s.pairs)
+        let e_grad = worst_relative(flat(g), t.get("g_gradient", n * 3)?, 1.0)
+        let proposal = c.iterate(net, mut s, p, control)
+        let e_prop = worst(flat(proposal), t.get("i_proposal", n * 3)?)
+        let e_log = worst(flat([s.history.log_scale]), t.get("i_log_scale", 3)?)
+        report("first step: predicted position", e_in, 1.0e-7)
+        report("first step: first candidate", e_cand, 1.0e-7)
+        report("first step: body planes", e_plane, 1.0e-7)
+        report("first step: gradient", e_grad, 3.0e-7)
+        report("first step: after one iteration", e_prop, 1.0e-7)
+        report("first step: log scale", e_log, 2.0e-6)
+        assert e_in <= 1.0e-7 && e_cand <= 1.0e-7 && e_plane <= 1.0e-7 && e_grad <= 3.0e-7 && e_prop <= 1.0e-7 && e_log <= 2.0e-6
+    }
+}
+
+@tag("slow")
+@timeout(ms: 600000)
+test "forty steps of the sheet falling on the sphere follow NeDO's, frame by frame" {
+    provide { std.sys.Host } {
+        let t = load("frames")?
+        let net = network()?
+        let c = be.cloth.Cloth.new(settings(), t.points("rest")?, t.ints("faces")?, [])?
+        let n = c.vertex_count()
+        let control = sheet_control(t)?
+        let s = be.cloth.State.new(c)
+        s.positions = t.points("rest")?
+        let all = t.get("frames", 0)?
+        let steps = all.len() / (n * 3)
+        let worst_frame: f32 = 0.0
+        let began = std.perf.now_ns()
+        for f in 0..steps {
+            c.step(net, mut s, control)
+            let e = worst(flat(s.positions), all[f * n * 3..(f + 1) * n * 3])
+            if f % 5 == 4 || f == 0 { report("frame $f", e, FRAME_LIMIT) }
+            if e > worst_frame { worst_frame = e }
+        }
+        let ms = (std.perf.now_ns() - began).to_f32() / 1.0e6 / steps.to_f32()
+        report("worst frame (CPU: ${ms} ms a step, $n vertices, ${c.settings.iterations} iterations)", worst_frame, FRAME_LIMIT)
+        assert worst_frame <= FRAME_LIMIT
+    }
+}
+
+/// Measured: 1.1e-4 at the worst, when the sheet lands on the sphere; 7e-6 before that.
+priv const FRAME_LIMIT: f32 = 2.0e-4

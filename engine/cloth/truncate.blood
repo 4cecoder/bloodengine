@@ -1,0 +1,85 @@
+/// Divide and Truncate: shortens each vertex's move so that no vertex ends up through a triangle and no two edges
+/// cross, and keeps every vertex within reach of where the contacts were found.
+/// Ported from NeDO (Apache 2.0, Jingyu Zhou et al.): nedo/collision/dat.py (_clip_vt_pair, _clip_ee_pair,
+/// _apply_truncation, DAT.project). Changed: no bounding boxes or survivor lists (they only skip pairs that cannot
+/// matter), one thread.
+namespace be.cloth
+
+/// Where the vertices end up, and whether the contacts must be found again: some vertex was held back or has gone
+/// as far from where they were found as it may.
+pub struct Projection { pub positions: Vec<be.core.Vec3>, pub refresh: bool }
+
+priv fn clip(mut fractions: [f32], v: u64, pos: be.core.Vec3, delta: be.core.Vec3, n: be.core.Vec3, plane: be.core.Vec3, gamma: f32, eps: f32) {
+    let t = plane_truncation_t(pos, delta, n, plane, gamma, eps)
+    if t < 1.0 && t < fractions[v] { fractions[v] = t }
+}
+
+/// The fraction of its move that each vertex may make, from the pairs.
+pub fn Cloth.fractions(c: Cloth, pairs: Pairs, origin: [be.core.Vec3], displacement: [be.core.Vec3]) -> Vec<f32> {
+    let fractions: Vec<f32> = Vec.filled(origin.len(), 1.0)
+    let gamma = c.settings.gamma
+    for p in 0..pairs.vertices.len() {
+        let v = pairs.vertices[p].to_u64()
+        let f = pairs.faces[p].to_u64()
+        let t0 = c.faces[f * 3].to_u64()
+        let t1 = c.faces[f * 3 + 1].to_u64()
+        let t2 = c.faces[f * 3 + 2].to_u64()
+        let d = vt_division_plane(origin[v], displacement[v], origin[t0], displacement[t0], origin[t1], displacement[t1], origin[t2], displacement[t2])
+        if d.valid {
+            clip(mut fractions, v, origin[v], displacement[v], d.n, d.plane, gamma, d.eps)
+            let m = neg(d.n)
+            clip(mut fractions, t0, origin[t0], displacement[t0], m, d.plane, gamma, d.eps)
+            clip(mut fractions, t1, origin[t1], displacement[t1], m, d.plane, gamma, d.eps)
+            clip(mut fractions, t2, origin[t2], displacement[t2], m, d.plane, gamma, d.eps)
+        }
+    }
+    for p in 0..pairs.edge_a.len() {
+        let ea = pairs.edge_a[p].to_u64()
+        let eb = pairs.edge_b[p].to_u64()
+        let a0 = c.edges[ea * 2].to_u64()
+        let a1 = c.edges[ea * 2 + 1].to_u64()
+        let b0 = c.edges[eb * 2].to_u64()
+        let b1 = c.edges[eb * 2 + 1].to_u64()
+        let d = ee_division_plane(origin[a0], displacement[a0], origin[a1], displacement[a1], origin[b0], displacement[b0], origin[b1], displacement[b1])
+        if d.valid {
+            clip(mut fractions, a0, origin[a0], displacement[a0], d.n, d.plane, gamma, d.eps)
+            clip(mut fractions, a1, origin[a1], displacement[a1], d.n, d.plane, gamma, d.eps)
+            let m = neg(d.n)
+            clip(mut fractions, b0, origin[b0], displacement[b0], m, d.plane, gamma, d.eps)
+            clip(mut fractions, b1, origin[b1], displacement[b1], m, d.plane, gamma, d.eps)
+        }
+    }
+    fractions
+}
+
+/// Moves each vertex from `current` towards `proposed`, held back by its pairs and kept inside the ball of `reach`
+/// around where the contacts were found (`reference`).
+pub fn Cloth.truncate(c: Cloth, reference: [be.core.Vec3], pairs: Pairs, proposed: [be.core.Vec3], current: [be.core.Vec3]) -> Projection {
+    let n = current.len()
+    let displacement: Vec<be.core.Vec3> = []
+    for i in 0..n { displacement.push(sub(proposed[i], current[i])) }
+    let fractions = c.fractions(pairs, current, displacement)
+    let radius = c.settings.reach()
+    let refresh_radius = (radius.to_f64() * (1.0 - 1.0e-6)).to_f32()
+    let positions: Vec<be.core.Vec3> = []
+    let refresh = false
+    for i in 0..n {
+        let point = current[i]
+        let direction = mul(displacement[i], fractions[i])
+        let offset = sub(point, reference[i])
+        let a = dot(direction, direction)
+        let b = 2.0 * dot(offset, direction)
+        let k = dot(offset, offset) - radius * radius
+        let budget: f32 = 1.0
+        if len(add(offset, direction)) > radius && a > 0.0 {
+            let disc = sqrt(hi(b * b - 4.0 * a * k, 0.0))
+            let root: f32 = 0.0
+            if b >= 0.0 { root = -2.0 * k / hi(b + disc, 1.0e-30) } else { root = (-b + disc) / hi(2.0 * a, 1.0e-30) }
+            budget = clamp(root, 0.0, 1.0)
+        }
+        let pos = add(point, mul(direction, budget))
+        positions.push(pos)
+        if budget < 1.0 || len(sub(pos, reference[i])) >= refresh_radius { refresh = true }
+    }
+    Projection { positions, refresh }
+}

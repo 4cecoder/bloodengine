@@ -1,0 +1,256 @@
+/// The gradient of the incremental potential: inertia, gravity, stretching, bending, and contact with the body and
+/// with the cloth itself, each a term of its own and all together.
+/// Ported from NeDO (Apache 2.0, Jingyu Zhou et al.): nedo/energy/kernels.py (stretching, bending, vertex_gradient,
+/// elasticity_gradient, cloth_vt_gradient), nedo/energy/physical.py (the stretching coefficients, Energy.gradient).
+/// Changed: only the gradients, not the energies' values; one thread, so each sum is in a fixed order.
+namespace be.cloth
+
+/// The planes where the body is, at the start of a step, as the cloth's vertices see it: for each vertex and each
+/// shape of the body, the nearest point on the surface, the way that point is moving, and the outward normal.
+/// Entry `v * shapes + s`.
+pub struct Planes {
+    pub shapes: u64
+    pub points: Vec<be.core.Vec3>
+    pub motion: Vec<be.core.Vec3>
+    pub normals: Vec<be.core.Vec3>
+}
+
+pub fn Planes.none() -> Planes { Planes { shapes: 0, points: [], motion: [], normals: [] } }
+
+/// The pairs of surfaces near each other: a vertex and a triangle, or two edges. By number into the cloth.
+pub struct Pairs {
+    pub vertices: Vec<u32>
+    pub faces: Vec<u32>
+    pub edge_a: Vec<u32>
+    pub edge_b: Vec<u32>
+}
+
+pub fn Pairs.none() -> Pairs { Pairs { vertices: [], faces: [], edge_a: [], edge_b: [] } }
+
+/// The coefficients of the area-preserving stretch energy: bulk, and the slope that continues it past a flat triangle.
+@derive(Copy)
+pub struct Stretch { pub mu: f32, pub bulk: f32, pub slope: f32 }
+
+pub fn Settings.stretch(s: Settings) -> Stretch {
+    let bulk = s.tri_ka + s.tri_ke
+    // The slope of the energy density at J = 1e-10, in f64 as NeDO has it.
+    let b = bulk.to_f64()
+    let slope = (b * (1.0e-10 - 1.0) - s.tri_ke.to_f64()) / 2.0e-10
+    Stretch { mu: s.tri_ke, bulk, slope: slope.to_f32() }
+}
+
+/// The pull of one triangle on its second and third vertices (the first gets minus the sum), from the edges `a` and
+/// `b` out of its first. The energy is `area * (mu/2 * (|F|^2 - 2J) + bulk/2 * (J - 1)^2)`, J being the area ratio.
+@derive(Copy)
+pub struct Pull { pub second: be.core.Vec3, pub third: be.core.Vec3 }
+
+pub fn stretching(a: be.core.Vec3, b: be.core.Vec3, dm00: f32, dm10: f32, dm01: f32, dm11: f32, area: f32, k: Stretch) -> Pull {
+    let f0 = add(mul(a, dm00), mul(b, dm10))
+    let f1 = add(mul(a, dm01), mul(b, dm11))
+    let c = cross(f0, f1)
+    let determinant = dot(c, c)
+    let ratio = sqrt(hi(determinant, 1.0e-20))
+    let derivative = (k.bulk * (ratio - 1.0) - k.mu) / (2.0 * ratio)
+    if determinant < 1.0e-20 { derivative = k.slope }
+    let p0 = mul(add(mul(f0, k.mu), mul(cross(f1, c), 2.0 * derivative)), area)
+    let p1 = mul(add(mul(f1, k.mu), mul(cross(c, f0), 2.0 * derivative)), area)
+    Pull { second: add(mul(p0, dm00), mul(p1, dm01)), third: add(mul(p0, dm10), mul(p1, dm11)) }
+}
+
+/// The pull of a hinge on its four vertices: the energy is `weight/2 * angle^2` between the two triangles' normals.
+@derive(Copy)
+pub struct Fold { pub i: be.core.Vec3, pub j: be.core.Vec3, pub k: be.core.Vec3, pub l: be.core.Vec3 }
+
+priv fn normal_derivative(normal: be.core.Vec3, length: f32, g: be.core.Vec3) -> be.core.Vec3 {
+    div(sub(g, mul(normal, dot(normal, g))), length)
+}
+
+pub fn bending(x0: be.core.Vec3, x1: be.core.Vec3, x2: be.core.Vec3, x3: be.core.Vec3, weight: f32) -> Fold {
+    let a = sub(x2, x0)
+    let b = sub(x3, x0)
+    let c = sub(x3, x1)
+    let d = sub(x2, x1)
+    let first = cross(a, b)
+    let second = cross(c, d)
+    let edge = sub(x3, x2)
+    let al = len(first)
+    let bl = len(second)
+    let el = len(edge)
+    if al >= 1.0e-6 && bl >= 1.0e-6 && el >= 1.0e-6 {
+        let n1 = div(first, al)
+        let n2 = div(second, bl)
+        let tangent = div(edge, el)
+        let cr = cross(n1, n2)
+        let cosine = dot(n1, n2)
+        let sine = dot(tangent, cr)
+        let angle = be.core.atan2(sine, cosine)
+        let scale = weight * angle / (cosine * cosine + sine * sine)
+        let dc = -sine * scale
+        let ds = cosine * scale
+        let g1 = normal_derivative(n1, al, add(mul(n2, dc), mul(cross(n2, tangent), ds)))
+        let g2 = normal_derivative(n2, bl, add(mul(n1, dc), mul(cross(tangent, n1), ds)))
+        let ge = normal_derivative(tangent, el, mul(cr, ds))
+        let ga = cross(b, g1)
+        let gb = cross(g1, a)
+        let gc = cross(d, g2)
+        let gd = cross(g2, c)
+        return Fold { i: sub(neg(ga), gb), j: sub(neg(gc), gd), k: sub(add(ga, gd), ge), l: add(add(gb, gc), ge) }
+    }
+    Fold { i: ZERO, j: ZERO, k: ZERO, l: ZERO }
+}
+
+/// `mass * (x - inertial) / dt^2` added to each vertex: what holds the cloth to where its momentum would take it.
+pub fn Cloth.inertia_gradient(c: Cloth, x: [be.core.Vec3], inertial: [be.core.Vec3], mut out: [be.core.Vec3]) {
+    let dt2 = c.settings.dt * c.settings.dt
+    for i in 0..x.len() { out[i] = add(out[i], div(mul(sub(x[i], inertial[i]), c.mass[i]), dt2)) }
+}
+
+/// Gravity's pull, `gravity * mass` down.
+pub fn Cloth.gravity_gradient(c: Cloth, mut out: [be.core.Vec3]) {
+    for i in 0..out.len() { out[i] = v3(out[i].x, out[i].y + c.settings.gravity * c.mass[i], out[i].z) }
+}
+
+pub fn Cloth.stretch_gradient(c: Cloth, x: [be.core.Vec3], mut out: [be.core.Vec3]) {
+    let k = c.settings.stretch()
+    for f in 0..c.face_count() {
+        let i = c.faces[f * 3].to_u64()
+        let j = c.faces[f * 3 + 1].to_u64()
+        let l = c.faces[f * 3 + 2].to_u64()
+        let p = stretching(sub(x[j], x[i]), sub(x[l], x[i]), c.dm[f * 4], c.dm[f * 4 + 1], c.dm[f * 4 + 2], c.dm[f * 4 + 3], c.area[f], k)
+        out[i] = add(out[i], sub(neg(p.second), p.third))
+        out[j] = add(out[j], p.second)
+        out[l] = add(out[l], p.third)
+    }
+}
+
+pub fn Cloth.bend_gradient(c: Cloth, x: [be.core.Vec3], mut out: [be.core.Vec3]) {
+    for h in 0..c.hinge_count() {
+        let i = c.hinges[h * 4].to_u64()
+        let j = c.hinges[h * 4 + 1].to_u64()
+        let k = c.hinges[h * 4 + 2].to_u64()
+        let l = c.hinges[h * 4 + 3].to_u64()
+        let g = bending(x[i], x[j], x[k], x[l], c.bend[h])
+        out[i] = add(out[i], g.i)
+        out[j] = add(out[j], g.j)
+        out[k] = add(out[k], g.k)
+        out[l] = add(out[l], g.l)
+    }
+}
+
+/// The body's push on a vertex, and the drag of its friction, over every shape of the body, with the sums NeDO makes.
+@derive(Copy)
+pub struct BodyPush { pub contact: be.core.Vec3, pub slip: be.core.Vec3 }
+
+pub fn Cloth.body_push(c: Cloth, v: u64, x: be.core.Vec3, current: be.core.Vec3, planes: Planes) -> BodyPush {
+    let contact = ZERO
+    let slip = ZERO
+    let eps = c.settings.slip_width()
+    for s in 0..planes.shapes {
+        let at = v * planes.shapes + s
+        let normal = planes.normals[at]
+        let gap = dot(sub(x, planes.points[at]), normal)
+        let p = contact_potential(gap, c.settings.body_radius, c.settings.body_stiffness)
+        if p.load > 0.0 {
+            contact = sub(contact, mul(normal, p.load))
+            let relative = sub(sub(x, current), planes.motion[at])
+            let w = friction_work(relative, normal, c.settings.friction * p.load, eps)
+            slip = add(slip, w.gradient)
+        }
+    }
+    BodyPush { contact, slip }
+}
+
+/// What cloth contact does to one pair: the four vertices, the weight of each in the contact point, and the push.
+@derive(Copy)
+pub struct Touch { pub ids: [u32; 4], pub weights: [f32; 4], pub contact: be.core.Vec3, pub slip: be.core.Vec3 }
+
+priv fn touch_of(c: Cloth, separation: be.core.Vec3, ids: [u32; 4], weights: [f32; 4], x: [be.core.Vec3], current: [be.core.Vec3]) -> Option<Touch> {
+    let radius = c.settings.cloth_radius
+    let distance = len(separation)
+    if !be.core.is_finite(distance) || distance >= radius { return .None }
+    let p = contact_potential(distance, radius, c.settings.cloth_stiffness)
+    let load = p.load
+    let normal = ZERO
+    if distance > 0.0 { normal = div(separation, distance) } else { load = 0.0 }
+    let relative = ZERO
+    for k in 0..4 {
+        let w = ids[k].to_u64()
+        relative = add(relative, mul(sub(x[w], current[w]), weights[k]))
+    }
+    let work = friction_work(relative, normal, c.settings.cloth_friction * load, c.settings.slip_width())
+    .Some(Touch { ids, weights, contact: mul(normal, -load), slip: work.gradient })
+}
+
+/// How a vertex and a triangle touch, if they do.
+pub fn Cloth.touch_vertex_face(c: Cloth, x: [be.core.Vec3], current: [be.core.Vec3], v: u64, f: u64) -> Option<Touch> {
+    let i0 = c.faces[f * 3]
+    let i1 = c.faces[f * 3 + 1]
+    let i2 = c.faces[f * 3 + 2]
+    let near = triangle_closest_point(x[i0.to_u64()], x[i1.to_u64()], x[i2.to_u64()], x[v])
+    let bary = near.weights
+    touch_of(c, sub(x[v], near.point), [v.to_u32(), i0, i1, i2], [1.0, -bary.x, -bary.y, -bary.z], x, current)
+}
+
+/// How two edges touch, if they do.
+pub fn Cloth.touch_edges(c: Cloth, x: [be.core.Vec3], current: [be.core.Vec3], a: u64, b: u64) -> Option<Touch> {
+    let a0 = c.edges[a * 2]
+    let a1 = c.edges[a * 2 + 1]
+    let b0 = c.edges[b * 2]
+    let b1 = c.edges[b * 2 + 1]
+    let pa = x[a0.to_u64()]
+    let pb = x[a1.to_u64()]
+    let pc = x[b0.to_u64()]
+    let pd = x[b1.to_u64()]
+    let st = closest_point_edge_edge(pa, pb, pc, pd, c.settings.edge_eps)
+    let separation = sub(add(pa, mul(sub(pb, pa), st.s)), add(pc, mul(sub(pd, pc), st.t)))
+    touch_of(c, separation, [a0, a1, b0, b1], [1.0 - st.s, st.s, st.t - 1.0, -st.t], x, current)
+}
+
+/// Every pair that touches, in the order of the pair lists: vertex and triangle first, then edges.
+pub fn Cloth.touches(c: Cloth, x: [be.core.Vec3], current: [be.core.Vec3], pairs: Pairs) -> Vec<Touch> {
+    let out: Vec<Touch> = []
+    if c.settings.cloth_stiffness == 0.0 { return out }
+    for p in 0..pairs.vertices.len() {
+        if c.touch_vertex_face(x, current, pairs.vertices[p].to_u64(), pairs.faces[p].to_u64()) is .Some(t) { out.push(t) }
+    }
+    for p in 0..pairs.edge_a.len() {
+        if c.touch_edges(x, current, pairs.edge_a[p].to_u64(), pairs.edge_b[p].to_u64()) is .Some(t) { out.push(t) }
+    }
+    out
+}
+
+/// Adds cloth contact's pull to `contact` and the friction's to `friction`.
+pub fn Cloth.cloth_gradient(c: Cloth, x: [be.core.Vec3], current: [be.core.Vec3], pairs: Pairs, mut contact: [be.core.Vec3], mut friction: [be.core.Vec3]) {
+    for t in c.touches(x, current, pairs) {
+        for k in 0..4 {
+            let w = t.ids[k].to_u64()
+            contact[w] = add(contact[w], mul(t.contact, t.weights[k]))
+            friction[w] = add(friction[w], mul(t.slip, t.weights[k]))
+        }
+    }
+}
+
+/// The whole gradient at `x`, the cloth's candidate positions: `inertial` is where momentum takes it, `current` where
+/// it was at the start of the step.
+pub fn Cloth.gradient(c: Cloth, x: [be.core.Vec3], inertial: [be.core.Vec3], current: [be.core.Vec3], planes: Planes, pairs: Pairs) -> Vec<be.core.Vec3> {
+    let n = x.len()
+    let out: Vec<be.core.Vec3> = Vec.filled(n, ZERO)
+    c.inertia_gradient(x, inertial, mut out)
+    c.gravity_gradient(mut out)
+    for v in 0..n {
+        if planes.shapes > 0 {
+            let push = c.body_push(v, x[v], current[v], planes)
+            out[v] = add(out[v], add(push.contact, push.slip))
+        }
+    }
+    c.stretch_gradient(x, mut out)
+    c.bend_gradient(x, mut out)
+    for t in c.touches(x, current, pairs) {
+        let force = add(t.contact, t.slip)
+        for k in 0..4 {
+            let w = t.ids[k].to_u64()
+            out[w] = add(out[w], mul(force, t.weights[k]))
+        }
+    }
+    out
+}

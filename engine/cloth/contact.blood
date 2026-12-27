@@ -1,0 +1,121 @@
+/// How cloth pushes on a body and on itself: the contact energy's gradient, friction, and the closest points between
+/// a vertex and a triangle, and between two edges.
+/// Ported from NeDO (Apache 2.0, Jingyu Zhou et al.): nedo/energy/contact.py (contact_potential, friction_work),
+/// nedo/collision/body.py (triangle_closest_point), nedo/energy/kernels.py (_cloth_contact_terms).
+/// Changed: Warp's float vectors are `be.core.Vec3`, the culling that only speeds up the search is left out (a pair
+/// farther apart than the radius adds nothing either way), and the edge-edge closest point is Warp's own routine
+/// (NVIDIA, Apache 2.0, warp/native/intersect.h), written out here.
+namespace be.cloth
+
+/// A contact's energy and the load it carries: `stiffness * penetration^2 / radius`, a cubic well that starts flat.
+@derive(Copy)
+pub struct Potential { pub value: f32, pub load: f32 }
+
+pub fn contact_potential(distance: f32, radius: f32, stiffness: f32) -> Potential {
+    let penetration = hi(radius - distance, 0.0)
+    let load = stiffness * (penetration / radius) * penetration
+    Potential { value: load * penetration / 3.0, load }
+}
+
+/// Smoothed Coulomb friction: the work against sliding by `relative` and its gradient, in the plane across `normal`.
+@derive(Copy)
+pub struct Slip { pub value: f32, pub gradient: be.core.Vec3 }
+
+pub fn friction_work(relative: be.core.Vec3, normal: be.core.Vec3, load: f32, epsilon: f32) -> Slip {
+    let tangent = sub(relative, mul(normal, dot(relative, normal)))
+    let distance = len(tangent)
+    let ratio = lo(distance / epsilon, 1.0)
+    let value = load * (distance - epsilon / 3.0)
+    let derivative = load
+    if distance < epsilon {
+        value = load * distance * ratio * (1.0 - ratio / 3.0)
+        derivative = load * ratio * (2.0 - ratio)
+    }
+    let gradient = ZERO
+    if distance > 0.0 {
+        gradient = mul(div(tangent, distance), derivative)
+        gradient = sub(gradient, mul(normal, dot(gradient, normal)))
+    }
+    Slip { value, gradient }
+}
+
+/// The nearest point of triangle abc to p, and its weights on a, b and c.
+@derive(Copy)
+pub struct Closest { pub point: be.core.Vec3, pub weights: be.core.Vec3 }
+
+pub fn triangle_closest_point(a: be.core.Vec3, b: be.core.Vec3, c: be.core.Vec3, p: be.core.Vec3) -> Closest {
+    let ab = sub(b, a)
+    let ac = sub(c, a)
+    let normal = cross(ab, ac)
+    let area_sq = len_sq(normal)
+    if area_sq > 0.0 {
+        let v = dot(cross(sub(p, a), ac), normal) / area_sq
+        let w = dot(cross(ab, sub(p, a)), normal) / area_sq
+        let u = 1.0 - v - w
+        if lo(lo(u, v), w) >= 0.0 {
+            return Closest { point: add(add(a, mul(ab, v)), mul(ac, w)), weights: v3(u, v, w) }
+        }
+    }
+    let corners = [a, b, c]
+    let point = a
+    let weights = v3(1.0, 0.0, 0.0)
+    let best = len_sq(sub(p, a))
+    for i in 0..3 {
+        let j = (i + 1) % 3
+        let edge = sub(corners[j], corners[i])
+        let length_sq = len_sq(edge)
+        if length_sq > 0.0 {
+            let t = clamp(dot(sub(p, corners[i]), edge) / length_sq, 0.0, 1.0)
+            let q = add(corners[i], mul(edge, t))
+            let distance = len_sq(sub(p, q))
+            if distance < best {
+                best = distance
+                point = q
+                let w: [f32; 3] = [0.0, 0.0, 0.0]
+                w[i] = 1.0 - t
+                w[j] = t
+                weights = v3(w[0], w[1], w[2])
+            }
+        }
+    }
+    Closest { point, weights }
+}
+
+/// Where along edge p1q1 (s) and along edge p2q2 (t) the two edges are nearest, from 0 to 1 each.
+@derive(Copy)
+pub struct EdgeParams { pub s: f32, pub t: f32 }
+
+/// `a*b - c*d` with the rounding error of `c*d` put back, as Warp's `diff_product` does with fused multiply-adds.
+/// A product of two f32s is exact in f64, so the same result comes from f64 sums, on every machine.
+priv fn diff_product(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let cd = c * d
+    let diff = (a.to_f64() * b.to_f64() - cd.to_f64()).to_f32()
+    let error = (cd.to_f64() - c.to_f64() * d.to_f64()).to_f32()
+    diff + error
+}
+
+/// Warp's `closest_point_edge_edge`: the parameters of the nearest points of two edges, `epsilon` being the length
+/// squared under which an edge counts as a point.
+pub fn closest_point_edge_edge(p1: be.core.Vec3, q1: be.core.Vec3, p2: be.core.Vec3, q2: be.core.Vec3, epsilon: f32) -> EdgeParams {
+    let d1 = sub(q1, p1)
+    let d2 = sub(q2, p2)
+    let r = sub(p1, p2)
+    let a = dot(d1, d1)
+    let e = dot(d2, d2)
+    let f = dot(d2, r)
+    let degen1 = a <= epsilon
+    let degen2 = e <= epsilon
+    if degen1 && degen2 { return EdgeParams { s: 0.0, t: 0.0 } }
+    if degen1 { return EdgeParams { s: 0.0, t: clamp(f / e, 0.0, 1.0) } }
+    let c = dot(d1, r)
+    if degen2 { return EdgeParams { s: clamp(-c / a, 0.0, 1.0), t: 0.0 } }
+    let b = dot(d1, d2)
+    let denom = diff_product(a, e, b, b)
+    let first: f32 = 0.0
+    if denom > 0.0 { first = clamp(diff_product(b, f, c, e) / denom, 0.0, 1.0) }
+    let t = (b * first + f) / e
+    // Past either end of the second edge, the first edge's point is found again for the end.
+    if t < 0.0 { return EdgeParams { s: clamp(-c / a, 0.0, 1.0), t: 0.0 } }
+    if t > 1.0 { return EdgeParams { s: clamp((b - c) / a, 0.0, 1.0), t: 1.0 } }
+    EdgeParams { s: first, t }
+}

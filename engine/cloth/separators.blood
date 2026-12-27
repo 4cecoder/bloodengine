@@ -1,0 +1,188 @@
+/// Planes that keep two pieces of cloth apart: for a vertex and a triangle, or two edges, a plane between them that
+/// each side may approach but not cross, and how far along a move a vertex can go before it reaches its plane.
+/// Ported from NeDO (Apache 2.0, Jingyu Zhou et al.): nedo/collision/separators.py (itself adapted from Newton, Apache
+/// 2.0, The Newton Developers). Changed: Warp's matrices of corners are lists of up to three points.
+namespace be.cloth
+
+priv const SMALL_LEN_EPS: f32 = 1.0e-9
+priv const SEPARATION_EPS: f32 = 1.0e-6
+priv const FP32_EPS: f32 = 1.1920929e-7
+
+/// The smallest gap worth trusting for points as large as `scale`.
+pub fn separation_eps(scale: f32) -> f32 { hi(SEPARATION_EPS, 4.0 * FP32_EPS * scale) }
+
+/// A separating direction found: its unit normal, the support point of the negative side, and the gap.
+@derive(Copy)
+pub struct Separator { pub n: be.core.Vec3, pub support: be.core.Vec3, pub gap: f32 }
+
+/// Pushes the direction `raw` through both point sets: is there a gap between them along it?
+priv fn certify(raw: be.core.Vec3, pos: [be.core.Vec3], neg: [be.core.Vec3]) -> Separator {
+    let length = len(raw)
+    if length <= SMALL_LEN_EPS { return Separator { n: ZERO, support: neg[0], gap: 0.0 } }
+    let n = div(raw, length)
+    let origin = neg[0]
+    let pos_min = dot(n, sub(pos[0], origin))
+    for i in 1..pos.len() {
+        let proj = dot(n, sub(pos[i], origin))
+        if proj < pos_min { pos_min = proj }
+    }
+    let support = neg[0]
+    let neg_max: f32 = 0.0
+    for i in 1..neg.len() {
+        let proj = dot(n, sub(neg[i], origin))
+        if proj > neg_max {
+            neg_max = proj
+            support = neg[i]
+        }
+    }
+    let gap = pos_min - neg_max
+    Separator { n, support, gap }
+}
+
+/// `certify` along `axis`, or along minus `axis` if that fails.
+priv fn certify_either(axis: be.core.Vec3, pos: [be.core.Vec3], back: [be.core.Vec3]) -> Option<Separator> {
+    let s = certify(axis, pos, back)
+    if s.gap > 0.0 { return .Some(s) }
+    let t = certify(neg(axis), pos, back)
+    if t.gap > 0.0 { return .Some(t) }
+    .None
+}
+
+/// The unit cross product, or nothing if either is tiny or they are nearly parallel.
+priv fn feature_cross(u: be.core.Vec3, v: be.core.Vec3) -> be.core.Vec3 {
+    let u2 = len_sq(u)
+    let v2 = len_sq(v)
+    if u2 <= SMALL_LEN_EPS * SMALL_LEN_EPS || v2 <= SMALL_LEN_EPS * SMALL_LEN_EPS { return ZERO }
+    let c = cross(u, v)
+    let c2 = len_sq(c)
+    if c2 <= 1.0e-8 * u2 * v2 { return ZERO }
+    div(c, sqrt(c2))
+}
+
+priv fn closest_on_segment(p: be.core.Vec3, a: be.core.Vec3, b: be.core.Vec3) -> be.core.Vec3 {
+    let d = sub(b, a)
+    let d2 = len_sq(d)
+    if d2 <= SMALL_LEN_EPS * SMALL_LEN_EPS { return a }
+    if len_sq(sub(p, a)) <= len_sq(sub(p, b)) {
+        let t = clamp(dot(sub(p, a), d) / d2, 0.0, 1.0)
+        return add(a, mul(d, t))
+    }
+    let t = clamp(dot(sub(p, b), neg(d)) / d2, 0.0, 1.0)
+    sub(b, mul(d, t))
+}
+
+/// The best plane normal between a vertex and a triangle: from the closest points, then the triangle's face and edges.
+pub fn vt_separator(v: be.core.Vec3, a: be.core.Vec3, b: be.core.Vec3, c: be.core.Vec3, eps: f32) -> Separator {
+    let pv = [v]
+    let tri = [a, b, c]
+    let closest = triangle_closest_point(a, b, c, v)
+    let axis0 = sub(v, closest.point)
+    let best = Separator { n: ZERO, support: a, gap: 0.0 }
+    if certify_either(axis0, pv, tri) is .Some(s) {
+        if s.gap >= 2.0 * eps { return s }
+        best = s
+    }
+    let face_n = feature_cross(sub(b, a), sub(c, a))
+    for i in 0..4 {
+        let axis = face_n
+        if i == 1 { axis = cross(face_n, sub(b, a)) }
+        else if i == 2 { axis = cross(face_n, sub(c, a)) }
+        else if i == 3 { axis = cross(face_n, sub(c, b)) }
+        if certify_either(axis, pv, tri) is .Some(s) {
+            if s.gap > best.gap { best = s }
+        }
+    }
+    best
+}
+
+/// The best plane normal between edges a0a1 and b0b1, from the closest points, the edges' cross product, and the
+/// directions from each end to the other edge.
+pub fn ee_separator(a0: be.core.Vec3, a1: be.core.Vec3, b0: be.core.Vec3, b1: be.core.Vec3, eps: f32) -> Separator {
+    let ea = [a0, a1]
+    let eb = [b0, b1]
+    let da = sub(a1, a0)
+    let db = sub(b1, b0)
+    let st = closest_point_edge_edge(a0, a1, b0, b1, SMALL_LEN_EPS * SMALL_LEN_EPS)
+    let axis0 = sub(sub(add(a0, mul(da, st.s)), b0), mul(db, st.t))
+    let best = Separator { n: ZERO, support: b0, gap: 0.0 }
+    if certify_either(axis0, ea, eb) is .Some(s) {
+        if s.gap >= 2.0 * eps { return s }
+        best = s
+    }
+    let da2 = len_sq(da)
+    let db2 = len_sq(db)
+    let cross_axis = feature_cross(db, da)
+    for i in 1..8 {
+        let axis = cross_axis
+        if i == 2 { axis = sub(a0, closest_on_segment(a0, b0, b1)) }
+        else if i == 3 { axis = sub(a1, closest_on_segment(a1, b0, b1)) }
+        else if i == 4 { axis = sub(closest_on_segment(b0, a0, a1), b0) }
+        else if i == 5 { axis = sub(closest_on_segment(b1, a0, a1), b1) }
+        else if i == 6 {
+            axis = ZERO
+            if da2 > SMALL_LEN_EPS * SMALL_LEN_EPS { axis = sub(axis0, mul(da, dot(axis0, da) / da2)) }
+        } else if i == 7 {
+            axis = ZERO
+            if db2 > SMALL_LEN_EPS * SMALL_LEN_EPS { axis = sub(axis0, mul(db, dot(axis0, db) / db2)) }
+        }
+        if certify_either(axis, ea, eb) is .Some(s) {
+            if s.gap > best.gap { best = s }
+        }
+    }
+    best
+}
+
+/// A point on the plane between the two sides: where along the gap depends on how fast each side approaches.
+pub fn division_plane(n: be.core.Vec3, neg_support: be.core.Vec3, gap: f32, pos_approach: f32, neg_approach: f32, eps: f32) -> be.core.Vec3 {
+    let ratio: f32 = 0.5
+    if gap >= 2.0 * eps {
+        let total = pos_approach + neg_approach
+        if total > 0.0 { ratio = neg_approach / total }
+        let low = hi(0.05, eps / gap)
+        ratio = clamp(ratio, low, 1.0 - low)
+    }
+    add(neg_support, mul(n, ratio * gap))
+}
+
+/// How much of the move `dv` of a point at `v` it may make before it reaches the plane (normal `n`, through `d`, and
+/// `min_dist` clear of it), from 0 to 1, with `gamma` of the way allowed.
+pub fn plane_truncation_t(v: be.core.Vec3, dv: be.core.Vec3, n: be.core.Vec3, d: be.core.Vec3, gamma: f32, min_dist: f32) -> f32 {
+    let s0 = dot(n, sub(v, d)) - min_dist
+    let s1 = s0 + dot(n, dv)
+    if s0 < 0.0 {
+        if s1 >= s0 { return 1.0 }
+        return 0.0
+    }
+    if s1 >= 0.0 { return 1.0 }
+    clamp(s0 / (s0 - s1) * gamma, 0.0, 1.0)
+}
+
+/// What the plane between two pieces needs, if there is one.
+@derive(Copy)
+pub struct Division { pub valid: bool, pub n: be.core.Vec3, pub plane: be.core.Vec3, pub eps: f32 }
+
+priv fn pair_eps(a: be.core.Vec3, b: be.core.Vec3, c: be.core.Vec3, d: be.core.Vec3) -> f32 {
+    let first = hi(peak(a), peak(b))
+    let second = hi(peak(c), peak(d))
+    separation_eps(hi(1.0, hi(first, second)))
+}
+
+/// The plane between vertex `v` (moving by `dv`) and triangle t0 t1 t2 (moving by dt0 dt1 dt2).
+pub fn vt_division_plane(v: be.core.Vec3, dv: be.core.Vec3, t0: be.core.Vec3, dt0: be.core.Vec3, t1: be.core.Vec3, dt1: be.core.Vec3, t2: be.core.Vec3, dt2: be.core.Vec3) -> Division {
+    let eps = pair_eps(v, t0, t1, t2)
+    let s = vt_separator(v, t0, t1, t2, eps)
+    if s.gap <= 0.0 { return Division { valid: false, n: ZERO, plane: v, eps } }
+    let v_approach = hi(-dot(s.n, dv), 0.0)
+    let t_approach = hi(hi(hi(dot(s.n, dt0), dot(s.n, dt1)), dot(s.n, dt2)), 0.0)
+    Division { valid: true, n: s.n, plane: division_plane(s.n, s.support, s.gap, v_approach, t_approach, eps), eps }
+}
+
+/// The plane between edge a0a1 and edge b0b1, with the moves of their ends.
+pub fn ee_division_plane(a0: be.core.Vec3, da0: be.core.Vec3, a1: be.core.Vec3, da1: be.core.Vec3, b0: be.core.Vec3, db0: be.core.Vec3, b1: be.core.Vec3, db1: be.core.Vec3) -> Division {
+    let eps = pair_eps(a0, a1, b0, b1)
+    let s = ee_separator(a0, a1, b0, b1, eps)
+    if s.gap <= 0.0 { return Division { valid: false, n: ZERO, plane: a0, eps } }
+    let a_approach = hi(hi(-dot(s.n, da0), -dot(s.n, da1)), 0.0)
+    let b_approach = hi(hi(dot(s.n, db0), dot(s.n, db1)), 0.0)
+    Division { valid: true, n: s.n, plane: division_plane(s.n, s.support, s.gap, a_approach, b_approach, eps), eps }
+}

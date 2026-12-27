@@ -1,0 +1,274 @@
+/// The network: a graph network, 96 wide with one block, that reads each vertex's gradient and its last step and says
+/// where to move it. Its weights come from NeDO's checkpoint, written by tools/cloth/export.py into a `.becloth` file.
+/// Ported from NeDO (Apache 2.0, Jingyu Zhou et al.): nedo/nn/network.py (LearnedOptimizer, MeanGraphBlock, node_features,
+/// free_rms, soft_clip, MeshGraph.neighbor_mean). Changed: runs on the CPU in f32 with the activations (exp, tanh, erf)
+/// worked out in f64 from `be.core` and + - * / and sqrt, so every machine gets the same bits; one scale for the whole
+/// cloth (`scale_scope: global`), which is what the checkpoint was trained for.
+namespace be.cloth
+
+priv const TINY: f32 = 1.1754944e-38
+priv const MIN_LOG_SCALE: f32 = -20.0
+priv const LN_EPS: f32 = 0.00001
+
+pub struct Net {
+    pub width: u64
+    pub input_w0: Vec<f32>
+    pub input_b0: Vec<f32>
+    pub input_w1: Vec<f32>
+    pub input_b1: Vec<f32>
+    pub norm1_g: Vec<f32>
+    pub norm1_b: Vec<f32>
+    pub proj_w: Vec<f32>
+    pub proj_b: Vec<f32>
+    pub norm2_g: Vec<f32>
+    pub norm2_b: Vec<f32>
+    pub fc1_w: Vec<f32>
+    pub fc1_b: Vec<f32>
+    pub fc2_w: Vec<f32>
+    pub fc2_b: Vec<f32>
+    pub out_g: Vec<f32>
+    pub out_b: Vec<f32>
+    pub dir_w0: Vec<f32>
+    pub dir_b0: Vec<f32>
+    pub dir_w1: Vec<f32>
+    pub dir_b1: Vec<f32>
+    pub scale_w0: Vec<f32>
+    pub scale_b0: Vec<f32>
+    pub scale_w1: Vec<f32>
+    pub scale_b1: Vec<f32>
+}
+
+/// Loads the weights. The width comes from the file.
+pub fn Net.load(file: [u8]) -> Net fails { BadWeights } {
+    let t = Bundle.load(file)?
+    let w = t.get("output_norm.weight", 0)?.len()
+    Net {
+        width: w
+        input_w0: t.get("input_encoder.0.weight", w * 9)?
+        input_b0: t.get("input_encoder.0.bias", w)?
+        input_w1: t.get("input_encoder.2.weight", w * w)?
+        input_b1: t.get("input_encoder.2.bias", w)?
+        norm1_g: t.get("blocks.0.norm1.weight", w)?
+        norm1_b: t.get("blocks.0.norm1.bias", w)?
+        proj_w: t.get("blocks.0.projection.weight", w * w)?
+        proj_b: t.get("blocks.0.projection.bias", w)?
+        norm2_g: t.get("blocks.0.norm2.weight", w)?
+        norm2_b: t.get("blocks.0.norm2.bias", w)?
+        fc1_w: t.get("blocks.0.mlp.0.weight", w * 4 * w)?
+        fc1_b: t.get("blocks.0.mlp.0.bias", w * 4)?
+        fc2_w: t.get("blocks.0.mlp.2.weight", w * 4 * w)?
+        fc2_b: t.get("blocks.0.mlp.2.bias", w)?
+        out_g: t.get("output_norm.weight", w)?
+        out_b: t.get("output_norm.bias", w)?
+        dir_w0: t.get("direction_head.0.weight", w * w)?
+        dir_b0: t.get("direction_head.0.bias", w)?
+        dir_w1: t.get("direction_head.2.weight", 3 * w)?
+        dir_b1: t.get("direction_head.2.bias", 3)?
+        scale_w0: t.get("scale_head.0.weight", w * w)?
+        scale_b0: t.get("scale_head.0.bias", w)?
+        scale_w1: t.get("scale_head.2.weight", 3 * w)?
+        scale_b1: t.get("scale_head.2.bias", 3)?
+    }
+}
+
+/// Activations, in f64 and rounded once.
+pub fn silu(x: f32) -> f32 {
+    let v = x.to_f64()
+    (v / (1.0 + be.core.exp_f64(-v))).to_f32()
+}
+
+pub fn tanh(x: f32) -> f32 { tanh_f64(x.to_f64()).to_f32() }
+
+priv fn tanh_f64(v: f64) -> f64 {
+    let a = if v < 0.0 { -v } else { v }
+    if a > 20.0 { return if v < 0.0 { -1.0 } else { 1.0 } }
+    if a < 0.001 { return v * (1.0 - v * v / 3.0) }
+    let t = be.core.exp_f64(-2.0 * a)
+    let r = (1.0 - t) / (1.0 + t)
+    if v < 0.0 { -r } else { r }
+}
+
+/// The error function, to about 1e-16: a series near 0, a continued fraction for the tails.
+pub fn erf_f64(x: f64) -> f64 {
+    let a = if x < 0.0 { -x } else { x }
+    let r: f64 = 1.0
+    if a < 2.5 {
+        // 2/sqrt(pi) * sum (-1)^n x^(2n+1) / (n! (2n+1))
+        let term = a
+        let sum = a
+        let n: f64 = 0.0
+        while true {
+            n += 1.0
+            term = -term * a * a / n
+            let piece = term / (2.0 * n + 1.0)
+            sum += piece
+            if (if piece < 0.0 { -piece } else { piece }) < 1.0e-18 { break }
+        }
+        r = 1.1283791670955126 * sum
+    } else if a < 6.0 {
+        let tail = a
+        let k: f64 = 60.0
+        while k >= 1.0 {
+            tail = a + (k * 0.5) / tail
+            k -= 1.0
+        }
+        r = 1.0 - be.core.exp_f64(-a * a) * 0.5641895835477563 / tail
+    }
+    if x < 0.0 { -r } else { r }
+}
+
+pub fn gelu(x: f32) -> f32 {
+    let v = x.to_f64()
+    (0.5 * v * (1.0 + erf_f64(v * 0.7071067811865476))).to_f32()
+}
+
+priv fn soft_clip(v: f32) -> f32 { 10.0 * tanh(v / 10.0) }
+
+/// What the network remembers between its steps: the last gradient, the last step taken, and the step's scale (log).
+pub struct History {
+    pub last_gradient: Vec<be.core.Vec3>
+    pub last_update: Vec<be.core.Vec3>
+    pub log_scale: be.core.Vec3
+}
+
+/// Nothing yet: zeros, and a scale of 1e-4.
+pub fn History.new(vertices: u64) -> History {
+    let s = be.core.log_f64(1.0e-4).to_f32()
+    History { last_gradient: Vec.filled(vertices, ZERO), last_update: Vec.filled(vertices, ZERO), log_scale: v3(s, s, s) }
+}
+
+pub fn History.duplicate(h: History) -> History {
+    History { last_gradient: h.last_gradient.clone(), last_update: h.last_update.clone(), log_scale: h.log_scale }
+}
+
+/// What a network step says: how far to move each vertex, and what to remember.
+pub struct Move { pub update: Vec<be.core.Vec3>, pub history: History }
+
+priv fn linear(w: [f32], b: [f32], x: [f32], xo: u64, n_in: u64, mut y: [f32], yo: u64, n_out: u64) {
+    for o in 0..n_out {
+        let s: f32 = 0.0
+        let row = o * n_in
+        for k in 0..n_in { s += w[row + k] * x[xo + k] }
+        y[yo + o] = s + b[o]
+    }
+}
+
+priv fn layer_norm(g: [f32], b: [f32], x: [f32], xo: u64, mut y: [f32], yo: u64, n: u64) {
+    let sum: f32 = 0.0
+    for k in 0..n { sum += x[xo + k] }
+    let mean = sum / n.to_f32()
+    let sq: f32 = 0.0
+    for k in 0..n {
+        let d = x[xo + k] - mean
+        sq += d * d
+    }
+    let inv = 1.0 / sqrt(sq / n.to_f32() + LN_EPS)
+    for k in 0..n { y[yo + k] = (x[xo + k] - mean) * inv * g[k] + b[k] }
+}
+
+/// The step the network takes: from the gradient at the candidate positions, the vertices that are pinned and the
+/// history.
+pub fn Net.step(net: Net, c: Cloth, gradient: [be.core.Vec3], history: History) -> Move {
+    let n = gradient.len()
+    let w = net.width
+    // Features: the gradient, the last gradient and the last step, each scaled and softly clipped.
+    let raw: Vec<be.core.Vec3> = []
+    for i in 0..n { raw.push(if c.pinned[i] { ZERO } else { gradient[i] }) }
+    let peak_g: f32 = 0.0
+    for i in 0..n { peak_g = hi(peak_g, peak(raw[i])) }
+    let free: u64 = 0
+    for i in 0..n { if !c.pinned[i] { free += 1 } }
+    let count = hi((free * 3).to_f32(), 1.0)
+    let div_peak = if peak_g > 0.0 { peak_g } else { 1.0 }
+    let sumsq: f32 = 0.0
+    for i in 0..n {
+        let s = div(raw[i], div_peak)
+        sumsq += s.x * s.x + s.y * s.y + s.z * s.z
+    }
+    let mean_square = sumsq / count
+    let rms = hi(peak_g * sqrt(hi(mean_square, TINY)), TINY)
+    let ls = history.log_scale
+    let scale = v3(hi(exp32(ls.x), TINY), hi(exp32(ls.y), TINY), hi(exp32(ls.z), TINY))
+    let feat: Vec<f32> = Vec.filled(n * 9, 0.0)
+    for i in 0..n {
+        let last_g = if c.pinned[i] { ZERO } else { history.last_gradient[i] }
+        let last_u = if c.pinned[i] { ZERO } else { history.last_update[i] }
+        let f = i * 9
+        feat[f] = soft_clip(raw[i].x / rms)
+        feat[f + 1] = soft_clip(raw[i].y / rms)
+        feat[f + 2] = soft_clip(raw[i].z / rms)
+        feat[f + 3] = soft_clip(last_g.x / rms)
+        feat[f + 4] = soft_clip(last_g.y / rms)
+        feat[f + 5] = soft_clip(last_g.z / rms)
+        feat[f + 6] = soft_clip(last_u.x / scale.x)
+        feat[f + 7] = soft_clip(last_u.y / scale.y)
+        feat[f + 8] = soft_clip(last_u.z / scale.z)
+    }
+    // Encoder: 9 -> w, silu, w -> w.
+    let a: Vec<f32> = Vec.filled(n * w, 0.0)
+    let hidden: Vec<f32> = Vec.filled(n * w, 0.0)
+    for i in 0..n {
+        linear(net.input_w0, net.input_b0, feat, i * 9, 9, mut a, i * w, w)
+        for k in 0..w { a[i * w + k] = silu(a[i * w + k]) }
+        linear(net.input_w1, net.input_b1, a, i * w, w, mut hidden, i * w, w)
+    }
+    // The block: x + projection(mean over neighbours of norm1(x)), then x + mlp(norm2(x)).
+    for i in 0..n { layer_norm(net.norm1_g, net.norm1_b, hidden, i * w, mut a, i * w, w) }
+    let mean: Vec<f32> = Vec.filled(w, 0.0)
+    let proj: Vec<f32> = Vec.filled(w, 0.0)
+    let after: Vec<f32> = Vec.filled(n * w, 0.0)
+    for i in 0..n {
+        let from = c.ring_start[i].to_u64()
+        let to = c.ring_start[i + 1].to_u64()
+        let total = (to - from + 1).to_f32()
+        for k in 0..w { mean[k] = 0.0 }
+        // Smaller neighbours, then larger ones, then itself: the order NeDO sums them in.
+        for r in from..to {
+            let j = c.ring[r].to_u64()
+            if j < i { for k in 0..w { mean[k] += a[j * w + k] } }
+        }
+        for r in from..to {
+            let j = c.ring[r].to_u64()
+            if j > i { for k in 0..w { mean[k] += a[j * w + k] } }
+        }
+        for k in 0..w { mean[k] = (mean[k] + a[i * w + k]) / total }
+        linear(net.proj_w, net.proj_b, mean, 0, w, mut proj, 0, w)
+        for k in 0..w { after[i * w + k] = hidden[i * w + k] + proj[k] }
+    }
+    let h4 = w * 4
+    let norm: Vec<f32> = Vec.filled(w, 0.0)
+    let wide: Vec<f32> = Vec.filled(h4, 0.0)
+    let back: Vec<f32> = Vec.filled(w, 0.0)
+    let normalized: Vec<f32> = Vec.filled(n * w, 0.0)
+    let direction: Vec<be.core.Vec3> = []
+    let pooled: Vec<f32> = Vec.filled(w, 0.0)
+    let head: Vec<f32> = Vec.filled(w, 0.0)
+    let three: Vec<f32> = Vec.filled(3, 0.0)
+    for i in 0..n {
+        layer_norm(net.norm2_g, net.norm2_b, after, i * w, mut norm, 0, w)
+        linear(net.fc1_w, net.fc1_b, norm, 0, w, mut wide, 0, h4)
+        for k in 0..h4 { wide[k] = gelu(wide[k]) }
+        linear(net.fc2_w, net.fc2_b, wide, 0, h4, mut back, 0, w)
+        for k in 0..w { hidden[i * w + k] = after[i * w + k] + back[k] }
+        layer_norm(net.out_g, net.out_b, hidden, i * w, mut normalized, i * w, w)
+        linear(net.dir_w0, net.dir_b0, normalized, i * w, w, mut head, 0, w)
+        for k in 0..w { head[k] = silu(head[k]) }
+        linear(net.dir_w1, net.dir_b1, head, 0, w, mut three, 0, 3)
+        direction.push(v3(tanh(three[0]), tanh(three[1]), tanh(three[2])))
+        for k in 0..w { pooled[k] += normalized[i * w + k] }
+    }
+    // One scale for the whole cloth: from the mean of the normalised features.
+    let inv_n = n.to_f32()
+    for k in 0..w { pooled[k] = pooled[k] / inv_n }
+    linear(net.scale_w0, net.scale_b0, pooled, 0, w, mut head, 0, w)
+    for k in 0..w { head[k] = silu(head[k]) }
+    linear(net.scale_w1, net.scale_b1, head, 0, w, mut three, 0, 3)
+    let controller = v3(2.0 * tanh(three[0] / 2.0) - 1.0, 2.0 * tanh(three[1] / 2.0) - 1.0, 2.0 * tanh(three[2] / 2.0) - 1.0)
+    let new_scale = v3(hi(ls.x + controller.x, MIN_LOG_SCALE), hi(ls.y + controller.y, MIN_LOG_SCALE), hi(ls.z + controller.z, MIN_LOG_SCALE))
+    let e = v3(exp32(new_scale.x), exp32(new_scale.y), exp32(new_scale.z))
+    let update: Vec<be.core.Vec3> = []
+    for i in 0..n { update.push(v3(e.x * direction[i].x, e.y * direction[i].y, e.z * direction[i].z)) }
+    Move { update, history: History { last_gradient: raw, last_update: update.clone(), log_scale: new_scale } }
+}
+
+priv fn exp32(x: f32) -> f32 { be.core.exp_f64(x.to_f64()).to_f32() }
