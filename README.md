@@ -30,6 +30,7 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `engine/trees` | 406 kinds of tree, grown from a seed exactly as TreeGen grows them: see [docs/TREES.md](docs/TREES.md) |
 | `engine/gfx` | A window and the graphics card, on Metal so far: see [docs/RENDERING.md](docs/RENDERING.md) |
 | `engine/render` | Meshes, materials, eyes, skin that sweats, sun, soft shadows and sky, on top of `gfx` |
+| `engine/raster` | Draws triangles without a graphics card, the same on every machine: see [docs/RASTER.md](docs/RASTER.md) |
 | `reference/` | The projects we port from, fetched by `reference/fetch.sh` |
 | `apps/` | Runnable demos |
 | `tools/golden` | Runs Cheetah's C code to generate the tests the port must pass |
@@ -47,4 +48,5 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | Google GNM | The human models and their code | [Apache 2.0](licenses/Google-GNM-Apache-2.0.txt) |
 | MakeHuman | The toes, from its body mesh | [CC0](licenses/MakeHuman-assets-CC0-1.0.txt) |
 | NeuralShaders | Skin, sweat and water on it | [Apache 2.0](licenses/NeuralShaders-Apache-2.0.txt) |
+| VROOOM | The rasterizer in `engine/raster` | [Apache 2.0](licenses/VROOOM-Apache-2.0.txt) |
 | Box3D | Physics | [MIT](licenses/Box3D-MIT.txt) |

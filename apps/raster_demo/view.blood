@@ -1,0 +1,158 @@
+/// Camera matrices, the sun's shadow map and the shader of the demo.
+namespace raster_demo
+
+pub const SHADOW_N: i32 = 1024
+/// Where the shadow map starts in the uniforms.
+priv const U_SHADOW: u64 = 48
+
+priv fn norm(v: be.core.Vec3) -> be.core.Vec3 {
+    let l = v.length()
+    if l > 1.0e-12 { v.scale(1.0 / l) } else { be.core.Vec3.ZERO }
+}
+
+/// World to camera, right-handed, looking down -z.
+pub fn look_at(eye: be.core.Vec3, target: be.core.Vec3) -> be.core.Float4x4 {
+    let f = norm(target.sub(eye))
+    let s = norm(f.cross(be.core.Vec3 { x: 0.0, y: 1.0, z: 0.0 }))
+    let u = s.cross(f)
+    be.core.Float4x4 {
+        c0: be.core.Float4 { x: s.x, y: u.x, z: -f.x, w: 0.0 }
+        c1: be.core.Float4 { x: s.y, y: u.y, z: -f.y, w: 0.0 }
+        c2: be.core.Float4 { x: s.z, y: u.z, z: -f.z, w: 0.0 }
+        c3: be.core.Float4 { x: -s.dot(eye), y: -u.dot(eye), z: f.dot(eye), w: 1.0 }
+    }
+}
+
+/// Camera to clip space with depth 0 at the near plane and 1 at the far one.
+pub fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> be.core.Float4x4 {
+    let f = 1.0 / be.core.tan(fov_y * 0.5)
+    let d = near - far
+    be.core.Float4x4 {
+        c0: be.core.Float4 { x: f / aspect, y: 0.0, z: 0.0, w: 0.0 }
+        c1: be.core.Float4 { x: 0.0, y: f, z: 0.0, w: 0.0 }
+        c2: be.core.Float4 { x: 0.0, y: 0.0, z: far / d, w: -1.0 }
+        c3: be.core.Float4 { x: 0.0, y: 0.0, z: near * far / d, w: 0.0 }
+    }
+}
+
+pub fn ortho(width: f32, height: f32, near: f32, far: f32) -> be.core.Float4x4 {
+    let d = near - far
+    be.core.Float4x4 {
+        c0: be.core.Float4 { x: 2.0 / width, y: 0.0, z: 0.0, w: 0.0 }
+        c1: be.core.Float4 { x: 0.0, y: 2.0 / height, z: 0.0, w: 0.0 }
+        c2: be.core.Float4 { x: 0.0, y: 0.0, z: 1.0 / d, w: 0.0 }
+        c3: be.core.Float4 { x: 0.0, y: 0.0, z: near / d, w: 1.0 }
+    }
+}
+
+/// The camera: circles `target` at `dist`, `yaw` from +z, `pitch` above the horizon.
+pub fn camera_position(target: be.core.Vec3, yaw: f32, pitch: f32, dist: f32) -> be.core.Vec3 {
+    let cp = be.core.cos(pitch)
+    target.add(be.core.Vec3 { x: cp * be.core.sin(yaw), y: be.core.sin(pitch), z: cp * be.core.cos(yaw) }.scale(dist))
+}
+
+/// The sun's view of a box of `radius` metres each way around `focus`.
+pub fn light_matrix(focus: be.core.Vec3, toward: be.core.Vec3, radius: f32) -> be.core.Float4x4 {
+    let d: f32 = 8.0
+    let eye = focus.add(toward.scale(d))
+    ortho(2.0 * radius, 2.0 * radius, d - radius - 1.0, d + radius + 1.0).mul(look_at(eye, focus))
+}
+
+/// A world point to the rasterizer's clip space. The rasterizer's y runs down the picture; the matrices' y runs up.
+pub fn to_clip(m: be.core.Float4x4, p: be.core.Vec3, var: Vec<f32>) -> be.raster.ClipVertex {
+    let c = m.mul_vec(be.core.Float4 { x: p.x, y: p.y, z: p.z, w: 1.0 })
+    be.raster.ClipVertex { x: c.x, y: -c.y, z: c.z, w: c.w, var: var.clone() }
+}
+
+/// The sun, the sky and where the camera is: what the shader needs besides the surface.
+pub struct Light {
+    pub toward: be.core.Vec3
+    pub sun: be.core.Vec3
+    pub zenith: be.core.Vec3
+    pub horizon: be.core.Vec3
+    pub ground: be.core.Vec3
+    pub eye: be.core.Vec3
+}
+
+/// Uniform layout: 0 kind (0 body, 1 floor), 1..4 albedo, 4..7 sun direction, 7..10 sun colour, 10..13 zenith, 13..16 horizon,
+/// 16..19 ground, 19..22 eye, 22 haze, 23 exposure, 24 shadow size, 25..41 the sun's matrix, then the shadow map at U_SHADOW.
+pub fn uniforms(l: Light, haze: f32, lm: be.core.Float4x4, shadow: [f32]) -> Vec<f32> {
+    let u: Vec<f32> = [0.0, 0.0, 0.0, 0.0, l.toward.x, l.toward.y, l.toward.z, l.sun.x, l.sun.y, l.sun.z, l.zenith.x, l.zenith.y, l.zenith.z, l.horizon.x, l.horizon.y, l.horizon.z, l.ground.x, l.ground.y, l.ground.z, l.eye.x, l.eye.y, l.eye.z, haze, 1.0, SHADOW_N.to_f32()]
+    for c in [lm.c0, lm.c1, lm.c2, lm.c3] { for x in [c.x, c.y, c.z, c.w] { u.push(x) } }
+    while u.len() < U_SHADOW { u.push(0.0) }
+    for d in shadow { u.push(d) }
+    u
+}
+
+pub fn set_material(mut u: Vec<f32>, kind: f32, r: f32, g: f32, b: f32) {
+    u[0] = kind
+    u[1] = r
+    u[2] = g
+    u[3] = b
+}
+
+/// 1 when the sun reaches the point, 0 when the shadow map is in front of it. Bilinear compare, 3x3 of them: a soft, smooth edge.
+priv fn lit(u: Vec<f32>, lx: f32, ly: f32, lz: f32, bias: f32) -> f32 {
+    let n = SHADOW_N
+    let total: f32 = 0.0
+    for oy in 0..3 {
+        for ox in 0..3 {
+            let fx = lx - 0.5 + (ox.to_f32() - 1.0)
+            let fy = ly - 0.5 + (oy.to_f32() - 1.0)
+            let x0 = be.core.floor(fx)
+            let y0 = be.core.floor(fy)
+            let ax = fx - x0
+            let ay = fy - y0
+            let xi = x0.to_i32()
+            let yi = y0.to_i32()
+            let row0 = 0.0
+            let row1 = 0.0
+            for k in 0..2 {
+                let yy = yi + k.to_i32()
+                let c0: f32 = 1.0
+                let c1: f32 = 1.0
+                if yy >= 0 && yy < n {
+                    if xi >= 0 && xi < n { c0 = if lz - bias > u[U_SHADOW + (yy * n + xi).to_u64()] { 0.0 } else { 1.0 } }
+                    if xi + 1 >= 0 && xi + 1 < n { c1 = if lz - bias > u[U_SHADOW + (yy * n + xi + 1).to_u64()] { 0.0 } else { 1.0 } }
+                }
+                let r = c0 * (1.0 - ax) + c1 * ax
+                if k == 0 { row0 = r } else { row1 = r }
+            }
+            total += row0 * (1.0 - ay) + row1 * ay
+        }
+    }
+    total / 9.0
+}
+
+/// Varyings: 0..3 world position, 3..6 normal. The shadow map position is worked out here from the world position.
+pub fn shade(v: Vec<f32>, u: Vec<f32>) -> be.raster.Rgba {
+    let nrm = norm(be.core.Vec3 { x: v[3], y: v[4], z: v[5] })
+    let sun = be.core.Vec3 { x: u[4], y: u[5], z: u[6] }
+    let ndl = be.core.max(nrm.dot(sun), 0.0)
+    let bias = 0.0012 + 0.004 * (1.0 - ndl)
+    let lm = be.core.Float4x4 {
+        c0: be.core.Float4 { x: u[25], y: u[26], z: u[27], w: u[28] }
+        c1: be.core.Float4 { x: u[29], y: u[30], z: u[31], w: u[32] }
+        c2: be.core.Float4 { x: u[33], y: u[34], z: u[35], w: u[36] }
+        c3: be.core.Float4 { x: u[37], y: u[38], z: u[39], w: u[40] }
+    }
+    let lc = lm.mul_vec(be.core.Float4 { x: v[0], y: v[1], z: v[2], w: 1.0 })
+    let n = SHADOW_N.to_f32()
+    // past the sun's far plane the map knows nothing: lit
+    let sh = if ndl <= 0.0 { 0.0 } else if lc.z >= 1.0 { 1.0 } else { lit(u, (lc.x * 0.5 + 0.5) * n, (-lc.y * 0.5 + 0.5) * n, lc.z, bias) }
+    let base = be.core.Vec3 { x: u[1], y: u[2], z: u[3] }
+    if u[0] > 0.5 {
+        let par = (be.core.floor(v[0]).to_i64() + be.core.floor(v[2]).to_i64()) & 1
+        base = base.scale(if par == 0 { 1.0 } else { 0.9 })
+    }
+    let t = 0.5 + 0.5 * nrm.y
+    let ambient = be.core.Vec3 { x: u[16], y: u[17], z: u[18] }.scale(1.0 - t).add(be.core.Vec3 { x: u[10], y: u[11], z: u[12] }.scale(t)).scale(0.7)
+    let sunc = be.core.Vec3 { x: u[7], y: u[8], z: u[9] }.scale(ndl * sh)
+    let col = be.core.Vec3 { x: base.x * (sunc.x + ambient.x), y: base.y * (sunc.y + ambient.y), z: base.z * (sunc.z + ambient.z) }
+    let eye = be.core.Vec3 { x: u[19], y: u[20], z: u[21] }
+    let dist = be.core.Vec3 { x: v[0], y: v[1], z: v[2] }.sub(eye).length()
+    let f = 1.0 - be.core.exp(-dist * u[22])
+    let hz = be.core.Vec3 { x: u[13], y: u[14], z: u[15] }
+    let mixed = col.scale(1.0 - f).add(hz.scale(f)).scale(u[23])
+    be.raster.Rgba { r: mixed.x / (1.0 + mixed.x), g: mixed.y / (1.0 + mixed.y), b: mixed.z / (1.0 + mixed.z), a: 1.0 }
+}
