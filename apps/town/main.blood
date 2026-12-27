@@ -1,5 +1,6 @@
 /// The first playable: the hospital, to walk about in. `blood run --release town.main`.
-/// W A S D to walk, Shift to run, drag or the left and right arrows to look, E to open a door or call a lift, the up and down
+/// W A S D to walk, Shift to run, drag or the left and right arrows to look, E to open a latched door or call a lift (corridor
+/// doors give when you walk into them, and the front door opens by itself), the up and down
 /// arrows in a lift to go a floor up or down, Escape to quit.
 /// Flags: --place FILE; --shot FILE for an offscreen picture, --open to leave the top ceilings off, --level NAME for the
 /// highest storey shown, --x --y --z for where you stand (or what a picture looks at), --yaw --pitch --dist, --size WxH.
@@ -101,7 +102,7 @@ priv fn run(o: Options) -> u8 needs { be.gfx.Gpu, std.sys.Fs, std.sys.Stdio } fa
             // Linings and frames are too thin to matter.
             for k in b.blocks { if be.core.min(k.size.x, k.size.z) >= 0.05 { solids.push(k) } }
             for k in b.floors { solids.push(k) }
-            for k in 0..b.leaves.len() { doors.push(Door { leaf: b.leaves[k].clone(), storey: i, car: car_of(cars, all[i].place, k), open: 0.0, goal: 0.0, since: 0.0 }) }
+            for k in 0..b.leaves.len() { doors.push(Door { leaf: b.leaves[k].clone(), car: car_of(cars, all[i].place, b.leaves[k].door), now: be.place.SHUT, since: 0.0 }) }
         } else {
             for l in b.leaves { for k in l.blocks { b.blocks.push(k.moved(l.hinge.x, l.hinge.y, l.hinge.z, l.heading)) } }
         }
@@ -131,8 +132,8 @@ priv fn run(o: Options) -> u8 needs { be.gfx.Gpu, std.sys.Fs, std.sys.Stdio } fa
     0
 }
 
-/// A door that can swing, or slide if it's a lift's.
-priv struct Door { leaf: be.place.Leaf, storey: u64, car: Option<u64>, open: f32, goal: f32, since: f32 }
+/// A leaf, the lift it belongs to, how it stands, and the seconds since someone opened it.
+priv struct Door { leaf: be.place.Leaf, car: Option<u64>, now: be.place.Swing, since: f32 }
 
 @derive(Copy)
 priv struct Car { shaft: be.place.Box2, y: f32, goal: f32 }
@@ -181,12 +182,6 @@ priv fn car_blocks(b: be.place.Box2) -> Vec<be.place.Block> {
 /// Goes from `a` towards `b` by at most `by`.
 priv fn towards(a: f32, b: f32, by: f32) -> f32 { a + be.core.clamp(b - a, -by, by) }
 
-/// Where the middle of a door's opening is.
-priv fn doorway(d: Door) -> be.core.Vec3 {
-    let half = d.leaf.blocks[0].size.x * 0.5
-    d.leaf.hinge.add(be.core.Vec3.new(half * be.core.cos(d.leaf.heading), 0.0, half * be.core.sin(d.leaf.heading)))
-}
-
 priv fn walk(o: Options, all: [be.place.Storey], mut scene: be.render.Scene, ground: be.place.Ground, mut doors: Vec<Door>, mut cars: Vec<Car>, from: [u64]) -> u8 needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let first_door = scene.objects.len()
     for d in doors { scene.objects.push(object(d.leaf.blocks, true)?) }
@@ -223,18 +218,21 @@ priv fn walk(o: Options, all: [be.place.Storey], mut scene: be.render.Scene, gro
         let long = way.length()
         let step = if long > 0.0 { way.scale((if input.shift { 4.2 } else { 1.5 }) * dt / long) } else { way }
 
-        // E: the nearest door within reach. A lift's opens once its car is there.
+        // E: the nearest door within reach, both its leaves. A lift's opens once its car is there.
         if input.pressed(be.gfx.KEY_E) {
             let best: Option<u64> = .None
-            let near: f32 = 2.0
+            let near: f32 = 2.2
             for i in 0..doors.len() {
-                let far = doorway(doors[i]).sub(body.at).length()
+                let far = doors[i].leaf.middle().sub(body.at).length()
                 if far < near { near = far; best = .Some(i) }
             }
             if best is .Some(i) {
-                doors[i].goal = if doors[i].goal > 0.0 { 0.0 } else { 1.0 }
-                doors[i].since = 0.0
-                if doors[i].car is .Some(c) { cars[c].goal = doors[i].leaf.hinge.y }
+                for k in 0..doors.len() {
+                    if doors[k].leaf.name != doors[i].leaf.name { continue }
+                    doors[k].now = doors[k].leaf.use_from(doors[k].now, body.at)
+                    doors[k].since = 0.0
+                    if doors[k].car is .Some(c) { cars[c].goal = doors[k].leaf.hinge.y }
+                }
             }
         }
         let more: Vec<be.place.Block> = []
@@ -249,7 +247,7 @@ priv fn walk(o: Options, all: [be.place.Storey], mut scene: be.render.Scene, gro
                 }
             }
             let clear = true
-            for d in doors { if d.car == .Some(i) && d.open > 0.02 && c.y != c.goal { clear = false } }
+            for d in doors { if d.car == .Some(i) && d.now.open > 0.02 && c.y != c.goal { clear = false } }
             if clear { c.y = towards(c.y, c.goal, LIFT_SPEED * dt) }
             if aboard { body.at.y = c.y + 0.03 }
             cars[i] = c
@@ -259,29 +257,34 @@ priv fn walk(o: Options, all: [be.place.Storey], mut scene: be.render.Scene, gro
             scene.objects[first_car + i].model = placed(be.core.Vec3.new(mx, c.y, mz), 0.0)
         }
         for i in 0..doors.len() {
-            let at = doorway(doors[i])
+            let at = doors[i].leaf.middle()
             let far = at.sub(body.at).length()
-            let goal = doors[i].goal
-            doors[i].since += dt
-            // Doors shut behind you, and a lift's stay shut until the car is level.
-            if goal > 0.0 && doors[i].since > 3.5 && far > 1.3 { doors[i].goal = 0.0 }
-            if doors[i].car is .Some(c) {
-                let here = cars[c].y == doors[i].leaf.hinge.y
-                if !here || cars[c].goal != cars[c].y { goal = 0.0 }
-                // Arriving opens them.
-                if here && holds(cars[c].shaft, body.at) && cars[c].goal == cars[c].y && doors[i].since > 5.0 { doors[i].goal = 1.0; doors[i].since = 0.0 }
-            }
-            doors[i].open = towards(doors[i].open, goal, 1.6 * dt)
             let k = first_door + i
             let seen = far < 45.0 && be.core.abs(at.y - body.at.y) < 6.0
             scene.objects[k].visible = seen
             scene.objects[k].casts_shadow = seen
-            if !seen { continue }
-            let hinge = doors[i].leaf.hinge
-            let wide = doors[i].leaf.blocks[0].size.x
-            let along = be.core.Vec3.new(be.core.cos(doors[i].leaf.heading), 0.0, be.core.sin(doors[i].leaf.heading))
-            scene.objects[k].model = if doors[i].car is .Some(_) { placed(hinge.add(along.scale(-wide * 0.95 * doors[i].open)), doors[i].leaf.heading) } else { placed(hinge, doors[i].leaf.heading - 1.6 * doors[i].open) }
-            if doors[i].open < 0.6 { more.push(doors[i].leaf.blocks[0].moved(hinge.x, hinge.y, hinge.z, doors[i].leaf.heading)) }
+            if !seen { doors[i].now = be.place.SHUT; continue }
+            doors[i].since += dt
+            let now = doors[i].now
+            if doors[i].car is .Some(c) {
+                // A lift's stay shut until the car is level, and open when it arrives.
+                let level = cars[c].y == doors[i].leaf.hinge.y && cars[c].goal == cars[c].y
+                if level && holds(cars[c].shaft, body.at) && doors[i].since > 5.0 { doors[i].since = 0.0; now.goal = 1.0 }
+                if now.goal > 0.0 && doors[i].since > 4.5 && far > 1.3 { now.goal = 0.0 }
+                let wish = now.goal
+                if !level { now.goal = 0.0 }
+                now = doors[i].leaf.swing(now, [], dt)
+                now.goal = wish
+            } else {
+                if doors[i].leaf.action == .Sliding { now.goal = if far < 3.6 { 1.0 } else { 0.0 } }
+                // Let go of, a door shuts itself.
+                else if now.goal != 0.0 && doors[i].since > 2.5 && far > 1.4 { now.goal = 0.0 }
+                now = doors[i].leaf.swing(now, [body.at], dt)
+            }
+            doors[i].now = now
+            let (hinge, turn) = doors[i].leaf.place(now)
+            scene.objects[k].model = placed(hinge, turn)
+            if far < 4.0 { more.push(doors[i].leaf.body(now)) }
         }
         body = ground.walk(body, step, more, dt)
 
