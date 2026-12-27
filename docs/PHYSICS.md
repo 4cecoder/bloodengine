@@ -59,7 +59,7 @@ Order: finish milestone 1, then ragdolls, because animation-driven ragdolls are 
 
 ## Known differences
 
-- **Speed.** The demo scene (15 boxes and a ball, 4 substeps) takes about 600 microseconds a step in Blood and 28 in
-  Box3D's C build (scalar, `-O1`). Nothing has been tuned; the Blood port copies vectors and clones constraints.
+- **Speed.** A wall of 64 boxes takes 1.05 million instructions a step, 1.7 times Box3D's scalar C build at `-O2` (0.61
+  million) and 2.3 times its SIMD build (0.46 million). Most of it is the contact solver, which SIMD would help next.
 - **Pair finding.** Box3D sorts new pairs by shape ids before it makes contacts, so the port finds the same pairs with a
   tree query per moved proxy and sorts them in the same way; the tree traversal order does not show in the result.
