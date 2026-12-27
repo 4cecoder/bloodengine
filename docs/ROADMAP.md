@@ -127,6 +127,20 @@ decide for themselves. In order:
 
 See [PORTING.md](PORTING.md).
 
+## Things to fill the world with
+
+NVIDIA's [SimReady Assets](https://huggingface.co/datasets/nvidia/simready-assets) (CC BY 4.0, so credit NVIDIA) has 3,285 things made to scale
+with physics: hospital beds, chairs, screens, signs, X-ray machines, a surgical light, stethoscopes, bandages, clogs, and plenty
+for shops, homes and garages. One can be hundreds of megabytes, so an importer cuts its triangles and pictures down to what a
+game needs. Check each one's own licence file. Other NVIDIA sets differ: DigitalCousin, for one, can't be sold.
+
+## The first place
+
+The land is Rio around Windsor Tower in Barra da Tijuca: its real shoreline, flat city, lagoons and mountains. On a shelf of
+the mountain behind it stands a hospital laid out like Mission Hospital in Asheville, North Carolina: its main building, garages,
+helipad and ring road. Outlines and shores come from OpenStreetMap, whose licence (ODbL) asks for credit and that map data made
+from it stays under the same terms, so those files are kept apart from the code. The rooms inside are our own.
+
 ## Bodies that act and get hurt
 
 - **Nothing passes through anything.** Each body part has a solid shape. An animation is only a wish: before it's drawn, hands,
