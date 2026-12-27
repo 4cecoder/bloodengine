@@ -24,6 +24,7 @@ blood run --release human_demo.main     # Saves four people to out/people.obj
 | `engine/human` | People of any shape, face and pose: see [docs/HUMAN.md](docs/HUMAN.md) |
 | `engine/anim` | Animation clips, blended and layered: see [docs/ANIMATION.md](docs/ANIMATION.md) |
 | `engine/ik` | Feet on any ground, eyes and head that follow, hands that reach: see [docs/ANIMATION.md](docs/ANIMATION.md) |
+| `engine/physics` | Rigid bodies, exactly as Box3D moves them; joints to come: see [docs/PHYSICS.md](docs/PHYSICS.md) |
 | `reference/` | The projects we port from, fetched by `reference/fetch.sh` |
 | `apps/` | Runnable demos |
 | `tools/golden` | Runs Cheetah's C code to generate the tests the port must pass |

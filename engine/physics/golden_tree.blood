@@ -1,0 +1,379 @@
+/// Sections of the tree golden tests: see tools/golden/physics_tree.inc. Each one does what the C section does with the
+/// real Box3D and hashes the same words: the ids handed out, the visiting order of queries and casts, the node and proxy arrays.
+namespace be.physics.golden
+
+priv fn golden_tree_rbox(mut g: G, spread: f32, lo: f32, hi: f32) -> be.physics.Aabb {
+    let c = g.rv(spread)
+    let rx = g.rf(lo, hi)
+    let ry = g.rf(lo, hi)
+    let rz = g.rf(lo, hi)
+    be.physics.Aabb {
+        lo: be.core.Vec3 { x: c.x - rx, y: c.y - ry, z: c.z - rz }
+        hi: be.core.Vec3 { x: c.x + rx, y: c.y + ry, z: c.z + rz }
+    }
+}
+
+priv fn golden_tree_hash64(mut g: G, w: u64) {
+    g.hu(w.to_u32())
+    g.hu((w >> 32).to_u32())
+}
+
+priv fn golden_tree_ruser(mut g: G) -> u64 {
+    let hi = g.next()
+    let lo = g.next()
+    (hi.to_u64() << 32) | lo.to_u64()
+}
+
+priv fn golden_tree_rcat(mut g: G) -> u64 {
+    let one: u64 = 1
+    let s = g.next() % 4
+    one << s.to_u64()
+}
+
+priv fn golden_tree_hash(mut g: G, t: be.physics.DynamicTree) {
+    g.hu(t.node_end.to_u32())
+    g.hu(t.nodes.len().to_u32())
+    g.hu(t.pair_free_list.to_u32())
+    g.hu(t.proxy_count.to_u32())
+    g.hu(t.proxies.len().to_u32())
+    g.hu(t.proxy_free_list.to_u32())
+    g.hu(if t.dfs_ordered { 1 } else { 0 })
+    for i in 0..t.node_end {
+        let n = t.nodes[i]
+        g.hv(n.aabb.lo)
+        g.hv(n.aabb.hi)
+        g.hu(n.flag_index)
+        g.hu(n.aux)
+        g.hu(t.parents[i].to_u32())
+    }
+    for i in 0..t.proxies.len() {
+        let p = t.proxies[i]
+        g.hu(p.node.to_u32())
+        g.hu(p.next.to_u32())
+        golden_tree_hash64(mut g, p.user_data)
+        golden_tree_hash64(mut g, p.category_bits)
+    }
+}
+
+priv fn golden_tree_run_queries(mut g: G, t: be.physics.DynamicTree, n: u64) {
+    for i in 0..n {
+        let box = golden_tree_rbox(mut g, 50.0, 1.0, 15.0)
+        let mask = (g.next() & 15).to_u64()
+        let flag = g.next()
+        let limit: u64 = 100000
+        if (flag & 1) != 0 { limit = 1 + (g.next() % 30).to_u64() }
+        let all = (flag & 2) != 0
+        let count: u64 = 0
+        let s = be.physics.tree_query(t, box, mask, all, { id, ud =>
+            g.hu(id.to_u32())
+            golden_tree_hash64(mut g, ud)
+            count += 1
+            count < limit
+        })
+        g.hu(s.node_visits.to_u32())
+        g.hu(s.leaf_visits.to_u32())
+        g.hu(count.to_u32())
+    }
+}
+
+priv fn golden_tree_fraction(max_fraction: f32, user_data: u64) -> f32 {
+    let k = user_data.to_u32() % 17
+    if k == 0 { return 0.0 }
+    if k <= 4 { return max_fraction * 0.75 }
+    if k <= 6 { return max_fraction }
+    -1.0
+}
+
+priv fn golden_tree_run_rays(mut g: G, t: be.physics.DynamicTree, n: u64) {
+    for i in 0..n {
+        let origin = g.rv(50.0)
+        let translation = g.rv(70.0)
+        let input = be.physics.TreeRayInput { origin, translation, max_fraction: 1.0 }
+        let mask = (g.next() & 15).to_u64()
+        let s = be.physics.tree_ray_cast(t, input, mask, false, { inp, id, ud =>
+            g.hu(id.to_u32())
+            golden_tree_hash64(mut g, ud)
+            g.hf(inp.max_fraction)
+            golden_tree_fraction(inp.max_fraction, ud)
+        })
+        g.hu(s.node_visits.to_u32())
+        g.hu(s.leaf_visits.to_u32())
+    }
+}
+
+priv fn golden_tree_run_box_casts(mut g: G, t: be.physics.DynamicTree, n: u64) {
+    for i in 0..n {
+        let box = golden_tree_rbox(mut g, 50.0, 0.2, 3.0)
+        let translation = g.rv(70.0)
+        let input = be.physics.TreeBoxInput { box, translation, max_fraction: 1.0 }
+        let mask = (g.next() & 15).to_u64()
+        let s = be.physics.tree_box_cast(t, input, mask, false, { inp, id, ud =>
+            g.hu(id.to_u32())
+            golden_tree_hash64(mut g, ud)
+            g.hf(inp.max_fraction)
+            golden_tree_fraction(inp.max_fraction, ud)
+        })
+        g.hu(s.node_visits.to_u32())
+        g.hu(s.leaf_visits.to_u32())
+    }
+}
+
+priv fn golden_tree_run_closest(mut g: G, t: be.physics.DynamicTree, n: u64) {
+    for i in 0..n {
+        let point = g.rv(50.0)
+        let min_sqr = g.rf(1.0, 4000.0)
+        let mask = (g.next() & 15).to_u64()
+        let all = (g.next() & 1) != 0
+        let s = be.physics.tree_query_closest(t, point, mask, all, mut min_sqr, { m, id, ud =>
+            g.hu(id.to_u32())
+            golden_tree_hash64(mut g, ud)
+            g.hf(m)
+            let box = be.physics.tree_get_aabb(t, id)
+            be.physics.distance_squared(be.physics.aabb_center(box), point)
+        })
+        g.hu(s.node_visits.to_u32())
+        g.hu(s.leaf_visits.to_u32())
+        g.hf(min_sqr)
+    }
+}
+
+priv fn golden_tree_fill(mut g: G, mut t: be.physics.DynamicTree, mut live: Vec<u64>, n: u64, mark_moved: bool) {
+    for i in 0..n {
+        let box = golden_tree_rbox(mut g, 40.0, 0.2, 2.5)
+        let cat = golden_tree_rcat(mut g)
+        let ud = golden_tree_ruser(mut g)
+        let id = be.physics.tree_create_proxy_internal(mut t, box, cat, ud, mark_moved)
+        g.hu(id.to_u32())
+        live.push(id)
+    }
+}
+
+priv fn golden_tree_churn_step(mut g: G, mut t: be.physics.DynamicTree, mut live: Vec<u64>) {
+    let r = g.next() % 100
+    if r < 20 && live.len() < 2048 {
+        let m = g.next()
+        let box = golden_tree_rbox(mut g, 40.0, 0.2, 2.5)
+        let cat = golden_tree_rcat(mut g)
+        let ud = golden_tree_ruser(mut g)
+        let id = be.physics.tree_create_proxy_internal(mut t, box, cat, ud, (m & 1) != 0)
+        g.hu(id.to_u32())
+        live.push(id)
+        return
+    }
+    if live.len() == 0 { return }
+    let pick = (g.next() % live.len().to_u32()).to_u64()
+    let id = live[pick]
+    if r < 35 {
+        be.physics.tree_destroy_proxy(mut t, id)
+        let last = live.len() - 1
+        live[pick] = live[last]
+        live.truncate(last)
+    } else {
+        if r < 55 {
+            let m = g.next()
+            let box = golden_tree_rbox(mut g, 40.0, 0.2, 2.5)
+            be.physics.tree_move_proxy_internal(mut t, id, box, (m & 1) != 0)
+        } else {
+            if r < 90 {
+                let extra = golden_tree_rbox(mut g, 40.0, 0.2, 2.5)
+                let old = be.physics.tree_get_aabb(t, id)
+                let grown = be.physics.aabb_union(old, extra)
+                if be.physics.aabb_contains(old, grown) == false {
+                    if r < 75 {
+                        be.physics.tree_enlarge_proxy(mut t, id, grown)
+                    } else {
+                        be.physics.tree_mark_proxy_moved(mut t, id, grown)
+                    }
+                }
+            } else {
+                if r < 95 {
+                    let cat = golden_tree_rcat(mut g)
+                    be.physics.tree_set_category_bits(mut t, id, cat)
+                    g.hu(id.to_u32())
+                    golden_tree_hash64(mut g, be.physics.tree_get_category_bits(t, id))
+                } else {
+                    be.physics.tree_mark_proxy_moved_serial(mut t, id)
+                }
+            }
+        }
+    }
+}
+
+priv fn golden_tree_hash_moved(mut g: G, t: be.physics.DynamicTree) {
+    let ids: Vec<u64> = []
+    let n = be.physics.tree_gather_moved_proxies(t, mut ids)
+    g.hu(n.to_u32())
+    for i in 0..n { g.hu(ids[i].to_u32()) }
+}
+
+priv fn golden_tree_grow_random(mut g: G, mut t: be.physics.DynamicTree, live: Vec<u64>) {
+    let pick = (g.next() % live.len().to_u32()).to_u64()
+    let id = live[pick]
+    let extra = golden_tree_rbox(mut g, 40.0, 0.2, 2.5)
+    let old = be.physics.tree_get_aabb(t, id)
+    let grown = be.physics.aabb_union(old, extra)
+    if be.physics.aabb_contains(old, grown) == false { be.physics.tree_mark_proxy_moved(mut t, id, grown) }
+}
+
+pub fn tree_build_run(mut g: G) {
+    let t = be.physics.DynamicTree.new(8)
+    let live: Vec<u64> = []
+    golden_tree_fill(mut g, mut t, mut live, 300, false)
+    golden_tree_hash(mut g, t)
+    g.hu(be.physics.tree_get_height(t))
+    g.hf(be.physics.tree_get_area_ratio(t))
+    let rb = be.physics.tree_get_root_bounds(t)
+    g.hv(rb.lo)
+    g.hv(rb.hi)
+    g.hu(be.physics.tree_get_proxy_count(t).to_u32())
+    let e = be.physics.DynamicTree.new(1)
+    golden_tree_hash(mut g, e)
+    let eb = be.physics.tree_get_root_bounds(e)
+    g.hv(eb.lo)
+}
+
+pub fn tree_queries_run(mut g: G) {
+    let t = be.physics.DynamicTree.new(16)
+    let live: Vec<u64> = []
+    golden_tree_fill(mut g, mut t, mut live, 400, false)
+    golden_tree_run_queries(mut g, t, 60)
+    be.physics.tree_rebuild(mut t, true)
+    golden_tree_run_queries(mut g, t, 60)
+}
+
+pub fn tree_edit_run(mut g: G) {
+    let t = be.physics.DynamicTree.new(4)
+    let live: Vec<u64> = []
+    golden_tree_fill(mut g, mut t, mut live, 150, false)
+    for round in 0..6 {
+        for i in 0..80 { golden_tree_churn_step(mut g, mut t, mut live) }
+        golden_tree_hash(mut g, t)
+        golden_tree_hash_moved(mut g, t)
+        golden_tree_run_queries(mut g, t, 8)
+    }
+    g.hf(be.physics.tree_get_area_ratio(t))
+    g.hu(be.physics.tree_get_height(t))
+}
+
+pub fn tree_drain_run(mut g: G) {
+    let t = be.physics.DynamicTree.new(4)
+    let live: Vec<u64> = []
+    golden_tree_fill(mut g, mut t, mut live, 60, false)
+    while live.len() > 0 {
+        let pick = (g.next() % live.len().to_u32()).to_u64()
+        be.physics.tree_destroy_proxy(mut t, live[pick])
+        let last = live.len() - 1
+        live[pick] = live[last]
+        live.truncate(last)
+        if live.len() % 7 == 0 { golden_tree_hash(mut g, t) }
+    }
+    golden_tree_hash(mut g, t)
+    golden_tree_fill(mut g, mut t, mut live, 5, false)
+    golden_tree_hash(mut g, t)
+}
+
+pub fn tree_rebuilds_run(mut g: G) {
+    let t = be.physics.DynamicTree.new(8)
+    let live: Vec<u64> = []
+    golden_tree_fill(mut g, mut t, mut live, 250, false)
+    g.hu(be.physics.tree_rebuild(mut t, false).to_u32())
+    golden_tree_hash(mut g, t)
+    g.hu(be.physics.tree_rebuild(mut t, true).to_u32())
+    golden_tree_hash(mut g, t)
+    golden_tree_run_queries(mut g, t, 20)
+    g.hu(be.physics.tree_rebuild(mut t, false).to_u32())
+    for round in 0..12 {
+        let steps = 5 + (g.next() % 60)
+        for i in 0..steps.to_u64() { golden_tree_churn_step(mut g, mut t, mut live) }
+        golden_tree_hash_moved(mut g, t)
+        let m = g.next()
+        if m % 5 == 0 {
+            be.physics.tree_clear_moved(mut t)
+            golden_tree_hash(mut g, t)
+        }
+        if m % 3 == 0 {
+            be.physics.tree_refit(mut t)
+            golden_tree_hash(mut g, t)
+        }
+        g.hu(if be.physics.tree_needs_rebuild(t) { 1 } else { 0 })
+        g.hu(be.physics.tree_rebuild(mut t, (m & 8) != 0).to_u32())
+        golden_tree_hash(mut g, t)
+        golden_tree_run_queries(mut g, t, 6)
+    }
+}
+
+pub fn tree_refits_run(mut g: G) {
+    let t = be.physics.DynamicTree.new(8)
+    let live: Vec<u64> = []
+    golden_tree_fill(mut g, mut t, mut live, 200, false)
+    be.physics.tree_rebuild(mut t, true)
+    for round in 0..8 {
+        for i in 0..25 { golden_tree_grow_random(mut g, mut t, live) }
+        golden_tree_hash_moved(mut g, t)
+        be.physics.tree_refit(mut t)
+        golden_tree_hash(mut g, t)
+        if round % 3 == 2 {
+            be.physics.tree_clear_moved(mut t)
+            golden_tree_hash(mut g, t)
+        } else {
+            g.hu(be.physics.tree_rebuild(mut t, false).to_u32())
+            golden_tree_hash(mut g, t)
+        }
+    }
+    golden_tree_fill(mut g, mut t, mut live, 20, false)
+    for i in 0..10 { golden_tree_grow_random(mut g, mut t, live) }
+    be.physics.tree_refit(mut t)
+    golden_tree_hash(mut g, t)
+}
+
+pub fn tree_rays_run(mut g: G) {
+    let t = be.physics.DynamicTree.new(16)
+    let live: Vec<u64> = []
+    golden_tree_fill(mut g, mut t, mut live, 400, false)
+    golden_tree_run_rays(mut g, t, 80)
+    for i in 0..100 { golden_tree_churn_step(mut g, mut t, mut live) }
+    be.physics.tree_rebuild(mut t, false)
+    golden_tree_run_rays(mut g, t, 80)
+}
+
+pub fn tree_boxes_run(mut g: G) {
+    let t = be.physics.DynamicTree.new(16)
+    let live: Vec<u64> = []
+    golden_tree_fill(mut g, mut t, mut live, 400, false)
+    golden_tree_run_box_casts(mut g, t, 80)
+    for i in 0..100 { golden_tree_churn_step(mut g, mut t, mut live) }
+    be.physics.tree_rebuild(mut t, false)
+    golden_tree_run_box_casts(mut g, t, 80)
+}
+
+pub fn tree_closest_run(mut g: G) {
+    let t = be.physics.DynamicTree.new(16)
+    let live: Vec<u64> = []
+    golden_tree_fill(mut g, mut t, mut live, 300, false)
+    golden_tree_run_closest(mut g, t, 60)
+    be.physics.tree_rebuild(mut t, true)
+    golden_tree_run_closest(mut g, t, 60)
+}
+
+pub fn run_tree(name: str, mut g: G) -> bool {
+    if name == "tree_build" { tree_build_run(mut g); return true }
+    if name == "tree_queries" { tree_queries_run(mut g); return true }
+    if name == "tree_edit" { tree_edit_run(mut g); return true }
+    if name == "tree_drain" { tree_drain_run(mut g); return true }
+    if name == "tree_rebuilds" { tree_rebuilds_run(mut g); return true }
+    if name == "tree_refits" { tree_refits_run(mut g); return true }
+    if name == "tree_rays" { tree_rays_run(mut g); return true }
+    if name == "tree_boxes" { tree_boxes_run(mut g); return true }
+    if name == "tree_closest" { tree_closest_run(mut g); return true }
+    false
+}
+
+pub fn tree_build() -> u64 { hash_of("tree_build") }
+pub fn tree_queries() -> u64 { hash_of("tree_queries") }
+pub fn tree_edit() -> u64 { hash_of("tree_edit") }
+pub fn tree_drain() -> u64 { hash_of("tree_drain") }
+pub fn tree_rebuilds() -> u64 { hash_of("tree_rebuilds") }
+pub fn tree_refits() -> u64 { hash_of("tree_refits") }
+pub fn tree_rays() -> u64 { hash_of("tree_rays") }
+pub fn tree_boxes() -> u64 { hash_of("tree_boxes") }
+pub fn tree_closest() -> u64 { hash_of("tree_closest") }

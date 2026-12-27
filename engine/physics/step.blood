@@ -1,0 +1,418 @@
+/// The world step: broad phase pairs, contact update, the solver stages and the body finalize.
+/// Ported from Box3D (MIT, Erin Catto): src/physics_world.c (b3World_Step, b3Collide, b3CollideTask), broad_phase.c
+/// (b3UpdateBroadPhasePairs), contact.c (b3CreateContact, b3UpdateContact), constraint_graph.c, solver.c (b3Solve and its tasks).
+namespace be.physics
+
+fn shape_should_collide(a: Filter, b: Filter) -> bool {
+    if a.group == b.group && a.group != 0 { return a.group > 0 }
+    (a.mask & b.category) != 0 && (a.category & b.mask) != 0
+}
+
+/// b3ShouldBodiesCollide (no joints yet: the joint pass adds the collide-connected test)
+fn bodies_should_collide(w: World, a: u64, b: u64) -> bool {
+    if w.bodies[a].kind != BODY_DYNAMIC && w.bodies[b].kind != BODY_DYNAMIC { return false }
+    true
+}
+
+fn pair_key(a: u64, b: u64) -> u64 {
+    if a < b { (a << 32) | b } else { (b << 32) | a }
+}
+
+fn encode_sim(b: Body) -> i64 {
+    if b.set_index == SET_AWAKE { return b.local_index.to_i64() }
+    if b.set_index == SET_STATIC { return -(b.local_index.to_i64() + 2) }
+    -1
+}
+
+fn shape_rank(k: u64) -> u64 { k }
+
+/// b3CreateContact
+fn create_contact(mut w: World, sa: u64, sb: u64) {
+    let shape_a = w.shapes[sa]
+    let shape_b = w.shapes[sb]
+    if shape_rank(shape_a.kind) < shape_rank(shape_b.kind) {
+        create_contact(mut w, sb, sa)
+        return
+    }
+    let body_a = w.bodies[shape_a.body_id]
+    let body_b = w.bodies[shape_b.body_id]
+    let id = w.contacts.len()
+    let reuse = w.contact_free.len() > 0
+    if reuse {
+        id = w.contact_free[w.contact_free.len() - 1]
+        w.contact_free.truncate(w.contact_free.len() - 1)
+    }
+    let c = Contact {}
+    c.live = true
+    c.contact_id = id
+    c.set_index = SET_AWAKE
+    c.color_index = NULL_INDEX
+    c.local_index = w.non_touching.len()
+    c.body_a = shape_a.body_id
+    c.body_b = shape_b.body_id
+    c.shape_a = shape_a.id
+    c.shape_b = shape_b.id
+    c.encoded_a = encode_sim(body_a)
+    c.encoded_b = encode_sim(body_b)
+    if (body_a.flags & BODY_RECYCLE_FLAG) != 0 && (body_b.flags & BODY_RECYCLE_FLAG) != 0 { c.flags = c.flags | C_RECYCLE }
+    if body_a.kind == BODY_STATIC || body_b.kind == BODY_STATIC { c.flags = c.flags | C_STATIC }
+    if shape_a.speculative && shape_b.speculative { c.flags = c.flags | C_SPECULATIVE }
+    let ra = 0.0
+    if shape_a.kind == SHAPE_SPHERE { ra = shape_a.sphere.radius }
+    if shape_a.kind == SHAPE_CAPSULE { ra = shape_a.capsule.radius }
+    let rb = 0.0
+    if shape_b.kind == SHAPE_SPHERE { rb = shape_b.sphere.radius }
+    if shape_b.kind == SHAPE_CAPSULE { rb = shape_b.capsule.radius }
+    c.rolling_resistance = maxf(shape_a.rolling_resistance, shape_b.rolling_resistance) * maxf(ra, rb)
+    if reuse { w.contacts[id] = c } else { w.contacts.push(c) }
+    w.pair_set.insert(pair_key(sa, sb))
+    w.non_touching.push(id)
+}
+
+/// b3UpdateBroadPhasePairs: the pairs where a proxy moved and the boxes overlap, made in order of their keys.
+fn update_pairs(mut w: World) {
+    let keys: Vec<u64> = []
+    let moved: Vec<u64> = []
+    for t in 0..3 {
+        let n = tree_gather_moved_proxies(w.trees[t], mut moved)
+        for k in 0..n {
+            let pid = moved[k]
+            let sid = tree_get_user_data(w.trees[t], pid)
+            let box_ = tree_get_aabb(w.trees[t], pid)
+            // static and kinematic proxies only pair with dynamic ones
+            for u in 0..3 {
+                if t != BODY_DYNAMIC && u != BODY_DYNAMIC { continue }
+                let found: Vec<u64> = []
+                tree_query(w.trees[u], box_, 0xffffffffffffffff, false, { _id, ud =>
+                    found.push(ud)
+                    true
+                })
+                for f in 0..found.len() {
+                    let other = found[f]
+                    if other == sid { continue }
+                    let key = pair_key(sid, other)
+                    if w.pair_set.contains(key) { continue }
+                    let a = w.shapes[sid]
+                    let b = w.shapes[other]
+                    if a.body_id == b.body_id { continue }
+                    if shape_should_collide(a.filter, b.filter) == false { continue }
+                    if bodies_should_collide(w, a.body_id, b.body_id) == false { continue }
+                    keys.push(key)
+                }
+            }
+        }
+    }
+    for t in 0..3 { tree_clear_moved(mut w.trees[t]) }
+    keys.sort()
+    for i in 0..keys.len() {
+        if i > 0 && keys[i] == keys[i - 1] { continue }
+        let key = keys[i]
+        create_contact(mut w, key >> 32, key & 0xffffffff)
+    }
+}
+
+fn color_has(w: World, ci: u64, id: u64) -> bool {
+    id < w.colors[ci].body_set.len() && w.colors[ci].body_set[id]
+}
+
+fn color_set(mut w: World, ci: u64, id: u64, v: bool) {
+    while w.colors[ci].body_set.len() <= id { w.colors[ci].body_set.push(false) }
+    w.colors[ci].body_set[id] = v
+}
+
+/// b3AddContactToGraph. Only convex contacts exist here; a contact that would overflow is refused.
+fn add_contact_to_graph(mut w: World, ci: u64) {
+    let c = w.contacts[ci]
+    let type_a = w.bodies[c.body_a].kind
+    let type_b = w.bodies[c.body_b].kind
+    let color = OVERFLOW_INDEX
+    if type_a == BODY_DYNAMIC && type_b == BODY_DYNAMIC {
+        for i in 0..DYNAMIC_COLOR_COUNT {
+            if color_has(w, i, c.body_a) || color_has(w, i, c.body_b) { continue }
+            color_set(mut w, i, c.body_a, true)
+            color_set(mut w, i, c.body_b, true)
+            color = i
+            break
+        }
+    } else {
+        if type_a == BODY_DYNAMIC {
+            let i = OVERFLOW_INDEX - 1
+            while i >= 1 {
+                if color_has(w, i, c.body_a) == false {
+                    color_set(mut w, i, c.body_a, true)
+                    color = i
+                    break
+                }
+                i = i - 1
+            }
+        } else {
+            if type_b == BODY_DYNAMIC {
+                let i = OVERFLOW_INDEX - 1
+                while i >= 1 {
+                    if color_has(w, i, c.body_b) == false {
+                        color_set(mut w, i, c.body_b, true)
+                        color = i
+                        break
+                    }
+                    i = i - 1
+                }
+            }
+        }
+    }
+    // the overflow colour runs the scalar solver, which this port does not have
+    assert color != OVERFLOW_INDEX
+    w.contacts[ci].color_index = color
+    w.contacts[ci].local_index = w.colors[color].convex.len()
+    w.contacts[ci].encoded_a = encode_sim(w.bodies[c.body_a])
+    w.contacts[ci].encoded_b = encode_sim(w.bodies[c.body_b])
+    w.colors[color].convex.push(ci)
+}
+
+/// b3RemoveContactFromGraph
+fn remove_contact_from_graph(mut w: World, body_a: u64, body_b: u64, color: u64, local: u64) {
+    color_set(mut w, color, body_a, false)
+    color_set(mut w, color, body_b, false)
+    let last = w.colors[color].convex.len() - 1
+    if local != last {
+        let moved = w.colors[color].convex[last]
+        w.colors[color].convex[local] = moved
+        w.contacts[moved].local_index = local
+    }
+    w.colors[color].convex.truncate(last)
+}
+
+fn add_non_touching(mut w: World, ci: u64) {
+    w.contacts[ci].color_index = NULL_INDEX
+    w.contacts[ci].local_index = w.non_touching.len()
+    w.non_touching.push(ci)
+}
+
+fn remove_non_touching(mut w: World, local: u64) {
+    let last = w.non_touching.len() - 1
+    if local != last {
+        let moved = w.non_touching[last]
+        w.non_touching[local] = moved
+        w.contacts[moved].local_index = local
+    }
+    w.non_touching.truncate(last)
+}
+
+/// b3DestroyContact (without waking bodies)
+fn destroy_contact(mut w: World, ci: u64) {
+    let c = w.contacts[ci]
+    w.pair_set.remove(pair_key(c.shape_a, c.shape_b))
+    if c.color_index != NULL_INDEX {
+        remove_contact_from_graph(mut w, c.body_a, c.body_b, c.color_index, c.local_index)
+    } else {
+        remove_non_touching(mut w, c.local_index)
+    }
+    w.contacts[ci].live = false
+    w.contacts[ci].color_index = NULL_INDEX
+    w.contact_free.push(ci)
+}
+
+fn sim_by_code(w: World, code: i64, body_id: u64) -> BodySim {
+    if code >= 0 { return w.sims[code.to_u64()] }
+    if code < -1 { return w.static_sims[(-code - 2).to_u64()] }
+    sim_of(w, body_id)
+}
+
+/// b3UpdateContact for a convex pair: the manifold, its impulses carried over by feature id, the material mix.
+fn update_contact(mut w: World, ci: u64, sim_a: BodySim, sim_b: BodySim) -> bool {
+    let c = w.contacts[ci]
+    let sa = w.shapes[c.shape_a]
+    let sb = w.shapes[c.shape_b]
+    let xf_a = sim_a.transform
+    let xf_b = sim_b.transform
+    let xf_b_to_a = inv_mul_transforms(xf_a, xf_b)
+    let m = LocalManifold.new(MAX_MANIFOLD_POINTS)
+    if sa.kind == SHAPE_SPHERE {
+        collide_spheres(mut m, MAX_MANIFOLD_POINTS, sa.sphere, sb.sphere, xf_b_to_a)
+    } else {
+        if sa.kind == SHAPE_CAPSULE {
+            if sb.kind == SHAPE_SPHERE {
+                collide_capsule_and_sphere(mut m, MAX_MANIFOLD_POINTS, sa.capsule, sb.sphere, xf_b_to_a)
+            } else {
+                collide_capsules(mut m, MAX_MANIFOLD_POINTS, sa.capsule, sb.capsule, xf_b_to_a)
+            }
+        } else {
+            if sb.kind == SHAPE_SPHERE {
+                collide_hull_and_sphere(mut m, MAX_MANIFOLD_POINTS, w.hulls[sa.hull_index], sb.sphere, xf_b_to_a, mut w.contacts[ci].simplex)
+            } else {
+                if sb.kind == SHAPE_CAPSULE {
+                    collide_hull_and_capsule(mut m, MAX_MANIFOLD_POINTS, w.hulls[sa.hull_index], sb.capsule, xf_b_to_a, mut w.contacts[ci].simplex)
+                } else {
+                    collide_hulls(mut m, MAX_MANIFOLD_POINTS, w.hulls[sa.hull_index], w.hulls[sb.hull_index], xf_b_to_a, mut w.contacts[ci].sat)
+                }
+            }
+        }
+    }
+    if m.point_count == 0 {
+        w.contacts[ci].manifold.point_count = 0
+        w.contacts[ci].flags = w.contacts[ci].flags & ~C_SIM_TOUCHING
+        return false
+    }
+    let old = w.contacts[ci].manifold
+    let old_count = old.point_count
+    let manifold = Manifold {}
+    manifold.friction_impulse = old.friction_impulse
+    manifold.twist_impulse = old.twist_impulse
+    manifold.rolling_impulse = old.rolling_impulse
+    manifold.point_count = m.point_count
+    let matrix_a = matrix_from_quat(xf_a.q)
+    manifold.normal = mul_mv(matrix_a, m.normal)
+    for i in 0..m.point_count {
+        let src = m.points[i]
+        let anchor_a = mul_mv(matrix_a, src.point)
+        manifold.points[i].anchor_a = anchor_a
+        manifold.points[i].anchor_b = anchor_a.add(xf_a.p.sub(xf_b.p))
+        manifold.points[i].separation = src.separation
+        manifold.points[i].feature_id = (src.pair.owner1.to_u32() << 24) | (src.pair.index1.to_u32() << 16) | (src.pair.owner2.to_u32() << 8) | src.pair.index2.to_u32()
+        manifold.points[i].normal_velocity = 0.0
+    }
+    for i in 0..m.point_count {
+        manifold.points[i].total_normal_impulse = 0.0
+        manifold.points[i].persisted = false
+        for j in 0..old_count {
+            if manifold.points[i].feature_id == old.points[j].feature_id {
+                manifold.points[i].normal_impulse = old.points[j].normal_impulse
+                manifold.points[i].persisted = true
+                old.points[j].feature_id = 0xffffffff
+                break
+            }
+        }
+        if manifold.points[i].persisted == false { manifold.points[i].normal_impulse = 0.0 }
+    }
+    w.contacts[ci].manifold = manifold
+    w.contacts[ci].friction = std.f32.sqrt(sa.friction * sb.friction)
+    w.contacts[ci].restitution = maxf(sa.restitution, sb.restitution)
+    if sa.rolling_resistance > 0.0 || sb.rolling_resistance > 0.0 {
+        let ra = 0.0
+        if sa.kind == SHAPE_SPHERE { ra = sa.sphere.radius }
+        if sa.kind == SHAPE_CAPSULE { ra = sa.capsule.radius }
+        if sa.kind == SHAPE_HULL { ra = 0.25 * w.hulls[sa.hull_index].inner_radius }
+        let rb = 0.0
+        if sb.kind == SHAPE_SPHERE { rb = sb.sphere.radius }
+        if sb.kind == SHAPE_CAPSULE { rb = sb.capsule.radius }
+        if sb.kind == SHAPE_HULL { rb = 0.25 * w.hulls[sb.hull_index].inner_radius }
+        w.contacts[ci].rolling_resistance = maxf(sa.rolling_resistance, sb.rolling_resistance) * maxf(ra, rb)
+    } else {
+        w.contacts[ci].rolling_resistance = 0.0
+    }
+    w.contacts[ci].tangent_velocity = rotate(xf_a.q, sa.tangent_velocity).sub(rotate(xf_b.q, sb.tangent_velocity))
+    let center_a = rotate(xf_a.q, sim_a.local_center)
+    let center_b = rotate(xf_b.q, sim_b.local_center)
+    for j in 0..m.point_count {
+        w.contacts[ci].manifold.points[j].anchor_a = w.contacts[ci].manifold.points[j].anchor_a.sub(center_a)
+        w.contacts[ci].manifold.points[j].anchor_b = w.contacts[ci].manifold.points[j].anchor_b.sub(center_b)
+    }
+    w.contacts[ci].flags = w.contacts[ci].flags | C_SIM_TOUCHING
+    true
+}
+
+/// b3CollideTask for one contact. Returns 0 nothing, 1 disjoint, 2 started touching, 3 stopped touching.
+fn collide_one(mut w: World, ci: u64) -> u64 {
+    let c = w.contacts[ci]
+    let fa = w.fat_aabbs[c.shape_a]
+    let fb = w.fat_aabbs[c.shape_b]
+    if aabb_overlaps(fa, fb) == false {
+        w.contacts[ci].flags = (c.flags | C_SIM_DISJOINT) & ~C_SIM_TOUCHING
+        return 1
+    }
+    let sim_a = sim_by_code(w, c.encoded_a, c.body_a)
+    let sim_b = sim_by_code(w, c.encoded_b, c.body_b)
+    let was_touching = (c.flags & C_SIM_TOUCHING) != 0
+    let xf_a = sim_a.transform
+    let xf_b = sim_b.transform
+    let is_fast = ((sim_a.flags | sim_b.flags) & IS_FAST) != 0
+    let recycle_distance = w.contact_recycle_distance
+    let recycle_non_touching = minf(recycle_distance, SPECULATIVE_DISTANCE)
+    let tolerance = if was_touching { recycle_distance } else { recycle_non_touching }
+    if is_fast == false && recycle_distance > 0.0 && (c.flags & C_RELATIVE_VALID) != 0 && (c.flags & C_RECYCLE) != 0 {
+        let angle_a = dot_quat(xf_a.q, c.cached_rotation_a)
+        let angle_b = dot_quat(xf_b.q, c.cached_rotation_b)
+        let angular_distance = minf(angle_a * angle_a, angle_b * angle_b)
+        let xf = inv_mul_transforms(xf_a, xf_b)
+        let xfc = c.cached_relative
+        let max_a = if c.encoded_a < -1 { zero3() } else { sim_a.max_extent }
+        let max_b = if c.encoded_b < -1 { zero3() } else { sim_b.max_extent }
+        let max_extent = vmax(max_a, max_b)
+        let dist_sq = distance_squared(xf.p, xfc.p)
+        if angular_distance > CONTACT_RECYCLE_ANGULAR && dist_sq < tolerance * tolerance {
+            let dist = std.f32.sqrt(dist_sq)
+            let slack = tolerance - dist
+            let qr = inv_mul_quat(xfc.q, xf.q)
+            let arc = modified_cross(vabs(v3(qr.x, qr.y, qr.z)), max_extent)
+            let arc_sq = 4.0 * length_squared(arc)
+            if arc_sq < slack * slack {
+                let dqa = mul_quat(xf_a.q, conjugate(c.cached_rotation_a))
+                let dqb = mul_quat(xf_b.q, conjugate(c.cached_rotation_b))
+                let matrix_a = matrix_from_quat(dqa)
+                let matrix_b = matrix_from_quat(dqb)
+                let dc = sim_b.center.sub(sim_a.center)
+                if c.manifold.point_count > 0 {
+                    let normal = c.manifold.normal
+                    for i in 0..c.manifold.point_count {
+                        let mp = c.manifold.points[i]
+                        let ra = mul_mv(matrix_a, mp.anchor_a)
+                        let rb = mul_mv(matrix_b, mp.anchor_b)
+                        let dp = dc.add(rb.sub(ra))
+                        w.contacts[ci].manifold.points[i].separation = mp.base_separation + dp.dot(normal)
+                        w.contacts[ci].manifold.points[i].normal_velocity = 0.0
+                        w.contacts[ci].manifold.points[i].persisted = true
+                    }
+                }
+                return 0
+            }
+        }
+    }
+    w.contacts[ci].cached_rotation_a = xf_a.q
+    w.contacts[ci].cached_rotation_b = xf_b.q
+    w.contacts[ci].cached_relative = inv_mul_transforms(xf_a, xf_b)
+    w.contacts[ci].flags = w.contacts[ci].flags | C_RELATIVE_VALID
+    let touching = update_contact(mut w, ci, sim_a, sim_b)
+    let result = 0
+    if touching && was_touching == false { result = 2 }
+    if touching == false && was_touching { result = 3 }
+    if touching {
+        for i in 0..w.contacts[ci].manifold.point_count {
+            w.contacts[ci].manifold.points[i].base_separation = w.contacts[ci].manifold.points[i].separation
+        }
+    }
+    result
+}
+
+/// b3Collide
+fn collide(mut w: World) {
+    let flagged: Vec<u64> = Vec.filled(w.contacts.len(), 0)
+    for i in 0..GRAPH_COLOR_COUNT {
+        for j in 0..w.colors[i].convex.len() {
+            let ci = w.colors[i].convex[j]
+            flagged[ci] = collide_one(mut w, ci)
+        }
+    }
+    for j in 0..w.non_touching.len() {
+        let ci = w.non_touching[j]
+        flagged[ci] = collide_one(mut w, ci)
+    }
+    for ci in 0..flagged.len() {
+        let f = flagged[ci]
+        if f == 0 { continue }
+        if f == 1 {
+            destroy_contact(mut w, ci)
+        }
+        if f == 2 {
+            w.contacts[ci].flags = (w.contacts[ci].flags & ~C_SIM_STARTED) | C_TOUCHING
+            let old_local = w.contacts[ci].local_index
+            add_contact_to_graph(mut w, ci)
+            remove_non_touching(mut w, old_local)
+        }
+        if f == 3 {
+            w.contacts[ci].flags = w.contacts[ci].flags & ~C_TOUCHING
+            let color = w.contacts[ci].color_index
+            let local = w.contacts[ci].local_index
+            add_non_touching(mut w, ci)
+            remove_contact_from_graph(mut w, w.contacts[ci].body_a, w.contacts[ci].body_b, color, local)
+        }
+    }
+}

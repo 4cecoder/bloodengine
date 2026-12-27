@@ -1,0 +1,730 @@
+/// Hull against hull: the separating axis test, the face and edge contact builders and the SAT cache.
+/// Ported from Box3D (MIT, Erin Catto): src/convex_manifold.c (b3CollideHulls and what it calls) and src/convex_manifold_wide.inl
+/// (b3ComputeSeparatingAxisW4, built scalar: the 4 wide lanes are plain loops, and the edge loop is the B3_SIMD_NONE one).
+/// Box3D reads a hull's points and normals from SoA arrays padded with point 0 (normals: 0); `mf_vertex` and the wide
+/// loops below reproduce that padding.
+namespace be.physics
+
+priv fn mf_vertex(hull: Hull, j: u64) -> be.core.Vec3 { if j < hull.points.len() { hull.points[j] } else { hull.points[0] } }
+
+priv fn mf_round4(count: u64) -> u64 { (count + 3) & 0xfffffffffffffffc }
+
+/// b3EmbedIndexW4 for one lane, with 7 bits.
+priv fn mf_embed(value: f32, index: u64) -> f32 {
+    let bits = value.to_bits()
+    std.f32.from_bits((bits & 0xffffff80) | index.to_u32())
+}
+
+/// b3GetSupportWide: the vertex (of the padded list) minimizing bias - dot(normal, v), and its support value.
+priv fn mf_support_wide(normal: be.core.Vec3, hull: Hull, n: u64, bias: f32) -> (f32, u64) {
+    let mv: [f32; 4] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let i: u64 = 0
+    while i < n {
+        for lane in 0..4 {
+            let p = mf_vertex(hull, i + lane)
+            let d = normal.x * p.x + normal.y * p.y + normal.z * p.z
+            let value = bias - d
+            let aug = mf_embed(value, i + lane)
+            mv[lane] = if mv[lane] < aug { mv[lane] } else { aug }
+        }
+        i += 4
+    }
+    let m = mv[0]
+    m = if mv[1] < m { mv[1] } else { m }
+    m = if mv[2] < m { mv[2] } else { m }
+    m = if mv[3] < m { mv[3] } else { m }
+    let vi = (m.to_bits() & 127).to_u64()
+    let p = mf_vertex(hull, vi)
+    (normal.x * p.x + normal.y * p.y + normal.z * p.z, vi)
+}
+
+priv fn mf_face_separation(direction: be.core.Vec3, plane_separation_in: f32, hull: Hull, n: u64, center: be.core.Vec3, extents: be.core.Vec3) -> (f32, u64) {
+    let bias = direction.dot(center) + 1.0625 * vabs(direction).dot(extents)
+    let (support, vi) = mf_support_wide(direction, hull, n, bias)
+    (plane_separation_in - support, vi)
+}
+
+/// b3GetFaceDots, for the real faces only.
+priv fn mf_face_dots(hull: Hull, d: be.core.Vec3) -> Vec<f32> {
+    let dots: Vec<f32> = Vec.with_capacity(hull.planes.len())
+    for i in 0..hull.planes.len() {
+        let nrm = hull.planes[i].normal
+        dots.push(nrm.x * d.x + nrm.y * d.y + nrm.z * d.z)
+    }
+    dots
+}
+
+priv fn mf_face_plane_separations(hull: Hull, other_center: be.core.Vec3) -> Vec<f32> {
+    let s = mf_face_dots(hull, other_center)
+    for i in 0..hull.planes.len() { s[i] = s[i] - hull.planes[i].offset }
+    s
+}
+
+priv fn mf_test_edge_candidate_sorted(a1: f32, a2: f32, c: f32, bound: f32) -> bool {
+    let hi = maxf(a1, a2)
+    let lo = minf(a1, a2)
+    let exterior = hi >= bound
+    let u = lo - c * hi
+    let max_is_interior = u >= 0.0
+    let s = 1.0 - c * c
+    let bound_term = (bound - hi) * (bound + hi)
+    let lhs = u * u
+    let rhs = bound_term * s
+    let max_beats_bound = lhs >= rhs
+    let nearly_parallel = s < 1e-4
+    exterior || (max_is_interior && (max_beats_bound || nearly_parallel))
+}
+
+priv fn mf_filter_edge_candidates(hull: Hull, plane_separations: Vec<f32>, bound: f32, mut edge_indices: Vec<u64>, count: u64) -> u64 {
+    let kept: u64 = 0
+    for k in 0..count {
+        let i = edge_indices[k]
+        let i1 = hull.edges[i].face
+        let i2 = hull.edges[i + 1].face
+        let c = hull.edge_cosines[i >> 1]
+        edge_indices[kept] = i
+        if mf_test_edge_candidate_sorted(plane_separations[i1], plane_separations[i2], c, bound) { kept += 1 }
+    }
+    kept
+}
+
+/// b3ComputeSeparatingAxis (at width 4).
+pub fn compute_separating_axis(a: Hull, b: Hull, xf_b: Transform, early_return: bool) -> AxisQuery {
+    let r = matrix_from_quat(xf_b.q)
+    let inv_r = transpose(r)
+    let speculative_distance = SPECULATIVE_DISTANCE
+    let ninf = std.f32.NEG_INFINITY
+    let res = AxisQuery {
+        face_a: SeparatingAxis { normal: zero3(), separation: ninf, index_a: NULL_INDEX, index_b: NULL_INDEX, kind: AXIS_FACE_A }
+        face_b: SeparatingAxis { normal: zero3(), separation: ninf, index_a: NULL_INDEX, index_b: NULL_INDEX, kind: AXIS_FACE_B }
+        edge: SeparatingAxis { normal: zero3(), separation: ninf, index_a: NULL_INDEX, index_b: NULL_INDEX, kind: AXIS_EDGE_PAIR }
+        separated_feature: AXIS_INVALID
+    }
+    let face_count_a = a.planes.len()
+    let wide_vertex_count_b = mf_round4(b.points.len())
+    let c_b = aabb_center(b.aabb)
+    let h_b = aabb_extents(b.aabb)
+    let delta_center = mul_mv(r, b.center).add(xf_b.p).sub(a.center)
+    let center_distance = length(delta_center)
+    let radius = a.inner_radius + b.inner_radius
+    let radius_bound = radius - (LINEAR_SLOP + 0.001 * (center_distance + radius))
+
+    let dot_a = mf_face_dots(a, delta_center)
+    let seed_index_a: u64 = 0
+    let max_dot_a = dot_a[0]
+    for i in 1..face_count_a {
+        if dot_a[i] > max_dot_a {
+            max_dot_a = dot_a[i]
+            seed_index_a = i
+        }
+    }
+    let floor_a = ninf
+    let seed_separation_a = ninf
+    let seed_vertex_b: u64 = 0
+    if early_return {
+        let plane = a.planes[seed_index_a]
+        let direction = neg(mul_mv(inv_r, plane.normal))
+        let plane_sep = plane.normal.dot(xf_b.p) - plane.offset
+        let (s, vi) = mf_face_separation(direction, plane_sep, b, wide_vertex_count_b, c_b, h_b)
+        seed_separation_a = s
+        seed_vertex_b = vi
+        floor_a = minf(seed_separation_a, speculative_distance)
+    }
+    for i in 0..face_count_a {
+        if dot_a[i] - radius_bound < maxf(floor_a, res.face_a.separation) { continue }
+        let plane = a.planes[i]
+        let vertex_index = seed_vertex_b
+        let separation = seed_separation_a
+        if !early_return || i != seed_index_a {
+            let direction = neg(mul_mv(inv_r, plane.normal))
+            let plane_sep = plane.normal.dot(xf_b.p) - plane.offset
+            let (s, vi) = mf_face_separation(direction, plane_sep, b, wide_vertex_count_b, c_b, h_b)
+            separation = s
+            vertex_index = vi
+        }
+        if separation > res.face_a.separation {
+            res.face_a.normal = plane.normal
+            res.face_a.separation = separation
+            res.face_a.index_a = i
+            res.face_a.index_b = vertex_index
+            if separation > speculative_distance && early_return {
+                res.separated_feature = AXIS_FACE_A
+                return res
+            }
+        }
+    }
+
+    let face_count_b = b.planes.len()
+    let wide_vertex_count_a = mf_round4(a.points.len())
+    let c_a = aabb_center(a.aabb)
+    let h_a = aabb_extents(a.aabb)
+    let dot_b = mf_face_dots(b, neg(mul_mv(inv_r, delta_center)))
+    let seed_index_b: u64 = 0
+    let max_dot_b = dot_b[0]
+    for i in 1..face_count_b {
+        if dot_b[i] > max_dot_b {
+            max_dot_b = dot_b[i]
+            seed_index_b = i
+        }
+    }
+    let floor_b = ninf
+    let seed_separation_b = ninf
+    let seed_vertex_a: u64 = 0
+    if early_return {
+        let plane = b.planes[seed_index_b]
+        let direction = neg(mul_mv(r, plane.normal))
+        let plane_sep = direction.dot(xf_b.p) - plane.offset
+        let (s, vi) = mf_face_separation(direction, plane_sep, a, wide_vertex_count_a, c_a, h_a)
+        seed_separation_b = s
+        seed_vertex_a = vi
+        floor_b = maxf(seed_separation_b, res.face_a.separation)
+        floor_b = minf(floor_b, speculative_distance)
+    }
+    for i in 0..face_count_b {
+        if dot_b[i] - radius_bound < maxf(floor_b, res.face_b.separation) { continue }
+        let plane = b.planes[i]
+        let direction = neg(mul_mv(r, plane.normal))
+        let vertex_index = seed_vertex_a
+        let separation = seed_separation_b
+        if !early_return || i != seed_index_b {
+            let plane_sep = direction.dot(xf_b.p) - plane.offset
+            let (s, vi) = mf_face_separation(direction, plane_sep, a, wide_vertex_count_a, c_a, h_a)
+            separation = s
+            vertex_index = vi
+        }
+        if separation > res.face_b.separation {
+            res.face_b.normal = direction
+            res.face_b.separation = separation
+            res.face_b.index_a = vertex_index
+            res.face_b.index_b = i
+            if separation > speculative_distance && early_return {
+                res.separated_feature = AXIS_FACE_B
+                return res
+            }
+        }
+    }
+
+    let half_edge_count_a = a.edges.len()
+    let half_edge_count_b = b.edges.len()
+    let edge_indices_a: Vec<u64> = Vec.filled(half_edge_count_a / 2 + 1, 0)
+    let na: u64 = 0
+    let edge_indices_b: Vec<u64> = Vec.filled(half_edge_count_b / 2 + 1, 0)
+    let nb: u64 = 0
+    let max_face_separation = maxf(res.face_a.separation, res.face_b.separation)
+    let bound_slack = radius - radius_bound
+    let threshold_a = if early_return { max_face_separation + b.inner_radius - bound_slack } else { ninf }
+    let threshold_b = if early_return { max_face_separation + a.inner_radius - bound_slack } else { ninf }
+    let center_b_in_a = mul_mv(r, b.center).add(xf_b.p)
+    let center_a_in_b = mul_mv(inv_r, a.center.sub(xf_b.p))
+    let plane_dot_a = mf_face_plane_separations(a, center_b_in_a)
+    let plane_dot_b = mf_face_plane_separations(b, center_a_in_b)
+    let i: u64 = 0
+    while i < half_edge_count_a {
+        let i1 = a.edges[i].face
+        let i2 = a.edges[i + 1].face
+        let c = a.edge_cosines[i >> 1]
+        edge_indices_a[na] = i
+        if mf_test_edge_candidate_sorted(plane_dot_a[i1], plane_dot_a[i2], c, threshold_a) { na += 1 }
+        i += 2
+    }
+    i = 0
+    while i < half_edge_count_b {
+        let i1 = b.edges[i].face
+        let i2 = b.edges[i + 1].face
+        let c = b.edge_cosines[i >> 1]
+        edge_indices_b[nb] = i
+        if mf_test_edge_candidate_sorted(plane_dot_b[i1], plane_dot_b[i2], c, threshold_b) { nb += 1 }
+        i += 2
+    }
+    if early_return && nb * ((na + 3) >> 2) >= 10 {
+        let probe_bound = max_face_separation - (0.1 * LINEAR_SLOP + 0.001 * absf(center_distance + radius))
+        let vertex_b = if res.face_a.index_b != NULL_INDEX { res.face_a.index_b } else { seed_vertex_b }
+        let probe_b = mf_vertex(b, vertex_b)
+        let sep_a = mf_face_plane_separations(a, mul_mv(r, probe_b).add(xf_b.p))
+        for k in 0..sep_a.len() { plane_dot_a[k] = sep_a[k] }
+        na = mf_filter_edge_candidates(a, plane_dot_a, probe_bound, mut edge_indices_a, na)
+        let vertex_a = if res.face_b.index_a != NULL_INDEX { res.face_b.index_a } else { seed_vertex_a }
+        let probe_a = mf_vertex(a, vertex_a)
+        let sep_b = mf_face_plane_separations(b, mul_mv(inv_r, probe_a.sub(xf_b.p)))
+        for k in 0..sep_b.len() { plane_dot_b[k] = sep_b[k] }
+        nb = mf_filter_edge_candidates(b, plane_dot_b, probe_bound, mut edge_indices_b, nb)
+    }
+    if na == 0 || nb == 0 { return res }
+
+    let b_fn: Vec<be.core.Vec3> = Vec.with_capacity(face_count_b)
+    for f in 0..face_count_b { b_fn.push(neg(mul_mv(r, b.planes[f].normal))) }
+    let b_w: Vec<be.core.Vec3> = Vec.with_capacity(b.points.len())
+    for v in 0..b.points.len() { b_w.push(neg(mul_mv(r, b.points[v]).add(xf_b.p))) }
+
+    let a_n0: Vec<be.core.Vec3> = Vec.with_capacity(na)
+    let a_n1: Vec<be.core.Vec3> = Vec.with_capacity(na)
+    let a_d: Vec<be.core.Vec3> = Vec.with_capacity(na)
+    let a_v0: Vec<be.core.Vec3> = Vec.with_capacity(na)
+    let a_tol: Vec<f32> = Vec.with_capacity(na)
+    let squared_tol = MF_PARALLEL_EDGE_TOL * MF_PARALLEL_EDGE_TOL
+    for k in 0..na {
+        let edge = a.edges[edge_indices_a[k]]
+        let twin = a.edges[edge_indices_a[k] + 1]
+        a_n0.push(a.planes[edge.face].normal)
+        a_n1.push(a.planes[twin.face].normal)
+        let p0 = a.points[edge.origin]
+        let p1 = a.points[twin.origin]
+        let d = v3(p1.x - p0.x, p1.y - p0.y, p1.z - p0.z)
+        a_d.push(d)
+        a_v0.push(p0)
+        a_tol.push(squared_tol * (d.x * d.x + d.y * d.y + d.z * d.z))
+    }
+    let linear_slop = LINEAR_SLOP
+    let eps = -linear_slop * linear_slop
+    for j in 0..nb {
+        let edge = b.edges[edge_indices_b[j]]
+        let twin = b.edges[edge_indices_b[j] + 1]
+        let c = b_fn[edge.face]
+        let d_ = b_fn[twin.face]
+        let bv0 = b_w[edge.origin]
+        let bv1 = b_w[twin.origin]
+        let dc = bv1.sub(bv0)
+        for k in 0..na {
+            let d = a_d[k]
+            let cba = c.dot(d)
+            let dba = d_.dot(d)
+            if cba * dba >= eps { continue }
+            let adc = a_n0[k].dot(dc)
+            let bdc = a_n1[k].dot(dc)
+            if adc * bdc >= eps || cba * bdc >= eps { continue }
+            let max_cd = maxf(cba * cba, dba * dba)
+            if max_cd <= a_tol[k] { continue }
+            let t = -cba / (dba - cba)
+            let n0 = mul_add(c, t, d_.sub(c))
+            let len2 = n0.dot(n0)
+            let inv = 1.0 / std.f32.sqrt(len2)
+            let n = mul_sv(inv, n0)
+            let separation = -(a_v0[k].add(bv0)).dot(n)
+            if separation > res.edge.separation {
+                res.edge.normal = n
+                res.edge.separation = separation
+                res.edge.index_a = edge_indices_a[k]
+                res.edge.index_b = edge_indices_b[j]
+                if separation > speculative_distance && early_return {
+                    res.separated_feature = AXIS_EDGE_PAIR
+                    return res
+                }
+            }
+        }
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Reduction and builders
+
+/// b3ReduceManifoldPoints (the B3_MAX_MANIFOLD_POINTS == 4 variant).
+priv fn mf_arbitrary_perp(v: be.core.Vec3) -> be.core.Vec3 {
+    let p = zero3()
+    if v.x < -0.5 || 0.5 < v.x {
+        let a: f32 = 0.67
+        let b: f32 = -0.42
+        p = v3(a * v.y + b * v.z, -a * v.x, -b * v.x)
+    } else {
+        if v.y < -0.5 || 0.5 < v.y {
+            let a: f32 = 0.67
+            let c: f32 = -0.42
+            p = v3(a * v.y, -a * v.x + c * v.z, -c * v.y)
+        } else {
+            let a: f32 = 0.67
+            let b: f32 = -0.42
+            p = v3(a * v.z, b * v.z, -a * v.x - b * v.y)
+        }
+    }
+    normalize(p)
+}
+
+priv fn mf_reduce_manifold_points(mut m: LocalManifold, capacity: u64, mut points: Vec<ManifoldPoint>, count_in: u64) {
+    if capacity < 4 { return }
+    let count = count_in
+    if count <= 4 {
+        for i in 0..count { m.points[i] = points[i] }
+        m.point_count = count
+        return
+    }
+    let normal = m.normal
+    let speculative_distance = SPECULATIVE_DISTANCE
+    let tol_sqr = speculative_distance * speculative_distance
+    let bias: f32 = 0.95
+    let best_index = NULL_INDEX
+    let best_score = -FLT_MAX
+    let search_direction = mf_arbitrary_perp(normal)
+    for index in 0..count {
+        let pt = points[index]
+        if pt.separation > speculative_distance { continue }
+        let score = -pt.separation + search_direction.dot(pt.point)
+        if bias * score > best_score {
+            best_index = index
+            best_score = score
+        }
+    }
+    if best_index == NULL_INDEX {
+        m.point_count = 0
+        return
+    }
+    m.points[0] = points[best_index]
+    m.point_count = 1
+    points[best_index] = points[count - 1]
+    count -= 1
+    let a = m.points[0].point
+    best_score = 0.0
+    best_index = NULL_INDEX
+    for index in 0..count {
+        let p = points[index].point
+        let d = p.sub(a)
+        let v = mul_sub(d, d.dot(normal), normal)
+        let distance_squared = length_squared(v)
+        let separation = maxf(0.0, -points[index].separation)
+        let score = distance_squared + 4.0 * separation * separation
+        if bias * score > best_score {
+            best_score = score
+            best_index = index
+        }
+    }
+    if best_score < tol_sqr { return }
+    m.points[1] = points[best_index]
+    m.point_count = 2
+    points[best_index] = points[count - 1]
+    count -= 1
+    let b = m.points[1].point
+    best_score = tol_sqr
+    best_index = NULL_INDEX
+    let best_signed_area: f32 = 0.0
+    let ba = b.sub(a)
+    for index in 0..count {
+        let p = points[index].point
+        let signed_area = normal.dot(ba.cross(p.sub(a)))
+        let score = absf(signed_area)
+        if bias * score >= best_score {
+            best_score = score
+            best_index = index
+            best_signed_area = signed_area
+        }
+    }
+    if best_index == NULL_INDEX { return }
+    m.points[2] = points[best_index]
+    m.point_count = 3
+    points[best_index] = points[count - 1]
+    count -= 1
+    let c = m.points[2].point
+    best_score = tol_sqr
+    best_index = NULL_INDEX
+    let sign: f32 = if best_signed_area < 0.0 { -1.0 } else { 1.0 }
+    for index in 0..count {
+        let p = points[index].point
+        let u1 = sign * normal.dot(p.sub(a).cross(ba))
+        let u2 = sign * normal.dot(p.sub(b).cross(c.sub(b)))
+        let u3 = sign * normal.dot(p.sub(c).cross(a.sub(c)))
+        let score = maxf(u1, maxf(u2, u3))
+        if bias * score > best_score {
+            best_score = score
+            best_index = index
+        }
+    }
+    if best_index != NULL_INDEX {
+        m.points[m.point_count] = points[best_index]
+        m.point_count += 1
+    }
+}
+
+priv fn mf_face_edge_count(hull: Hull, face: u64) -> u64 {
+    let first = hull.face_edge[face]
+    let e = first
+    let n: u64 = 0
+    while true {
+        n += 1
+        e = hull.edges[e].next
+        if e == first { break }
+    }
+    n
+}
+
+priv fn mf_build_polygon(mut out: Vec<ClipVertex>, xf: Transform, hull: Hull, inc_face: u64, ref_plane: Plane) -> u64 {
+    let first = hull.face_edge[inc_face]
+    let edge_index = first
+    let out_count: u64 = 0
+    let matrix = matrix_from_quat(xf.q)
+    while true {
+        let edge = hull.edges[edge_index]
+        let next_edge_index = edge.next
+        let next = hull.edges[next_edge_index]
+        let position = mul_mv(matrix, hull.points[next.origin]).add(xf.p)
+        out[out_count] = ClipVertex {
+            position
+            separation: plane_separation(ref_plane, position)
+            pair: make_feature_pair(FEATURE_SHAPE_B, edge_index, FEATURE_SHAPE_B, next_edge_index)
+        }
+        out_count += 1
+        edge_index = next_edge_index
+        if !(edge_index != first && out_count < MAX_CLIP_POINTS) { break }
+    }
+    out_count
+}
+
+priv fn mf_build_face_a_contact(mut m: LocalManifold, capacity: u64, hull_a: Hull, hull_b: Hull, xf_b_to_a: Transform, query: SeparatingAxis, mut cache: SatCache) -> bool {
+    let ref_face = query.index_a
+    let ref_plane = hull_a.planes[ref_face]
+    let ref_normal_in_b = inv_rotate(xf_b_to_a.q, ref_plane.normal)
+    let inc_face = find_incident_face(hull_b, ref_normal_in_b, query.index_b)
+    let inc_edges = mf_face_edge_count(hull_b, inc_face)
+    let ref_edges = mf_face_edge_count(hull_a, ref_face)
+    let size = minu(inc_edges, MAX_CLIP_POINTS) + ref_edges + 2
+    let input: Vec<ClipVertex> = Vec.filled(size, ClipVertex {})
+    let output: Vec<ClipVertex> = Vec.filled(size, ClipVertex {})
+    let point_count = mf_build_polygon(mut input, xf_b_to_a, hull_b, inc_face, ref_plane)
+    let first = hull_a.face_edge[ref_face]
+    let edge_index = first
+    while true {
+        let edge = hull_a.edges[edge_index]
+        let next_edge_index = edge.next
+        let next = hull_a.edges[next_edge_index]
+        let vertex1 = hull_a.points[edge.origin]
+        let vertex2 = hull_a.points[next.origin]
+        let tangent = normalize(vertex2.sub(vertex1))
+        let binormal = tangent.cross(ref_plane.normal)
+        let clip_plane = mf_plane_from(binormal, vertex1)
+        point_count = clip_polygon(mut output, input, point_count, clip_plane, edge_index, ref_plane)
+        std.mem.swap(mut output, mut input)
+        if point_count < 3 {
+            cache = SatCache {}
+            return false
+        }
+        edge_index = next_edge_index
+        if edge_index == first { break }
+    }
+    point_count = minu(point_count, MAX_CLIP_POINTS)
+    let points: Vec<ManifoldPoint> = Vec.with_capacity(point_count)
+    let min_separation = FLT_MAX
+    m.normal = ref_plane.normal
+    for i in 0..point_count {
+        let clip_point = input[i]
+        let point = mul_sub(clip_point.position, 0.5 * clip_point.separation, ref_plane.normal)
+        points.push(ManifoldPoint { point, separation: clip_point.separation, pair: clip_point.pair })
+        min_separation = minf(min_separation, clip_point.separation)
+    }
+    if min_separation >= SPECULATIVE_DISTANCE {
+        cache = SatCache {}
+        return false
+    }
+    mf_reduce_manifold_points(mut m, capacity, mut points, point_count)
+    cache.separation = min_separation
+    cache.kind = AXIS_FACE_A
+    cache.index_a = query.index_a & 255
+    cache.index_b = query.index_b & 255
+    true
+}
+
+priv fn mf_build_face_b_contact(mut m: LocalManifold, capacity: u64, hull_a: Hull, hull_b: Hull, xf_b_to_a: Transform, query: SeparatingAxis, mut cache: SatCache) -> bool {
+    let xf_a_to_b = invert_transform(xf_b_to_a)
+    let flipped = SeparatingAxis {
+        normal: neg(query.normal)
+        separation: query.separation
+        index_a: query.index_b
+        index_b: query.index_a
+        kind: AXIS_FACE_A
+    }
+    let touching = mf_build_face_a_contact(mut m, capacity, hull_b, hull_a, xf_a_to_b, flipped, mut cache)
+    if touching == false {
+        cache = SatCache {}
+        return false
+    }
+    let matrix = matrix_from_quat(xf_b_to_a.q)
+    m.normal = neg(mul_mv(matrix, m.normal))
+    for i in 0..m.point_count {
+        let pt = m.points[i]
+        m.points[i] = ManifoldPoint { point: mul_mv(matrix, pt.point).add(xf_b_to_a.p), separation: pt.separation, pair: flip_pair(pt.pair) }
+    }
+    cache.kind = AXIS_FACE_B
+    cache.index_a = query.index_a & 255
+    cache.index_b = query.index_b & 255
+    true
+}
+
+priv fn mf_build_edge_contact(mut m: LocalManifold, hull_a: Hull, hull_b: Hull, xf_b_to_a: Transform, query: SeparatingAxis, mut cache: SatCache) -> bool {
+    let edge_a = hull_a.edges[query.index_a]
+    let twin_a = hull_a.edges[edge_a.twin]
+    let pa = hull_a.points[edge_a.origin]
+    let qa = hull_a.points[twin_a.origin]
+    let ea = qa.sub(pa)
+    let edge_b = hull_b.edges[query.index_b]
+    let twin_b = hull_b.edges[edge_b.twin]
+    let pb = transform_point(xf_b_to_a, hull_b.points[edge_b.origin])
+    let qb = transform_point(xf_b_to_a, hull_b.points[twin_b.origin])
+    let eb = qb.sub(pb)
+    let normal = query.normal
+    let result = line_distance(pa, ea, pb, eb)
+    if !mf_within_segments(result) {
+        cache = SatCache {}
+        return false
+    }
+    let separation = normal.dot(result.point2.sub(result.point1))
+    let point = mul_sv(0.5, result.point1.add(result.point2))
+    m.normal = normal
+    m.point_count = 1
+    m.points[0] = ManifoldPoint {
+        point
+        separation
+        pair: make_feature_pair(FEATURE_SHAPE_A, query.index_a, FEATURE_SHAPE_B, query.index_b)
+    }
+    cache.separation = separation
+    cache.kind = AXIS_EDGE_PAIR
+    cache.index_a = query.index_a & 255
+    cache.index_b = query.index_b & 255
+    true
+}
+
+priv fn minu(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// b3CollideHulls (b3CollideHullsAtWidth with width 4).
+pub fn collide_hulls(mut m: LocalManifold, capacity: u64, a: Hull, b: Hull, xf_b_to_a: Transform, mut cache: SatCache) {
+    m.point_count = 0
+    if capacity < 4 { return }
+    let speculative_distance = SPECULATIVE_DISTANCE
+    let linear_slop = LINEAR_SLOP
+    cache.hit = 0
+    if cache.kind == AXIS_FACE_A {
+        let plane = a.planes[cache.index_a]
+        let search_direction_in_b = neg(inv_rotate(xf_b_to_a.q, plane.normal))
+        let vertex_index = hull_support_vertex(b, search_direction_in_b)
+        let support = transform_point(xf_b_to_a, b.points[vertex_index])
+        let separation = plane_separation(plane, support)
+        if separation >= speculative_distance {
+            cache.hit = 1
+            return
+        }
+        let face_query = SeparatingAxis { normal: plane.normal, separation: 0.0, index_a: cache.index_a, index_b: vertex_index, kind: AXIS_FACE_A }
+        let local_cache = SatCache {}
+        let touching = mf_build_face_a_contact(mut m, capacity, a, b, xf_b_to_a, face_query, mut local_cache)
+        if touching == true && absf(cache.separation - local_cache.separation) < linear_slop {
+            cache.hit = 1
+            return
+        }
+    } else {
+        if cache.kind == AXIS_FACE_B {
+            let plane = b.planes[cache.index_b]
+            let search_direction_in_a = neg(rotate(xf_b_to_a.q, plane.normal))
+            let vertex_index = hull_support_vertex(a, search_direction_in_a)
+            let support = inv_transform_point(xf_b_to_a, a.points[vertex_index])
+            let separation = plane_separation(plane, support)
+            if separation >= speculative_distance {
+                cache.hit = 1
+                return
+            }
+            let face_query = SeparatingAxis { normal: neg(plane.normal), separation: 0.0, index_a: vertex_index, index_b: cache.index_b, kind: AXIS_FACE_B }
+            let local_cache = SatCache {}
+            let touching = mf_build_face_b_contact(mut m, capacity, a, b, xf_b_to_a, face_query, mut local_cache)
+            if touching == true && absf(cache.separation - local_cache.separation) < linear_slop {
+                cache.hit = 1
+                return
+            }
+        } else {
+            if cache.kind == AXIS_EDGE_PAIR {
+                let index_a = cache.index_a
+                let edge1 = a.edges[index_a]
+                let twin1 = a.edges[index_a + 1]
+                let pa = a.points[edge1.origin]
+                let qa = a.points[twin1.origin]
+                let ea = qa.sub(pa)
+                let ua = a.planes[edge1.face].normal
+                let va = a.planes[twin1.face].normal
+                let index_b = cache.index_b
+                let edge2 = b.edges[index_b]
+                let twin2 = b.edges[index_b + 1]
+                let pb = transform_point(xf_b_to_a, b.points[edge2.origin])
+                let qb = transform_point(xf_b_to_a, b.points[twin2.origin])
+                let eb = qb.sub(pb)
+                let ub = rotate(xf_b_to_a.q, b.planes[edge2.face].normal)
+                let vb = rotate(xf_b_to_a.q, b.planes[twin2.face].normal)
+                let cba = ub.dot(ea)
+                let dba = vb.dot(ea)
+                let adc = -ua.dot(eb)
+                let bdc = -va.dot(eb)
+                if cba * dba < 0.0 && adc * bdc < 0.0 && cba * bdc > 0.0 {
+                    let squared_tolerance = MF_PARALLEL_EDGE_TOL * MF_PARALLEL_EDGE_TOL
+                    if maxf(cba * cba, dba * dba) >= squared_tolerance * length_squared(ea) {
+                        let t = cba / (cba - dba)
+                        let axis = normalize(lerp3(ub, vb, t))
+                        let separation = axis.dot(qa.sub(qb))
+                        if separation > speculative_distance {
+                            cache.hit = 1
+                            return
+                        }
+                        let edge_query = SeparatingAxis { normal: neg(axis), separation: 0.0, index_a: cache.index_a, index_b: cache.index_b, kind: AXIS_EDGE_PAIR }
+                        let local_cache = SatCache {}
+                        let touching = mf_build_edge_contact(mut m, a, b, xf_b_to_a, edge_query, mut local_cache)
+                        if touching && absf(cache.separation - local_cache.separation) < linear_slop {
+                            cache.hit = 1
+                            return
+                        }
+                    }
+                }
+            } else {
+                if cache.kind == AXIS_MANUAL_FACE_A {
+                    let aq = compute_separating_axis(a, b, xf_b_to_a, false)
+                    let _ok = mf_build_face_a_contact(mut m, capacity, a, b, xf_b_to_a, aq.face_a, mut cache)
+                    return
+                }
+                if cache.kind == AXIS_MANUAL_FACE_B {
+                    let aq = compute_separating_axis(a, b, xf_b_to_a, false)
+                    let _ok = mf_build_face_b_contact(mut m, capacity, a, b, xf_b_to_a, aq.face_b, mut cache)
+                    return
+                }
+                if cache.kind == AXIS_MANUAL_EDGE_PAIR {
+                    let aq = compute_separating_axis(a, b, xf_b_to_a, false)
+                    if aq.edge.index_a != NULL_INDEX {
+                        let _ok = mf_build_edge_contact(mut m, a, b, xf_b_to_a, aq.edge, mut cache)
+                    }
+                    return
+                }
+            }
+        }
+    }
+    m.point_count = 0
+    cache = SatCache {}
+    let axis_query = compute_separating_axis(a, b, xf_b_to_a, true)
+    if axis_query.separated_feature != AXIS_INVALID {
+        cache.kind = axis_query.separated_feature
+        if axis_query.separated_feature == AXIS_FACE_A {
+            cache.separation = axis_query.face_a.separation
+            cache.index_a = axis_query.face_a.index_a & 255
+            cache.index_b = axis_query.face_a.index_b & 255
+        } else {
+            if axis_query.separated_feature == AXIS_FACE_B {
+                cache.separation = axis_query.face_b.separation
+                cache.index_a = axis_query.face_b.index_a & 255
+                cache.index_b = axis_query.face_b.index_b & 255
+            } else {
+                cache.separation = axis_query.edge.separation
+                cache.index_a = axis_query.edge.index_a & 255
+                cache.index_b = axis_query.edge.index_b & 255
+            }
+        }
+        return
+    }
+    if axis_query.face_a.separation > axis_query.face_b.separation {
+        let _ok = mf_build_face_a_contact(mut m, capacity, a, b, xf_b_to_a, axis_query.face_a, mut cache)
+    } else {
+        let _ok = mf_build_face_b_contact(mut m, capacity, a, b, xf_b_to_a, axis_query.face_b, mut cache)
+    }
+    let edge_query = axis_query.edge
+    if edge_query.index_a == NULL_INDEX { return }
+    let face_separation = maxf(axis_query.face_a.separation, axis_query.face_b.separation)
+    let clip_separation = cache.separation
+    let edge_tol = linear_slop
+    if (m.point_count == 0 && edge_query.separation > face_separation) || edge_query.separation > clip_separation + edge_tol {
+        let edge_manifold = LocalManifold.new(1)
+        let edge_cache = SatCache {}
+        let _ok = mf_build_edge_contact(mut edge_manifold, a, b, xf_b_to_a, edge_query, mut edge_cache)
+        if edge_manifold.point_count == 1 {
+            m.normal = edge_manifold.normal
+            m.point_count = edge_manifold.point_count
+            m.points[0] = edge_manifold.points[0]
+            cache = edge_cache
+        }
+    }
+}

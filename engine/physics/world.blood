@@ -1,0 +1,443 @@
+/// The world: bodies, shapes, contacts, the constraint graph and the step.
+/// Ported from Box3D (MIT, Erin Catto): src/physics_world.c, body.c, shape.c, contact.c, constraint_graph.c, solver.c,
+/// broad_phase.c. What is kept is the data order Box3D keeps: ids come from the same free lists, the awake set is an array
+/// of body sims in creation order, contacts are added to the graph colours in the order of their ids, and removal swaps
+/// the last item in. Left out: sleeping and islands, compound, mesh and height field shapes, events, sensors.
+namespace be.physics
+
+pub const SHAPE_SPHERE: u64 = 0
+pub const SHAPE_CAPSULE: u64 = 1
+pub const SHAPE_HULL: u64 = 2
+
+pub const SET_STATIC: u64 = 0
+pub const SET_AWAKE: u64 = 2
+
+pub const BODY_RECYCLE_FLAG: u32 = 0x4000
+pub const BODY_DIRTY_MASS: u32 = 0x8000
+pub const C_STATIC: u32 = 0x8
+pub const C_SPECULATIVE: u32 = 0x1000000
+pub const CONTACT_RECYCLE_ANGULAR: f32 = 0.99240388
+pub const AABB_MARGIN_FRACTION: f32 = 0.125
+pub const MAX_AABB_MARGIN: f32 = 0.05
+pub const HUGE: f32 = 100000.0
+
+@derive(Copy, Eq)
+pub struct Filter {
+    pub category: u64 = 1
+    pub mask: u64 = 0xffffffffffffffff
+    pub group: i64 = 0
+}
+
+@derive(Copy)
+pub struct Shape {
+    pub id: u64 = 0
+    pub body_id: u64 = 0
+    pub next_shape_id: u64 = NULL_INDEX
+    pub proxy_key: u64 = NULL_INDEX
+    pub kind: u64 = 0
+    pub density: f32 = 0.0
+    pub aabb_margin: f32 = 0.0
+    pub aabb: Aabb = Aabb {}
+    pub local_centroid: be.core.Vec3 = be.core.Vec3 {}
+    pub friction: f32 = 0.6
+    pub restitution: f32 = 0.0
+    pub rolling_resistance: f32 = 0.0
+    pub tangent_velocity: be.core.Vec3 = be.core.Vec3 {}
+    pub filter: Filter = Filter {}
+    pub speculative: bool = true
+    pub sphere: Sphere = Sphere {}
+    pub capsule: Capsule = Capsule {}
+    pub hull_index: u64 = 0
+}
+
+@derive(Copy)
+pub struct BodyDef {
+    pub kind: u64 = 0
+    pub position: be.core.Vec3 = be.core.Vec3 {}
+    pub rotation: be.core.Quat = be.core.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub linear_velocity: be.core.Vec3 = be.core.Vec3 {}
+    pub angular_velocity: be.core.Vec3 = be.core.Vec3 {}
+    pub linear_damping: f32 = 0.0
+    pub angular_damping: f32 = 0.0
+    pub gravity_scale: f32 = 1.0
+    pub sleep_threshold: f32 = 0.05
+    pub safety_factor: f32 = 0.5
+    pub enable_sleep: bool = true
+    pub is_bullet: bool = false
+    pub allow_fast_rotation: bool = false
+    pub lock_flags: u32 = 0
+    pub user: u64 = 0
+}
+
+@derive(Copy)
+pub struct ShapeDef {
+    pub density: f32 = 1000.0
+    pub friction: f32 = 0.6
+    pub restitution: f32 = 0.0
+    pub rolling_resistance: f32 = 0.0
+    pub tangent_velocity: be.core.Vec3 = be.core.Vec3 {}
+    pub filter: Filter = Filter {}
+    pub update_body_mass: bool = true
+    pub enable_speculative: bool = true
+}
+
+@derive(Copy)
+pub struct WorldDef {
+    pub gravity: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: -10.0, z: 0.0 }
+    pub restitution_threshold: f32 = 1.0
+    pub restitution_iterations: u64 = 2
+    pub contact_speed: f32 = 3.0
+    pub contact_hertz: f32 = 30.0
+    pub contact_damping_ratio: f32 = 10.0
+    pub maximum_linear_speed: f32 = 400.0
+    pub enable_sleep: bool = true
+    pub enable_continuous: bool = true
+}
+
+pub struct GraphColor {
+    pub body_set: Vec<bool> = []
+    pub convex: Vec<u64> = []
+}
+
+pub struct World {
+    pub gravity: be.core.Vec3 = be.core.Vec3 {}
+    pub restitution_threshold: f32 = 1.0
+    pub restitution_iterations: u64 = 2
+    pub contact_speed: f32 = 3.0
+    pub contact_hertz: f32 = 30.0
+    pub contact_damping_ratio: f32 = 10.0
+    pub max_linear_speed: f32 = 400.0
+    pub enable_sleep: bool = true
+    pub enable_continuous: bool = true
+    pub enable_warm_starting: bool = true
+    pub contact_recycle_distance: f32 = 0.05
+    pub step_index: u64 = 0
+    pub bodies: Vec<Body> = []
+    pub static_sims: Vec<BodySim> = []
+    pub sims: Vec<BodySim> = []
+    pub states: Vec<BodyState> = []
+    pub non_touching: Vec<u64> = []
+    pub shapes: Vec<Shape> = []
+    pub fat_aabbs: Vec<Aabb> = []
+    pub hulls: Vec<Hull> = []
+    pub contacts: Vec<Contact> = []
+    pub contact_free: Vec<u64> = []
+    pub colors: Vec<GraphColor> = []
+    pub trees: Vec<DynamicTree> = []
+    pub pair_set: Set<u64> = []
+}
+
+pub fn World.new(def: WorldDef) -> World {
+    let colors: Vec<GraphColor> = []
+    for i in 0..GRAPH_COLOR_COUNT { colors.push(GraphColor {}) }
+    let trees: Vec<DynamicTree> = []
+    for i in 0..3 { trees.push(DynamicTree.new(16)) }
+    World {
+        gravity: def.gravity, restitution_threshold: def.restitution_threshold
+        restitution_iterations: if def.restitution_iterations > 4 { 4 } else { def.restitution_iterations }
+        contact_speed: def.contact_speed, contact_hertz: def.contact_hertz
+        contact_damping_ratio: def.contact_damping_ratio, max_linear_speed: def.maximum_linear_speed
+        enable_sleep: def.enable_sleep, enable_continuous: def.enable_continuous
+        contact_recycle_distance: 10.0 * LINEAR_SLOP
+        colors, trees
+    }
+}
+
+/// b3SyncBodyFlags
+fn sync_body_flags(mut w: World, id: u64) {
+    let b = w.bodies[id]
+    if b.set_index == SET_AWAKE {
+        w.sims[b.local_index].flags = (w.sims[b.local_index].flags & (IS_FAST | HAD_TIME_OF_IMPACT)) | (b.flags & ~BODY_TRANSIENT_FLAGS)
+        w.states[b.local_index].flags = b.flags & ~BODY_TRANSIENT_FLAGS
+    } else {
+        w.static_sims[b.local_index].flags = (w.static_sims[b.local_index].flags & (IS_FAST | HAD_TIME_OF_IMPACT)) | (b.flags & ~BODY_TRANSIENT_FLAGS)
+    }
+}
+
+pub fn World.create_body(mut w: World, def: BodyDef) -> u64 {
+    let id = w.bodies.len()
+    let flags = def.lock_flags | BODY_RECYCLE_FLAG
+    let flags = flags | (if def.is_bullet { IS_BULLET } else { 0 })
+    let flags = flags | (if def.allow_fast_rotation { ALLOW_FAST_ROTATION } else { 0 })
+    let flags = flags | (if def.kind == BODY_DYNAMIC { DYNAMIC_FLAG } else { 0 })
+    let flags = flags | (if def.enable_sleep { ENABLE_SLEEP_FLAG } else { 0 })
+    let sim = BodySim {
+        transform: Transform { p: def.position, q: def.rotation }
+        center: def.position, rotation0: def.rotation, center0: def.position
+        min_extent: HUGE, linear_damping: def.linear_damping, angular_damping: def.angular_damping
+        gravity_scale: def.gravity_scale, body_id: id, flags
+    }
+    let body = Body {
+        sleep_threshold: def.sleep_threshold, safety_factor: def.safety_factor, id, flags, kind: def.kind, user: def.user
+    }
+    if def.kind == BODY_STATIC {
+        body.set_index = SET_STATIC
+        body.local_index = w.static_sims.len()
+        w.static_sims.push(sim)
+    } else {
+        body.set_index = SET_AWAKE
+        body.local_index = w.sims.len()
+        w.sims.push(sim)
+        w.states.push(BodyState { v: def.linear_velocity, w: def.angular_velocity, flags })
+    }
+    w.bodies.push(body)
+    id
+}
+
+fn sim_of(w: World, id: u64) -> BodySim {
+    let b = w.bodies[id]
+    if b.set_index == SET_AWAKE { w.sims[b.local_index] } else { w.static_sims[b.local_index] }
+}
+
+fn shape_mass(w: World, s: Shape) -> MassData {
+    if s.kind == SHAPE_SPHERE {
+        let r = s.sphere.radius
+        let volume = 4.0 / 3.0 * PI * r * r * r
+        let mass = volume * s.density
+        let ixx = 0.4 * mass * r * r
+        return MassData { mass, center: s.sphere.center, inertia: diagonal_matrix(ixx, ixx, ixx) }
+    }
+    if s.kind == SHAPE_CAPSULE {
+        let c1 = s.capsule.center1
+        let c2 = s.capsule.center2
+        let r = s.capsule.radius
+        let cyl_h = distance(c1, c2)
+        let cyl_volume = PI * r * r * cyl_h
+        let cyl_mass = cyl_volume * s.density
+        let sphere_volume = (4.0 / 3.0) * PI * r * r * r
+        let sphere_mass = sphere_volume * s.density
+        let inertia = add_mm(cylinder_inertia(cyl_mass, r, cyl_h), sphere_inertia(sphere_mass, r))
+        let steiner_term = 0.125 * sphere_mass * (3.0 * r + 2.0 * cyl_h) * cyl_h
+        inertia.cx.x = inertia.cx.x + steiner_term
+        inertia.cz.z = inertia.cz.z + steiner_term
+        let rotation = MAT3_IDENTITY
+        if cyl_h * cyl_h > 1000.0 * FLT_MIN {
+            let direction = normalize(c2.sub(c1))
+            let q = quat_between_unit_vectors(v3(0.0, 1.0, 0.0), direction)
+            rotation = matrix_from_quat(q)
+        }
+        return MassData {
+            mass: sphere_mass + cyl_mass, center: mul_sv(0.5, c1.add(c2))
+            inertia: mul_mm(rotation, mul_mm(inertia, transpose(rotation)))
+        }
+    }
+    hull_mass(w.hulls[s.hull_index], s.density)
+}
+
+/// b3ComputeShapeExtent: (min extent, max extent)
+fn shape_extent(w: World, s: Shape, local_center: be.core.Vec3) -> (f32, be.core.Vec3) {
+    if s.kind == SHAPE_SPHERE {
+        let r = s.sphere.radius
+        let h = vabs(s.sphere.center.sub(local_center))
+        return (r, h.add(v3(r, r, r)))
+    }
+    if s.kind == SHAPE_CAPSULE {
+        let r = s.capsule.radius
+        let c1 = s.capsule.center1.sub(local_center)
+        let c2 = s.capsule.center2.sub(local_center)
+        return (r, vmax(vabs(c1), vabs(c2)).add(v3(r, r, r)))
+    }
+    let h = w.hulls[s.hull_index]
+    let mx = zero3()
+    for i in 0..h.points.len() { mx = vmax(mx, vabs(h.points[i].sub(local_center))) }
+    (h.inner_radius, mx)
+}
+
+fn shape_aabb(w: World, s: Shape, t: Transform) -> Aabb {
+    if s.kind == SHAPE_SPHERE {
+        let c = transform_point(t, s.sphere.center)
+        let r = s.sphere.radius
+        let e = v3(r, r, r)
+        return Aabb { lo: c.sub(e), hi: c.add(e) }
+    }
+    if s.kind == SHAPE_CAPSULE {
+        let r = s.capsule.radius
+        let c1 = transform_point(t, s.capsule.center1)
+        let c2 = transform_point(t, s.capsule.center2)
+        let e = v3(r, r, r)
+        return Aabb { lo: vmin(c1, c2).sub(e), hi: vmax(c1, c2).add(e) }
+    }
+    hull_aabb(w.hulls[s.hull_index], t)
+}
+
+fn shape_margin(w: World, s: Shape) -> f32 {
+    let margin = 0.0
+    if s.kind == SHAPE_SPHERE { margin = s.sphere.radius }
+    if s.kind == SHAPE_CAPSULE { margin = 0.5 * distance(s.capsule.center2, s.capsule.center1) + s.capsule.radius }
+    if s.kind == SHAPE_HULL {
+        let h = w.hulls[s.hull_index]
+        let max_sq = 0.0
+        for i in 0..h.points.len() { max_sq = maxf(max_sq, distance_squared(h.points[i], h.center)) }
+        margin = std.f32.sqrt(max_sq)
+    }
+    minf(MAX_AABB_MARGIN, AABB_MARGIN_FRACTION * margin)
+}
+
+/// b3UpdateBodyMassData
+pub fn World.update_body_mass(mut w: World, id: u64) {
+    let body = w.bodies[id]
+    w.bodies[id].flags = body.flags & ~BODY_DIRTY_MASS
+    sync_body_flags(mut w, id)
+    w.bodies[id].mass = 0.0
+    w.bodies[id].inertia = MAT3_ZERO
+    let sim = sim_of(w, id)
+    sim.inv_mass = 0.0
+    sim.inv_inertia_local = MAT3_ZERO
+    sim.inv_inertia_world = MAT3_ZERO
+    sim.local_center = zero3()
+    sim.min_extent = HUGE
+    sim.max_extent = zero3()
+    let awake = body.set_index == SET_AWAKE
+    if body.head_shape_id == NULL_INDEX {
+        if awake { w.sims[body.local_index] = sim } else { w.static_sims[body.local_index] = sim }
+        return
+    }
+    if body.kind != BODY_DYNAMIC {
+        sim.center = sim.transform.p
+        sim.center0 = sim.center
+        if body.kind == BODY_KINEMATIC {
+            let sid = body.head_shape_id
+            while sid != NULL_INDEX {
+                let s = w.shapes[sid]
+                let ext = shape_extent(w, s, zero3())
+                sim.min_extent = minf(sim.min_extent, ext.0)
+                sim.max_extent = vmax(sim.max_extent, ext.1)
+                sid = s.next_shape_id
+            }
+        }
+        if awake { w.sims[body.local_index] = sim } else { w.static_sims[body.local_index] = sim }
+        return
+    }
+    let masses: Vec<MassData> = []
+    let local_center = zero3()
+    let mass = 0.0
+    let sid = body.head_shape_id
+    while sid != NULL_INDEX {
+        let s = w.shapes[sid]
+        sid = s.next_shape_id
+        if s.density == 0.0 {
+            masses.push(MassData {})
+            continue
+        }
+        let md = shape_mass(w, s)
+        mass = mass + md.mass
+        local_center = mul_add(local_center, md.mass, md.center)
+        masses.push(md)
+    }
+    if mass > 0.0 {
+        sim.inv_mass = 1.0 / mass
+        local_center = mul_sv(sim.inv_mass, local_center)
+    }
+    let inertia = MAT3_ZERO
+    for i in 0..masses.len() {
+        let md = masses[i]
+        if md.mass == 0.0 { continue }
+        let offset = local_center.sub(md.center)
+        inertia = add_mm(inertia, add_mm(md.inertia, steiner(md.mass, offset)))
+    }
+    w.bodies[id].mass = mass
+    if det(inertia) > 0.0 {
+        sim.inv_inertia_local = invert_t(inertia)
+        let rot = matrix_from_quat(sim.transform.q)
+        sim.inv_inertia_world = mul_mm(mul_mm(rot, sim.inv_inertia_local), transpose(rot))
+    }
+    w.bodies[id].inertia = inertia
+    let old_center = sim.center
+    sim.local_center = local_center
+    sim.center = transform_point(sim.transform, sim.local_center)
+    sim.center0 = sim.center
+    if awake {
+        let st = w.states[body.local_index]
+        w.states[body.local_index].v = st.v.add(st.w.cross(sim.center.sub(old_center)))
+    }
+    let sid2 = body.head_shape_id
+    while sid2 != NULL_INDEX {
+        let s = w.shapes[sid2]
+        let ext = shape_extent(w, s, local_center)
+        sim.min_extent = minf(sim.min_extent, ext.0)
+        sim.max_extent = vmax(sim.max_extent, ext.1)
+        sid2 = s.next_shape_id
+    }
+    if (sim.flags & (LOCK_ANGULAR_X | LOCK_ANGULAR_Y | LOCK_ANGULAR_Z)) == (LOCK_ANGULAR_X | LOCK_ANGULAR_Y | LOCK_ANGULAR_Z) {
+        w.bodies[id].inertia = MAT3_ZERO
+        sim.inv_inertia_local = MAT3_ZERO
+        sim.inv_inertia_world = MAT3_ZERO
+    }
+    if awake { w.sims[body.local_index] = sim } else { w.static_sims[body.local_index] = sim }
+    // contacts of the body lose their cached relative pose
+    for ci in 0..w.contacts.len() {
+        if w.contacts[ci].live && (w.contacts[ci].body_a == id || w.contacts[ci].body_b == id) {
+            w.contacts[ci].flags = w.contacts[ci].flags & ~C_RELATIVE_VALID
+        }
+    }
+}
+
+fn add_shape(mut w: World, body_id: u64, def: ShapeDef, shape: Shape) -> u64 {
+    let id = w.shapes.len()
+    let s = shape
+    s.id = id
+    s.body_id = body_id
+    s.density = def.density
+    s.friction = def.friction
+    s.restitution = def.restitution
+    s.rolling_resistance = def.rolling_resistance
+    s.tangent_velocity = def.tangent_velocity
+    s.filter = def.filter
+    s.speculative = def.enable_speculative
+    s.proxy_key = NULL_INDEX
+    let b = w.bodies[body_id]
+    s.next_shape_id = b.head_shape_id
+    s.local_centroid = if s.kind == SHAPE_SPHERE { s.sphere.center } else {
+        if s.kind == SHAPE_CAPSULE { lerp3(s.capsule.center1, s.capsule.center2, 0.5) } else { w.hulls[s.hull_index].center }
+    }
+    s.aabb_margin = shape_margin(w, s)
+    w.shapes.push(s)
+    w.fat_aabbs.push(Aabb {})
+    // b3CreateShapeProxy
+    let transform = sim_of(w, body_id).transform
+    let aabb = shape_aabb(w, s, transform)
+    let r = v3(SPECULATIVE_DISTANCE, SPECULATIVE_DISTANCE, SPECULATIVE_DISTANCE)
+    aabb = Aabb { lo: aabb.lo.sub(r), hi: aabb.hi.add(r) }
+    w.shapes[id].aabb = aabb
+    let margin = if b.kind == BODY_STATIC { SPECULATIVE_DISTANCE } else { s.aabb_margin }
+    let fat = aabb_inflate(aabb, margin)
+    w.fat_aabbs[id] = fat
+    let proxy_id = tree_create_proxy_internal(mut w.trees[b.kind], fat, s.filter.category, id, true)
+    w.shapes[id].proxy_key = proxy_id * 4 + b.kind
+    w.bodies[body_id].head_shape_id = id
+    w.bodies[body_id].shape_count = b.shape_count + 1
+    if def.update_body_mass {
+        w.update_body_mass(body_id)
+    } else {
+        if (w.bodies[body_id].flags & BODY_DIRTY_MASS) == 0 {
+            w.bodies[body_id].flags = w.bodies[body_id].flags | BODY_DIRTY_MASS
+            sync_body_flags(mut w, body_id)
+        }
+    }
+    id
+}
+
+pub fn World.add_sphere(mut w: World, body_id: u64, def: ShapeDef, sphere: Sphere) -> u64 {
+    add_shape(mut w, body_id, def, Shape { kind: SHAPE_SPHERE, sphere })
+}
+
+pub fn World.add_capsule(mut w: World, body_id: u64, def: ShapeDef, capsule: Capsule) -> u64 {
+    add_shape(mut w, body_id, def, Shape { kind: SHAPE_CAPSULE, capsule })
+}
+
+pub fn World.add_hull(mut w: World, body_id: u64, def: ShapeDef, hull: Hull) -> u64 {
+    let hi = w.hulls.len()
+    w.hulls.push(hull.clone())
+    add_shape(mut w, body_id, def, Shape { kind: SHAPE_HULL, hull_index: hi })
+}
+
+pub fn World.body_position(w: World, id: u64) -> be.core.Vec3 { sim_of(w, id).transform.p }
+pub fn World.body_rotation(w: World, id: u64) -> be.core.Quat { sim_of(w, id).transform.q }
+pub fn World.body_velocity(w: World, id: u64) -> be.core.Vec3 {
+    let b = w.bodies[id]
+    if b.set_index == SET_AWAKE { w.states[b.local_index].v } else { zero3() }
+}
+pub fn World.body_angular_velocity(w: World, id: u64) -> be.core.Vec3 {
+    let b = w.bodies[id]
+    if b.set_index == SET_AWAKE { w.states[b.local_index].w } else { zero3() }
+}

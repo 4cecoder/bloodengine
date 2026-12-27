@@ -1,0 +1,327 @@
+/// The solver stages and the body finalize, then the world step that calls everything in Box3D's order.
+/// Ported from Box3D (MIT, Erin Catto): src/solver.c (b3Solve, b3IntegrateVelocitiesTask, b3IntegratePositionsTask,
+/// b3FinalizeBodiesTask, b3SolverTask) and physics_world.c (b3World_Step). One thread: every stage runs in block order.
+namespace be.physics
+
+pub const GYROSCOPIC_ITERATIONS: u64 = 1
+
+fn integrate_velocities(mut w: World, h: f32) {
+    for i in 0..w.sims.len() {
+        let sim = w.sims[i]
+        let state = w.states[i]
+        let v = state.v
+        let wv = state.w
+        let linear_damping = 1.0 / (1.0 + h * sim.linear_damping)
+        let angular_damping = 1.0 / (1.0 + h * sim.angular_damping)
+        let gravity_scale = if sim.inv_mass > 0.0 { sim.gravity_scale } else { 0.0 }
+        let dv = blend2(h * sim.inv_mass, sim.force, h * gravity_scale, w.gravity)
+        v = mul_add(dv, linear_damping, v)
+        let dw = mul_sv(h, mul_mv(sim.inv_inertia_world, sim.torque))
+        wv = mul_add(dw, angular_damping, wv)
+        {
+            let q0 = sim.transform.q
+            let q = mul_quat(state.dq, q0)
+            let inertia_local = invert_matrix(sim.inv_inertia_local)
+            let omega1 = inv_rotate(q, wv)
+            let omega2 = omega1
+            let i00 = inertia_local.cx.x
+            let i01 = inertia_local.cy.x
+            let i02 = inertia_local.cz.x
+            let i11 = inertia_local.cy.y
+            let i12 = inertia_local.cz.y
+            let i22 = inertia_local.cz.z
+            for g in 0..GYROSCOPIC_ITERATIONS {
+                let w1 = omega2.x
+                let w2 = omega2.y
+                let w3 = omega2.z
+                let iw1 = i00 * w1 + i01 * w2 + i02 * w3
+                let iw2 = i01 * w1 + i11 * w2 + i12 * w3
+                let iw3 = i02 * w1 + i12 * w2 + i22 * w3
+                let dwv = omega2.sub(omega1)
+                let b = v3(
+                    i00 * dwv.x + i01 * dwv.y + i02 * dwv.z + h * (w2 * iw3 - w3 * iw2)
+                    i01 * dwv.x + i11 * dwv.y + i12 * dwv.z + h * (w3 * iw1 - w1 * iw3)
+                    i02 * dwv.x + i12 * dwv.y + i22 * dwv.z + h * (w1 * iw2 - w2 * iw1)
+                )
+                let j = Mat3 {
+                    cx: v3(i00 + h * (w2 * i02 - w3 * i01), i01 + h * (w3 * i00 - w1 * i02 - iw3), i02 + h * (w1 * i01 - w2 * i00 + iw2))
+                    cy: v3(i01 + h * (w2 * i12 - w3 * i11 + iw3), i11 + h * (w3 * i01 - w1 * i12), i12 + h * (w1 * i11 - w2 * i01 - iw1))
+                    cz: v3(i02 + h * (w2 * i22 - w3 * i12 - iw2), i12 + h * (w3 * i02 - w1 * i22 + iw1), i22 + h * (w1 * i12 - w2 * i02))
+                }
+                omega2 = omega2.sub(solve3(j, b))
+            }
+            wv = rotate(q, omega2)
+        }
+        w.states[i].v = v
+        w.states[i].w = wv
+    }
+}
+
+fn integrate_positions(mut w: World, h: f32, inv_dt: f32) {
+    let max_linear = w.max_linear_speed
+    let max_angular = MAX_ROTATION * inv_dt
+    let max_linear_sq = max_linear * max_linear
+    let max_angular_sq = max_angular * max_angular
+    for i in 0..w.states.len() {
+        let state = w.states[i]
+        let v = state.v
+        let wv = state.w
+        v = v3(
+            if (state.flags & LOCK_LINEAR_X) != 0 { 0.0 } else { v.x }
+            if (state.flags & LOCK_LINEAR_Y) != 0 { 0.0 } else { v.y }
+            if (state.flags & LOCK_LINEAR_Z) != 0 { 0.0 } else { v.z }
+        )
+        wv = v3(
+            if (state.flags & LOCK_ANGULAR_X) != 0 { 0.0 } else { wv.x }
+            if (state.flags & LOCK_ANGULAR_Y) != 0 { 0.0 } else { wv.y }
+            if (state.flags & LOCK_ANGULAR_Z) != 0 { 0.0 } else { wv.z }
+        )
+        let flags = state.flags
+        if v.dot(v) > max_linear_sq {
+            let ratio = max_linear / length(v)
+            v = mul_sv(ratio, v)
+            flags = flags | IS_SPEED_CAPPED
+        }
+        if wv.dot(wv) > max_angular_sq && (flags & ALLOW_FAST_ROTATION) == 0 {
+            let ratio = max_angular / length(wv)
+            wv = mul_sv(ratio, wv)
+            flags = flags | IS_SPEED_CAPPED
+        }
+        w.states[i].flags = flags
+        w.states[i].v = v
+        w.states[i].w = wv
+        w.states[i].dp = mul_add(state.dp, h, v)
+        w.states[i].dq = integrate_rotation(state.dq, mul_sv(h, wv))
+    }
+}
+
+/// b3UpdateShapeAABBs for a body that is not fast: the fat box grows when the shape leaves it.
+fn update_body_proxies(mut w: World, id: u64, transform: Transform) {
+    let sid = w.bodies[id].head_shape_id
+    while sid != NULL_INDEX {
+        let s = w.shapes[sid]
+        let box_ = shape_aabb(w, s, transform)
+        let r = v3(SPECULATIVE_DISTANCE, SPECULATIVE_DISTANCE, SPECULATIVE_DISTANCE)
+        box_ = Aabb { lo: box_.lo.sub(r), hi: box_.hi.add(r) }
+        w.shapes[sid].aabb = box_
+        if aabb_contains(w.fat_aabbs[sid], box_) == false {
+            let fat = aabb_inflate(box_, s.aabb_margin)
+            w.fat_aabbs[sid] = fat
+            let kind = s.proxy_key & 3
+            tree_mark_proxy_moved(mut w.trees[kind], s.proxy_key >> 2, fat)
+        }
+        sid = s.next_shape_id
+    }
+}
+
+
+fn shape_proxy(w: World, s: Shape) -> ShapeProxy {
+    if s.kind == SHAPE_SPHERE { return ShapeProxy { points: [s.sphere.center], radius: s.sphere.radius } }
+    if s.kind == SHAPE_CAPSULE { return ShapeProxy { points: [s.capsule.center1, s.capsule.center2], radius: s.capsule.radius } }
+    ShapeProxy { points: w.hulls[s.hull_index].points.clone(), radius: 0.0 }
+}
+
+fn relative_sweep(sim: BodySim, base: be.core.Vec3) -> Sweep {
+    Sweep { c1: sim.center0.sub(base), c2: sim.center.sub(base), q1: sim.rotation0, q2: sim.transform.q, local_center: sim.local_center }
+}
+
+fn offset_aabb(a: Aabb, d: be.core.Vec3) -> Aabb { Aabb { lo: a.lo.add(d), hi: a.hi.add(d) } }
+
+/// b3SolveContinuous for a body that is not a bullet: sweep it against the static shapes and stop it at the first hit.
+fn solve_continuous(mut w: World, index: u64, dt: f32) {
+    let fast = w.sims[index]
+    let base = fast.center0
+    let sweep = relative_sweep(fast, base)
+    let xf2 = Transform { p: sweep.c2.sub(rotate(sweep.q2, sweep.local_center)), q: sweep.q2 }
+    let fraction: f32 = 1.0
+    let fast_body = w.bodies[fast.body_id]
+    let sid = fast_body.head_shape_id
+    while sid != NULL_INDEX {
+        let fast_shape = w.shapes[sid]
+        sid = fast_shape.next_shape_id
+        let box1 = fast_shape.aabb
+        let box2 = offset_aabb(shape_aabb(w, fast_shape, xf2), base)
+        w.shapes[fast_shape.id].aabb = box2
+        let swept = aabb_union(box1, box2)
+        let found: Vec<u64> = []
+        tree_query(w.trees[BODY_STATIC], swept, 0xffffffffffffffff, false, { _id, ud =>
+            found.push(ud)
+            true
+        })
+        for f in 0..found.len() {
+            let shape = w.shapes[found[f]]
+            if shape.id == fast_shape.id { continue }
+            if shape.body_id == fast_shape.body_id { continue }
+            if shape_should_collide(fast_shape.filter, shape.filter) == false { continue }
+            if bodies_should_collide(w, fast.body_id, shape.body_id) == false { continue }
+            let body_sim = sim_of(w, shape.body_id)
+            let sweep_a = relative_sweep(body_sim, base)
+            let out = time_of_impact(ToiInput {
+                proxy_a: shape_proxy(w, shape), proxy_b: shape_proxy(w, fast_shape)
+                sweep_a, sweep_b: sweep, max_fraction: fraction
+            })
+            if 0.0 < out.fraction && out.fraction < fraction { fraction = out.fraction }
+        }
+    }
+    let sims = w.sims[index]
+    if fraction < 1.0 {
+        let q = nlerp(sweep.q1, sweep.q2, fraction)
+        let c = lerp3(sweep.c1, sweep.c2, fraction)
+        let origin = c.sub(rotate(q, sweep.local_center))
+        let transform = Transform { p: base.add(origin), q }
+        let center = base.add(c)
+        sims.transform = transform
+        sims.center = center
+        sims.rotation0 = q
+        sims.center0 = center
+        sims.flags = sims.flags | HAD_TIME_OF_IMPACT
+        w.sims[index] = sims
+        let v = w.states[index].v
+        let time_loss = (1.0 - fraction) * dt
+        let dv = mul_sv(-time_loss * sims.gravity_scale, w.gravity)
+        let sf = w.states[index].flags
+        dv = v3(
+            if (sf & LOCK_LINEAR_X) != 0 { 0.0 } else { dv.x }
+            if (sf & LOCK_LINEAR_Y) != 0 { 0.0 } else { dv.y }
+            if (sf & LOCK_LINEAR_Z) != 0 { 0.0 } else { dv.z }
+        )
+        w.states[index].v = v.add(dv)
+        let sid2 = fast_body.head_shape_id
+        while sid2 != NULL_INDEX {
+            let s = w.shapes[sid2]
+            let box_ = shape_aabb(w, s, transform)
+            let r = v3(SPECULATIVE_DISTANCE, SPECULATIVE_DISTANCE, SPECULATIVE_DISTANCE)
+            box_ = Aabb { lo: box_.lo.sub(r), hi: box_.hi.add(r) }
+            w.shapes[sid2].aabb = box_
+            if aabb_contains(w.fat_aabbs[sid2], box_) == false {
+                let fat = aabb_inflate(box_, s.aabb_margin)
+                w.fat_aabbs[sid2] = fat
+                tree_mark_proxy_moved(mut w.trees[s.proxy_key & 3], s.proxy_key >> 2, fat)
+            }
+            sid2 = s.next_shape_id
+        }
+    } else {
+        sims.rotation0 = sims.transform.q
+        sims.center0 = sims.center
+        w.sims[index] = sims
+        let sid2 = fast_body.head_shape_id
+        while sid2 != NULL_INDEX {
+            let s = w.shapes[sid2]
+            if aabb_contains(w.fat_aabbs[sid2], s.aabb) == false {
+                let fat = aabb_inflate(s.aabb, s.aabb_margin)
+                w.fat_aabbs[sid2] = fat
+                tree_mark_proxy_moved(mut w.trees[s.proxy_key & 3], s.proxy_key >> 2, fat)
+            }
+            sid2 = s.next_shape_id
+        }
+    }
+}
+
+/// b3FinalizeBodiesTask
+fn finalize_bodies(mut w: World, dt: f32, inv_dt: f32) {
+    for i in 0..w.sims.len() {
+        let state = w.states[i]
+        let sim = w.sims[i]
+        let v = state.v
+        let wv = state.w
+        let local_omega = inv_rotate(sim.transform.q, wv)
+        let local_delta_rotation = inv_rotate(sim.transform.q, v3(state.dq.x, state.dq.y, state.dq.z))
+        sim.center = sim.center.add(state.dp)
+        sim.transform.q = normalize_quat(mul_quat(state.dq, sim.transform.q))
+        let velocity_arc = modified_cross(vabs(local_omega), sim.max_extent)
+        let max_velocity = length(v) + length(velocity_arc)
+        let rotation_arc = modified_cross(vabs(local_delta_rotation), sim.max_extent)
+        let max_delta_position = length(state.dp) + 2.0 * length(rotation_arc)
+        let sleep_velocity = maxf(max_velocity, 0.5 * inv_dt * max_delta_position)
+        w.states[i].dp = zero3()
+        w.states[i].dq = quat_identity()
+        sim.transform.p = sim.center.add(neg(rotate(sim.transform.q, sim.local_center)))
+        let bid = sim.body_id
+        w.bodies[bid].sleep_velocity = sleep_velocity
+        sim.force = zero3()
+        sim.torque = zero3()
+        let body_flags = w.bodies[bid].flags & ~BODY_TRANSIENT_FLAGS
+        sim.flags = sim.flags & ~(IS_FAST | BODY_TRANSIENT_FLAGS)
+        body_flags = body_flags | (state.flags & IS_SPEED_CAPPED)
+        w.bodies[bid].flags = body_flags
+        w.states[i].flags = state.flags & ~BODY_TRANSIENT_FLAGS
+        let body = w.bodies[bid]
+        if w.enable_sleep == false || (body.flags & ENABLE_SLEEP_FLAG) == 0 || sleep_velocity > body.sleep_threshold {
+            w.bodies[bid].sleep_time = 0.0
+            let max_motion = maxf(max_delta_position, max_velocity * dt)
+            if body.kind == BODY_DYNAMIC && w.enable_continuous && max_motion > body.safety_factor * sim.min_extent {
+                sim.flags = sim.flags | IS_FAST
+                // bullets are not swept against dynamic shapes in this port: they take the same path as other fast bodies
+                w.sims[i] = sim
+                solve_continuous(mut w, i, dt)
+                sim = w.sims[i]
+            } else {
+                sim.center0 = sim.center
+                sim.rotation0 = sim.transform.q
+            }
+        } else {
+            sim.center0 = sim.center
+            sim.rotation0 = sim.transform.q
+            w.bodies[bid].sleep_time = body.sleep_time + dt
+        }
+        let rot = matrix_from_quat(sim.transform.q)
+        sim.inv_inertia_world = mul_mm(mul_mm(rot, sim.inv_inertia_local), transpose(rot))
+        w.sims[i] = sim
+        if (sim.flags & IS_FAST) == 0 {
+            update_body_proxies(mut w, bid, sim.transform)
+        }
+    }
+}
+
+fn solve(mut w: World, dt: f32, inv_dt: f32, h: f32, inv_h: f32, sub_steps: u64, dynamic: Softness, stat: Softness) {
+    w.step_index = w.step_index + 1
+    if w.sims.len() == 0 { return }
+    let active: Vec<u64> = []
+    for i in 0..OVERFLOW_INDEX {
+        if w.colors[i].convex.len() > 0 { active.push(i) }
+    }
+    let wcs: Vec<Vec<WC>> = []
+    let any_restitution = false
+    for a in 0..active.len() {
+        let r = wc_prepare(w.sims, w.states, w.contacts, w.colors[active[a]].convex, w.enable_warm_starting)
+        wcs.push(r.0)
+        if r.1 { any_restitution = true }
+    }
+    for s in 0..sub_steps {
+        integrate_velocities(mut w, h)
+        for a in 0..active.len() { wc_warm_start(mut w.states, mut wcs[a]) }
+        for a in 0..active.len() { wc_push(mut w.states, mut wcs[a], inv_h, w.contact_speed, dynamic, stat) }
+        integrate_positions(mut w, h, inv_dt)
+        for a in 0..active.len() { wc_relax(mut w.states, mut wcs[a], inv_h) }
+    }
+    if w.restitution_iterations > 0 && any_restitution {
+        for j in 0..w.restitution_iterations {
+            for a in 0..active.len() { wc_restitution(mut w.states, mut wcs[a], inv_h, w.restitution_threshold, false) }
+        }
+    }
+    for a in 0..active.len() { wc_store(wcs[a], mut w.contacts) }
+    finalize_bodies(mut w, dt, inv_dt)
+    tree_refit(mut w.trees[BODY_KINEMATIC])
+    tree_refit(mut w.trees[BODY_DYNAMIC])
+}
+
+/// b3World_Step
+pub fn World.step(mut w: World, dt: f32, sub_steps: u64) {
+    update_pairs(mut w)
+    let n = if sub_steps < 1 { 1 } else { sub_steps }
+    let inv_dt = 0.0
+    let h = 0.0
+    let inv_h = 0.0
+    if dt > 0.0 {
+        inv_dt = 1.0 / dt
+        h = dt / n.to_f32()
+        inv_h = n.to_f32() * inv_dt
+    }
+    let hertz = minf(w.contact_hertz, 0.125 * inv_h)
+    let dynamic = make_soft(hertz, w.contact_damping_ratio, h)
+    let stat = make_soft(2.0 * hertz, 0.5 * w.contact_damping_ratio, h)
+    collide(mut w)
+    if dt > 0.0 {
+        solve(mut w, dt, inv_dt, h, inv_h, n, dynamic, stat)
+    }
+}

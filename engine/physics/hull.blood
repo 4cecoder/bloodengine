@@ -1,0 +1,232 @@
+/// Convex hulls and the box helper, with the shapes' small data types.
+/// Ported from Box3D (MIT, Erin Catto): src/hull.c (b3MakeTransformedBoxHull and what it reads), include/box3d/types.h.
+/// A hull is half-edge data: points, edges (next, twin, origin, face) in twin pairs, a plane for each face. Box3D's
+/// SoA copies of the points and normals are not kept: they only repeat the points (padded with point 0) and the plane normals.
+namespace be.physics
+
+pub const NULL_INDEX: u64 = 0xffffffffffffffff
+pub const LINEAR_SLOP: f32 = 0.005
+pub const SPECULATIVE_DISTANCE: f32 = 4.0 * LINEAR_SLOP
+pub const MAX_MANIFOLD_POINTS: u64 = 4
+
+@derive(Copy, Eq)
+pub struct HalfEdge {
+    pub next: u64 = 0
+    pub twin: u64 = 0
+    pub origin: u64 = 0
+    pub face: u64 = 0
+}
+
+pub struct Hull {
+    pub aabb: Aabb = Aabb {}
+    pub surface_area: f32 = 0.0
+    pub volume: f32 = 0.0
+    pub inner_radius: f32 = 0.0
+    pub center: be.core.Vec3 = be.core.Vec3 {}
+    pub central_inertia: Mat3 = Mat3 {}
+    pub points: Vec<be.core.Vec3> = []
+    /// For each vertex, one half-edge leaving it.
+    pub vertex_edge: Vec<u64> = []
+    pub edges: Vec<HalfEdge> = []
+    /// For each face, one half-edge around it.
+    pub face_edge: Vec<u64> = []
+    pub planes: Vec<Plane> = []
+    /// dot of the two face normals of each full edge (half-edges 2i and 2i + 1); 0 for a box, as in Box3D.
+    pub edge_cosines: Vec<f32> = []
+}
+
+@derive(Copy, Eq)
+pub struct MassData {
+    pub mass: f32 = 0.0
+    pub center: be.core.Vec3 = be.core.Vec3 {}
+    pub inertia: Mat3 = Mat3 {}
+}
+
+@derive(Copy, Eq)
+pub struct Sphere {
+    pub center: be.core.Vec3 = be.core.Vec3 {}
+    pub radius: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct Capsule {
+    pub center1: be.core.Vec3 = be.core.Vec3 {}
+    pub center2: be.core.Vec3 = be.core.Vec3 {}
+    pub radius: f32 = 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Manifold and distance types shared by the collision files
+
+@derive(Copy, Eq)
+pub struct FeaturePair {
+    pub owner1: u64 = 0
+    pub index1: u64 = 0
+    pub owner2: u64 = 0
+    pub index2: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct ManifoldPoint {
+    pub point: be.core.Vec3 = be.core.Vec3 {}
+    pub separation: f32 = 0.0
+    pub pair: FeaturePair = FeaturePair {}
+}
+
+/// Box3D's b3LocalManifold for convex shapes: `points` always has room for `capacity` points, `point_count` are set.
+pub struct LocalManifold {
+    pub normal: be.core.Vec3 = be.core.Vec3 {}
+    pub points: Vec<ManifoldPoint> = []
+    pub point_count: u64 = 0
+}
+
+pub fn LocalManifold.new(capacity: u64) -> LocalManifold {
+    LocalManifold { points: Vec.filled(capacity, ManifoldPoint {}) }
+}
+
+/// b3SeparatingFeature: which kind of axis separated two hulls last time.
+pub const AXIS_INVALID: u64 = 0
+pub const AXIS_BACKSIDE: u64 = 1
+pub const AXIS_FACE_A: u64 = 2
+pub const AXIS_FACE_B: u64 = 3
+pub const AXIS_EDGE_PAIR: u64 = 4
+pub const AXIS_CLOSEST_POINTS: u64 = 5
+pub const AXIS_MANUAL_FACE_A: u64 = 6
+pub const AXIS_MANUAL_FACE_B: u64 = 7
+pub const AXIS_MANUAL_EDGE_PAIR: u64 = 8
+
+@derive(Copy, Eq)
+pub struct SatCache {
+    pub kind: u64 = 0
+    pub separation: f32 = 0.0
+    pub index_a: u64 = 0
+    pub index_b: u64 = 0
+    pub hit: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct SimplexCache {
+    pub metric: f32 = 0.0
+    pub count: u64 = 0
+    pub index_a: [u64; 4] = [0, 0, 0, 0]
+    pub index_b: [u64; 4] = [0, 0, 0, 0]
+}
+
+// ---------------------------------------------------------------------------
+// Boxes
+
+priv fn box_plane(normal: be.core.Vec3, point: be.core.Vec3) -> Plane { Plane { normal, offset: normal.dot(point) } }
+
+priv fn transform_plane(t: Transform, plane: Plane) -> Plane {
+    let normal = rotate(t.q, plane.normal)
+    Plane { normal, offset: plane.offset + normal.dot(t.p) }
+}
+
+pub fn rotate_inertia(q: be.core.Quat, central: Mat3) -> Mat3 {
+    let r = matrix_from_quat(q)
+    mul_mm(r, mul_mm(central, transpose(r)))
+}
+
+pub fn box_inertia(mass: f32, lo: be.core.Vec3, hi: be.core.Vec3) -> Mat3 {
+    let d = hi.sub(lo)
+    let ixx = mass * (d.y * d.y + d.z * d.z) / 12.0
+    let iyy = mass * (d.x * d.x + d.z * d.z) / 12.0
+    let izz = mass * (d.x * d.x + d.y * d.y) / 12.0
+    diagonal_matrix(ixx, iyy, izz)
+}
+
+priv fn edge(next: u64, twin: u64, origin: u64, face: u64) -> HalfEdge { HalfEdge { next, twin, origin, face } }
+
+/// b3MakeTransformedBoxHull: a box of half widths (hx, hy, hz) moved by `t`. Half widths under 0.2 * linear slop are raised to it.
+pub fn Hull.box_at(hx: f32, hy: f32, hz: f32, t: Transform) -> Hull {
+    let min_h = 0.2 * LINEAR_SLOP
+    let h = vmax(v3(min_h, min_h, min_h), v3(hx, hy, hz))
+    let lower = neg(h)
+    let upper = h
+    let volume = 8.0 * h.x * h.y * h.z
+    let central = rotate_inertia(t.q, box_inertia(volume, neg(h), h))
+    let planes: Vec<Plane> = [
+        transform_plane(t, box_plane(neg(v3(1.0, 0.0, 0.0)), lower))
+        transform_plane(t, box_plane(v3(1.0, 0.0, 0.0), upper))
+        transform_plane(t, box_plane(neg(v3(0.0, 1.0, 0.0)), lower))
+        transform_plane(t, box_plane(v3(0.0, 1.0, 0.0), upper))
+        transform_plane(t, box_plane(neg(v3(0.0, 0.0, 1.0)), lower))
+        transform_plane(t, box_plane(v3(0.0, 0.0, 1.0), upper))
+    ]
+    let points: Vec<be.core.Vec3> = [
+        transform_point(t, v3(h.x, h.y, h.z))
+        transform_point(t, v3(-h.x, h.y, h.z))
+        transform_point(t, v3(-h.x, -h.y, h.z))
+        transform_point(t, v3(h.x, -h.y, h.z))
+        transform_point(t, v3(h.x, h.y, -h.z))
+        transform_point(t, v3(-h.x, h.y, -h.z))
+        transform_point(t, v3(-h.x, -h.y, -h.z))
+        transform_point(t, v3(h.x, -h.y, -h.z))
+    ]
+    Hull {
+        aabb: aabb_transform(t, Aabb { lo: neg(h), hi: h })
+        surface_area: 8.0 * (h.x * h.y + h.x * h.z + h.y * h.z)
+        volume
+        inner_radius: minf(h.x, minf(h.y, h.z))
+        center: t.p
+        central_inertia: central
+        points
+        vertex_edge: [8, 1, 0, 9, 13, 3, 5, 11]
+        edges: [
+            edge(2, 1, 2, 0), edge(17, 0, 1, 5), edge(4, 3, 1, 0), edge(20, 2, 5, 3)
+            edge(6, 5, 5, 0), edge(23, 4, 6, 4), edge(0, 7, 6, 0), edge(18, 6, 2, 2)
+            edge(10, 9, 0, 1), edge(21, 8, 3, 5), edge(12, 11, 3, 1), edge(16, 10, 7, 2)
+            edge(14, 13, 7, 1), edge(19, 12, 4, 4), edge(8, 15, 4, 1), edge(22, 14, 0, 3)
+            edge(7, 17, 3, 2), edge(9, 16, 2, 5), edge(11, 19, 6, 2), edge(5, 18, 7, 4)
+            edge(15, 21, 1, 3), edge(1, 20, 0, 5), edge(3, 23, 4, 3), edge(13, 22, 5, 4)
+        ]
+        face_edge: [0, 8, 16, 20, 19, 21]
+        planes
+        edge_cosines: Vec.filled(12, 0.0)
+    }
+}
+
+pub fn Hull.box(hx: f32, hy: f32, hz: f32) -> Hull { Hull.box_at(hx, hy, hz, IDENTITY) }
+
+pub fn Hull.vertex_count(h: Hull) -> u64 { h.points.len() }
+pub fn Hull.face_count(h: Hull) -> u64 { h.planes.len() }
+pub fn Hull.edge_count(h: Hull) -> u64 { h.edges.len() }
+
+pub fn hull_mass(h: Hull, density: f32) -> MassData {
+    MassData { mass: density * h.volume, center: h.center, inertia: mul_sm(density, h.central_inertia) }
+}
+
+pub fn hull_aabb(h: Hull, t: Transform) -> Aabb { aabb_transform(t, h.aabb) }
+
+/// b3FindHullSupportVertex: the vertex farthest along `direction`, the lowest index on ties.
+pub fn hull_support_vertex(h: Hull, direction: be.core.Vec3) -> u64 {
+    let best = NULL_INDEX
+    let best_dot = -FLT_MAX
+    for i in 0..h.points.len() {
+        let p = h.points[i]
+        let d = direction.x * p.x + direction.y * p.y + direction.z * p.z
+        if d > best_dot {
+            best_dot = d
+            best = i
+        }
+    }
+    best
+}
+
+pub fn hull_support_face(h: Hull, direction: be.core.Vec3) -> u64 {
+    let best = NULL_INDEX
+    let best_dot = -FLT_MAX
+    for i in 0..h.planes.len() {
+        let d = h.planes[i].normal.dot(direction)
+        if d > best_dot {
+            best_dot = d
+            best = i
+        }
+    }
+    best
+}
+
+pub fn plane_separation(plane: Plane, point: be.core.Vec3) -> f32 { plane.normal.dot(point) - plane.offset }
+pub fn make_plane(normal: be.core.Vec3, point: be.core.Vec3) -> Plane { Plane { normal, offset: normal.dot(point) } }
+
+pub fn scalar_triple_product(a: be.core.Vec3, b: be.core.Vec3, c: be.core.Vec3) -> f32 { a.dot(b.cross(c)) }

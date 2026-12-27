@@ -1,0 +1,248 @@
+/// Hand-checked tests of the dynamic tree. The golden tests (golden_tree.blood) compare it with Box3D itself.
+namespace be.physics.tests
+
+priv fn tree_test_box(x: f32, y: f32, z: f32, r: f32) -> be.physics.Aabb {
+    be.physics.Aabb {
+        lo: be.core.Vec3 { x: x - r, y: y - r, z: z - r }
+        hi: be.core.Vec3 { x: x + r, y: y + r, z: z + r }
+    }
+}
+
+test "a new tree is empty" {
+    let t = be.physics.DynamicTree.new(4)
+    assert be.physics.tree_get_proxy_count(t) == 0
+    assert be.physics.tree_get_height(t) == 0
+    assert be.physics.tree_validate(t)
+    assert t.nodes.len() == 32
+    assert t.proxies.len() == 16
+    assert be.physics.tree_is_empty_node(t.nodes[0])
+    assert be.physics.tree_is_empty_node(t.nodes[1])
+}
+
+test "the first proxy is the root leaf" {
+    let t = be.physics.DynamicTree.new(4)
+    let id = be.physics.tree_create_proxy(mut t, tree_test_box(0.0, 0.0, 0.0, 1.0), 2, 77)
+    assert id == 0
+    assert t.proxies[0].node == 0
+    assert be.physics.tree_is_leaf(t.nodes[0])
+    assert t.nodes[0].aux == 77
+    assert be.physics.tree_get_user_data(t, id) == 77
+    assert be.physics.tree_get_category_bits(t, id) == 2
+    assert be.physics.tree_get_aabb(t, id) == tree_test_box(0.0, 0.0, 0.0, 1.0)
+    assert t.node_end == 2
+    assert be.physics.tree_validate(t)
+}
+
+test "two proxies make a pair under the root" {
+    let t = be.physics.DynamicTree.new(4)
+    let a = be.physics.tree_create_proxy(mut t, tree_test_box(0.0, 0.0, 0.0, 1.0), 1, 10)
+    let b = be.physics.tree_create_proxy(mut t, tree_test_box(4.0, 0.0, 0.0, 1.0), 1, 11)
+    assert t.node_end == 4
+    assert be.physics.tree_get_height(t) == 1
+    assert be.physics.tree_left_child(t.nodes[0]) == 2
+    assert t.proxies[a].node == 2
+    assert t.proxies[b].node == 3
+    assert t.parents[2] == 0
+    assert t.parents[3] == 0
+    let root = be.physics.tree_get_root_bounds(t)
+    assert root.lo.x == -1.0
+    assert root.hi.x == 5.0
+    assert be.physics.tree_validate(t)
+}
+
+test "query finds the overlapping proxies and honors the masks and the early out" {
+    let t = be.physics.DynamicTree.new(4)
+    let a = be.physics.tree_create_proxy(mut t, tree_test_box(0.0, 0.0, 0.0, 1.0), 1, 10)
+    let b = be.physics.tree_create_proxy(mut t, tree_test_box(4.0, 0.0, 0.0, 1.0), 2, 11)
+    let c = be.physics.tree_create_proxy(mut t, tree_test_box(8.0, 0.0, 0.0, 1.0), 3, 12)
+    let seen: Vec<u64> = []
+    let stats = be.physics.tree_query(t, tree_test_box(4.0, 0.0, 0.0, 5.0), 0xffff, false, { _, ud =>
+        seen.push(ud)
+        true
+    })
+    assert seen.len() == 3
+    assert stats.leaf_visits == 3
+    let only: Vec<u64> = []
+    let s2 = be.physics.tree_query(t, tree_test_box(4.0, 0.0, 0.0, 5.0), 2, false, { _, ud =>
+        only.push(ud)
+        true
+    })
+    assert s2.leaf_visits == 2
+    assert only.len() == 2
+    assert only.contains(11) && only.contains(12)
+    let both: Vec<u64> = []
+    let s3 = be.physics.tree_query(t, tree_test_box(4.0, 0.0, 0.0, 5.0), 3, true, { _, ud =>
+        both.push(ud)
+        true
+    })
+    assert s3.leaf_visits == 1
+    assert both.len() == 1
+    assert both[0] == 12
+    let first: Vec<u64> = []
+    let s4 = be.physics.tree_query(t, tree_test_box(4.0, 0.0, 0.0, 5.0), 0xffff, false, { id, _ =>
+        first.push(id)
+        false
+    })
+    assert first.len() == 1
+    assert s4.leaf_visits == 1
+    let none: Vec<u64> = []
+    let s5 = be.physics.tree_query(t, tree_test_box(100.0, 0.0, 0.0, 1.0), 0xffff, false, { id, _ =>
+        none.push(id)
+        true
+    })
+    assert s5.leaf_visits == 0
+    assert none.len() == 0
+    assert a != b && b != c
+}
+
+test "destroy frees the pair and the proxy, which are reused" {
+    let t = be.physics.DynamicTree.new(4)
+    let a = be.physics.tree_create_proxy(mut t, tree_test_box(0.0, 0.0, 0.0, 1.0), 1, 10)
+    let b = be.physics.tree_create_proxy(mut t, tree_test_box(4.0, 0.0, 0.0, 1.0), 1, 11)
+    let c = be.physics.tree_create_proxy(mut t, tree_test_box(8.0, 0.0, 0.0, 1.0), 1, 12)
+    assert be.physics.tree_validate(t)
+    be.physics.tree_destroy_proxy(mut t, b)
+    assert be.physics.tree_get_proxy_count(t) == 2
+    assert t.pair_free_list != be.physics.NULL_INDEX
+    assert be.physics.tree_validate(t)
+    let d = be.physics.tree_create_proxy(mut t, tree_test_box(12.0, 0.0, 0.0, 1.0), 1, 13)
+    assert d == b
+    assert t.pair_free_list == be.physics.NULL_INDEX
+    assert be.physics.tree_validate(t)
+    be.physics.tree_destroy_proxy(mut t, a)
+    be.physics.tree_destroy_proxy(mut t, c)
+    be.physics.tree_destroy_proxy(mut t, d)
+    assert be.physics.tree_get_proxy_count(t) == 0
+    assert be.physics.tree_is_empty_node(t.nodes[0])
+    assert be.physics.tree_validate(t)
+}
+
+test "the pools grow" {
+    let t = be.physics.DynamicTree.new(1)
+    for i in 0..100 {
+        let x = i.to_f32() * 3.0
+        let id = be.physics.tree_create_proxy(mut t, tree_test_box(x, 0.0, 0.0, 1.0), 1, i)
+        assert id == i
+    }
+    assert be.physics.tree_get_proxy_count(t) == 100
+    assert t.proxies.len() >= 100
+    assert t.nodes.len() >= t.node_end
+    assert be.physics.tree_validate(t)
+}
+
+test "move proxy and enlarge proxy" {
+    let t = be.physics.DynamicTree.new(4)
+    let a = be.physics.tree_create_proxy(mut t, tree_test_box(0.0, 0.0, 0.0, 1.0), 1, 10)
+    let b = be.physics.tree_create_proxy(mut t, tree_test_box(4.0, 0.0, 0.0, 1.0), 1, 11)
+    let c = be.physics.tree_create_proxy(mut t, tree_test_box(8.0, 0.0, 0.0, 1.0), 1, 12)
+    be.physics.tree_move_proxy(mut t, a, tree_test_box(20.0, 0.0, 0.0, 1.0))
+    assert be.physics.tree_get_aabb(t, a) == tree_test_box(20.0, 0.0, 0.0, 1.0)
+    assert be.physics.tree_validate(t)
+    assert be.physics.tree_has_moved(t) == false
+    be.physics.tree_enlarge_proxy(mut t, b, tree_test_box(4.0, 0.0, 0.0, 3.0))
+    assert be.physics.tree_get_aabb(t, b) == tree_test_box(4.0, 0.0, 0.0, 3.0)
+    assert be.physics.tree_has_moved(t)
+    assert be.physics.tree_validate(t)
+    let ids: Vec<u64> = []
+    let n = be.physics.tree_gather_moved_proxies(t, mut ids)
+    assert n == 1
+    assert ids[0] == b
+    assert be.physics.tree_needs_rebuild(t)
+    be.physics.tree_clear_moved(mut t)
+    assert be.physics.tree_has_moved(t) == false
+    assert be.physics.tree_validate_no_moved(t)
+    assert c == 2
+}
+
+test "rebuild makes a depth first ordered tree with all the proxies" {
+    let t = be.physics.DynamicTree.new(4)
+    for i in 0..50 {
+        let x = (i % 7).to_f32() * 3.0
+        let y = (i / 7).to_f32() * 3.0
+        be.physics.tree_create_proxy(mut t, tree_test_box(x, y, 0.0, 1.0), 1, i)
+    }
+    assert be.physics.tree_rebuild(mut t, true) == 50
+    assert t.dfs_ordered
+    assert be.physics.tree_validate(t)
+    assert t.node_end == 100
+    assert be.physics.tree_rebuild(mut t, false) == 0
+    for i in 0..50 {
+        assert be.physics.tree_get_user_data(t, i) == i
+    }
+    let count: u64 = 0
+    let s = be.physics.tree_query(t, tree_test_box(0.0, 0.0, 0.0, 100.0), 0xffff, false, { _, _ =>
+        count += 1
+        true
+    })
+    assert count == 50
+    assert s.leaf_visits == 50
+}
+
+test "ray cast clips to the nearest hit" {
+    let t = be.physics.DynamicTree.new(4)
+    be.physics.tree_create_proxy(mut t, tree_test_box(4.0, 0.0, 0.0, 1.0), 1, 1)
+    be.physics.tree_create_proxy(mut t, tree_test_box(8.0, 0.0, 0.0, 1.0), 1, 2)
+    be.physics.tree_create_proxy(mut t, tree_test_box(4.0, 10.0, 0.0, 1.0), 1, 3)
+    let input = be.physics.TreeRayInput {
+        origin: be.core.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        translation: be.core.Vec3 { x: 16.0, y: 0.0, z: 0.0 }
+        max_fraction: 1.0
+    }
+    let seen: Vec<u64> = []
+    let s = be.physics.tree_ray_cast(t, input, 0xffff, false, { inp, _, ud =>
+        seen.push(ud)
+        // The box at 4 is hit at 3 of 16.
+        if ud == 1 { 0.1875 } else { inp.max_fraction }
+    })
+    assert seen.contains(1)
+    assert seen.contains(3) == false
+    assert s.leaf_visits == seen.len()
+}
+
+test "refit recomputes moved boxes" {
+    let t = be.physics.DynamicTree.new(4)
+    let a = be.physics.tree_create_proxy(mut t, tree_test_box(0.0, 0.0, 0.0, 1.0), 1, 1)
+    let b = be.physics.tree_create_proxy(mut t, tree_test_box(4.0, 0.0, 0.0, 1.0), 1, 2)
+    be.physics.tree_create_proxy(mut t, tree_test_box(8.0, 0.0, 0.0, 1.0), 1, 3)
+    be.physics.tree_rebuild(mut t, true)
+    be.physics.tree_mark_proxy_moved(mut t, b, tree_test_box(40.0, 0.0, 0.0, 1.0))
+    be.physics.tree_refit(mut t)
+    assert be.physics.tree_get_root_bounds(t).hi.x == 41.0
+    assert be.physics.tree_validate(t)
+    assert a == 0
+}
+
+test "random edits keep the tree sound" {
+    let g = be.physics.golden.G {}
+    let t = be.physics.DynamicTree.new(2)
+    let live: Vec<u64> = []
+    for step in 0..600 {
+        let r = g.next() % 10
+        if r < 4 || live.len() == 0 {
+            let c = g.rv(30.0)
+            let id = be.physics.tree_create_proxy_internal(mut t, tree_test_box(c.x, c.y, c.z, 1.0), 1, step, (r & 1) == 0)
+            live.push(id)
+        } else {
+            let pick = (g.next() % live.len().to_u32()).to_u64()
+            let id = live[pick]
+            if r < 6 {
+                be.physics.tree_destroy_proxy(mut t, id)
+                let last = live.len() - 1
+                live[pick] = live[last]
+                live.truncate(last)
+            } else {
+                let c = g.rv(30.0)
+                be.physics.tree_move_proxy(mut t, id, tree_test_box(c.x, c.y, c.z, 1.5))
+            }
+        }
+        if step % 25 == 0 {
+            assert be.physics.tree_validate(t)
+            if step % 50 == 0 {
+                be.physics.tree_rebuild(mut t, step % 100 == 0)
+                assert be.physics.tree_validate(t)
+                assert t.dfs_ordered
+            }
+        }
+    }
+    assert be.physics.tree_get_proxy_count(t) == live.len()
+}

@@ -1,0 +1,567 @@
+/// The soft step contact solver for convex contacts, as Box3D runs it on a colour.
+/// Ported from Box3D (MIT, Erin Catto): src/contact_solver_wide.inl, built with BOX3D_DISABLE_SIMD, where a "wide" register is
+/// four plain floats. A colour's contacts are solved in groups of four lanes; the lanes of a group share one point count
+/// (the largest) and masked points carry zeros, and this file does the same so that the results are the same bit for bit.
+namespace be.physics
+
+@derive(Copy, Eq)
+pub struct Sym3 {
+    pub xx: f32 = 0.0
+    pub xy: f32 = 0.0
+    pub xz: f32 = 0.0
+    pub yy: f32 = 0.0
+    pub yz: f32 = 0.0
+    pub zz: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct WPoint {
+    pub anchor_a: be.core.Vec3 = be.core.Vec3 {}
+    pub anchor_b: be.core.Vec3 = be.core.Vec3 {}
+    pub base_separation: f32 = 0.0
+    pub normal_impulse: f32 = 0.0
+    pub total_normal_impulse: f32 = 0.0
+    pub normal_mass: f32 = 0.0
+    pub lever_arm: f32 = 0.0
+    pub relative_velocity: f32 = 0.0
+    pub restitution_impulse: f32 = 0.0
+}
+
+/// One lane of a wide constraint. `index_a` and `index_b` are the awake index plus one, 0 for a body that is not awake.
+pub struct WC {
+    pub index_a: u64 = 0
+    pub index_b: u64 = 0
+    pub contact_id: u64 = 0
+    pub point_count: u64 = 0
+    pub inv_mass_a: f32 = 0.0
+    pub inv_mass_b: f32 = 0.0
+    pub inv_ia: Sym3 = Sym3 {}
+    pub inv_ib: Sym3 = Sym3 {}
+    pub normal: be.core.Vec3 = be.core.Vec3 {}
+    pub tangent1: be.core.Vec3 = be.core.Vec3 {}
+    pub tangent2: be.core.Vec3 = be.core.Vec3 {}
+    pub center_a: be.core.Vec3 = be.core.Vec3 {}
+    pub center_b: be.core.Vec3 = be.core.Vec3 {}
+    pub twist_mass: f32 = 0.0
+    pub twist_impulse: f32 = 0.0
+    pub tm_xx: f32 = 0.0
+    pub tm_xy: f32 = 0.0
+    pub tm_yy: f32 = 0.0
+    pub fi_x: f32 = 0.0
+    pub fi_y: f32 = 0.0
+    pub rolling_mass: Sym3 = Sym3 {}
+    pub rolling_impulse: be.core.Vec3 = be.core.Vec3 {}
+    pub friction: f32 = 0.0
+    pub rolling_resistance: f32 = 0.0
+    pub tv1: f32 = 0.0
+    pub tv2: f32 = 0.0
+    pub restitution: f32 = 0.0
+    pub points: Vec<WPoint> = []
+}
+
+fn sym_mul(m: Sym3, a: be.core.Vec3) -> be.core.Vec3 {
+    v3(
+        m.xx * a.x + (m.xy * a.y + m.xz * a.z)
+        m.xy * a.x + (m.yy * a.y + m.yz * a.z)
+        m.xz * a.x + (m.yz * a.y + m.zz * a.z)
+    )
+}
+
+fn sym_add(a: Sym3, b: Sym3) -> Sym3 {
+    Sym3 { xx: a.xx + b.xx, xy: a.xy + b.xy, xz: a.xz + b.xz, yy: a.yy + b.yy, yz: a.yz + b.yz, zz: a.zz + b.zz }
+}
+
+fn sym_invert(m: Sym3) -> Sym3 {
+    let cxx = m.yy * m.zz - m.yz * m.yz
+    let cxy = m.xz * m.yz - m.xy * m.zz
+    let cxz = m.xy * m.yz - m.xz * m.yy
+    let cyy = m.xx * m.zz - m.xz * m.xz
+    let cyz = m.xy * m.xz - m.xx * m.yz
+    let czz = m.xx * m.yy - m.xy * m.xy
+    let det = m.xx * cxx + (m.xy * cxy + m.xz * cxz)
+    let inv_det = if absf(det) > 1000.0 * FLT_MIN { 1.0 / det } else { 0.0 }
+    Sym3 { xx: inv_det * cxx, xy: inv_det * cxy, xz: inv_det * cxz, yy: inv_det * cyy, yz: inv_det * cyz, zz: inv_det * czz }
+}
+
+fn sym_of(m: Mat3) -> Sym3 {
+    Sym3 { xx: m.cx.x, xy: m.cx.y, xz: m.cx.z, yy: m.cy.y, yz: m.cy.z, zz: m.cz.z }
+}
+
+/// b3InvRotateVectorW: a different rounding from the scalar inverse rotation.
+fn inv_rotate_w(q: be.core.Quat, a: be.core.Vec3) -> be.core.Vec3 {
+    let qv = v3(q.x, q.y, q.z)
+    let t0 = qv.cross(a)
+    let t = v3(t0.x + t0.x, t0.y + t0.y, t0.z + t0.z)
+    let u = qv.cross(t)
+    v3((a.x - q.w * t.x) + u.x, (a.y - q.w * t.y) + u.y, (a.z - q.w * t.z) + u.z)
+}
+
+fn mul_add_sv(a: be.core.Vec3, s: f32, b: be.core.Vec3) -> be.core.Vec3 { v3(a.x + s * b.x, a.y + s * b.y, a.z + s * b.z) }
+fn mul_sub_sv(a: be.core.Vec3, s: f32, b: be.core.Vec3) -> be.core.Vec3 { v3(a.x - s * b.x, a.y - s * b.y, a.z - s * b.z) }
+fn mul_sub_mv(a: be.core.Vec3, m: Sym3, b: be.core.Vec3) -> be.core.Vec3 { a.sub(sym_mul(m, b)) }
+fn mul_add_mv(a: be.core.Vec3, m: Sym3, b: be.core.Vec3) -> be.core.Vec3 { a.add(sym_mul(m, b)) }
+
+/// The least and greatest as SSE2 gives them: the second of two equal values.
+fn wmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn wmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn wsym_clamp(a: f32, b: f32) -> f32 { wmin(wmax(-b, a), b) }
+
+fn wperp(a: be.core.Vec3) -> be.core.Vec3 {
+    let mask = a.x < -0.5 || a.x > 0.5
+    let p = v3(if mask { a.y } else { 0.0 }, if mask { -a.x } else { a.z }, if mask { 0.0 } else { -a.y })
+    let ls = p.dot(p)
+    let s = if ls > 1000.0 * FLT_MIN { 1.0 / std.f32.sqrt(ls) } else { 0.0 }
+    v3(s * p.x, s * p.y, s * p.z)
+}
+
+fn gather_body(states: Vec<BodyState>, index: u64) -> BodyState {
+    if index == 0 { return BodyState {} }
+    states[index - 1]
+}
+
+fn scatter_body(mut states: Vec<BodyState>, index: u64, b: BodyState) {
+    if index == 0 { return }
+    if (states[index - 1].flags & DYNAMIC_FLAG) == 0 { return }
+    states[index - 1].v = b.v
+    states[index - 1].w = b.w
+}
+
+fn group_points(wcs: Vec<WC>, i: u64) -> u64 {
+    let g = i / 4
+    let m = 0
+    for k in 0..4 {
+        let j = g * 4 + k
+        if j < wcs.len() { if wcs[j].point_count > m { m = wcs[j].point_count } }
+    }
+    m
+}
+
+fn group_rolling(wcs: Vec<WC>, i: u64) -> bool {
+    let g = i / 4
+    let any = false
+    for k in 0..4 {
+        let j = g * 4 + k
+        if j < wcs.len() { if wcs[j].rolling_resistance != 0.0 { any = true } }
+    }
+    any
+}
+
+/// b3PrepareContacts_Convex for one colour: the constraints of `ids` in order. Returns whether any has restitution.
+pub fn wc_prepare(sims: Vec<BodySim>, states: Vec<BodyState>, contacts: Vec<Contact>, ids: Vec<u64>, warm: bool) -> (Vec<WC>, bool) {
+    let out: Vec<WC> = []
+    let any_restitution = false
+    let n = ids.len()
+    let warm_scale = if warm { 1.0 } else { 0.0 }
+    let inv_tau = 1.0 / SPECULATIVE_DISTANCE
+    let group: u64 = 0
+    while group * 4 < n {
+        let lanes: Vec<WC> = []
+        let group_rolling_any = false
+        let have_restitution = false
+        for lane in 0..4 {
+            let ci = group * 4 + lane
+            if ci >= n { break }
+            let c = contacts[ids[ci]]
+            if c.rolling_resistance != 0.0 { group_rolling_any = true }
+            if c.restitution > 0.0 { have_restitution = true }
+        }
+        for lane in 0..4 {
+            let ci = group * 4 + lane
+            if ci >= n { break }
+            let c = contacts[ids[ci]]
+            let m = c.manifold
+            let ia = if c.encoded_a >= 0 { c.encoded_a.to_u64() + 1 } else { 0 }
+            let ib = if c.encoded_b >= 0 { c.encoded_b.to_u64() + 1 } else { 0 }
+            let sa = if ia == 0 { BodySim {} } else { sims[ia - 1] }
+            let sb = if ib == 0 { BodySim {} } else { sims[ib - 1] }
+            let ma = sa.inv_mass
+            let mb = sb.inv_mass
+            let i_a = sym_of(sa.inv_inertia_world)
+            let i_b = sym_of(sb.inv_inertia_world)
+            let normal = m.normal
+            let tangent1 = wperp(normal)
+            let tangent2 = tangent1.cross(normal)
+            let wc = WC {
+                index_a: ia, index_b: ib, contact_id: ids[ci], point_count: m.point_count
+                inv_mass_a: ma, inv_mass_b: mb, inv_ia: i_a, inv_ib: i_b
+                normal, tangent1, tangent2
+                friction: c.friction, rolling_resistance: c.rolling_resistance, restitution: c.restitution
+                points: Vec.filled(4, WPoint {})
+            }
+            wc.tv1 = c.tangent_velocity.dot(tangent1)
+            wc.tv2 = c.tangent_velocity.dot(tangent2)
+            let rolling_mask = wc.rolling_resistance > 0.0
+            wc.twist_impulse = warm_scale * m.twist_impulse
+            wc.rolling_impulse = v3(
+                if rolling_mask { warm_scale * m.rolling_impulse.x } else { 0.0 }
+                if rolling_mask { warm_scale * m.rolling_impulse.y } else { 0.0 }
+                if rolling_mask { warm_scale * m.rolling_impulse.z } else { 0.0 }
+            )
+            wc.fi_x = warm_scale * m.friction_impulse.dot(tangent1)
+            wc.fi_y = warm_scale * m.friction_impulse.dot(tangent2)
+            let center_a = zero3()
+            let center_b = zero3()
+            let total_weight = 0.0
+            for pi in 0..4 {
+                let mask = wc.point_count > pi
+                let mp = m.points[pi]
+                let ra = if mask { mp.anchor_a } else { zero3() }
+                let rb = if mask { mp.anchor_b } else { zero3() }
+                let sep = if mask { mp.separation } else { 0.0 }
+                let nimp = if mask { mp.normal_impulse } else { 0.0 }
+                let weight0 = wmin(wmax(2.0 - sep * inv_tau, MIN_FRICTION_WEIGHT), 1.0)
+                let weight = if mask { weight0 } else { 0.0 }
+                center_a = mul_add_sv(center_a, weight, ra)
+                center_b = mul_add_sv(center_b, weight, rb)
+                total_weight = total_weight + weight
+                wc.points[pi].anchor_a = ra
+                wc.points[pi].anchor_b = rb
+                wc.points[pi].base_separation = sep - rb.sub(ra).dot(normal)
+                wc.points[pi].normal_impulse = warm_scale * nimp
+                let rna = ra.cross(normal)
+                let rnb = rb.cross(normal)
+                let k0 = ma + mb
+                let k1 = k0 + rna.dot(sym_mul(i_a, rna))
+                let k = k1 + rnb.dot(sym_mul(i_b, rnb))
+                wc.points[pi].normal_mass = if k > 0.0 && mask { 1.0 / k } else { 0.0 }
+            }
+            let inv_weight = if total_weight > 0.0 { 1.0 / total_weight } else { 0.0 }
+            center_a = mul_sv(inv_weight, center_a)
+            center_b = mul_sv(inv_weight, center_b)
+            wc.center_a = center_a
+            wc.center_b = center_b
+            for pi in 0..4 {
+                let mask = wc.point_count > pi
+                let d = wc.points[pi].anchor_a.sub(center_a)
+                wc.points[pi].lever_arm = if mask { std.f32.sqrt(d.dot(d)) } else { 0.0 }
+            }
+            let rta1 = center_a.cross(tangent1)
+            let rta2 = center_a.cross(tangent2)
+            let rtb1 = center_b.cross(tangent1)
+            let rtb2 = center_b.cross(tangent2)
+            let iarta1 = sym_mul(i_a, rta1)
+            let iarta2 = sym_mul(i_a, rta2)
+            let ibrtb1 = sym_mul(i_b, rtb1)
+            let ibrtb2 = sym_mul(i_b, rtb2)
+            let kxx = ((ma + mb) + rta1.dot(iarta1)) + rtb1.dot(ibrtb1)
+            let kyy = ((ma + mb) + rta2.dot(iarta2)) + rtb2.dot(ibrtb2)
+            let kxy = rta1.dot(iarta2) + rtb1.dot(ibrtb2)
+            let det = kxx * kyy - kxy * kxy
+            let inv_det = if absf(det) > 1000.0 * FLT_MIN { 1.0 / det } else { 0.0 }
+            wc.tm_xx = inv_det * kyy
+            wc.tm_xy = -(inv_det * kxy)
+            wc.tm_yy = inv_det * kxx
+            let inv_iab = sym_add(i_a, i_b)
+            let k_twist = normal.dot(sym_mul(inv_iab, normal))
+            wc.twist_mass = if k_twist > 0.0 { 1.0 / k_twist } else { 0.0 }
+            wc.rolling_mass = if group_rolling_any { sym_invert(inv_iab) } else { Sym3 {} }
+            if have_restitution {
+                let ba = gather_body(states, ia)
+                let bb = gather_body(states, ib)
+                for pi in 0..4 {
+                    let vra = ba.v.add(ba.w.cross(wc.points[pi].anchor_a))
+                    let vrb = bb.v.add(bb.w.cross(wc.points[pi].anchor_b))
+                    wc.points[pi].relative_velocity = normal.dot(vrb.sub(vra))
+                }
+            }
+            lanes.push(wc)
+        }
+        if have_restitution { any_restitution = true }
+        for l in 0..lanes.len() { out.push(lanes[l].clone()) }
+        group = group + 1
+    }
+    (out, any_restitution)
+}
+
+pub fn wc_warm_start(mut states: Vec<BodyState>, mut wcs: Vec<WC>) {
+    for i in 0..wcs.len() {
+        let c = wcs[i].clone()
+        let ba = gather_body(states, c.index_a)
+        let bb = gather_body(states, c.index_b)
+        let pc = group_points(wcs, i)
+        let total = 0.0
+        let moment_a = zero3()
+        let moment_b = zero3()
+        for j in 0..pc {
+            let cp = c.points[j]
+            total = total + cp.normal_impulse
+            moment_a = mul_add_sv(moment_a, cp.normal_impulse, cp.anchor_a)
+            moment_b = mul_add_sv(moment_b, cp.normal_impulse, cp.anchor_b)
+        }
+        let normal = c.normal
+        let friction_impulse0 = mul_sv(c.fi_x, c.tangent1)
+        let friction_impulse = mul_add_sv(friction_impulse0, c.fi_y, c.tangent2)
+        let linear = mul_add_sv(friction_impulse, total, normal)
+        let twist = mul_sv(c.twist_impulse, normal)
+        let ang_a = moment_a.cross(normal).add(c.center_a.cross(friction_impulse)).add(twist)
+        let ang_b = moment_b.cross(normal).add(c.center_b.cross(friction_impulse)).add(twist)
+        if group_rolling(wcs, i) {
+            ang_a = ang_a.add(c.rolling_impulse)
+            ang_b = ang_b.add(c.rolling_impulse)
+        }
+        ba.w = mul_sub_mv(ba.w, c.inv_ia, ang_a)
+        ba.v = mul_sub_sv(ba.v, c.inv_mass_a, linear)
+        bb.w = mul_add_mv(bb.w, c.inv_ib, ang_b)
+        bb.v = mul_add_sv(bb.v, c.inv_mass_b, linear)
+        scatter_body(mut states, c.index_a, ba)
+        scatter_body(mut states, c.index_b, bb)
+    }
+}
+
+/// b3PushContacts_Convex: the solve stage, with bias and speculative contacts.
+pub fn wc_push(mut states: Vec<BodyState>, mut wcs: Vec<WC>, inv_h: f32, contact_speed: f32, dynamic: Softness, stat: Softness) {
+    let neg_speed = -contact_speed
+    let dyn_bias = dynamic.mass_scale * dynamic.bias_rate
+    let sta_bias = stat.mass_scale * stat.bias_rate
+    for i in 0..wcs.len() {
+        let c = wcs[i].clone()
+        let pc = group_points(wcs, i)
+        let ba = gather_body(states, c.index_a)
+        let bb = gather_body(states, c.index_b)
+        let soft = c.index_a == 0 || c.index_b == 0
+        let bias_rate = if soft { sta_bias } else { dyn_bias }
+        let mass_scale = if soft { stat.mass_scale } else { dynamic.mass_scale }
+        let impulse_scale = if soft { stat.impulse_scale } else { dynamic.impulse_scale }
+        let dp = bb.dp.sub(ba.dp)
+        let normal_separation = c.normal.dot(dp)
+        let normal_a = inv_rotate_w(ba.dq, c.normal)
+        let normal_b = inv_rotate_w(bb.dq, c.normal)
+        for pi in 0..pc {
+            let cp = c.points[pi]
+            let ra = cp.anchor_a
+            let rb = cp.anchor_b
+            let s = (normal_separation + (normal_b.dot(rb) - normal_a.dot(ra))) + cp.base_separation
+            let separated = s > 0.0
+            let spec_bias = s * inv_h
+            let overlap_bias = wmax(bias_rate * s, neg_speed)
+            let velocity_bias = if separated { spec_bias } else { overlap_bias }
+            let point_mass_scale = if separated { 1.0 } else { mass_scale }
+            let point_impulse_scale = if separated { 0.0 } else { impulse_scale }
+            let vra = ba.v.add(ba.w.cross(ra))
+            let vrb = bb.v.add(bb.w.cross(rb))
+            let vn = vrb.sub(vra).dot(c.normal)
+            let neg_impulse = cp.normal_mass * (point_mass_scale * vn + velocity_bias) + point_impulse_scale * cp.normal_impulse
+            let new_impulse = wmax(cp.normal_impulse - neg_impulse, 0.0)
+            let delta = new_impulse - cp.normal_impulse
+            wcs[i].points[pi].normal_impulse = new_impulse
+            let p = mul_sv(delta, c.normal)
+            ba.w = mul_sub_mv(ba.w, c.inv_ia, ra.cross(p))
+            ba.v = mul_sub_sv(ba.v, c.inv_mass_a, p)
+            bb.w = mul_add_mv(bb.w, c.inv_ib, rb.cross(p))
+            bb.v = mul_add_sv(bb.v, c.inv_mass_b, p)
+        }
+        scatter_body(mut states, c.index_a, ba)
+        scatter_body(mut states, c.index_b, bb)
+    }
+}
+
+/// b3SolveContacts_Convex: the relax stage, without bias, then twist, rolling and friction.
+pub fn wc_relax(mut states: Vec<BodyState>, mut wcs: Vec<WC>, inv_h: f32) {
+    for i in 0..wcs.len() {
+        let c = wcs[i].clone()
+        let pc = group_points(wcs, i)
+        let ba = gather_body(states, c.index_a)
+        let bb = gather_body(states, c.index_b)
+        let dp = bb.dp.sub(ba.dp)
+        let normal_separation = c.normal.dot(dp)
+        let normal_a = inv_rotate_w(ba.dq, c.normal)
+        let normal_b = inv_rotate_w(bb.dq, c.normal)
+        let total_normal = 0.0
+        let total_twist_limit = 0.0
+        for pi in 0..pc {
+            let cp = c.points[pi]
+            let ra = cp.anchor_a
+            let rb = cp.anchor_b
+            let s = (normal_separation + (normal_b.dot(rb) - normal_a.dot(ra))) + cp.base_separation
+            let velocity_bias = wmax(0.0, s * inv_h)
+            let vra = ba.v.add(ba.w.cross(ra))
+            let vrb = bb.v.add(bb.w.cross(rb))
+            let vn = vrb.sub(vra).dot(c.normal)
+            let neg_impulse = cp.normal_mass * (vn + velocity_bias)
+            let new_impulse = wmax(cp.normal_impulse - neg_impulse, 0.0)
+            let delta = new_impulse - cp.normal_impulse
+            wcs[i].points[pi].normal_impulse = new_impulse
+            wcs[i].points[pi].total_normal_impulse = cp.total_normal_impulse + new_impulse
+            total_normal = total_normal + new_impulse
+            total_twist_limit = total_twist_limit + cp.lever_arm * new_impulse
+            let p = mul_sv(delta, c.normal)
+            ba.w = mul_sub_mv(ba.w, c.inv_ia, ra.cross(p))
+            ba.v = mul_sub_sv(ba.v, c.inv_mass_a, p)
+            bb.w = mul_add_mv(bb.w, c.inv_ib, rb.cross(p))
+            bb.v = mul_add_sv(bb.v, c.inv_mass_b, p)
+        }
+        if group_rolling(wcs, i) {
+            let delta = sym_mul(c.rolling_mass, ba.w.sub(bb.w))
+            let old = c.rolling_impulse
+            let ri = old.add(delta)
+            let max_impulse = c.rolling_resistance * total_normal
+            let ls = ri.dot(ri)
+            let mask = ls > FLT_EPSILON + max_impulse * max_impulse
+            let normalize = max_impulse / (std.f32.sqrt(ls) + FLT_EPSILON)
+            let scale = if mask { normalize } else { 1.0 }
+            let rolling_mask = c.rolling_resistance > 0.0
+            let scaled = mul_sv(scale, ri)
+            let nr = v3(if rolling_mask { scaled.x } else { 0.0 }, if rolling_mask { scaled.y } else { 0.0 }, if rolling_mask { scaled.z } else { 0.0 })
+            wcs[i].rolling_impulse = nr
+            let d2 = nr.sub(old)
+            ba.w = mul_sub_mv(ba.w, c.inv_ia, d2)
+            bb.w = mul_add_mv(bb.w, c.inv_ib, d2)
+        }
+        {
+            let twist_speed = c.normal.dot(bb.w.sub(ba.w))
+            let max_lambda = c.friction * total_twist_limit
+            let delta0 = -(c.twist_mass * twist_speed)
+            let old = wcs[i].twist_impulse
+            let nt = wsym_clamp(old + delta0, max_lambda)
+            wcs[i].twist_impulse = nt
+            let l = mul_sv(nt - old, c.normal)
+            ba.w = mul_sub_mv(ba.w, c.inv_ia, l)
+            bb.w = mul_add_mv(bb.w, c.inv_ib, l)
+        }
+        {
+            let ra = c.center_a
+            let rb = c.center_b
+            let vra = ba.v.add(ba.w.cross(ra))
+            let vrb = bb.v.add(bb.w.cross(rb))
+            let vr = vrb.sub(vra)
+            let vt_x = vr.dot(c.tangent1) - c.tv1
+            let vt_y = vr.dot(c.tangent2) - c.tv2
+            let d_x = -(c.tm_xx * vt_x + c.tm_xy * vt_y)
+            let d_y = -(c.tm_xy * vt_x + c.tm_yy * vt_y)
+            let fx = wcs[i].fi_x
+            let fy = wcs[i].fi_y
+            let n_x = fx + d_x
+            let n_y = fy + d_y
+            let max_impulse = c.friction * total_normal
+            let ls = n_x * n_x + n_y * n_y
+            let mask = ls > max_impulse * max_impulse
+            let normalize = max_impulse / (std.f32.sqrt(ls) + FLT_EPSILON)
+            let scale = if mask { normalize } else { 1.0 }
+            let nx = scale * n_x
+            let ny = scale * n_y
+            let dx = nx - fx
+            let dy = ny - fy
+            wcs[i].fi_x = nx
+            wcs[i].fi_y = ny
+            let p = mul_sv(dx, c.tangent1).add(mul_sv(dy, c.tangent2))
+            ba.w = mul_sub_mv(ba.w, c.inv_ia, ra.cross(p))
+            ba.v = mul_sub_sv(ba.v, c.inv_mass_a, p)
+            bb.w = mul_add_mv(bb.w, c.inv_ib, rb.cross(p))
+            bb.v = mul_add_sv(bb.v, c.inv_mass_b, p)
+        }
+        scatter_body(mut states, c.index_a, ba)
+        scatter_body(mut states, c.index_b, bb)
+    }
+}
+
+/// b3MakeMatrixFromQuatW: not the scalar matrix_from_quat; it doubles first, so the rounding differs.
+fn wmat_from_quat(q: be.core.Quat) -> Mat3 {
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let xx2 = q.x * x2
+    let yy2 = q.y * y2
+    let zz2 = q.z * z2
+    let xy2 = q.x * y2
+    let xz2 = q.x * z2
+    let yz2 = q.y * z2
+    let xw2 = q.w * x2
+    let yw2 = q.w * y2
+    let zw2 = q.w * z2
+    Mat3 {
+        cx: v3(1.0 - (yy2 + zz2), xy2 + zw2, xz2 - yw2)
+        cy: v3(xy2 - zw2, 1.0 - (xx2 + zz2), yz2 + xw2)
+        cz: v3(xz2 + yw2, yz2 - xw2, 1.0 - (xx2 + yy2))
+    }
+}
+
+/// b3MulM3VW: sums right to left.
+fn wmul_mv(m: Mat3, a: be.core.Vec3) -> be.core.Vec3 {
+    v3(
+        m.cx.x * a.x + (m.cy.x * a.y + m.cz.x * a.z)
+        m.cx.y * a.x + (m.cy.y * a.y + m.cz.y * a.z)
+        m.cx.z * a.x + (m.cy.z * a.y + m.cz.z * a.z)
+    )
+}
+
+/// b3ApplyRestitution_Convex
+pub fn wc_restitution(mut states: Vec<BodyState>, mut wcs: Vec<WC>, inv_h: f32, threshold: f32, propagate: bool) {
+    let neg_threshold = -threshold
+    let g: u64 = 0
+    while g * 4 < wcs.len() {
+        let all_zero = true
+        for k in 0..4 {
+            let j = g * 4 + k
+            if j < wcs.len() { if wcs[j].restitution != 0.0 { all_zero = false } }
+        }
+        if !(!propagate && all_zero) {
+            for k in 0..4 {
+                let i = g * 4 + k
+                if i >= wcs.len() { break }
+                let c = wcs[i].clone()
+                let pc = group_points(wcs, i)
+                let ba = gather_body(states, c.index_a)
+                let bb = gather_body(states, c.index_b)
+                let rmask = c.restitution > 0.0
+                let dp = bb.dp.sub(ba.dp)
+                let dqa = wmat_from_quat(ba.dq)
+                let dqb = wmat_from_quat(bb.dq)
+                for pi in 0..pc {
+                    let cp = wcs[i].points[pi]
+                    let ra = cp.anchor_a
+                    let rb = cp.anchor_b
+                    let normal_mass = if propagate { cp.normal_mass } else { if rmask { cp.normal_mass } else { 0.0 } }
+                    let compression = cp.total_normal_impulse - cp.restitution_impulse
+                    let armed = rmask && cp.relative_velocity < neg_threshold && compression > 0.0
+                    let rsa = wmul_mv(dqa, ra)
+                    let rsb = wmul_mv(dqb, rb)
+                    let ds = dp.add(rsb.sub(rsa))
+                    let s = c.normal.dot(ds) + cp.base_separation
+                    let spec_bias = wmax(0.0, s * inv_h)
+                    let velocity_bias = if armed { c.restitution * cp.relative_velocity } else { spec_bias }
+                    let vra = ba.v.add(ba.w.cross(ra))
+                    let vrb = bb.v.add(bb.w.cross(rb))
+                    let vn = vrb.sub(vra).dot(c.normal)
+                    let neg_impulse = normal_mass * (vn + velocity_bias)
+                    let new_impulse = wmax(cp.normal_impulse - neg_impulse, 0.0)
+                    let impulse0 = new_impulse - cp.normal_impulse
+                    let approach = wmin(wmax(-(normal_mass * vn), 0.0), wmax(impulse0, 0.0))
+                    let allowance = c.restitution * (compression + approach) - cp.restitution_impulse
+                    let max_impulse = approach + wmax(allowance, 0.0)
+                    let impulse = if armed { wmin(impulse0, max_impulse) } else { impulse0 }
+                    wcs[i].points[pi].normal_impulse = cp.normal_impulse + impulse
+                    wcs[i].points[pi].restitution_impulse = cp.restitution_impulse + (impulse - approach)
+                    wcs[i].points[pi].total_normal_impulse = cp.total_normal_impulse + impulse
+                    let p = mul_sv(impulse, c.normal)
+                    ba.w = mul_sub_mv(ba.w, c.inv_ia, ra.cross(p))
+                    ba.v = mul_sub_sv(ba.v, c.inv_mass_a, p)
+                    bb.w = mul_add_mv(bb.w, c.inv_ib, rb.cross(p))
+                    bb.v = mul_add_sv(bb.v, c.inv_mass_b, p)
+                }
+                scatter_body(mut states, c.index_a, ba)
+                scatter_body(mut states, c.index_b, bb)
+            }
+        }
+        g = g + 1
+    }
+}
+
+/// b3StoreImpulses_Convex: the impulses go back to the manifolds for the next step's warm start.
+pub fn wc_store(wcs: Vec<WC>, mut contacts: Vec<Contact>) {
+    for i in 0..wcs.len() {
+        let c = wcs[i].clone()
+        let fv = v3(
+            c.fi_x * c.tangent1.x + c.fi_y * c.tangent2.x
+            c.fi_x * c.tangent1.y + c.fi_y * c.tangent2.y
+            c.fi_x * c.tangent1.z + c.fi_y * c.tangent2.z
+        )
+        contacts[c.contact_id].manifold.friction_impulse = fv
+        contacts[c.contact_id].manifold.twist_impulse = c.twist_impulse
+        contacts[c.contact_id].manifold.rolling_impulse = c.rolling_impulse
+        let n = contacts[c.contact_id].manifold.point_count
+        for pi in 0..n {
+            contacts[c.contact_id].manifold.points[pi].normal_impulse = c.points[pi].normal_impulse
+            contacts[c.contact_id].manifold.points[pi].total_normal_impulse = c.points[pi].total_normal_impulse
+        }
+    }
+}
