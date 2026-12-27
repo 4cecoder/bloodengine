@@ -34,6 +34,7 @@ Windsor Tower second. The seed varies people and situations, never the map.
 - Papers may be implemented from their formulas; name the paper beside the formula.
 - Drawing is Metal, so it's drawn and judged on a Mac. Elsewhere `engine/gfx/native/none.c` stands in and those tests pass over; a new
   `bg_` function goes in both.
+- Try things in the town with a script, never by opening a window: [docs/HARNESS.md](docs/HARNESS.md).
 - Comments say what a reader can't see from the code. Documents are short, and say what doesn't work.
 - No names, emails, home folders or keys in anything committed. The hospital and the hotel get invented names in the game.
 - Characters' clothes come off in layers down to underwear, which stays.

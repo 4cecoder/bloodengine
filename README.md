@@ -41,7 +41,8 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `tools/human` | Builds the human models from Google's weights, and the tests from Google's code |
 | `tools/anim` | Fits Quaternius's CC0 clips to the body |
 | `tools/life` | Makes the test data for `engine/life`, and draws its pictures |
-| `tools/world` | Lays out the hospital, all 13 levels of it, and checks that every room can be reached |
+| `apps/town` | The hospital and its campus, to walk about in, with a script to play it by: see [docs/HARNESS.md](docs/HARNESS.md) |
+| `tools/world` | Lays out the hospital, all 13 levels of it, checks that every room can be reached, and lays out the roads, garages, lots and buildings round it |
 
 ## Licence
 
@@ -58,4 +59,4 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | Warp | Two routines in the cloth | [Apache 2.0](licenses/Warp-Apache-2.0.txt) |
 | Box3D | Physics | [MIT](licenses/Box3D-MIT.txt) |
 | NASA HEASARC BSC5P | 300 brightest stars | [Public-domain catalogue facts](licenses/BSC5P.txt) |
-| OpenStreetMap | The outline of the hospital in `assets/world` | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/), © OpenStreetMap contributors |
+| OpenStreetMap | The outline of the hospital and what stands round it, in `assets/world` | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/), © OpenStreetMap contributors |

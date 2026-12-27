@@ -44,6 +44,21 @@ would implement.
 Posing the body on the CPU is 2.5 to 3.5 ms (`Model.pose` plus normals), upload 0.07 ms, encoding about 2 ms, the card
 10 ms at retina size and 2.7 ms at 1280x800. The card is the limit, not posing.
 
+## Surfaces, soft shade and grass
+
+- **Surfaces** (`surface.blood`): wood, brick, stone, asphalt, tile, cloth and so on are worked out from where a point is, so they
+  need no pictures and never repeat. Each gives colour, roughness and small relief, which fades out before it's finer than a pixel.
+  A material names one: `Material.srgb(...).with(.Planks)`. A place's materials are in `assets/materials.txt`.
+- **Soft shade** (`shade_shader.blood`): GTAO, "Practical Realtime Strategies for Accurate Indirect Occlusion", Jimenez et al. 2016,
+  at half resolution, smoothed without crossing edges. It darkens sky and room light only, never the sun.
+- **Indoors**: up to 8 boxes a frame say where sky light gives way to a room's own. A stand-in until light really bounces.
+- **Grass** (`grass.blood`): blades made on the card from a map of where grass grows, in three rings. They sway, bend under feet
+  and tyres (`Scene.treads`), and let the sun through. One lawn, on level ground.
+- **What isn't seen isn't drawn**: every still mesh has a ball round it, tested against the view and the sun's box. Make big things in
+  tiles, or the test can't help. Objects are drawn nearest first.
+- **Measured** in the town, 1440 x 900, M-series: 28 ms of the card at the lawn before the hospital, 13 ms in a corridor. Too slow
+  for 60 frames a second outside: shadows are half of it.
+
 ## Known flaws and what's next
 
 - The head has no hair yet, only brows and lashes. Skin, lips and fingernails work; toenails

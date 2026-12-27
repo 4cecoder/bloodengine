@@ -96,6 +96,26 @@ decide for themselves. In order:
 | Doors, drawers and gates | After hinge joints | Box3D |
 | Towns and buildings | Later | `city-tour`, `city-gpu`, `wfc` |
 
+## Water, from cloud to tap to sea
+
+One system that buildings, streets and people depend on, not a set of effects:
+
+- Rain falls by the weather's seed, wets what it reaches, soaks into soil, and runs off roofs, streets and rock by their slope.
+- It gathers in gutters and drains, and in streams that find their way down the mountains, over falls and under bridges to the
+  lagoons and the sea. A blocked drain or a cloudburst floods the low streets, as in Rio.
+- Reservoirs feed treatment works, mains, pumps, and the tank on every roof; the tanks feed taps, showers, toilets, sprinklers and the
+  hospital's sterilisers and dialysis. Waste goes down stacks to sewers and back to treatment.
+- Pipes have pressure and valves. When a main bursts or the power to a pump goes, taps run dry floor by floor, people notice, fetch
+  water, call a plumber, and the hospital goes over to its own supply.
+- Far away it's a network of flows, a few numbers a pipe. Close by, the same flow becomes water you can see.
+
+## The land
+
+Real heights for the whole of Barra and the mountains behind it: granite domes, forested ridges, valleys with streams, lagoons and
+the beach. Detail finer than the survey is added by erosion, by rock type and by what grows there. Roads cut into slopes and cross
+streams on bridges; tunnels go through where Rio's do. Forest is Rio's own: embaúba, jerivá and juçara palms, quaresmeira, tree
+ferns, bromeliads, and it moves with the wind and with whoever pushes through it.
+
 ## Water, fire and smoke
 
 | Part | State | From |
