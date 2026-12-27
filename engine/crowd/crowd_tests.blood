@@ -1,0 +1,80 @@
+/// People on the card, without drawing: the sums, the shared files and the level choices. Tests that draw are in apps/crowd_demo.
+namespace be.crowd.tests
+
+priv const HUMAN: str = "engine/human/fixtures/body.behuman"
+priv const REAL: str = "assets/human/body.behuman"
+
+/// The real body if the machine has built it (tools/human/build.sh), or the small one that is kept in the repository.
+priv fn body_file() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(REAL)? { std.sys.Fs.read(REAL)? } else { std.sys.Fs.read(HUMAN)? }
+}
+
+priv fn v3(x: f32, y: f32, z: f32) -> be.core.Vec3 { be.core.Vec3 { x, y, z } }
+
+/// Turns for every joint, the same each time from `seed`, up to `most` radians about any axis.
+priv fn turns(joints: u64, seed: i64, most: f32) -> Vec<be.core.Vec3> {
+    let random = be.core.Random.seeded(seed)
+    let out: Vec<be.core.Vec3> = []
+    for _ in 0..joints { out.push(v3(random.next_float() - 0.5, random.next_float() - 0.5, random.next_float() - 0.5).scale(2.0 * most)) }
+    out
+}
+
+test "the joints' matrices put each vertex where the processor's pose does, to a tenth of a millimetre" {
+    provide { std.sys.Host } {
+        let file = body_file()?
+        let m = be.human.Model.load(file.clone())?
+        let sk = be.crowd.Skeleton.read(file)?
+        assert sk.vertices == m.vertex_count() && sk.joints == m.joint_count()
+        let random = be.core.Random.seeded(5)
+        let shape = m.shape(m.random_identity(mut random, 0.8))
+        let rest_normals = m.normals(shape.vertices)
+        let (joints, weights) = sk.influences([])
+        let worst: f32 = 0.0
+        for seed in 1..=4i64 {
+            // Every joint turned a good way, so that the twist joints turn too, and the hips moved.
+            let rotations = turns(m.joint_count(), seed, 0.8)
+            let at = v3(0.3, 0.1, -0.4)
+            let want = m.pose(shape, rotations, at)
+            let matrices: Vec<f32> = []
+            sk.matrices(m.parents, shape.joints, rotations, at, mut matrices)
+            assert matrices.len() == sk.skins * 12
+            for v in 0..want.len() {
+                let (p, _) = be.render.skinned(joints, weights, matrices, v, shape.vertices[v], rest_normals[v])
+                worst = std.f32.max(worst, p.sub(want[v]).length())
+            }
+        }
+        assert worst < 0.0001
+    }
+}
+
+test "a vertex's normal turns with its joints, and so faces much as a normal worked out from the posed triangles does" {
+    provide { std.sys.Host } {
+        let file = body_file()?
+        let m = be.human.Model.load(file.clone())?
+        let sk = be.crowd.Skeleton.read(file)?
+        let shape = m.shape([])
+        let rest_normals = m.normals(shape.vertices)
+        let (joints, weights) = sk.influences([])
+        let rotations = turns(m.joint_count(), 9, 0.2)
+        let posed = m.pose(shape, rotations, be.core.Vec3.ZERO)
+        let want = m.normals(posed)
+        let matrices: Vec<f32> = []
+        sk.matrices(m.parents, shape.joints, rotations, be.core.Vec3.ZERO, mut matrices)
+        let off: u64 = 0
+        for v in 0..posed.len() {
+            let (_, n) = be.render.skinned(joints, weights, matrices, v, shape.vertices[v], rest_normals[v])
+            if n.length() < 0.01 || n.scale(1.0 / n.length()).dot(want[v]) < 0.95 { off += 1 }
+        }
+        // A few vertices where joints pull against each other, such as in a deep crease, may be off.
+        assert off * 100 < posed.len()
+    }
+}
+
+test "a model with more influences on a vertex than the card takes is refused" {
+    provide { std.sys.Host } {
+        let file = body_file()?
+        let sk = be.crowd.Skeleton.read(file)?
+        for v in 0..sk.vertices { assert sk.starts[v + 1] - sk.starts[v] <= be.render.INFLUENCES }
+        assert (try be.crowd.Skeleton.read(file[0..40])) is .Err(_)
+    }
+}

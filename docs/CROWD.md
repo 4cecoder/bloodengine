@@ -1,0 +1,49 @@
+# Crowds: what works, what doesn't, what's next
+
+`engine/crowd` (`be.crowd`) draws many people: skinned on the graphics card, in three levels of detail. About half of the first
+milestone is done. Try `blood run --release crowd_demo.main -- --people 20` on a Mac.
+
+## What works (measured on the Mac, release, 1280x800, 120 frames, after 3 s warm-up)
+| people | drawn L0/L1/L2 | processor ms | card ms | one after the other |
+|---|---|---|---|---|
+| 1 | 0/0/1 | 0.46 | 2.28 | 2.7 |
+| 20 | 0/5/15 | 1.24 | 6.55 | 7.8 |
+| 100 | 0/0/96 | 2.62 | 10.16 | 12.8 |
+Targets (20 under 10 ms, 100 under 16 ms) are met, but the default camera (side*0.8+1 m) puts everyone far, so L0 is rarely drawn. Closer cameras cost far more: 20 people all at full body was about 27 ms; at L1 with skin shaders about 25 ms. Biggest cost is the card: skin and eye fragment shaders (levels under skin_below/eyes_below), then shadows (shadow pass now uses the L2 body via `Object.shadow`). Processor cost is small. Measure a close camera before claiming more.
+Pictures seen: out/crowd20.png (early, all L1), out/c20_b.png (L0/L1/L2 mix: looked right, shadows fine, feet planted by eye). Not checked critically: seams between levels, popping, face updates, eyes at L0, near cameras (--shoulders ID), 100-person picture.
+Step 1 picture test: out/crowd_posed_cpu.png vs out/crowd_posed_card.png (358 of 120,000 pixels differ, normals only; diff in out/diff.png).
+LOD errors (mm, vs full body): 12k largest 1.82, mean 0.20; 3k largest 6.31, mean 0.86 (tool: tools/human/lod.py --measure; asset assets/human/body_lod.belod in the project, gitignored). No code ported from meshoptimizer, method only followed.
+
+## Tests
+- No tests yet for: Crowd (levels, hysteresis, culling, shadow-only, intervals, face update only touching head vertices), level carry-over (keep gather equals full shape, weights equal model's), eye spot via matrices vs EyeRig.spot. FaceRegion untested.
+- Planted-bug study NOT done (required 8 bugs). Candidates: joint byte order, matrix row/col swap, twist dropped, palette slot offset, keep-index off by one, stale ring write, hysteresis removed, cull inverted, face run off by one.
+
+## Missing against the brief
+docs/CROWD.md not written; tools/human/build.sh not edited (add `python tools/human/lod.py assets/human/gnm_body.npz assets/human/base.obj assets/human/body_lod.belod`, run from repo root; check lod.py argument order and that feet.give_feet is applied); blood lint cleanup; critical picture review; Crowd tests above. docs/RENDERING.md has no note about posed meshes.
+
+## Design choices not obvious from code
+- gfx unchanged. Slots: 0 rest positions, 1 rest normals (per person), 2 shared Rig buffer (72 B/vertex), 3 palette `device const float4*` bound with offset. Matrices are 12 floats per joint, 96 joints per person, 4608 B stride.
+- gfx dynamic buffers have 3 ring copies; write palette EVERY frame a body is drawn, and face rest data for 3 frames (`Person.writing`). Forgetting this gave empty pictures.
+- Max 8 influences per vertex (model has 6). Skeleton.read parses the BEHUMAN2 file itself because Model's skin data is private.
+- Object gained `visible` (shadow-only people) and `shadow: Option<Mesh>` (cheaper shadow caster). Both defaulted, so other apps compile.
+- Levels: collapse onto an endpoint, so level vertices are a subset of the body's and basis/weights carry by `keep`. Eye interiors dropped. Parts per level: skin, two eye outsides, teeth, tongue.
+- Level choice by pixel height of a 1.8 m person: full 450, middle 260, 20 percent hysteresis margin. Skin and eye shaders only below `skin_below`/`eyes_below` = 1 (full body only); others use flat colour from `skin_colour`.
+- Far people move every 2 or 4 frames with matrix lerp; life is run ahead by the interval. Culled people lose their pose (`have_pose` false) and re-sample on return. L0 meshes freed after 4 s far.
+- Mesh of level 2 is made for every person who casts a shadow (shared as shadow caster).
+- Brows and lashes are not drawn for crowd people. IK look-at only at L0. No foot IK.
+- Demo flags: --people --bench --shot --frames --size --dist --yaw --pitch --look --time --shoulders --novsync --no-shadows --skin N --eyes N --full-px --middle-px.
+
+## Known bugs and doubts
+- `Crowd.frame` removes its objects with `scene.objects.truncate(base)` taken on first call: other objects added later by an app are lost.
+- Face updates for L0 never visually checked; FaceRegion runs may be off.
+- The L2 shadow mesh is created for everyone in range, costing memory at 100+ people (about 3k vertices each, fine).
+- Pose clock for `intent.clip` plays from random start; speed only used when no clip.
+- Timings use `Gpu.stats().gpu_ms`; "processor" is the frame call minus card time, so it is approximate.
+
+## Next steps in order
+1. Make the normal test skip without the real body; add `bg_buffer_write`/`bg_texture_read` (and any other bg_ in shim.m) to none.c if missing, so crowd_demo and viewer link on Linux.
+2. Write Crowd tests (no GPU): levels vs keep, hysteresis, culling, shadow-only, interval, face touches head only; eye spot test.
+3. Mac: run crowd_demo with `--shoulders 0`, near cameras, `--people 100` pictures; look for seams, popping, normals, floating feet; benchmark a close camera and tune thresholds.
+4. Planted-bug study (8 bugs), add tests for misses.
+5. Edit build.sh, write docs/CROWD.md (British English, no em dashes), clean lint.
+6. Run full gates: blood check, blood lint, tests of be.render, be.crowd, crowd_demo, viewer.

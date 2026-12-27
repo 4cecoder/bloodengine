@@ -38,6 +38,10 @@ pub struct Mesh {
     priv index_buffer: be.gfx.Buffer
     /// `give_skin` sets it.
     pub skin: Option<SkinBuffers>
+    /// Set for a mesh that the card poses (`Mesh.posed`): its weights, shared with others of the same topology.
+    priv rig: Option<Rig>
+    priv palette: Option<Palette>
+    priv slot: u32
 }
 
 /// Makes a mesh from triangles (counter-clockwise from outside, three indices each). `dynamic` ones can be
@@ -62,7 +66,7 @@ pub fn Mesh.new(positions: [be.core.Vec3], normals: [be.core.Vec3], indices: [u3
         ps.push(part.clone())
     }
     if ps.len() == 0 { ps.push(Part { first: 0, count: indices.len().to_u32(), material: Material.new(be.core.Vec3 { x: 0.8, y: 0.8, z: 0.8 }, 0.6, 0.0) }) }
-    Mesh { vertices: positions.len().to_u32(), indices: indices.len().to_u32(), parts: ps, positions: p, normals: n, index_buffer: ib, skin: .None }
+    Mesh { vertices: positions.len().to_u32(), indices: indices.len().to_u32(), parts: ps, positions: p, normals: n, index_buffer: ib, skin: .None, rig: .None, palette: .None, slot: 0 }
 }
 
 /// Moves the vertices: the same count, and so the same triangles.
@@ -74,12 +78,50 @@ pub fn Mesh.update(m: Mesh, positions: [be.core.Vec3], normals: [be.core.Vec3]) 
     be.gfx.Gpu.write_vec3(m.normals, 0, normals)?
 }
 
-/// Frees the mesh's buffers.
+/// Frees the mesh's buffers. A rig's are shared and stay until `Rig.free`.
 pub fn Mesh.free(mut m: Mesh) needs { be.gfx.Gpu } {
     be.gfx.Gpu.free_buffer(m.positions)
     be.gfx.Gpu.free_buffer(m.normals)
-    be.gfx.Gpu.free_buffer(m.index_buffer)
+    if m.rig is .None { be.gfx.Gpu.free_buffer(m.index_buffer) }
     m.free_skin()
+}
+
+/// A mesh that the card poses: `positions` and `normals` are this one's own shape at rest, and the rig's weights, which
+/// many meshes share, say how the joint matrices written to `palette` at `slot` move them. A mesh made so is moved with
+/// `Palette.write`, not `update`. Drawing it needs no skin buffers: the rig has its skin points too.
+pub fn Mesh.posed(rig: Rig, positions: [be.core.Vec3], normals: [be.core.Vec3], parts: [Part], palette: Palette, slot: u32, dynamic: bool) -> Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if positions.len() != rig.vertices.to_u64() || normals.len() != positions.len() {
+        fail be.gfx.GpuError { why: "a posed mesh needs a place and a normal for each vertex of its rig" }
+    }
+    if slot >= palette.people { fail be.gfx.GpuError { why: "a posed mesh's slot is past the palette" } }
+    for part in parts {
+        if part.eye is .Some(e) && !(e.radius > 0.0) { fail be.gfx.GpuError { why: "an eye needs a radius" } }
+        if part.first.to_u64() + part.count.to_u64() > rig.indices.to_u64() { fail be.gfx.GpuError { why: "a part reaches past the indices" } }
+    }
+    let p = be.gfx.Gpu.buffer(positions.len() * 12, dynamic)?
+    let n = be.gfx.Gpu.buffer(positions.len() * 12, dynamic)?
+    be.gfx.Gpu.write_vec3(p, 0, positions)?
+    be.gfx.Gpu.write_vec3(n, 0, normals)?
+    let ps: Vec<Part> = []
+    for part in parts { ps.push(part.clone()) }
+    Mesh { vertices: rig.vertices, indices: rig.indices, parts: ps, positions: p, normals: n, index_buffer: rig.index_buffer, skin: .None, rig: .Some(rig), palette: .Some(palette), slot }
+}
+
+/// Draws this mesh with the matrices of another person's slot: for a copy of a mesh that is shown for one person.
+pub fn Mesh.set_slot(mut m: Mesh, slot: u32) { m.slot = slot }
+
+/// Whether the card poses this mesh.
+pub fn Mesh.is_posed(m: Mesh) -> bool { m.rig is .Some(_) }
+
+/// Moves vertices `first` onwards, at rest: a posed mesh's face changing. A dynamic mesh has one copy of its buffers for
+/// each frame in flight, and this writes the one for the frame being drawn, so write again for the next few frames
+/// (`FRAMES`) to reach them all.
+pub fn Mesh.reshape(m: Mesh, first: u64, positions: [be.core.Vec3], normals: [be.core.Vec3]) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if positions.len() != normals.len() || first + positions.len() > m.vertices.to_u64() {
+        fail be.gfx.GpuError { why: "a reshape must stay within the mesh" }
+    }
+    be.gfx.Gpu.write_vec3(m.positions, first * 12, positions)?
+    be.gfx.Gpu.write_vec3(m.normals, first * 12, normals)?
 }
 
 /// What a draw is for: `Shadow` binds only positions, `Lit` binds normals too and sets each part's material, and
@@ -90,8 +132,11 @@ pub enum Draw { Shadow, Lit, Eyes, Skin }
 /// Binds the mesh and draws its parts.
 pub fn Mesh.draw(m: Mesh, kind: Draw) needs { be.gfx.Gpu } {
     be.gfx.Gpu.set_vertices(0, m.positions, 0)
-    if kind != .Shadow { be.gfx.Gpu.set_vertices(1, m.normals, 0) }
-    if kind == .Skin && m.skin is .Some(s) { s.bind() }
+    if kind != .Shadow || m.rig is .Some(_) { be.gfx.Gpu.set_vertices(1, m.normals, 0) }
+    if m.rig is .Some(r) {
+        r.bind()
+        if m.palette is .Some(p) { p.bind(m.slot) }
+    } else if kind == .Skin && m.skin is .Some(s) { s.bind() }
     for part in m.parts {
         if kind != .Shadow && kind != part.kind() { continue }
         if kind == .Eyes && part.eye is .Some(eye) { be.gfx.Gpu.fragment_constants(1, eye.constants()) }
@@ -114,7 +159,7 @@ priv fn Part.kind(p: Part) -> Draw { if p.eye is .Some(_) { .Eyes } else if p.sk
 
 /// Whether any part shows in a draw of this kind.
 pub fn Mesh.has(m: Mesh, kind: Draw) -> bool {
-    if kind == .Skin && m.skin is .None { return false }
+    if kind == .Skin && m.skin is .None && m.rig is .None { return false }
     for part in m.parts { if part.kind() == kind { return true } }
     false
 }

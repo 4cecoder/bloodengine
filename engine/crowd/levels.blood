@@ -1,0 +1,84 @@
+/// The simpler bodies that `tools/human/lod.py` makes (body_lod.belod): a subset of the full body's vertices and fewer
+/// triangles over them, with each vertex's skinning carried over.
+namespace be.crowd
+
+/// One simpler body. Its vertices are some of the full body's, `keep[i]` being where vertex i is in it, so a person's
+/// shape at this level is those vertices of their own full shape: their identity and expression come with them.
+pub struct Level {
+    pub vertices: u64
+    pub keep: Vec<u32>
+    /// Triangles, three indices each into this level's vertices, by material in the model's order.
+    pub indices: Vec<u32>
+    /// How many triangles of each of the model's materials.
+    pub triangles: Vec<u64>
+    /// `be.render.INFLUENCES` joints and weights for each vertex.
+    pub joints: Vec<u32>
+    pub weights: Vec<f32>
+    /// Millimetres: the full body's vertices from this level's surface (largest, mean, 99.9th percentile), and this level's
+    /// surface from the full body's (largest). All 0 if the file was made without `--measure`.
+    pub error: [f32; 4]
+}
+
+priv fn level_word(file: [u8], at: u64) -> u64 fails { be.human.BadModel } {
+    if at + 4 > file.len() { fail be.human.BadModel { why: "it ends too soon" } }
+    std.bytes.load_u32_le(file, at).to_u64()
+}
+
+/// The levels in the file, from most vertices to fewest. `vertices` is the full body's count, which no vertex may pass.
+pub fn Level.read(file: [u8], vertices: u64) -> Vec<Level> fails { be.human.BadModel } {
+    if file.len() < 12 || !std.bytes.eq(file[0..8], b"BELOD001") { fail be.human.BadModel { why: "it isn't a Blood Engine body of levels" } }
+    let n = level_word(file, 8)?
+    if n > 16 { fail be.human.BadModel { why: "too many levels" } }
+    let at: u64 = 12
+    let out: Vec<Level> = []
+    for _ in 0..n {
+        let count = level_word(file, at)?
+        let tris = level_word(file, at + 4)?
+        at += 8
+        let triangles: Vec<u64> = []
+        let total: u64 = 0
+        for k in 0..7u64 {
+            triangles.push(level_word(file, at + k * 4)?)
+            total += triangles[k]
+        }
+        at += 28
+        if total != tris || count == 0 || count > vertices { fail be.human.BadModel { why: "a level's counts don't fit" } }
+        let keep: Vec<u32> = Vec.with_capacity(count)
+        for i in 0..count {
+            let v = level_word(file, at + i * 4)?
+            if v >= vertices { fail be.human.BadModel { why: "a level keeps a vertex that isn't there" } }
+            keep.push(v.to_u32())
+        }
+        at += count * 4
+        let indices: Vec<u32> = Vec.with_capacity(tris * 3)
+        for i in 0..tris * 3 {
+            let v = level_word(file, at + i * 4)?
+            if v >= count { fail be.human.BadModel { why: "a level's triangle uses a vertex that isn't there" } }
+            indices.push(v.to_u32())
+        }
+        at += tris * 12
+        let joints: Vec<u32> = Vec.with_capacity(count * be.render.INFLUENCES)
+        for i in 0..count * be.render.INFLUENCES {
+            let j = level_word(file, at + i * 4)?
+            if j >= be.render.JOINTS { fail be.human.BadModel { why: "a level uses a joint that isn't there" } }
+            joints.push(j.to_u32())
+        }
+        at += count * be.render.INFLUENCES * 4
+        let weights: Vec<f32> = Vec.with_capacity(count * be.render.INFLUENCES)
+        for i in 0..count * be.render.INFLUENCES { weights.push(std.f32.from_bits(level_word(file, at + i * 4)?.to_u32())) }
+        at += count * be.render.INFLUENCES * 4
+        let error: [f32; 4] = [0.0; 4]
+        for k in 0..4u64 { error[k] = std.f32.from_bits(level_word(file, at + k * 4)?.to_u32()) }
+        at += 16
+        out.push(Level { vertices: count, keep, indices, triangles, joints, weights, error })
+    }
+    if at != file.len() { fail be.human.BadModel { why: "there's more after its end" } }
+    out
+}
+
+/// Where in a level's indices each material's triangles start, and how many indices: for `Part`s.
+pub fn Level.range(l: Level, material: u64) -> (u64, u64) {
+    let first: u64 = 0
+    for k in 0..material { first += l.triangles[k] * 3 }
+    (first, l.triangles[material] * 3)
+}

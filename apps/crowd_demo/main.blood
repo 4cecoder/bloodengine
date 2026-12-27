@@ -1,0 +1,249 @@
+/// Run tools/human/build.sh and tools/anim/build.sh once, then `blood run --release crowd_demo.main -- --people 20`.
+/// People walk and stand in a square. Drag to orbit, scroll to zoom, Escape to quit. Flags: --people N, --bench N (N offscreen
+/// frames, timed), --shot FILE (one offscreen picture), --frames N, --size WxH, --dist --yaw --pitch --look Y (the camera),
+/// --shoulders ID (the camera on that person from the shoulders up), --time SECONDS (how long they have walked), --novsync, and to see where the time goes --no-shadows, --skin N and --eyes N
+/// (levels under N are drawn with the skin and eye shaders).
+namespace crowd_demo
+
+priv const BODY: str = "assets/human/body.behuman"
+priv const LODS: str = "assets/human/body_lod.belod"
+priv const CLIPS: str = "assets/anim/ual.beanim"
+priv const FACES: str = "assets/human/faces.benet"
+priv const HEADSET: str = "assets/human/headset.benet"
+
+priv struct Options {
+    people: u64
+    bench: u64
+    shot: str
+    frames: u64
+    width: u32
+    height: u32
+    dist: f32
+    yaw: f32
+    pitch: f32
+    look: f32
+    shoulders: i64
+    time: f32
+    vsync: bool
+    shadows: bool
+    skin: u64
+    eyes: u64
+    full_px: f32
+    middle_px: f32
+}
+
+priv struct BadFlag { pub why: str }
+
+priv fn number(args: [str], i: u64) -> f64 fails { BadFlag } {
+    if i >= args.len() { fail BadFlag { why: "${args[i - 1]} needs a number" } }
+    std.num.parse_f64(args[i]) catch { _ => { fail BadFlag { why: "${args[i - 1]}: '${args[i]}' is not a number" } } }
+}
+
+priv fn parse(args: [str]) -> Options fails { BadFlag } {
+    let o = Options { people: 20, bench: 0, shot: "", frames: 0, width: 1280, height: 800, dist: 0.0, yaw: 0.6, pitch: 0.35, look: 0.8, shoulders: -1, time: 6.0, vsync: true, shadows: true, skin: 1, eyes: 1, full_px: 450.0, middle_px: 260.0 }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--people" { o.people = number(args, i)?.to_u64(); i += 1 }
+        else if a == "--bench" { o.bench = number(args, i)?.to_u64(); i += 1 }
+        else if a == "--frames" { o.frames = number(args, i)?.to_u64(); i += 1 }
+        else if a == "--dist" { o.dist = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--yaw" { o.yaw = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--pitch" { o.pitch = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--look" { o.look = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--time" { o.time = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--shoulders" { o.shoulders = number(args, i)?.to_i64(); i += 1 }
+        else if a == "--shot" {
+            if i >= args.len() { fail BadFlag { why: "--shot needs a file" } }
+            o.shot = args[i].clone()
+            i += 1
+        }
+        else if a == "--size" {
+            if i >= args.len() { fail BadFlag { why: "--size needs WxH" } }
+            let parts = args[i].split("x")
+            if parts.len() != 2 { fail BadFlag { why: "--size needs WxH" } }
+            o.width = (std.num.parse_u64(parts[0]) ?? 0).to_u32()
+            o.height = (std.num.parse_u64(parts[1]) ?? 0).to_u32()
+            i += 1
+        }
+        else if a == "--novsync" { o.vsync = false }
+        else if a == "--no-shadows" { o.shadows = false }
+        else if a == "--skin" { o.skin = number(args, i)?.to_u64(); i += 1 }
+        else if a == "--full-px" { o.full_px = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--middle-px" { o.middle_px = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--eyes" { o.eyes = number(args, i)?.to_u64(); i += 1 }
+        else { fail BadFlag { why: "unknown flag $a" } }
+    }
+    o
+}
+
+/// A mind, as small as can be: where someone is going, and who stands about.
+priv struct Mind {
+    heading: f32
+    pace: f32
+    turn: f32
+}
+
+/// The side of the square, in metres, that this many people have room in.
+pub fn square_side(people: u64) -> f32 { std.f32.max(8.0, std.f32.sqrt(people.to_f32()) * 2.4) }
+
+/// Moves everyone for `dt`: the walkers go on and turn back when they reach the edge, the others stand, some looking at `eye`.
+pub fn move_people(mut crowd: be.crowd.Crowd, minds: [f32], mut state: Vec<be.crowd.Intent>, dt: f32, side: f32, eye: be.core.Vec3) {
+    for i in 0..state.len() {
+        let it = state[i]
+        // minds[i * 2]: how fast it wants to go; minds[i * 2 + 1]: whether it looks at the eye.
+        it.speed = minds[i * 2]
+        it.looking = minds[i * 2 + 1] > 0.5
+        it.look = eye
+        let go = crowd.ground_speed(i)
+        let half = side * 0.5
+        let to_x = be.core.sin(it.heading)
+        let to_z = be.core.cos(it.heading)
+        it.at = it.at.add(be.core.Vec3 { x: to_x * go * dt, y: 0.0, z: to_z * go * dt })
+        // Past the edge: turn to face the middle, at a pace people turn.
+        if be.core.abs(it.at.x) > half || be.core.abs(it.at.z) > half {
+            let want = be.core.atan2(-it.at.x, -it.at.z)
+            let d = want - it.heading
+            d = d - be.core.TAU * be.core.floor((d + be.core.PI) / be.core.TAU)
+            it.heading += std.f32.clamp(d, -1.5 * dt, 1.5 * dt)
+        }
+        state[i] = it
+        crowd.set(i, it)
+    }
+}
+
+priv fn millis(ns: u64) -> f64 { ns.to_f64() / 1.0e6 }
+
+priv fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, be.gfx.Gpu } fails { be.gfx.GpuError, std.sys.IoError, be.crowd.CrowdError } {
+    let offscreen = o.shot != "" || o.bench > 0
+    for path in [BODY, LODS, CLIPS, FACES, HEADSET] {
+        if !std.sys.Fs.exists(path)? { std.sys.Stdio.eprintln("$path is missing: run tools/human/build.sh and tools/anim/build.sh"); return 1 }
+    }
+    let body = std.sys.Fs.read(BODY)?
+    let m = be.human.Model.load(body.clone()) catch { be.human.BadModel { why } => { std.sys.Stdio.eprintln("$BODY: $why"); return 1 } }
+    let clip_bytes = std.sys.Fs.read(CLIPS)?
+    let face_bytes = std.sys.Fs.read(FACES)?
+    let headset_bytes = std.sys.Fs.read(HEADSET)?
+    let lib = be.anim.Library.load(clip_bytes) catch { be.anim.BadAnim { why } => { std.sys.Stdio.eprintln("$CLIPS: $why"); return 1 } }
+    let faces = be.human.Net.load(face_bytes) catch { be.human.BadModel { why } => { std.sys.Stdio.eprintln("$FACES: $why"); return 1 } }
+    let headset = be.human.Net.load(headset_bytes) catch { be.human.BadModel { why } => { std.sys.Stdio.eprintln("$HEADSET: $why"); return 1 } }
+    let kit = be.life.Kit.make(m, faces, headset, lib) catch { be.life.Missing { what } => { std.sys.Stdio.eprintln("the files don't fit: $what"); return 1 } }
+    let _t_load = std.perf.now_ns()
+    let lod_bytes = std.sys.Fs.read(LODS)?
+    let crowd = be.crowd.Crowd.new(body, lod_bytes, kit, std.num.max(o.people, 1).to_u32()) catch {
+        be.human.BadModel { why } => { std.sys.Stdio.eprintln(why); return 1 }
+        _ => ?
+    }
+    crowd.quality.skin_below = o.skin
+    crowd.quality.eyes_below = o.eyes
+    crowd.quality.full_px = o.full_px
+    crowd.quality.middle_px = o.middle_px
+    let side = square_side(o.people)
+    let random = be.core.Random.seeded(77)
+    let state: Vec<be.crowd.Intent> = []
+    let minds: Vec<f32> = []
+    for i in 0..o.people {
+        let at = be.core.Vec3 { x: (random.next_float() - 0.5) * side, y: 0.0, z: (random.next_float() - 0.5) * side }
+        let heading = random.next_float() * be.core.TAU
+        let walking = i % 2 == 0
+        let it = be.crowd.Intent.standing(at, heading)
+        state.push(it)
+        minds.push(if walking { 1.1 + 0.5 * random.next_float() } else { 0.0 })
+        minds.push(if i % 4 == 1 { 1.0 } else { 0.0 })
+        crowd.add(1000 + i.to_i64(), it)?
+    }
+    let scene = be.render.Scene.new()
+    scene.checker = 0.07
+    scene.haze = 0.004
+    scene.focus = be.core.Vec3 { x: 0.0, y: 0.9, z: 0.0 }
+    scene.shadow_radius = side * 0.75
+    let (fp, fnn, fi) = be.render.plane(2000.0, 2000.0)
+    let floor = be.render.Mesh.new(fp, fnn, fi, [be.render.Part { first: 0, count: 6, material: be.render.Material.srgb(0.46, 0.44, 0.41, 0.9, 0.0) }], false)?
+    scene.objects.push(be.render.Object { mesh: floor, model: be.core.Float4x4.IDENTITY, casts_shadow: false, floor: true })
+    if !offscreen { be.gfx.Gpu.open_window(o.width, o.height, "Blood Engine crowd", true, o.vsync)? }
+    let input = be.gfx.Input.new()
+    be.gfx.Gpu.poll(mut input)
+    let (w, h) = if offscreen { (o.width, o.height) } else { (input.width, input.height) }
+    let renderer = be.render.Renderer.new(w, h, offscreen)?
+    let camera = be.render.Camera.orbiting(be.core.Vec3 { x: 0.0, y: o.look, z: 0.0 }, if o.dist > 0.0 { o.dist } else { side * 0.8 + 1.0 })
+    camera.yaw = o.yaw
+    camera.pitch = o.pitch
+    let clock: f32 = 0.0
+    let n: u64 = 0
+    let cpu_ns: u64 = 0
+    let encode_ns: u64 = 0
+    let card_ms: f64 = 0.0
+    let _waited0: f64 = 0.0
+    let waited: f64 = 0.0
+    let posed: u64 = 0
+    let tris: u64 = 0
+    let start = std.perf.now_ns()
+    let last = start
+    // A picture or a timing starts with the people already walking, and the faces made.
+    let warm: u64 = if offscreen { (o.time * 60.0).to_u64() } else { 0 }
+    let frame: u64 = 0
+    while true {
+        let t0 = std.perf.now_ns()
+        let dt: f32 = if offscreen { 1.0 / 60.0 } else { (t0 - last).to_f32() / 1.0e9 }
+        last = t0
+        if !offscreen {
+            be.gfx.Gpu.poll(mut input)
+            if input.closed || input.pressed(be.gfx.KEY_ESCAPE) { break }
+            if input.left || input.right { camera.orbit(input.mouse_dx, input.mouse_dy) }
+            if input.scroll != 0.0 { camera.zoom(input.scroll) }
+            renderer.resize(input.width, input.height)?
+        }
+        clock += dt
+        move_people(mut crowd, minds, mut state, dt, side, camera.position())
+        if o.shoulders >= 0 && o.shoulders.to_u64() < o.people {
+            let it = state[o.shoulders.to_u64()]
+            camera.target = it.at.add(be.core.Vec3 { x: 0.0, y: 1.5, z: 0.0 })
+            camera.distance = if o.dist > 0.0 { o.dist } else { 1.1 }
+            camera.yaw = it.heading + 0.5
+        }
+        crowd.frame(dt, camera, renderer.width, renderer.height, mut scene)?
+        if !o.shadows { for k in 1..scene.objects.len() { scene.objects[k].casts_shadow = false } }
+        let t1 = std.perf.now_ns()
+        let w0 = be.gfx.Gpu.stats().waited_ms
+        renderer.frame(scene, camera)?
+        let t2 = std.perf.now_ns()
+        let w1 = be.gfx.Gpu.stats().waited_ms
+        frame += 1
+        if offscreen && frame <= warm { continue }
+        n += 1
+        cpu_ns += t1 - t0
+        encode_ns += t2 - t1
+        waited += w1 - w0
+        card_ms += be.gfx.Gpu.stats().gpu_ms
+        posed += crowd.stats.posed
+        tris += crowd.stats.triangles
+        if o.bench > 0 && n >= o.bench { break }
+        if offscreen && o.bench == 0 { break }
+        if o.frames > 0 && n >= o.frames { break }
+    }
+    if o.shot != "" { renderer.save_png(o.shot)? }
+    let per = std.num.max(n, 1).to_f64()
+    let st = crowd.stats
+    std.sys.Stdio.write_out("people ${o.people}, ${renderer.width}x${renderer.height}: drawn by level ${st.drawn[0]} / ${st.drawn[1]} / ${st.drawn[2]}, shadows only ${st.shadows_only}, culled ${st.culled}, ${tris.to_f64() / per} triangles a frame\n")?
+    if o.bench > 0 || o.frames > 0 {
+        let cpu = millis(cpu_ns) / per
+        // The frame call waits for the card, so what is not the card's time is the processor encoding.
+        let card = card_ms / per
+        let encode = std.num.max(millis(encode_ns) / per - card, 0.0)
+        std.sys.Stdio.write_out("processor ${cpu + encode} ms (people ${cpu}, encoding ${encode}), card ${card} ms, one after the other ${cpu + encode + card} ms; bodies moved ${posed.to_f64() / per} a frame\n")?
+    }
+    if !offscreen { be.gfx.Gpu.close_window() }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let o = try { parse(std.os.args())? } catch { BadFlag { why } => { std.sys.Stdio.eprintln(why); return 2 } }
+    provide { be.gfx.Native, be.gfx.Gpu.Metal } {
+        try { run(o)? } catch {
+            be.gfx.GpuError { why } => { std.sys.Stdio.eprintln("graphics: $why"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: could not be read"); 1 }
+            be.crowd.CrowdError { why } => { std.sys.Stdio.eprintln(why); 1 }
+        }
+    }
+}

@@ -1,0 +1,104 @@
+/// A body posed on the card against the same body posed on the processor, seen from the shoulders up and from afar.
+namespace crowd_demo.tests
+
+priv const BODY: str = "assets/human/body.behuman"
+priv const CLIPS: str = "assets/anim/ual.beanim"
+priv const W: u32 = 400
+priv const H: u32 = 300
+
+priv fn have_device() -> bool needs { be.gfx.Gpu } { try { be.gfx.Gpu.open()?; true } catch { be.gfx.GpuError { .. } => false } }
+
+priv fn v3(x: f32, y: f32, z: f32) -> be.core.Vec3 { be.core.Vec3 { x, y, z } }
+
+/// How many pixels differ by more than 30 levels (of 765), and the mean difference of a pixel.
+priv fn compare() -> (u64, f64) needs { std.sys.Fs, std.sys.Stdio, be.gfx.Gpu } fails { be.gfx.GpuError, std.sys.IoError, be.human.BadModel, be.anim.BadAnim } {
+        if !have_device() || !std.sys.Fs.exists(BODY)? || !std.sys.Fs.exists(CLIPS)? { return (0, 0.0) }
+        let file = std.sys.Fs.read(BODY)?
+        let m = be.human.Model.load(file.clone())?
+        let sk = be.crowd.Skeleton.read(file)?
+        let lib = be.anim.Library.load(std.sys.Fs.read(CLIPS)?)?
+        let random = be.core.Random.seeded(11)
+        let shape = m.shape(m.random_identity(mut random, 0.8))
+        let pose = lib.sample(lib.clip("Walk_Loop") ?? 0, 0.37, true)
+        let rotations = pose.rotations()
+        let at = v3(0.0, pose.root.y, 0.0)
+        // The processor's body.
+        let posed = m.pose(shape, rotations, at)
+        let posed_normals = m.normals(posed)
+        let rest_normals = m.normals(shape.vertices)
+        let idx: Vec<u32> = []
+        for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+        let parts: Vec<be.render.Part> = []
+        for p in m.parts {
+            let look = be.render.SkinLook.of(0.4)
+            let mat = be.render.Material.srgb(0.62, 0.42, 0.33, 0.5, 0.0)
+            if p.material == .Skin { parts.push(be.render.Part { first: p.first.to_u32(), count: p.count.to_u32(), material: mat, skin: .Some(look) }) }
+            else if m.eye_rig(p.material) is .Some(rig) {
+                let e = rig.spot(posed)
+                let eye = be.render.Eye { look: be.render.EyeLook.of("blue", 3.0), at: e.at, forward: e.forward, up: e.up, radius: e.radius }
+                parts.push(be.render.Part { first: p.first.to_u32(), count: p.count.to_u32(), material: mat, eye: .Some(eye) })
+            }
+            else if p.material == .Teeth || p.material == .Tongue { parts.push(be.render.Part { first: p.first.to_u32(), count: p.count.to_u32(), material: mat }) }
+        }
+        let points: Vec<be.render.SkinPoint> = []
+        let marks = m.marks()
+        let shapes = be.render.shape_of(shape.vertices, rest_normals, idx)
+        for v in 0..posed.len() { points.push(be.render.SkinPoint { shape: shapes[v], lip: marks[v].lip, moist: marks[v].moist, finger: marks[v].finger, across: marks[v].across, along: marks[v].along }) }
+
+        let scene_a = be.render.Scene.new()
+        scene_a.haze = 0.0
+        scene_a.focus = v3(0.0, 1.4, 0.0)
+        let plain = be.render.Mesh.new(posed, posed_normals, idx, parts, false)?
+        plain.give_skin(shape.vertices, rest_normals, points)?
+        scene_a.objects.push(be.render.Object { mesh: plain, model: be.core.Float4x4.IDENTITY, casts_shadow: true, floor: false })
+
+        let scene_b = be.render.Scene.new()
+        scene_b.haze = 0.0
+        scene_b.focus = v3(0.0, 1.4, 0.0)
+        let (joints, weights) = sk.influences([])
+        let rig = be.render.Rig.new(idx, joints, weights, points)?
+        let palette = be.render.Palette.new(2)?
+        let matrices: Vec<f32> = []
+        sk.matrices(m.parents, shape.joints, rotations, at, mut matrices)
+        let body = be.render.Mesh.posed(rig, shape.vertices, rest_normals, parts, palette, 1, false)?
+        scene_b.objects.push(be.render.Object { mesh: body, model: be.core.Float4x4.IDENTITY, casts_shadow: true, floor: false })
+
+        let cam = be.render.Camera.orbiting(v3(0.0, 1.6, 0.0), 1.1)
+        cam.yaw = 0.5
+        cam.pitch = 0.1
+        let r = be.render.Renderer.new(W, H, true)?
+        r.frame(scene_a, cam)?
+        let a = r.pixels()?
+        std.sys.Fs.make_dir_all("out")?
+        r.save_png("out/crowd_posed_cpu.png")?
+        // A palette is written every frame, as each frame in flight has a copy of its own.
+        palette.write(1, matrices)?
+        r.frame(scene_b, cam)?
+        let b = r.pixels()?
+        std.sys.Fs.make_dir_all("out")?
+        r.save_png("out/crowd_posed_card.png")?
+        let differ: u64 = 0
+        let seen: u64 = 0
+        let total: f64 = 0.0
+        for i in 0..(W * H).to_u64() {
+            let d = (a[i * 4].to_i64() - b[i * 4].to_i64()).abs() + (a[i * 4 + 1].to_i64() - b[i * 4 + 1].to_i64()).abs() + (a[i * 4 + 2].to_i64() - b[i * 4 + 2].to_i64()).abs()
+            total += d.to_f64()
+            if d > 30 { differ += 1 }
+            if a[i * 4] != 12 { seen += 1 }
+        }
+        (differ, total / (W * H).to_f64())
+}
+
+test "a body posed on the card looks as it does posed on the processor, but for a few pixels" {
+    provide { std.sys.Host, be.gfx.Metal } {
+        let lost: f64 = 0.0
+        let (differ, mean) = try { compare()? } catch {
+            be.gfx.GpuError { why } => { std.sys.Stdio.eprintln(why); (std.u64.MAX, lost) }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("io $path"); (std.u64.MAX, lost) }
+            be.human.BadModel { why } => { std.sys.Stdio.eprintln(why); (std.u64.MAX, lost) }
+            be.anim.BadAnim { why } => { std.sys.Stdio.eprintln(why); (std.u64.MAX, lost) }
+        }
+        std.sys.Stdio.eprintln("differ $differ mean $mean")
+        assert differ * 200 < (W * H).to_u64()
+    }
+}

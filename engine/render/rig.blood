@@ -1,0 +1,181 @@
+/// Skinning on the card: each vertex follows up to eight joints, and each person's joint matrices are written once a frame
+/// into one buffer. What many people share (triangles, weights, skin points) lives in a `Rig`; what is theirs (their shape at
+/// rest) in their `Mesh`. The shaders are in `POSED_MSL`; `skinned` is the same sum on the processor, for tests.
+namespace be.render
+
+/// A vertex follows at most this many joints.
+pub const INFLUENCES: u64 = 8
+/// A person has at most this many joint matrices.
+pub const JOINTS: u64 = 96
+/// How many frames the card may be drawing at once: a dynamic buffer has this many copies.
+pub const FRAMES: u64 = 3
+/// Bytes a vertex takes in a rig: 8 weights, 8 joints (a byte each), and the eight numbers of its skin point.
+priv const VERTEX_BYTES: u64 = 72
+/// A matrix is three rows of four: the rotation, then the move. A person's are kept this far apart, so that each starts
+/// where the card wants a buffer to (a multiple of 256 bytes).
+priv const PERSON_BYTES: u64 = 4608
+
+/// What people of one topology share, on the card: the triangles, and for each vertex its joints, their weights and its
+/// skin point. Make one with `Rig.new` and give it to `Mesh.posed` for each person.
+@derive(Copy)
+pub struct Rig {
+    pub vertices: u32
+    pub indices: u32
+    priv index_buffer: be.gfx.Buffer
+    priv extra: be.gfx.Buffer
+}
+
+/// `joints` and `weights` have `INFLUENCES` entries for each vertex, the joints under `JOINTS`, with the weights of the ones
+/// that count first and the rest 0. `points` has one for each vertex, as `give_skin` takes.
+pub fn Rig.new(indices: [u32], joints: [u32], weights: [f32], points: [SkinPoint]) -> Rig needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let n = points.len()
+    if n == 0 || joints.len() != n * INFLUENCES || weights.len() != n * INFLUENCES || indices.len() == 0 || indices.len() % 3 != 0 {
+        fail be.gfx.GpuError { why: "a rig needs 8 joints and weights, and a skin point, for each vertex, and whole triangles" }
+    }
+    for i in indices {
+        if i.to_u64() >= n { fail be.gfx.GpuError { why: "a triangle uses a vertex that is not there" } }
+    }
+    for j in joints { if j.to_u64() >= JOINTS { fail be.gfx.GpuError { why: "a joint is past the last a person has" } } }
+    let words: Vec<u32> = Vec.with_capacity(n * VERTEX_BYTES / 4)
+    for v in 0..n {
+        for i in 0..INFLUENCES { words.push(weights[v * INFLUENCES + i].to_bits()) }
+        for half in 0..2u64 {
+            let at = v * INFLUENCES + half * 4
+            words.push(joints[at] | joints[at + 1] << 8 | joints[at + 2] << 16 | joints[at + 3] << 24)
+        }
+        let p = points[v]
+        for x in [p.shape.curve, p.shape.thick, p.shape.open, p.finger, p.lip, p.across, p.moist, p.along] { words.push(x.to_bits()) }
+    }
+    let extra = be.gfx.Gpu.buffer(n * VERTEX_BYTES, false)?
+    be.gfx.Gpu.write_u32(extra, 0, words)?
+    let ib = be.gfx.Gpu.buffer(indices.len() * 4, false)?
+    be.gfx.Gpu.write_u32(ib, 0, indices)?
+    Rig { vertices: n.to_u32(), indices: indices.len().to_u32(), index_buffer: ib, extra }
+}
+
+/// Frees the rig's buffers: after every mesh that uses it is freed.
+pub fn Rig.free(r: Rig) needs { be.gfx.Gpu } {
+    be.gfx.Gpu.free_buffer(r.extra)
+    be.gfx.Gpu.free_buffer(r.index_buffer)
+}
+
+pub fn Rig.bind(r: Rig) needs { be.gfx.Gpu } { be.gfx.Gpu.set_vertices(2, r.extra, 0) }
+
+/// Joint matrices for up to `people` people, in one buffer that is written once a frame.
+@derive(Copy)
+pub struct Palette {
+    pub people: u32
+    priv buffer: be.gfx.Buffer
+}
+
+pub fn Palette.new(people: u32) -> Palette needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if people == 0 { fail be.gfx.GpuError { why: "a palette is for at least one person" } }
+    Palette { people, buffer: be.gfx.Gpu.buffer(people.to_u64() * PERSON_BYTES, true)? }
+}
+
+pub fn Palette.free(p: Palette) needs { be.gfx.Gpu } { be.gfx.Gpu.free_buffer(p.buffer) }
+
+/// The matrices of the person at `slot`: 12 numbers for each joint, the three rows of rotation and move. Write for every
+/// person drawn, every frame: a frame's buffer is not the last one's.
+pub fn Palette.write(p: Palette, slot: u32, matrices: [f32]) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if slot >= p.people || matrices.len() % 12 != 0 || matrices.len() > JOINTS * 12 {
+        fail be.gfx.GpuError { why: "a person's matrices are 12 numbers for each of up to 96 joints, at a slot the palette has" }
+    }
+    be.gfx.Gpu.write_f32(p.buffer, slot.to_u64() * PERSON_BYTES, matrices)?
+}
+
+pub fn Palette.bind(p: Palette, slot: u32) needs { be.gfx.Gpu } { be.gfx.Gpu.set_vertices(3, p.buffer, (slot.to_u64() * PERSON_BYTES).to_u32()) }
+
+/// A joint's turn and move as the 12 numbers `Palette.write` takes, added to `out`: each row of the turn, then its move.
+pub fn push_joint(mut out: Vec<f32>, turn: be.core.Mat3, at: be.core.Vec3) {
+    out.push(turn.x.x)
+    out.push(turn.x.y)
+    out.push(turn.x.z)
+    out.push(at.x)
+    out.push(turn.y.x)
+    out.push(turn.y.y)
+    out.push(turn.y.z)
+    out.push(at.y)
+    out.push(turn.z.x)
+    out.push(turn.z.y)
+    out.push(turn.z.z)
+    out.push(at.z)
+}
+
+/// Where the card puts vertex `v`, and which way it faces (not yet of length 1): the sum over its joints that the vertex
+/// shaders do, for tests. `matrices` are as `Palette.write` takes them.
+pub fn skinned(joints: [u32], weights: [f32], matrices: [f32], v: u64, rest: be.core.Vec3, normal: be.core.Vec3) -> (be.core.Vec3, be.core.Vec3) {
+    let p = be.core.Vec3.ZERO
+    let n = be.core.Vec3.ZERO
+    for i in 0..INFLUENCES {
+        let w = weights[v * INFLUENCES + i]
+        if w == 0.0 { continue }
+        let m = joints[v * INFLUENCES + i].to_u64() * 12
+        p = p.add(be.core.Vec3 {
+            x: matrices[m] * rest.x + matrices[m + 1] * rest.y + matrices[m + 2] * rest.z + matrices[m + 3]
+            y: matrices[m + 4] * rest.x + matrices[m + 5] * rest.y + matrices[m + 6] * rest.z + matrices[m + 7]
+            z: matrices[m + 8] * rest.x + matrices[m + 9] * rest.y + matrices[m + 10] * rest.z + matrices[m + 11]
+        }.scale(w))
+        n = n.add(be.core.Vec3 {
+            x: matrices[m] * normal.x + matrices[m + 1] * normal.y + matrices[m + 2] * normal.z
+            y: matrices[m + 4] * normal.x + matrices[m + 5] * normal.y + matrices[m + 6] * normal.z
+            z: matrices[m + 8] * normal.x + matrices[m + 9] * normal.y + matrices[m + 10] * normal.z
+        }.scale(w))
+    }
+    (p, n)
+}
+
+/// The vertex shaders that pose a mesh on the card; they go after `MSL` and `SKIN_MSL`, and use their `Frame`. Each reads
+/// the rest shape (buffers 0 and 1), the rig's weights and joints (2), and the person's matrices (3).
+pub const POSED_MSL: str = """
+struct PoseIn {
+    float3 pos [[attribute(0)]]; float3 nrm [[attribute(1)]];
+    float4 w0 [[attribute(2)]]; float4 w1 [[attribute(3)]]; float4 j0 [[attribute(4)]]; float4 j1 [[attribute(5)]];
+    float4 shape [[attribute(6)]]; float4 marks [[attribute(7)]];
+};
+struct PoseShadowIn {
+    float3 pos [[attribute(0)]];
+    float4 w0 [[attribute(1)]]; float4 w1 [[attribute(2)]]; float4 j0 [[attribute(3)]]; float4 j1 [[attribute(4)]];
+};
+
+// The sum over a vertex's joints, of its weight times the joint's matrix (three rows of four) on the vertex.
+void add_joint(float w, float j, float3 pos, float3 nrm, device const float4* m, thread float3& p, thread float3& n) {
+    if (w == 0.0) return;
+    device const float4* r = m + uint(j * 255.0 + 0.5) * 3;
+    float4 q = float4(pos, 1.0);
+    p += w * float3(dot(r[0], q), dot(r[1], q), dot(r[2], q));
+    n += w * float3(dot(r[0].xyz, nrm), dot(r[1].xyz, nrm), dot(r[2].xyz, nrm));
+}
+
+void pose_vertex(float3 pos, float3 nrm, float4 w0, float4 w1, float4 j0, float4 j1, device const float4* m, thread float3& p, thread float3& n) {
+    p = float3(0.0); n = float3(0.0);
+    add_joint(w0.x, j0.x, pos, nrm, m, p, n); add_joint(w0.y, j0.y, pos, nrm, m, p, n);
+    add_joint(w0.z, j0.z, pos, nrm, m, p, n); add_joint(w0.w, j0.w, pos, nrm, m, p, n);
+    add_joint(w1.x, j1.x, pos, nrm, m, p, n); add_joint(w1.y, j1.y, pos, nrm, m, p, n);
+    add_joint(w1.z, j1.z, pos, nrm, m, p, n); add_joint(w1.w, j1.w, pos, nrm, m, p, n);
+}
+
+vertex VOut vs_main_posed(PoseIn v [[stage_in]], constant Frame& f [[buffer(4)]], constant float4x4& model [[buffer(5)]], device const float4* joints [[buffer(3)]]) {
+    float3 p, n;
+    pose_vertex(v.pos, v.nrm, v.w0, v.w1, v.j0, v.j1, joints, p, n);
+    VOut o;
+    float4 w = model * float4(p, 1.0);
+    o.world = w.xyz;
+    o.n = (model * float4(n, 0.0)).xyz;
+    o.clip = f.view_proj * w;
+    return o;
+}
+
+vertex float4 vs_shadow_posed(PoseShadowIn v [[stage_in]], constant Frame& f [[buffer(4)]], constant float4x4& model [[buffer(5)]], device const float4* joints [[buffer(3)]]) {
+    float3 p, n;
+    pose_vertex(v.pos, float3(0.0, 1.0, 0.0), v.w0, v.w1, v.j0, v.j1, joints, p, n);
+    return f.light_view_proj * (model * float4(p, 1.0));
+}
+
+vertex SkinOut vs_skin_posed(PoseIn v [[stage_in]], constant Frame& f [[buffer(4)]], constant float4x4& model [[buffer(5)]], device const float4* joints [[buffer(3)]]) {
+    float3 p, n;
+    pose_vertex(v.pos, v.nrm, v.w0, v.w1, v.j0, v.j1, joints, p, n);
+    float4 w = model * float4(p, 1.0);
+    return SkinOut{f.view_proj * w, w.xyz, (model * float4(n, 0.0)).xyz, v.pos, v.nrm, v.shape, v.marks};
+}
+"""

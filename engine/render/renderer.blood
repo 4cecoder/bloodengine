@@ -21,6 +21,11 @@ pub struct Renderer {
     priv floor: be.gfx.Pipeline
     priv eye: be.gfx.Pipeline
     priv skin: be.gfx.Pipeline
+    /// The same four, for meshes that the card poses (`Mesh.posed`).
+    priv shadow_posed: be.gfx.Pipeline
+    priv lit_posed: be.gfx.Pipeline
+    priv eye_posed: be.gfx.Pipeline
+    priv skin_posed: be.gfx.Pipeline
     /// The pores.
     priv grain: be.gfx.Texture
 }
@@ -94,12 +99,69 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
     shadow.cull = .Back
     shadow.strides = [12]
     shadow.attributes = [be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 0 }]
+    // Posed meshes: rest place and normal, then the rig's weights, joints and skin points (72 bytes a vertex), then the
+    // matrices, which are a buffer of their own and not a vertex attribute.
+    let posed_source = "$MSL$SKIN_MSL$POSED_MSL"
+    let rig_attrs: Vec<be.gfx.Attribute> = [
+        be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 0 }
+        be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 1 }
+        be.gfx.Attribute { kind: .Float4, offset: 0, buffer: 2 }
+        be.gfx.Attribute { kind: .Float4, offset: 16, buffer: 2 }
+        be.gfx.Attribute { kind: .Unorm8x4, offset: 32, buffer: 2 }
+        be.gfx.Attribute { kind: .Unorm8x4, offset: 36, buffer: 2 }
+        be.gfx.Attribute { kind: .Float4, offset: 40, buffer: 2 }
+        be.gfx.Attribute { kind: .Float4, offset: 56, buffer: 2 }
+    ]
+    let lit_posed = be.gfx.PipelineDesc.new(posed_source, "vs_main_posed", "fs_main")
+    lit_posed.color = lit.color
+    lit_posed.depth_format = lit.depth_format
+    lit_posed.samples = samples
+    lit_posed.depth = .Less
+    lit_posed.depth_write = true
+    lit_posed.cull = .Back
+    lit_posed.strides = [12, 12, 72]
+    lit_posed.attributes = rig_attrs.clone()
+    let eye_posed = be.gfx.PipelineDesc.new(posed_source, "vs_main_posed", "fs_eye")
+    eye_posed.color = lit.color
+    eye_posed.depth_format = lit.depth_format
+    eye_posed.samples = samples
+    eye_posed.depth = .Less
+    eye_posed.depth_write = true
+    eye_posed.cull = .Back
+    eye_posed.strides = [12, 12, 72]
+    eye_posed.attributes = rig_attrs.clone()
+    let skin_posed = be.gfx.PipelineDesc.new(posed_source, "vs_skin_posed", "fs_skin")
+    skin_posed.color = lit.color
+    skin_posed.depth_format = lit.depth_format
+    skin_posed.samples = samples
+    skin_posed.depth = .Less
+    skin_posed.depth_write = true
+    skin_posed.cull = .Back
+    skin_posed.strides = [12, 12, 72]
+    skin_posed.attributes = rig_attrs.clone()
+    let shadow_posed = be.gfx.PipelineDesc.new(posed_source, "vs_shadow_posed", "")
+    shadow_posed.depth_format = .Some(.Depth32f)
+    shadow_posed.depth = .Less
+    shadow_posed.depth_write = true
+    shadow_posed.cull = .Back
+    shadow_posed.strides = [12, 12, 72]
+    shadow_posed.attributes = [
+        be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 0 }
+        be.gfx.Attribute { kind: .Float4, offset: 0, buffer: 2 }
+        be.gfx.Attribute { kind: .Float4, offset: 16, buffer: 2 }
+        be.gfx.Attribute { kind: .Unorm8x4, offset: 32, buffer: 2 }
+        be.gfx.Attribute { kind: .Unorm8x4, offset: 36, buffer: 2 }
+        // Unread, but the card wants every buffer that has a stride to be used by something.
+        be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 1 }
+    ]
     let r = Renderer {
         width, height, samples, offscreen
         shadow_map: be.gfx.Gpu.texture(SHADOW_SIZE, SHADOW_SIZE, .Depth32f, true, true, 1)?
         colour: be.gfx.NONE_TEXTURE, depth: be.gfx.NONE_TEXTURE, target: be.gfx.NONE_TEXTURE
         sky: be.gfx.Gpu.pipeline(sky)?, shadow: be.gfx.Gpu.pipeline(shadow)?
         lit: be.gfx.Gpu.pipeline(lit)?, floor: be.gfx.Gpu.pipeline(floor)?, eye: be.gfx.Gpu.pipeline(eye)?, skin: be.gfx.Gpu.pipeline(skin)?, grain
+        shadow_posed: be.gfx.Gpu.pipeline(shadow_posed)?, lit_posed: be.gfx.Gpu.pipeline(lit_posed)?
+        eye_posed: be.gfx.Gpu.pipeline(eye_posed)?, skin_posed: be.gfx.Gpu.pipeline(skin_posed)?
     }
     let t = r.targets(width, height)?
     r.colour = t.0
@@ -189,10 +251,18 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
     be.gfx.Gpu.set_pipeline(r.shadow)
     be.gfx.Gpu.set_bias(2.0, 2.0)
     be.gfx.Gpu.vertex_constants(0, consts)
+    // Which shadow pipeline is set: 0 for plain meshes, 1 for posed ones, 2 for neither yet.
+    let shadow_set: u8 = 2
     for o in scene.objects {
         if o.casts_shadow {
+            let posed = if o.shadow is .Some(sm) { sm.is_posed() } else { o.mesh.is_posed() }
+            let want: u8 = if posed { 1 } else { 0 }
+            if shadow_set != want {
+                be.gfx.Gpu.set_pipeline(if posed { r.shadow_posed } else { r.shadow })
+                shadow_set = want
+            }
             be.gfx.Gpu.vertex_constants(1, model_constants(o))
-            o.mesh.draw(.Shadow)
+            if o.shadow is .Some(sm) { sm.draw(.Shadow) } else { o.mesh.draw(.Shadow) }
         }
     }
     be.gfx.Gpu.end_pass()
@@ -209,18 +279,20 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
     be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
     be.gfx.Gpu.set_texture(0, r.shadow_map)
     for o in scene.objects {
-        be.gfx.Gpu.set_pipeline(if o.floor { r.floor } else { r.lit })
+        if !o.visible { continue }
+        let posed = o.mesh.is_posed()
+        be.gfx.Gpu.set_pipeline(if o.floor { r.floor } else if posed { r.lit_posed } else { r.lit })
         be.gfx.Gpu.vertex_constants(0, consts)
         be.gfx.Gpu.fragment_constants(0, consts)
         be.gfx.Gpu.vertex_constants(1, model_constants(o))
         if o.floor { be.gfx.Gpu.set_bias(0.0, 0.0) }
         o.mesh.draw(.Lit)
         if o.mesh.has(.Eyes) {
-            be.gfx.Gpu.set_pipeline(r.eye)
+            be.gfx.Gpu.set_pipeline(if posed { r.eye_posed } else { r.eye })
             o.mesh.draw(.Eyes)
         }
         if o.mesh.has(.Skin) {
-            be.gfx.Gpu.set_pipeline(r.skin)
+            be.gfx.Gpu.set_pipeline(if posed { r.skin_posed } else { r.skin })
             be.gfx.Gpu.set_texture(1, r.grain)
             o.mesh.draw(.Skin)
         }

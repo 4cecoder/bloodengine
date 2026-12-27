@@ -1,0 +1,289 @@
+/// A frame of the crowd: who is seen, at what level, moved how often, and into the scene.
+namespace be.crowd
+
+/// The six planes of what a camera sees, each four numbers (a normal of length 1, and an offset), pointing inwards.
+priv fn frustum(vp: be.core.Float4x4) -> Vec<f32> {
+    let rows: Vec<[f32; 4]> = [
+        [vp.c0.x, vp.c1.x, vp.c2.x, vp.c3.x], [vp.c0.y, vp.c1.y, vp.c2.y, vp.c3.y]
+        [vp.c0.z, vp.c1.z, vp.c2.z, vp.c3.z], [vp.c0.w, vp.c1.w, vp.c2.w, vp.c3.w]
+    ]
+    let out: Vec<f32> = []
+    for k in 0..6u64 {
+        let plane: [f32; 4] = [0.0; 4]
+        for i in 0..4u64 {
+            plane[i] = match k {
+                0 => rows[3][i] + rows[0][i]
+                1 => rows[3][i] - rows[0][i]
+                2 => rows[3][i] + rows[1][i]
+                3 => rows[3][i] - rows[1][i]
+                4 => rows[2][i]
+                _ => rows[3][i] - rows[2][i]
+            }
+        }
+        let n = std.f32.sqrt(plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2])
+        for i in 0..4u64 { out.push(plane[i] / std.f32.max(n, 1.0e-12)) }
+    }
+    out
+}
+
+/// Whether a ball is in or touching what the planes enclose.
+priv fn sees(planes: [f32], at: be.core.Vec3, r: f32) -> bool {
+    for k in 0..6u64 {
+        if planes[k * 4] * at.x + planes[k * 4 + 1] * at.y + planes[k * 4 + 2] * at.z + planes[k * 4 + 3] < -r { return false }
+    }
+    true
+}
+
+/// The level for someone `px` pixels tall who was at level `now`: 0 is the full body.
+priv fn choose(q: Quality, now: u64, px: f32) -> u64 {
+    let full_in = q.full_px
+    let full_out = q.full_px * (1.0 - q.margin)
+    let mid_in = q.middle_px
+    let mid_out = q.middle_px * (1.0 - q.margin)
+    if now == 0 {
+        if px >= full_out { return 0 }
+        return if px >= mid_out { 1 } else { 2 }
+    }
+    if now == 1 {
+        if px >= full_in { return 0 }
+        return if px >= mid_out { 1 } else { 2 }
+    }
+    if px >= full_in { return 0 }
+    if px >= mid_in { 1 } else { 2 }
+}
+
+priv fn rotate_about_y(h: f32, v: be.core.Vec3) -> be.core.Vec3 {
+    let c = be.core.cos(h)
+    let s = be.core.sin(h)
+    be.core.Vec3 { x: c * v.x + s * v.z, y: v.y, z: -s * v.x + c * v.z }
+}
+
+/// The parts of a mesh at `level` for this person: skin, eyes, teeth and tongue, in the order of `Range`s.
+priv fn parts_of(s: Shared, q: Quality, p: Person, level: u64) -> Vec<be.render.Part> {
+    let r = s.parts[level]
+    let white = be.core.Vec3 { x: 0.74, y: 0.70, z: 0.67 }
+    let far_eye = be.render.Material.new(white.add(p.eye.outer).scale(0.5), 0.3, 0.0)
+    let near_eye = be.render.Material.srgb(0.85, 0.84, 0.82, 0.25, 0.0)
+    let teeth = be.render.Material.srgb(0.9, 0.88, 0.8, 0.3, 0.0)
+    let tongue = be.render.Material.srgb(0.7, 0.3, 0.3, 0.5, 0.0)
+    let up = be.core.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let fwd = be.core.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let eye = be.render.Eye { look: p.eye, at: be.core.Vec3.ZERO, forward: fwd, up, radius: 0.012 }
+    let skin: Option<be.render.SkinLook> = if level < q.skin_below { .Some(p.skin) } else { .None }
+    let seen: Option<be.render.Eye> = if level < q.eyes_below { .Some(eye) } else { .None }
+    [
+        be.render.Part { first: r[0].first, count: r[0].count, material: p.plain, skin }
+        be.render.Part { first: r[1].first, count: r[1].count, material: if level < q.eyes_below { near_eye } else { far_eye }, eye: seen.clone() }
+        be.render.Part { first: r[2].first, count: r[2].count, material: if level < q.eyes_below { near_eye } else { far_eye }, eye: seen.clone() }
+        be.render.Part { first: r[3].first, count: r[3].count, material: teeth }
+        be.render.Part { first: r[4].first, count: r[4].count, material: tongue }
+    ]
+}
+
+/// Makes the mesh of a person at a level, in their own shape.
+priv fn make_mesh(s: Shared, q: Quality, mut p: Person, level: u64) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if level == 0 {
+        if !p.has_now {
+            p.now = be.human.Shape { vertices: p.neutral.vertices.clone(), joints: p.neutral.joints.clone() }
+            p.now_normals = p.normals.clone()
+            s.m.express(mut p.now, p.life.expression(s.kit))
+            s.face.normals(p.now.vertices, s.indices[0], mut p.now_normals)
+            p.has_now = true
+        }
+        return be.render.Mesh.posed(s.rigs[0], p.now.vertices, p.now_normals, parts_of(s, q, p, 0), s.palette, 0, true)?
+    }
+    let l = s.levels[level - 1]
+    let at: Vec<be.core.Vec3> = Vec.with_capacity(l.vertices)
+    for k in l.keep { at.push(p.neutral.vertices[k.to_u64()]) }
+    be.render.Mesh.posed(s.rigs[level], at, vertex_normals(at, l.indices), parts_of(s, q, p, level), s.palette, 0, false)?
+}
+
+/// A skin joint's matrix as the card has it, on a point.
+priv fn through(m: [f32], joint: u64, v: be.core.Vec3, point: bool) -> be.core.Vec3 {
+    let k = joint * 12
+    let w: f32 = if point { 1.0 } else { 0.0 }
+    be.core.Vec3 {
+        x: m[k] * v.x + m[k + 1] * v.y + m[k + 2] * v.z + m[k + 3] * w
+        y: m[k + 4] * v.x + m[k + 5] * v.y + m[k + 6] * v.z + m[k + 7] * w
+        z: m[k + 8] * v.x + m[k + 9] * v.y + m[k + 10] * v.z + m[k + 11] * w
+    }
+}
+
+/// Works out the matrices for where someone is now (`near` for their eyes and gaze too), into `p.to`.
+priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Vec3) {
+    let kit = s.kit
+    let base = if p.intent.clip != NO_CLIP {
+        let lib = kit.lib
+        let clip = p.intent.clip.to_u64()
+        let dur = lib.duration(clip)
+        let t = if dur > 0.0 { p.clock - dur * be.core.floor(p.clock / dur) } else { 0.0 }
+        lib.sample(clip, t, true).stride(p.legs)
+    } else { p.life.walk(kit) }
+    let hips = be.core.Vec3 { x: 0.0, y: base.root.y, z: 0.0 }
+    let placed = p.life.layer(kit, be.anim.Pose { turns: base.turns, root: hips })
+    let pose = placed
+    let turns: Vec<be.core.Vec3> = []
+    let root = placed.root
+    if near {
+        let target: Option<be.core.Vec3> = if p.intent.looking { .Some(rotate_about_y(-p.intent.heading, p.intent.look.sub(p.intent.at))) } else { .None }
+        let watching = be.ik.look_at(p.body, s.limits, placed, mut p.gaze, target, dt, 1.0)
+        turns = watching.rotations()
+        let glance = p.life.eyes().rotation()
+        turns[p.body.left_eye] = turns[p.body.left_eye].add(glance)
+        turns[p.body.right_eye] = turns[p.body.right_eye].add(glance)
+        root = watching.root
+    } else {
+        turns = pose.rotations()
+    }
+    s.sk.matrices(s.m.parents, p.neutral.joints, turns, root, mut p.to)
+}
+
+/// The eye of the person in the world: where the eyeball is in their body, carried by the matrices, then turned and moved with them.
+priv fn eye_in_world(s: Shared, p: Person, side: u64) -> Option<be.render.Eye> {
+    let rig = s.eye_rigs[side] ?? return .None
+    let spot = rig.spot(if p.has_now { p.now.vertices } else { p.neutral.vertices })
+    let j = s.eye_skin[side]
+    let h = p.intent.heading
+    let at = rotate_about_y(h, through(p.shown, j, spot.at, true)).add(p.intent.at)
+    let fwd = rotate_about_y(h, through(p.shown, j, spot.forward, false))
+    let up = rotate_about_y(h, through(p.shown, j, spot.up, false))
+    .Some(be.render.Eye { look: p.eye, at, forward: fwd, up, radius: spot.radius })
+}
+
+/// Moves what is in the scene on, for a camera, `dt` seconds later. The crowd's objects are put at the end of
+/// `scene.objects`, after whatever is there when it is first called, and replaced each time. `height` is the picture's
+/// height in pixels.
+pub fn Crowd.frame(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u32, height: u32, mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if c.frame_no == 0 { c.base = scene.objects.len() }
+    scene.objects.truncate(c.base)
+    c.frame_no += 1
+    let q = c.quality
+    let s = c.shared
+    let aspect = width.to_f32() / std.num.max(height, 1).to_f32()
+    let planes = frustum(camera.projection(aspect).mul(camera.view()))
+    let cam = camera.position()
+    let focal = 0.5 * height.to_f32() / be.core.tan(camera.fov_y * 0.5)
+    let sun = scene.sun.toward
+    let slant = std.f32.sqrt(sun.x * sun.x + sun.z * sun.z) / std.f32.max(sun.y, 0.05)
+    c.stats = Stats { people: c.people.len(), drawn: [0, 0, 0], shadows_only: 0, culled: 0, posed: 0, faces: 0, triangles: 0 }
+    let n = c.people.len()
+    let faces_left = q.faces
+    for i in 0..n {
+        let at = c.people[i].intent.at
+        let centre = at.add(be.core.Vec3 { x: 0.0, y: 0.9, z: 0.0 })
+        let dist = centre.sub(cam).length()
+        let px = 1.8 * focal / std.f32.max(dist, 0.2)
+        let in_view = sees(planes, centre, 1.1)
+        // Their shadow lies from their feet away from the sun: a ball over the middle of it.
+        let away = be.core.Vec3 { x: -sun.x, y: 0.0, z: -sun.z }.scale(1.0 / std.f32.max(std.f32.sqrt(sun.x * sun.x + sun.z * sun.z), 1.0e-6))
+        let tip = at.add(away.scale(0.9 * slant))
+        let ground = at.sub(scene.focus)
+        let in_range = ground.x * ground.x + ground.z * ground.z < (scene.shadow_radius + 1.0) * (scene.shadow_radius + 1.0)
+        let shadow_seen = in_range && sees(planes, tip, 0.9 * slant + 0.6)
+        c.people[i].real += (dt / be.life.STEP).to_f64()
+        c.people[i].clock += dt
+        if !in_view && !shadow_seen {
+            c.people[i].have_pose = false
+            c.stats.culled += 1
+            continue
+        }
+        let level: u64 = 2
+        if in_view {
+            level = choose(q, c.people[i].level, px)
+            c.people[i].level = level
+        } else { c.stats.shadows_only += 1 }
+        if !c.people[i].have[level] {
+            c.people[i].meshes[level] = make_mesh(s, q, mut c.people[i], level)?
+            c.people[i].have[level] = true
+        }
+        if level == 0 { c.people[i].far_for = 0.0 } else if c.people[i].have[0] {
+            c.people[i].far_for += dt
+            if c.people[i].far_for > 4.0 {
+                c.people[i].meshes[0].free()
+                c.people[i].meshes[0] = s.nothing.clone()
+                c.people[i].have[0] = false
+                c.people[i].has_now = false
+                c.people[i].now = be.human.Shape { vertices: [], joints: [] }
+                c.people[i].now_normals = []
+            }
+        }
+        // Moving the body: now, or on the way between where it was and where it will be.
+        let every = if in_view { q.every[level] } else { q.every[2] }
+        c.people[i].interval = every
+        let due = !c.people[i].have_pose || (c.frame_no + i) % every == 0
+        c.people[i].intent.speed = std.f32.max(c.people[i].intent.speed, 0.0)
+        c.people[i].life.speed = c.people[i].intent.speed
+        if due {
+            let lead: u64 = if every > 1 && c.people[i].have_pose { every } else { 0 }
+            let whole = c.people[i].real.to_u64()
+            let target = whole + lead
+            let steps = if target > c.people[i].taken { target - c.people[i].taken } else { 0 }
+            if steps > 120 { steps = 120 }
+            for _ in 0..steps { c.people[i].life.step(s.kit) }
+            c.people[i].taken = target
+            if !c.people[i].have_pose {
+                sample(s, mut c.people[i], level == 0, dt, cam)
+                c.people[i].from = c.people[i].to.clone()
+                c.people[i].have_pose = true
+            } else {
+                c.people[i].from = c.people[i].to.clone()
+                sample(s, mut c.people[i], level == 0, dt * every.to_f32(), cam)
+            }
+            c.people[i].since = 0
+            c.stats.posed += 1
+        } else { c.people[i].since += 1 }
+        let t = if every > 1 { std.f32.min(c.people[i].since.to_f32() / every.to_f32(), 1.0) } else { 1.0 }
+        if every == 1 {
+            c.people[i].shown = c.people[i].to.clone()
+        } else {
+            let shown: Vec<f32> = Vec.with_capacity(c.people[i].to.len())
+            for k in 0..c.people[i].to.len() { shown.push(c.people[i].from[k] + (c.people[i].to[k] - c.people[i].from[k]) * t) }
+            c.people[i].shown = shown
+        }
+        // A face that changed, a few a frame.
+        if level == 0 && in_view && faces_left > 0 {
+            if c.people[i].life.take_face(s.kit) is .Some(expression) {
+                for v in s.face.moved { c.people[i].now.vertices[v.to_u64()] = c.people[i].neutral.vertices[v.to_u64()] }
+                s.m.express(mut c.people[i].now, expression)
+                s.face.normals(c.people[i].now.vertices, s.indices[0], mut c.people[i].now_normals)
+                c.people[i].writing = be.render.FRAMES
+                faces_left -= 1
+                c.stats.faces += 1
+            }
+        }
+        if c.people[i].writing > 0 && c.people[i].have[0] {
+            for (first, count) in s.face.runs {
+                c.people[i].meshes[0].reshape(first, c.people[i].now.vertices.slice(first, first + count), c.people[i].now_normals.slice(first, first + count))?
+            }
+            c.people[i].writing -= 1
+        }
+        s.palette.write(i.to_u32(), c.people[i].shown)?
+        // Their eyes, where they are now.
+        if level < q.eyes_below {
+            for side in 0..2u64 {
+                if eye_in_world(s, c.people[i], side) is .Some(e) { c.people[i].meshes[level].parts[1 + side].eye = .Some(e) }
+            }
+        }
+        let mesh = c.people[i].meshes[level].clone()
+        mesh.set_slot(i.to_u32())
+        // Shadows are cast by the simplest body, which is plenty for a soft edge.
+        let shadow: Option<be.render.Mesh> = .None
+        if level < 2 && in_range {
+            if !c.people[i].have[2] {
+                c.people[i].meshes[2] = make_mesh(s, q, mut c.people[i], 2)?
+                c.people[i].have[2] = true
+            }
+            let simple = c.people[i].meshes[2].clone()
+            simple.set_slot(i.to_u32())
+            shadow = .Some(simple)
+        }
+        let h = c.people[i].intent.heading
+        scene.objects.push(be.render.Object {
+            mesh, model: be.core.Float4x4.translate(at).mul(be.render.rotate_y(h)), casts_shadow: in_range, floor: false, visible: in_view, shadow
+        })
+        if in_view {
+            c.stats.drawn[level] += 1
+            c.stats.triangles += s.indices[level].len() / 3
+        }
+    }
+}

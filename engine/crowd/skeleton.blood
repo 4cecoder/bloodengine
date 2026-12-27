@@ -1,0 +1,151 @@
+/// What the card needs of a body's skinning: the joint matrices, and for each vertex which joints it follows and by how
+/// much. `Model` keeps these to itself, so this reads them from the file `tools/human/convert.py` writes, and finds
+/// the matrices as `Model.pose` does (its twist joints too), so that a vertex goes where `pose` puts it.
+namespace be.crowd
+
+/// How the skin follows the bones, from a model file.
+pub struct Skeleton {
+    pub vertices: u64
+    pub joints: u64
+    /// How many matrices there are: the joints and the twist joints that follow them.
+    pub skins: u64
+    priv follows: Vec<u64>
+    priv drivers: Vec<Option<u64>>
+    priv twist: Vec<f32>
+    priv orientations: Vec<be.core.Mat3>
+    priv bone_aligned: bool
+    /// Vertex v follows the skin joints `joint_of` from `starts[v]` up to `starts[v + 1]`, by `weight_of`.
+    pub starts: Vec<u64>
+    pub joint_of: Vec<u32>
+    pub weight_of: Vec<f32>
+}
+
+priv fn word(file: [u8], at: u64) -> u64 fails { be.human.BadModel } {
+    if at + 4 > file.len() { fail be.human.BadModel { why: "it ends too soon" } }
+    std.bytes.load_u32_le(file, at).to_u64()
+}
+
+priv fn float(file: [u8], at: u64) -> f32 fails { be.human.BadModel } { std.f32.from_bits(word(file, at)?.to_u32()) }
+
+priv fn vec3(file: [u8], at: u64) -> be.core.Vec3 fails { be.human.BadModel } {
+    be.core.Vec3 { x: float(file, at)?, y: float(file, at + 4)?, z: float(file, at + 8)? }
+}
+
+/// Reads the skinning of the model in `file`, which `Model.load` takes too.
+pub fn Skeleton.read(file: [u8]) -> Skeleton fails { be.human.BadModel } {
+    if file.len() < 56 || !std.bytes.eq(file[0..8], b"BEHUMAN2") { fail be.human.BadModel { why: "it isn't a Blood Engine human" } }
+    let vertices = word(file, 8)?
+    let joints = word(file, 12)?
+    let skins = word(file, 16)?
+    let influences = word(file, 32)?
+    let bone_aligned = word(file, 40)? != 0
+    if joints == 0 || vertices == 0 || skins == 0 || skins > be.render.JOINTS { fail be.human.BadModel { why: "its counts don't fit a rig" } }
+    let at: u64 = 56 + vertices * 12 + joints * 12 + joints * 4
+    let orientations: Vec<be.core.Mat3> = []
+    for j in 0..joints {
+        let o = at + j * 36
+        orientations.push(be.core.Mat3 { x: vec3(file, o)?, y: vec3(file, o + 12)?, z: vec3(file, o + 24)? })
+    }
+    at += joints * 36
+    let follows: Vec<u64> = []
+    let drivers: Vec<Option<u64>> = []
+    let twist: Vec<f32> = []
+    for i in 0..skins {
+        let f = word(file, at + i * 4)?
+        if f >= joints { fail be.human.BadModel { why: "a skin joint follows a joint that isn't there" } }
+        follows.push(f)
+        let d = word(file, at + skins * 4 + i * 4)?
+        drivers.push(if d == 0xffffffff { .None } else { .Some(d) })
+        let fraction = float(file, at + skins * 8 + i * 4)?
+        // A joint driven by itself already has all of its own twist.
+        twist.push(if drivers[i] == .Some(f) { fraction - 1.0 } else { fraction })
+    }
+    at += skins * 12
+    let starts: Vec<u64> = []
+    for v in 0..vertices + 1 { starts.push(word(file, at + v * 4)?) }
+    at += (vertices + 1) * 4
+    let joint_of: Vec<u32> = []
+    let weight_of: Vec<f32> = []
+    for i in 0..influences {
+        let j = word(file, at + i * 4)?
+        if j >= skins { fail be.human.BadModel { why: "a vertex follows a skin joint that isn't there" } }
+        joint_of.push(j.to_u32())
+        weight_of.push(float(file, at + influences * 4 + i * 4)?)
+    }
+    for v in 0..vertices {
+        if starts[v + 1] < starts[v] || starts[v + 1] > influences || starts[v + 1] - starts[v] > be.render.INFLUENCES {
+            fail be.human.BadModel { why: "a vertex follows too many joints for the card" }
+        }
+    }
+    Skeleton { vertices, joints, skins, follows, drivers, twist, orientations, bone_aligned, starts, joint_of, weight_of }
+}
+
+/// How far a rotation turns about `axis`, a unit vector: as `Model.pose` does it.
+priv fn twist_about(r: be.core.Vec3, axis: be.core.Vec3) -> f32 {
+    let h2 = 0.25 * r.dot(r)
+    let small = h2 <= 1.0e-5
+    let h = std.f32.sqrt(h2)
+    let real = if small { 1.0 - h2 * (0.5 - h2 / 24.0) } else { be.core.cos(h) }
+    let scale = if small { 0.5 * (1.0 - h2 * (1.0 / 6.0 - h2 / 120.0)) } else { 0.5 * be.core.sin(h) / h }
+    2.0 * be.core.atan2(scale * r.dot(axis), real)
+}
+
+/// The matrices that pose a person: 12 numbers for each skin joint, as `Palette.write` takes them. `parents` are the
+/// model's, `at_rest` where this person's joints are at rest (`Shape.joints`), `rotations` an axis-angle for each joint,
+/// and `translation` where the hips are from where they are at rest. Replaces what is in `out`.
+pub fn Skeleton.matrices(s: Skeleton, parents: [Option<u64>], at_rest: [be.core.Vec3], rotations: [be.core.Vec3], translation: be.core.Vec3, mut out: Vec<f32>) {
+    let turns: Vec<be.core.Vec3> = Vec.with_capacity(s.joints)
+    for j in 0..s.joints {
+        let r = if j < rotations.len() { rotations[j] } else { be.core.Vec3.ZERO }
+        turns.push(if s.bone_aligned { s.orientations[j].mul_vec(r) } else { r })
+    }
+    let bones: Vec<be.human.Bone> = Vec.with_capacity(s.joints)
+    for j in 0..s.joints {
+        let turn = be.core.Mat3.from_axis_angle(turns[j])
+        let bone = match parents[j] {
+            .None => be.human.Bone { turn, at: at_rest[j].add(translation) }
+            .Some(p) => be.human.Bone { turn: bones[p].turn.mul(turn), at: bones[p].at.add(bones[p].turn.mul_vec(at_rest[j].sub(at_rest[p]))) }
+        }
+        bones.push(bone)
+    }
+    out.clear()
+    for i in 0..s.skins {
+        let f = s.follows[i]
+        let bone = bones[f]
+        let turn = match s.drivers[i] {
+            .None => bone.turn
+            .Some(driver) => {
+                let o = s.orientations[f]
+                let axis = be.core.Vec3.new(o.x.z, o.y.z, o.z.z)
+                bone.turn.mul(be.core.Mat3.from_axis_angle(axis.scale(s.twist[i] * twist_about(turns[driver], axis))))
+            }
+        }
+        be.render.push_joint(mut out, turn, bone.at.sub(turn.mul_vec(at_rest[f])))
+    }
+}
+
+/// Each vertex's joints and weights as the card takes them: `INFLUENCES` of each, the unused ones 0, for the vertices
+/// `keep` names (all of them if `keep` is empty).
+pub fn Skeleton.influences(s: Skeleton, keep: [u32]) -> (Vec<u32>, Vec<f32>) {
+    let n = if keep.len() == 0 { s.vertices } else { keep.len() }
+    let joints: Vec<u32> = Vec.with_capacity(n * be.render.INFLUENCES)
+    let weights: Vec<f32> = Vec.with_capacity(n * be.render.INFLUENCES)
+    for k in 0..n {
+        let v = if keep.len() == 0 { k } else { keep[k].to_u64() }
+        let from = s.starts[v]
+        let count = s.starts[v + 1] - from
+        for i in 0..be.render.INFLUENCES {
+            joints.push(if i < count { s.joint_of[from + i] } else { 0 })
+            weights.push(if i < count { s.weight_of[from + i] } else { 0.0 })
+        }
+    }
+    (joints, weights)
+}
+
+/// The skin joint that is joint `j` itself, with none of a twist's share: where its eyeballs and the like are carried.
+pub fn Skeleton.skin_of(s: Skeleton, j: u64) -> Option<u64> {
+    for i in 0..s.skins {
+        if s.follows[i] == j && s.drivers[i] is .None { return .Some(i) }
+    }
+    .None
+}

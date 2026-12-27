@@ -1,0 +1,265 @@
+/// Many people at once. Each is posed on the card from joint matrices; made in their own shape at three levels of detail
+/// (the full body, one of about 12,000 vertices, one of about 3,000), the level picked from how big they are on the
+/// screen; and updated less often the smaller or further they are. A mind elsewhere says what each does (`Intent`); this
+/// moves their bodies and fills the scene. Call `frame` once a frame, between moving the camera and `Renderer.frame`.
+namespace be.crowd
+
+/// No clip: walk, jog or stand as `speed` says.
+pub const NO_CLIP: u32 = 0xffffffff
+/// Levels of detail: 0 is the full body.
+pub const LEVELS: u64 = 3
+
+/// What someone is doing, as a mind says it: small and plain. The crowd does not move them: `Crowd.ground_speed` says
+/// how fast their legs are going, for whoever moves `at`.
+@derive(Copy)
+pub struct Intent {
+    /// Where their feet are, in metres, with y the ground there.
+    pub at: be.core.Vec3
+    /// Which way they face: 0 is towards +z, and a positive turn is towards +x.
+    pub heading: f32
+    /// Metres a second they are going at: 0 stands, a walk is about 1.4.
+    pub speed: f32
+    /// A clip to play on a loop (a number in the library, as `Library.clip` gives), or `NO_CLIP`.
+    pub clip: u32
+    /// What they look at, if `looking`: a point in the world. Their head, spine and eyes turn to it when they are near.
+    pub look: be.core.Vec3
+    pub looking: bool
+}
+
+pub fn Intent.standing(at: be.core.Vec3, heading: f32) -> Intent {
+    Intent { at, heading, speed: 0.0, clip: NO_CLIP, look: be.core.Vec3.ZERO, looking: false }
+}
+
+/// How the crowd spends its time.
+pub struct Quality {
+    /// Someone this many pixels tall or more is drawn as the full body, and under `middle_px` as the simplest.
+    pub full_px: f32
+    pub middle_px: f32
+    /// A level is not left until the size has gone this share past where it was entered, so that people on the edge don't flicker.
+    pub margin: f32
+    /// Frames between moving a person at each level.
+    pub every: [u64; 3]
+    /// At most this many faces are redone a frame.
+    pub faces: u64
+    /// Levels under this have skin drawn with the skin shader, and eyes with the eye shader; the rest are plain.
+    pub skin_below: u64
+    pub eyes_below: u64
+}
+
+/// Full detail from 450 pixels (about 4 mm a pixel, the full body's own size of triangle), the middle body from 260 and
+/// the simplest under that, which at 6 mm of error is under a pixel. Bodies and faces are moved at 60, 30 and 15 times a
+/// second. Only the full body has the skin and eye shaders, which cost more than all the triangles of the rest.
+pub fn Quality.standard() -> Quality { Quality { full_px: 450.0, middle_px: 260.0, margin: 0.2, every: [1, 2, 4], faces: 2, skin_below: 1, eyes_below: 1 } }
+
+/// What the last `frame` did.
+pub struct Stats {
+    pub people: u64
+    /// Drawn, by level; and drawn only for their shadows; and not at all.
+    pub drawn: [u64; 3]
+    pub shadows_only: u64
+    pub culled: u64
+    /// Bodies moved, faces redone, and triangles sent.
+    pub posed: u64
+    pub faces: u64
+    pub triangles: u64
+}
+
+/// The parts of a level that are drawn, as ranges of its indices: skin, the two eyes, teeth and tongue.
+@derive(Copy)
+priv struct Range { first: u32, count: u32 }
+
+priv struct Shared {
+    m: be.human.Model
+    sk: Skeleton
+    kit: be.life.Kit
+    limits: be.ik.Limits
+    levels: Vec<Level>
+    rigs: Vec<be.render.Rig>
+    /// Triangles over each level's vertices; level 0's is the full body's.
+    indices: Vec<Vec<u32>>
+    parts: Vec<Vec<Range>>
+    points: Vec<be.render.SkinPoint>
+    palette: be.render.Palette
+    face: FaceRegion
+    eye_rigs: Vec<Option<be.human.EyeRig>>
+    eye_skin: Vec<u64>
+    /// A mesh to stand in for one that isn't made.
+    nothing: be.render.Mesh
+}
+
+priv struct Person {
+    neutral: be.human.Shape
+    normals: Vec<be.core.Vec3>
+    /// The shape with the face it has now, and its normals, once someone is near enough to see it.
+    now: be.human.Shape
+    now_normals: Vec<be.core.Vec3>
+    has_now: bool
+    /// How many frames more to write what the face changed: a card keeps a copy of a buffer for each frame in flight.
+    writing: u64
+    legs: f32
+    body: be.ik.Body
+    life: be.life.Life
+    gaze: be.ik.LookState
+    eye: be.render.EyeLook
+    skin: be.render.SkinLook
+    plain: be.render.Material
+    meshes: Vec<be.render.Mesh>
+    have: Vec<bool>
+    intent: Intent
+    clock: f32
+    level: u64
+    far_for: f32
+    /// Life's steps taken, and the real steps (60 a second) that have gone by.
+    taken: u64
+    real: f64
+    have_pose: bool
+    since: u64
+    interval: u64
+    from: Vec<f32>
+    to: Vec<f32>
+    /// The joint matrices shown now.
+    shown: Vec<f32>
+}
+
+pub struct Crowd {
+    pub quality: Quality
+    pub stats: Stats
+    priv shared: Shared
+    priv people: Vec<Person>
+    priv base: u64
+    priv frame_no: u64
+    priv face_from: u64
+}
+
+pub struct CrowdError { pub why: str }
+
+priv fn part_ranges(l: Level) -> Vec<Range> {
+    let out: Vec<Range> = []
+    for material in [0u64, 2, 4, 5, 6] {
+        let (first, count) = l.range(material)
+        out.push(Range { first: first.to_u32(), count: count.to_u32() })
+    }
+    out
+}
+
+/// Each vertex's normal, from the triangles round it: bigger ones count for more.
+pub fn vertex_normals(vertices: [be.core.Vec3], indices: [u32]) -> Vec<be.core.Vec3> {
+    let out: Vec<be.core.Vec3> = Vec.filled(vertices.len(), be.core.Vec3.ZERO)
+    for t in 0..indices.len() / 3 {
+        let a = indices[t * 3].to_u64()
+        let b = indices[t * 3 + 1].to_u64()
+        let c = indices[t * 3 + 2].to_u64()
+        let faces = vertices[b].sub(vertices[a]).cross(vertices[c].sub(vertices[a]))
+        out[a] = out[a].add(faces)
+        out[b] = out[b].add(faces)
+        out[c] = out[c].add(faces)
+    }
+    for v in 0..out.len() { out[v] = out[v].scale(1.0 / std.f32.max(out[v].length(), 1.0e-8)) }
+    out
+}
+
+/// Gets ready for up to `capacity` people. `body` is body.behuman, `levels` body_lod.belod, and `kit` as `Kit.make` gives
+/// it. Takes a few seconds: how round and thick each part of the average body is, for skin.
+pub fn Crowd.new(body: [u8], levels: [u8], move kit: be.life.Kit, capacity: u32) -> Crowd needs { be.gfx.Gpu } fails { be.gfx.GpuError, be.human.BadModel, CrowdError } {
+    let m = be.human.Model.load(body.to_vec())?
+    let sk = Skeleton.read(body)?
+    let simpler = Level.read(levels, m.vertex_count())?
+    if simpler.len() != 2 { fail CrowdError { why: "this needs a file of two simpler bodies" } }
+    let limits = be.ik.Limits.human()
+    // The full body's triangles over its vertices, and its drawn parts.
+    let idx: Vec<u32> = []
+    for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+    let full_parts: Vec<Range> = []
+    for material in [be.human.Material.Skin, .LeftEyeOutside, .RightEyeOutside, .Teeth, .Tongue] {
+        let r = Range { first: 0, count: 0 }
+        for p in m.parts { if p.material == material { r = Range { first: p.first.to_u32(), count: p.count.to_u32() } } }
+        full_parts.push(r)
+    }
+    let average = m.shape([])
+    let rest_normals = vertex_normals(average.vertices, idx)
+    let shapes = be.render.shape_of(average.vertices, rest_normals, idx)
+    let marks = m.marks()
+    let points: Vec<be.render.SkinPoint> = []
+    for v in 0..shapes.len() {
+        points.push(be.render.SkinPoint { shape: shapes[v], lip: marks[v].lip, moist: marks[v].moist, finger: marks[v].finger, across: marks[v].across, along: marks[v].along })
+    }
+    let rigs: Vec<be.render.Rig> = []
+    let (joints, weights) = sk.influences([])
+    rigs.push(be.render.Rig.new(idx, joints, weights, points)?)
+    let indices: Vec<Vec<u32>> = [idx]
+    let parts: Vec<Vec<Range>> = [full_parts]
+    for l in simpler {
+        let own: Vec<be.render.SkinPoint> = []
+        for k in l.keep { own.push(points[k.to_u64()]) }
+        rigs.push(be.render.Rig.new(l.indices, l.joints, l.weights, own)?)
+        indices.push(l.indices.clone())
+        parts.push(part_ranges(l))
+    }
+    let (px, nx, ix) = be.render.plane(0.1, 0.1)
+    let nothing = be.render.Mesh.new(px, nx, ix, [], false)?
+    let eye_rigs: Vec<Option<be.human.EyeRig>> = [m.eye_rig(.LeftEyeOutside), m.eye_rig(.RightEyeOutside)]
+    let eye_skin: Vec<u64> = []
+    for name in ["left_eye", "right_eye"] {
+        let j = m.joint(name) ?? fail CrowdError { why: "the body has no eyes" }
+        eye_skin.push(sk.skin_of(j) ?? fail CrowdError { why: "an eye has no skin joint" })
+    }
+    let face = FaceRegion.find(m, indices[0])
+    let shared = Shared {
+        m, sk, kit, limits, levels: simpler, rigs, indices, parts, points
+        palette: be.render.Palette.new(capacity)?, face, eye_rigs, eye_skin, nothing
+    }
+    Crowd {
+        quality: Quality.standard()
+        stats: Stats { people: 0, drawn: [0, 0, 0], shadows_only: 0, culled: 0, posed: 0, faces: 0, triangles: 0 }
+        shared, people: [], base: 0, frame_no: 0, face_from: 0
+    }
+}
+
+pub fn Crowd.len(c: Crowd) -> u64 { c.people.len() }
+
+/// Adds someone made from `seed`: the same shape, face, skin and eyes each time, from any machine. Returns their number.
+pub fn Crowd.add(mut c: Crowd, seed: i64, intent: Intent) -> u64 fails { CrowdError } {
+    if c.people.len() >= c.shared.palette.people.to_u64() { fail CrowdError { why: "the crowd is full" } }
+    let s = c.shared
+    let random = be.core.Random.seeded(seed)
+    let shape = s.m.shape(s.m.random_identity(mut random, 0.8))
+    let eye = be.render.EyeLook.random(mut random)
+    let skin = be.render.SkinLook.of(0.1 + 0.8 * random.next_float())
+    skin.blood = 0.12
+    let colour = skin_colour(skin.tone, skin.blood)
+    let body = be.ik.Body.new(s.m, shape) catch { be.ik.NoJoint { name } => fail CrowdError { why: "the body has no $name" } }
+    let normals = vertex_normals(shape.vertices, s.indices[0])
+    let life = be.life.Life.born(seed, s.kit)
+    let people = c.people.len()
+    let interval: u64 = 1
+    c.people.push(Person {
+        neutral: shape, normals, now: be.human.Shape { vertices: [], joints: [] }, now_normals: [], has_now: false, writing: 0
+        legs: s.kit.lib.leg_ratio(s.m, shape), body, life, gaze: be.ik.LookState.new(), eye, skin
+        plain: be.render.Material.new(colour, 0.5, 0.0)
+        meshes: [s.nothing.clone(), s.nothing.clone(), s.nothing.clone()], have: [false, false, false]
+        intent, clock: random.next_float() * 10.0, level: 1, far_for: 0.0, taken: 0, real: 0.0, have_pose: false, since: 0, interval
+        from: [], to: [], shown: []
+    })
+    people
+}
+
+/// Says what someone is doing now.
+pub fn Crowd.set(mut c: Crowd, id: u64, intent: Intent) { c.people[id].intent = intent }
+
+/// How fast their legs are going, in metres a second: whoever moves them should move them by this. It follows the speed
+/// they were told to go at, no faster than someone can get up to it.
+pub fn Crowd.ground_speed(c: Crowd, id: u64) -> f32 { c.people[id].life.ground_speed() }
+
+/// Changes their mood, as `Life.mood` does.
+pub fn Crowd.mood(mut c: Crowd, id: u64, mix: [be.human.Amount]) fails { be.human.UnknownInput } {
+    c.people[id].life.mood(c.shared.kit, mix)?
+}
+
+/// The level of detail they were last drawn at.
+pub fn Crowd.level_of(c: Crowd, id: u64) -> u64 { c.people[id].level }
+
+/// This person's shape at rest, with their face as it is now if they are near enough for it to show.
+pub fn Crowd.shape_of(c: Crowd, id: u64) -> be.human.Shape {
+    let p = c.people[id]
+    if p.has_now { be.human.Shape { vertices: p.now.vertices.clone(), joints: p.neutral.joints.clone() } } else { be.human.Shape { vertices: p.neutral.vertices.clone(), joints: p.neutral.joints.clone() } }
+}
