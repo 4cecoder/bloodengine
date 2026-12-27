@@ -1,0 +1,111 @@
+/// A person's pose at one moment, and how poses mix.
+/// Rotations are quaternions, so that mixing goes the short way round and keeps its speed.
+namespace be.anim
+
+/// A turn, a unit quaternion. `w` is the cosine of half the angle.
+@derive(Copy, Eq)
+pub struct Quat {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub w: f32 = 1.0
+}
+
+pub const Quat.IDENTITY: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+
+@inline
+priv fn Quat.dot(a: Quat, b: Quat) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+
+@inline
+priv fn Quat.scale(a: Quat, s: f32) -> Quat { Quat { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s } }
+
+priv fn Quat.normalized(a: Quat) -> Quat { a.scale(1.0 / std.f32.sqrt(a.dot(a))) }
+
+/// `a` to `b` by `t`, from 0 to 1, the short way round, at a steady speed.
+pub fn Quat.slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let d = a.dot(b)
+    let other = if d < 0.0 { b.scale(-1.0) } else { b }
+    let cos = d.abs()
+    let sin = std.f32.sqrt(std.f32.max(1.0 - cos * cos, 0.0))
+    // Nearly the same turn: sin is too small to divide by.
+    if sin < 1.0e-4 {
+        return Quat { x: a.x + (other.x - a.x) * t, y: a.y + (other.y - a.y) * t, z: a.z + (other.z - a.z) * t, w: a.w + (other.w - a.w) * t }.normalized()
+    }
+    let angle = be.core.atan2(sin, cos)
+    let wa = be.core.sin((1.0 - t) * angle) / sin
+    let wb = be.core.sin(t * angle) / sin
+    Quat { x: a.x * wa + other.x * wb, y: a.y * wa + other.y * wb, z: a.z * wa + other.z * wb, w: a.w * wa + other.w * wb }.normalized()
+}
+
+/// The turn as one axis-angle vector, in radians, which is what `be.human` takes.
+pub fn Quat.to_axis_angle(q: Quat) -> be.core.Vec3 {
+    let flip = if q.w < 0.0 { -1.0 } else { 1.0 }
+    let v = be.core.Vec3.new(q.x * flip, q.y * flip, q.z * flip)
+    let length = v.length()
+    if length < 1.0e-6 { return v.scale(2.0) }
+    v.scale(2.0 * be.core.atan2(length, q.w * flip) / length)
+}
+
+/// Whether two quaternions are one turn. `q` and `-q` are.
+pub fn Quat.same_turn(a: Quat, b: Quat, within: f32) -> bool {
+    let s = if a.dot(b) < 0.0 { -1.0 } else { 1.0 }
+    (a.x - b.x * s).abs() <= within && (a.y - b.y * s).abs() <= within
+        && (a.z - b.z * s).abs() <= within && (a.w - b.w * s).abs() <= within
+}
+
+/// Each joint's turn from its parent, along the joint's own axes, and where the hips are.
+pub struct Pose {
+    pub turns: Vec<Quat>
+    /// How far the hips are from where they are at rest, in metres: the `translation` of `Model.pose`.
+    pub root: be.core.Vec3
+}
+
+pub fn Pose.rest(joints: u64) -> Pose { Pose { turns: Vec.filled(joints, Quat.IDENTITY), root: be.core.Vec3.ZERO } }
+
+/// What `Model.pose` takes as `rotations`.
+pub fn Pose.rotations(p: Pose) -> Vec<be.core.Vec3> {
+    let out: Vec<be.core.Vec3> = Vec.with_capacity(p.turns.len())
+    for q in p.turns { out.push(q.to_axis_angle()) }
+    out
+}
+
+/// The same pose, with the hips' movement times `by`, for someone whose legs are that much longer.
+pub fn Pose.stride(p: Pose, by: f32) -> Pose { Pose { turns: p.turns.clone(), root: p.root.scale(by) } }
+
+/// From `a` to `b` as `amount` goes from 0 to 1: a crossfade. The poses need the same joints.
+pub fn Pose.mix(a: Pose, b: Pose, amount: f32) -> Pose {
+    assert a.turns.len() == b.turns.len()
+    let turns: Vec<Quat> = Vec.with_capacity(a.turns.len())
+    for j in 0..a.turns.len() { turns.push(a.turns[j].slerp(b.turns[j], amount)) }
+    Pose { turns, root: a.root.add(b.root.sub(a.root).scale(amount)) }
+}
+
+/// `base`, with `over` on top: joint j takes `weights[j]` times `amount` of `over`, so 0 leaves it as it is
+/// in `base`. A joint past the end of `weights` is left alone. The hips' movement follows joint 0.
+pub fn Pose.layer(base: Pose, over: Pose, weights: [f32], amount: f32) -> Pose {
+    assert base.turns.len() == over.turns.len()
+    let turns: Vec<Quat> = Vec.with_capacity(base.turns.len())
+    for j in 0..base.turns.len() {
+        let w = if j < weights.len() { weights[j] * amount } else { 0.0 }
+        turns.push(if w == 0.0 { base.turns[j] } else { base.turns[j].slerp(over.turns[j], w) })
+    }
+    let w0 = if weights.len() > 0 { weights[0] * amount } else { 0.0 }
+    Pose { turns, root: base.root.add(over.root.sub(base.root).scale(w0)) }
+}
+
+/// A joint that the body doesn't have.
+pub struct NoJoint { pub name: str }
+
+/// Weights of 1 for the joints named and everything below them, 0 for the rest: `weights` of `Pose.layer`.
+/// "spine_1" is the upper body, and ["left_leg", "right_leg"] the legs.
+pub fn mask(m: be.human.Model, names: [str]) -> Vec<f32> fails { NoJoint } {
+    let out: Vec<f32> = Vec.filled(m.joint_count(), 0.0)
+    for name in names {
+        if m.joint(name) is .Some(j) { out[j] = 1.0 } else { fail NoJoint { name: name.clone() } }
+    }
+    // A joint's parent comes before it.
+    for j in 1..m.joint_count() {
+        if m.parents[j] is .Some(p) && out[p] > 0.0 { out[j] = 1.0 }
+    }
+    out
+}

@@ -1,0 +1,568 @@
+/// Deltas: a world as what changed from another world, its base, region by region.
+/// Ported from PurrNet Cheetah, engine/src/delta.c and engine/include/purr/delta.h (MIT).
+///
+/// A delta: its flags (1: regions are XOR'd with the base's), the world's hash, then each part's
+/// numbers and regions. A part's regions go as tokens: how many are the same as the base's, then
+/// the stride and bytes of the one after them, and at its end, how many more are the same. Bytes
+/// go as runs: (zeros, literal count, literal bytes) repeated, the counts as varints.
+///
+/// Left out, as they belong to the asset store (delta_asset.h, not in the porting plan yet):
+/// `purr_delta_asset_region`, `purr_delta_asset_page` and the writer's `assets` flag. The runs are
+/// written a byte at a time where Cheetah goes 8 at a time: the bytes are the same.
+///
+/// `ByteWriter` and `ByteReader` are Cheetah's `purr_writer` and `purr_reader` (engine/src/net.c).
+/// be.net has them too, but be.state depends on be.core alone, so these are its own.
+namespace be.state
+
+/// Out of room, it sets `overflow` and writes nothing more, and no write is ever half done.
+priv struct ByteWriter {
+    data: Vec<u8>
+    capacity: u64
+    overflow: bool = false
+}
+
+/// A writer that grows as it needs, to what Cheetah's 32-bit sizes hold.
+priv fn ByteWriter.growing() -> ByteWriter { ByteWriter { data: [], capacity: 0xffffffff } }
+
+priv fn ByteWriter.bounded(capacity: u64) -> ByteWriter { ByteWriter { data: [], capacity } }
+
+priv fn ByteWriter.room(mut w: ByteWriter, size: u64) -> bool {
+    if w.overflow || w.capacity - w.data.len() < size {
+        w.overflow = true
+        return false
+    }
+    true
+}
+
+priv fn ByteWriter.put_u64(mut w: ByteWriter, v: u64) {
+    if !w.room(8) { return }
+    for i in 0..8u64 { w.data.push((v >> (8 * i)).to_u8()) }
+}
+
+priv fn ByteWriter.put_bytes(mut w: ByteWriter, v: [u8]) {
+    if w.room(v.len()) { w.data.push_bytes(v) }
+}
+
+priv fn ByteWriter.put_varint(mut w: ByteWriter, v: u32) { w.put_varint64(v.to_u64()) }
+
+priv fn ByteWriter.put_varint64(mut w: ByteWriter, v: u64) {
+    let bytes: Vec<u8> = []
+    let rest = v
+    while rest >= 0x80 {
+        bytes.push((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    bytes.push(rest.to_u8())
+    w.put_bytes(bytes.view_of())
+}
+
+/// Reads bytes that came from anyone: past the end, it sets `failed` and gives zeros.
+priv struct ByteReader {
+    data: Vec<u8>
+    at: u64 = 0
+    failed: bool = false
+}
+
+priv fn ByteReader.new(data: [u8]) -> ByteReader {
+    let own: Vec<u8> = []
+    own.push_bytes(data)
+    ByteReader { data: own }
+}
+
+priv fn ByteReader.left(r: ByteReader) -> u64 { r.data.len() - r.at }
+
+priv fn ByteReader.take(mut r: ByteReader, size: u64) -> bool {
+    if r.failed || r.left() < size {
+        r.failed = true
+        return false
+    }
+    r.at += size
+    true
+}
+
+priv fn ByteReader.get_u8(mut r: ByteReader) -> u8 {
+    if !r.take(1) { return 0 }
+    r.data[r.at - 1]
+}
+
+priv fn ByteReader.get_u64(mut r: ByteReader) -> u64 {
+    if !r.take(8) { return 0 }
+    let v: u64 = 0
+    for i in 0..8u64 { v = v | (r.data[r.at - 8 + i].to_u64() << (8 * i)) }
+    v
+}
+
+/// The next `size` bytes, as a range of the data, or none of them when there aren't that many.
+priv fn ByteReader.get_range(mut r: ByteReader, size: u64) -> Option<[u8]> {
+    if !r.take(size) { return .None }
+    .Some(r.data.view_of()[r.at - size..r.at])
+}
+
+/// `last` is the final group's shift, and `most` the largest byte that fits there.
+priv fn ByteReader.varint(mut r: ByteReader, last: u64, most: u8) -> u64 {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while shift <= last {
+        let byte = r.get_u8()
+        if shift == last && byte > most { break }
+        v = v | ((byte & 0x7f).to_u64() << shift)
+        if (byte & 0x80) == 0 { return v }
+        shift += 7
+    }
+    r.failed = true
+    0
+}
+
+priv fn ByteReader.get_varint(mut r: ByteReader) -> u32 { r.varint(28, 0x0f).to_u32() }
+priv fn ByteReader.get_varint64(mut r: ByteReader) -> u64 { r.varint(63, 0x01) }
+
+priv const FLAG_XOR: u32 = 1
+priv const MAX_STRIDE: u32 = 127 // So it takes a byte
+priv const SAMPLE: u64 = 128
+
+// ---------------------------------------------------------------------------
+// Bytes, as runs of zeros and literals
+
+/// Byte `i` of `d`, XOR'd with the one `stride` before it (0: none).
+priv fn filtered(d: [u8], stride: u64, i: u64) -> u8 {
+    if stride != 0 && i >= stride { d[i] ^ d[i - stride] } else { d[i] }
+}
+
+/// `d`, filtered by `stride`, as runs.
+priv fn put_runs(mut w: ByteWriter, d: [u8], stride: u64) {
+    let size = d.len()
+    let i: u64 = 0
+    while i < size {
+        let zeros_from = i
+        while i < size && filtered(d, stride, i) == 0 { i += 1 }
+        // A literal ends at two zeros in a row
+        let literal_from = i
+        while i < size {
+            if filtered(d, stride, i) == 0 && (i + 1 >= size || filtered(d, stride, i + 1) == 0) { break }
+            i += 1
+        }
+        let literal = i - literal_from
+        w.put_varint((literal_from - zeros_from).to_u32())
+        w.put_varint(literal.to_u32())
+        if literal == 0 { continue }
+        let bytes: Vec<u8> = []
+        for k in literal_from..i { bytes.push(filtered(d, stride, k)) }
+        w.put_bytes(bytes.view_of())
+        if w.overflow { return }
+    }
+}
+
+/// How many of the bytes of `d` from `from` to `to`, filtered by `stride`, aren't zero: about what
+/// they take as runs.
+priv fn nonzero_bytes(d: [u8], from: u64, to: u64, stride: u64) -> u64 {
+    let count: u64 = 0
+    for i in from..to {
+        if filtered(d, stride, i) != 0 { count += 1 }
+    }
+    count
+}
+
+/// The same for a sample of `d`: all of it when it's few bytes, else 4 stretches of SAMPLE bytes
+/// across it.
+priv fn sampled_nonzero(d: [u8], stride: u64) -> u64 {
+    let size = d.len()
+    if size <= 8 * SAMPLE { return nonzero_bytes(d, 0, size, stride) }
+    let count: u64 = 0
+    for k in 0..4u64 {
+        let from = size * k / 4
+        count += nonzero_bytes(d, from, from + SAMPLE, stride)
+    }
+    count
+}
+
+/// Whether any 4 bytes of a run, from its start, are one of the other NaN's (or an int at or
+/// above 2143289344).
+priv fn nan_any(data: [u8]) -> bool {
+    for i in 0..data.len() / 4 {
+        let word = std.bytes.load_u32_le(data, i * 4)
+        if word >= 0x7fc00000 && word < 0x80000000 { return true }
+    }
+    false
+}
+
+/// A copy of a run with every 4 bytes that are the other NaN's the one, as the hashes read it.
+priv fn nan_words(from: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(from)
+    for i in 0..from.len() / 4 {
+        let at = i * 4
+        let word = std.bytes.load_u32_le(from, at)
+        if word == 0x7fc00000 || word == 0x7ff80000 {
+            let fixed = word | 0x80000000
+            for j in 0..4u64 { out[at + j] = (fixed >> (8 * j).to_u32()).to_u8() }
+        }
+    }
+    out
+}
+
+/// The base two machines share has the same hash on both, and may hold another NaN's bits on one
+/// than on the other. So what a region is XOR'd with is the base with those the one, which is the
+/// same on both.
+priv fn shared_base(base: [u8]) -> Vec<u8> {
+    if nan_any(base) { return nan_words(base) }
+    let own: Vec<u8> = []
+    own.push_bytes(base)
+    own
+}
+
+/// A region: `now` XOR'd with `base`, which is zeros past its end, then filtered by whichever
+/// stride leaves the fewest bytes that aren't zero in a sample of it: none, a few small ones, or
+/// `stride`, the size of what's in it.
+priv fn put_bytes(mut w: ByteWriter, now: [u8], own_base: Option<[u8]>, stride: u32) {
+    let size = now.len()
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(now)
+    if own_base is .Some(given) {
+        let kept = if given.len() > size { given[0..size] } else { given }
+        if kept.len() > 0 {
+            let base = shared_base(kept)
+            for i in 0..kept.len() { bytes[i] = now[i] ^ base[i] }
+        }
+    }
+    let strides: [u32; 5] = [1, 2, 4, 8, stride]
+    let count: u64 = if stride == 1 || stride == 2 || stride == 4 || stride == 8 { 4 } else { 5 }
+    let best: u32 = 0
+    let fewest = sampled_nonzero(bytes.view_of(), 0)
+    let k: u64 = 0
+    while k < count && fewest > 0 {
+        let s = strides[k]
+        k += 1
+        if s == 0 || s > MAX_STRIDE || s.to_u64() >= size { continue }
+        let left = sampled_nonzero(bytes.view_of(), s.to_u64())
+        if left + left / 8 < fewest { // Only for a real gain: on noise, any stride is as good
+            fewest = left
+            best = s
+        }
+    }
+    w.put_varint(best)
+    put_runs(mut w, bytes.view_of(), best.to_u64())
+}
+
+/// Into `out`, its bytes over zeros, or over the base's bytes when XOR'd. False at runs that don't
+/// fit.
+priv fn get_over(mut r: ByteReader, mut out: [u8], base: Option<[u8]>) -> bool {
+    let size = out.len()
+    let stride = r.get_varint().to_u64()
+    if r.failed || stride > MAX_STRIDE.to_u64() { return false }
+    // Over the base's bytes and zeros past them, or filtered over zeros, then unfiltered and
+    // XOR'd with the base's
+    let has_base = if base is .Some(b) { b.len() > 0 } else { false }
+    for i in 0..size { out[i] = 0 }
+    if stride == 0 && has_base {
+        if base is .Some(b) {
+            let had = if b.len() < size { b.len() } else { size }
+            for i in 0..had { out[i] = b[i] }
+        }
+    }
+    let at: u64 = 0
+    while at < size {
+        let zeros = r.get_varint().to_u64()
+        let literal = r.get_varint().to_u64()
+        if r.failed || (zeros == 0 && literal == 0) || zeros > size - at || literal > size - at - zeros { return false }
+        at += zeros
+        let .Some(bytes) = r.get_range(literal) else { return false }
+        for k in 0..literal { out[at + k] = out[at + k] ^ bytes[k] }
+        at += literal
+    }
+    if stride == 0 { return true }
+    for i in stride..size { out[i] = out[i] ^ out[i - stride] }
+    if base is .Some(b) {
+        for k in 0..(if b.len() < size { b.len() } else { size }) { out[k] = out[k] ^ b[k] }
+    }
+    true
+}
+
+priv fn get_bytes(mut r: ByteReader, mut out: [u8], own_base: Option<[u8]>) -> bool {
+    if own_base is .Some(given) {
+        let kept = if given.len() > out.len() { given[0..out.len()] } else { given }
+        let base = shared_base(kept)
+        // The base's full length counts where it is XOR'd, as Cheetah has it, but only as far as `out`
+        return get_over(mut r, mut out, .Some(base.view_of()))
+    }
+    get_over(mut r, mut out, .None)
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// Writing a delta. Its bytes grow as they need.
+pub struct DeltaWriter {
+    priv bytes: ByteWriter
+    /// Regions are XOR'd with the base's.
+    priv xor: bool
+    /// Which regions to send is what the receiver said it needs.
+    priv by_need: bool
+    priv need: ByteReader
+    /// The run of `need` being read: regions it needs, or has.
+    priv lacking: bool = true
+    /// ...and how many more of them.
+    priv left: u32 = 0
+    /// Regions the same as the base's since the last one sent.
+    priv same: u32 = 0
+}
+
+/// A delta from `base` (a world both have), or from what the receiver said it needs (`need`, from
+/// `Needs.runs`), or from nothing (neither), of a world whose hash is `hash`.
+pub fn DeltaWriter.begin(base: bool, need: Option<[u8]>, hash: u64) -> DeltaWriter {
+    let by_need = need is .Some(_)
+    let d = DeltaWriter {
+        bytes: ByteWriter.growing()
+        xor: base && !by_need
+        by_need
+        need: if need is .Some(n) { ByteReader.new(n) } else { ByteReader.new([]) }
+    }
+    d.bytes.put_varint(if d.xor { FLAG_XOR } else { 0 })
+    d.bytes.put_u64(hash)
+    d
+}
+
+/// A part's number.
+pub fn DeltaWriter.number(mut d: DeltaWriter, v: u32) { d.bytes.put_varint(v) }
+
+/// ...of 64 bits, a varint as small as the 32-bit one's.
+pub fn DeltaWriter.number64(mut d: DeltaWriter, v: u64) { d.bytes.put_varint64(v) }
+
+/// Whether the receiver lacks the next region, by what it said.
+priv fn DeltaWriter.lacks_next(mut d: DeltaWriter) -> bool {
+    while d.left == 0 {
+        if d.need.at >= d.need.data.len() || d.need.failed { // Past what it said: everything
+            d.lacking = true
+            d.left = 0xffffffff
+            break
+        }
+        d.left = d.need.get_varint()
+        d.lacking = !d.lacking
+        if d.need.failed { d.left = 0 }
+    }
+    if d.left != 0xffffffff { d.left -= 1 }
+    d.lacking
+}
+
+/// The next region: `now`, and the base's region in its place (none when the base has none
+/// there), `same` when it's known to be the same (its page). `stride`: the size of each thing in
+/// it (a row of a column, a cell), 0 when they vary.
+pub fn DeltaWriter.region(mut d: DeltaWriter, now: [u8], base: Option<[u8]>, same: bool, stride: u32) {
+    let send: bool = true
+    if d.by_need {
+        send = d.lacks_next()
+    } else if d.xor && base is .Some(b) {
+        send = !(b.len() == now.len() && (same || b == now))
+    }
+    if !send {
+        d.same += 1
+        return
+    }
+    d.bytes.put_varint(d.same)
+    d.same = 0
+    put_bytes(mut d.bytes, now, if d.xor { base } else { .None }, stride)
+}
+
+/// For a part that reads what the receiver said before it writes anything: what it said of the
+/// next region it answered. Each answer is asked for once, in the list's order.
+pub fn DeltaWriter.lacks(mut d: DeltaWriter) -> bool { d.lacks_next() }
+
+/// A region written by what the receiver said, `lacks`: whole, or left out as the base's.
+pub fn DeltaWriter.asked(mut d: DeltaWriter, now: [u8], lacks: bool) {
+    if !lacks {
+        d.same += 1
+        return
+    }
+    d.bytes.put_varint(d.same)
+    d.same = 0
+    put_bytes(mut d.bytes, now, .None, 0)
+}
+
+/// The end of a part's regions.
+pub fn DeltaWriter.close(mut d: DeltaWriter) {
+    d.bytes.put_varint(d.same)
+    d.same = 0
+}
+
+/// The delta; none when it grew past what 32 bits hold.
+pub fn DeltaWriter.end(move d: DeltaWriter) -> Option<Vec<u8>> {
+    if d.bytes.overflow { return .None }
+    .Some(std.mem.take(mut d.bytes.data))
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+/// Reading one into an empty world.
+pub struct DeltaReader {
+    priv bytes: ByteReader
+    priv xor: bool
+    /// `same` was read, and the region after those hasn't been.
+    priv token: bool = false
+    /// Regions left that are the same as the base's.
+    priv same: u32 = 0
+    /// The hash of the world it makes.
+    pub hash: u64 = 0
+}
+
+/// Its start; none at anything that isn't a delta of that base. `base`: whether there's one.
+pub fn DeltaReader.open(data: [u8], base: bool) -> Option<DeltaReader> {
+    let d = DeltaReader { bytes: ByteReader.new(data), xor: false }
+    let flags = d.bytes.get_varint()
+    d.hash = d.bytes.get_u64()
+    d.xor = (flags & FLAG_XOR) != 0
+    if d.bytes.failed || (flags & ~FLAG_XOR) != 0 || (d.xor && !base) { return .None }
+    .Some(d)
+}
+
+pub fn DeltaReader.get_number(mut d: DeltaReader) -> u32 { d.bytes.get_varint() }
+
+pub fn DeltaReader.get_number64(mut d: DeltaReader) -> u64 { d.bytes.get_varint64() }
+
+/// Whether the next region is the same as the base's; else its bytes are next.
+priv fn DeltaReader.next_same(mut d: DeltaReader) -> bool {
+    if !d.token {
+        d.same = d.bytes.get_varint()
+        d.token = true
+    }
+    if d.same != 0 {
+        d.same -= 1
+        return true
+    }
+    d.token = false
+    false
+}
+
+/// The next region into `out`, from the base's region in its place (none for none). False at a
+/// delta that isn't of that base; `out` is then whatever was made of it.
+pub fn DeltaReader.get(mut d: DeltaReader, mut out: [u8], base: Option<[u8]>) -> bool {
+    if d.bytes.failed { return false }
+    if d.next_same() {
+        if d.bytes.failed { return false }
+        let .Some(b) = base else { return false }
+        if b.len() != out.len() { return false }
+        for i in 0..b.len() { out[i] = b[i] }
+        return true
+    }
+    get_bytes(mut d.bytes, mut out, if d.xor { base } else { .None })
+}
+
+/// The same as a page of `page_size` bytes, with `refs` references: the base's own page when it's
+/// the same and `share` (it's the page the part would make), else a new one. `size` of its bytes
+/// are in use, and `base_size` of the base's. None if the delta is broken, or if the pages it
+/// makes would take more than the budget (`Pages.budget_begin`).
+pub fn DeltaReader.page(mut d: DeltaReader, mut ps: Pages, size: u32, page_size: u32, refs: u32, base: Option<PageId>, base_size: u32, share: bool) -> Option<PageId> {
+    if d.bytes.failed || size > page_size { return .None }
+    // The base's bytes, as far as they're in use, for a delta XOR'd with it
+    let from: Vec<u8> = []
+    if d.xor && base is .Some(b) {
+        let held = ps.slots[b.index].size
+        from.push_bytes(ps.data(b)[0..(if base_size < held { base_size } else { held }).to_u64()])
+    }
+    if d.next_same() {
+        if d.bytes.failed || base_size != size { return .None }
+        let .Some(b) = base else { return .None }
+        if share {
+            ps.retain_more(b, refs)
+            return .Some(b)
+        }
+        if !ps.budget_take(PAGE_HEADER + page_size.to_u64()) { return .None }
+        let p = ps.new_page(page_size)
+        ps.slots[p.index].refs = refs
+        for i in 0..size.to_u64() { ps.slots[p.index].data[i] = ps.slots[b.index].data[i] }
+        return .Some(p)
+    }
+    if !ps.budget_take(PAGE_HEADER + page_size.to_u64()) { return .None }
+    let p = ps.new_page(page_size)
+    ps.slots[p.index].refs = refs
+    let out = ps.data_mut(p, size.to_u64())
+    if !get_bytes(mut d.bytes, mut out, if d.xor && base is .Some(_) { .Some(from.view_of()) } else { .None }) {
+        ps.release(p, refs)
+        return .None
+    }
+    .Some(p)
+}
+
+/// The end of a part's regions: false if the delta says there are more.
+pub fn DeltaReader.closed(mut d: DeltaReader) -> bool {
+    if !d.token {
+        d.same = d.bytes.get_varint()
+        d.token = true
+    }
+    let ok = !d.bytes.failed && d.same == 0
+    d.token = false
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// What a base lacks: a world's regions' hashes, read part by part, against the base's regions in
+// the same places. The answer is runs, alternately of regions it has and lacks, starting with ones
+// it has, as varints, as many as fit: past them, it lacks everything.
+
+pub struct Needs {
+    /// The hashes: each part's count of regions, then theirs.
+    priv list: ByteReader
+    priv runs: ByteWriter
+    /// The run being counted.
+    priv lacking: bool = false
+    priv run: u32 = 0
+    /// Out of room: the rest is lacking.
+    priv full: bool = false
+}
+
+/// Reads `hashes`; the answer may take `capacity` bytes.
+pub fn Needs.begin(hashes: [u8], capacity: u64) -> Needs {
+    Needs { list: ByteReader.new(hashes), runs: ByteWriter.bounded(capacity) }
+}
+
+/// Ends the run being counted.
+priv fn Needs.end_run(mut n: Needs) {
+    if n.full { return }
+    n.runs.put_varint(n.run)
+    if n.runs.overflow { n.full = true } // What didn't fit, it lacks
+}
+
+priv fn Needs.add(mut n: Needs, lacking: bool) {
+    if lacking != n.lacking {
+        n.end_run()
+        n.lacking = lacking
+        n.run = 0
+    }
+    n.run += 1
+}
+
+/// The next part's count of regions.
+pub fn Needs.count(mut n: Needs) -> u32 {
+    let count = n.list.get_varint()
+    // Each has a hash: no more than the list has room for
+    if count.to_u64() > n.list.left() / 8 { n.list.failed = true }
+    if n.list.failed { 0 } else { count }
+}
+
+/// The next region: whether the base has one in its place, and its hash. Says whether the base's
+/// is the one listed.
+pub fn Needs.put(mut n: Needs, have: bool, hash: u64) -> bool {
+    let theirs = n.list.get_u64()
+    let lacking = n.list.failed || !have || hash != theirs
+    n.add(lacking)
+    !lacking
+}
+
+/// The next region of the list, of which nothing is said: for a part whose first answer says the
+/// rest aren't asked for.
+pub fn Needs.skip(mut n: Needs) { let _ = n.list.get_u64() }
+
+/// The next part, a single region at `data`.
+pub fn Needs.one(mut n: Needs, data: [u8]) {
+    let count = n.count()
+    for i in 0..count.to_u64() { n.put(i == 0, if i == 0 { be.core.hash(data) } else { 0 }) }
+}
+
+/// The runs' size; 0 (lacking everything) if the hashes weren't a list.
+pub fn Needs.end(mut n: Needs) -> u64 {
+    if n.list.failed || n.list.at != n.list.data.len() { return 0 }
+    if !n.lacking { n.end_run() } // A last run of lacking ones goes without saying
+    n.runs.data.len()
+}
+
+/// The runs, once `end` has said how many bytes they are.
+pub fn Needs.runs(n: Needs) -> [u8] { n.runs.data.view_of() }

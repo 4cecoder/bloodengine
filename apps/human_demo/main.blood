@@ -1,0 +1,110 @@
+/// Run tools/human/build.sh once, then `blood run --release human_demo.main`.
+namespace human_demo
+
+priv const MODEL: str = "assets/human/body.behuman"
+priv const FACES_MODEL: str = "assets/human/faces.benet"
+priv const FACES: [str; 4] = ["happy", "surprise", "wink_left", "snarl"]
+priv const OUT: str = "out/people.obj"
+priv const PEOPLE: u32 = 4
+priv const FRAMES: u64 = 60
+
+/// `name` turned by `r`, along the bone's own axes.
+priv fn turn(m: be.human.Model, mut pose: Vec<be.core.Vec3>, name: str, r: be.core.Vec3) {
+    if m.joint(name) is .Some(j) { pose[j] = r }
+}
+
+priv fn material_name(material: be.human.Material) -> str {
+    match material {
+        .Skin => "skin"
+        .LeftEyeInside => "left_eye_inside"
+        .LeftEyeOutside => "left_eye_outside"
+        .RightEyeInside => "right_eye_inside"
+        .RightEyeOutside => "right_eye_outside"
+        .Teeth => "teeth"
+        .Tongue => "tongue"
+    }
+}
+
+priv fn millis(from: u64, to: u64) -> f64 { (to - from).to_f64() / 1000000.0 }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(MODEL)? {
+        std.sys.Stdio.eprintln("$MODEL isn't there: run tools/human/build.sh first")
+        return 1
+    }
+    let start = std.perf.now_ns()
+    let m = be.human.Model.load(std.sys.Fs.read(MODEL)?) catch {
+        be.human.BadModel { why } => {
+            std.sys.Stdio.eprintln("$MODEL: $why")
+            return 1
+        }
+        _ => ?
+    }
+    std.sys.Stdio.write_out("loaded ${m.vertex_count()} vertices, ${m.joint_count()} joints in ${millis(start, std.perf.now_ns())} ms\n")?
+
+    let faces = be.human.Net.load(std.sys.Fs.read(FACES_MODEL)?) catch {
+        be.human.BadModel { why } => {
+            std.sys.Stdio.eprintln("$FACES_MODEL: $why")
+            return 1
+        }
+        _ => ?
+    }
+    if !m.takes_expression(faces) {
+        std.sys.Stdio.eprintln("$FACES_MODEL is for another model")
+        return 1
+    }
+
+    let random = be.core.Random.seeded(2026)
+    let obj = std.bytes.Bytes.new()
+    for p in 0..PEOPLE {
+        let before = std.perf.now_ns()
+        let shape = m.shape(m.random_identity(mut random, 0.8))
+        let shaped = std.perf.now_ns()
+        let face = faces.sample(mut random, [be.human.Amount { of: FACES[p.to_u64()], is: 1.0 }]) catch {
+            be.human.UnknownInput { name } => {
+                std.sys.Stdio.eprintln("$FACES_MODEL has no $name")
+                return 1
+            }
+        }
+        m.express(mut shape, face)
+        let faced = std.perf.now_ns()
+        let pose: Vec<be.core.Vec3> = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+        for side in ["left", "right"] {
+            for joint in ["arm", "elbow", "leg", "knee"] {
+                turn(m, mut pose, "${side}_$joint", be.core.Vec3.new(random.next_float_between(-0.3, 0.3), 0.0, random.next_float_between(-0.4, 0.4)))
+            }
+        }
+        let at = be.core.Vec3.new(p.to_f32() * 1.4, 0.0, 0.0)
+        // Each frame moves, and is used, so none of the work can be skipped.
+        let sway = pose.clone()
+        let used: f32 = 0.0
+        let posing = std.perf.now_ns()
+        for frame in 0..FRAMES {
+            sway[0] = be.core.Vec3.new(0.0, frame.to_f32() * 0.01, 0.0)
+            let moved = m.pose(shape, sway, at)
+            for v in moved { used += v.x }
+        }
+        let posed = std.perf.now_ns()
+        let vertices = m.pose(shape, pose, at)
+        std.sys.Stdio.write_out("person ${p + 1}, ${FACES[p.to_u64()]}: shape ${millis(before, shaped)} ms, face ${millis(shaped, faced)} ms, pose ${millis(posing, posed) / FRAMES.to_f64()} ms a frame (checksum $used)\n")?
+
+        let normals = m.normals(vertices)
+        obj.push_str("o person_${p + 1}\n")
+        for v in vertices { obj.push_str("v ${v.x} ${v.y} ${v.z}\n") }
+        for n in normals { obj.push_str("vn ${n.x} ${n.y} ${n.z}\n") }
+        for c in m.corners { obj.push_str("vt ${c.u} ${c.v}\n") }
+        for part in m.parts {
+            obj.push_str("usemtl ${material_name(part.material)}\n")
+            for i in part.first..part.first + part.count {
+                let index = m.indices[i].to_u64()
+                let vertex = p.to_u64() * m.vertex_count() + m.corners[index].vertex.to_u64() + 1
+                obj.push_str("${if i % 3 == 0 { "f" } else { "" }} $vertex/${p.to_u64() * m.corners.len() + index + 1}/$vertex${if i % 3 == 2 { "\n" } else { "" }}")
+            }
+        }
+    }
+    std.sys.Fs.make_dir_all("out")?
+    let file = obj.into_vec()
+    std.sys.Fs.write(OUT, file)?
+    std.sys.Stdio.write_out("saved $OUT\n")?
+    0
+}

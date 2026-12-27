@@ -1,0 +1,198 @@
+/// Bits on the wire, for inputs and deltas: each field takes as few as it needs. The first bit is
+/// the lowest of the first byte.
+/// Ported from PurrNet Cheetah, engine/include/purr/net.h and engine/src/net.c (MIT).
+namespace be.net
+
+/// Writes, or reads what was written. Out of room or past the end, it sets `overflow`.
+pub struct Bits {
+    priv data: Vec<u8>
+    priv bit: u64 = 0
+    pub overflow: bool = false
+}
+
+/// To write up to `capacity` bytes.
+pub fn Bits.new(capacity: u64) -> Bits { Bits { data: Vec.filled(capacity, 0) } }
+
+/// To read.
+pub fn Bits.from_vec(move data: Vec<u8>) -> Bits { Bits { data } }
+
+/// How many bytes what was written takes, or 0 if it ran out of room.
+pub fn Bits.end(b: Bits) -> u64 { if b.overflow { 0 } else { (b.bit + 7) / 8 } }
+
+/// What was written. The last byte's spare bits are zeros, so a value always packs the same.
+pub fn Bits.bytes(b: Bits) -> [u8] { b.data[0..b.end()] }
+
+priv fn Bits.has(mut b: Bits, count: u64) -> bool {
+    if b.bit + count > b.data.len() * 8 { b.overflow = true }
+    !b.overflow
+}
+
+/// The low `count` bits of `value`, up to 32.
+pub fn Bits.put(mut b: Bits, value: u32, count: u32) requires count <= 32 {
+    if !b.has(count.to_u64()) { return }
+    for i in 0..count {
+        if ((value >> i) & 1) != 0 {
+            let at = b.bit / 8
+            b.data[at] = b.data[at] | (1u8 << (b.bit % 8).to_u8())
+        }
+        b.bit += 1
+    }
+}
+
+pub fn Bits.get(mut b: Bits, count: u32) -> u32 requires count <= 32 {
+    if !b.has(count.to_u64()) { return 0 }
+    let v: u32 = 0
+    for i in 0..count {
+        let bit = (b.data[b.bit / 8] >> (b.bit % 8).to_u8()) & 1
+        v = v | (bit.to_u32() << i)
+        b.bit += 1
+    }
+    v
+}
+
+pub fn Bits.put_bool(mut b: Bits, v: bool) { b.put(if v { 1 } else { 0 }, 1) }
+pub fn Bits.get_bool(mut b: Bits) -> bool { b.get(1) != 0 }
+
+/// Floats go as their exact bits.
+pub fn Bits.put_f32(mut b: Bits, v: f32) { b.put(v.to_bits(), 32) }
+pub fn Bits.get_f32(mut b: Bits) -> f32 { std.f32.from_bits(b.get(32)) }
+
+/// 7 bits at a time, lowest first, each with a bit after it that says whether more come.
+pub fn Bits.put_varint(mut b: Bits, v: u32) { b.put_varint64(v.to_u64()) }
+
+pub fn Bits.put_varint64(mut b: Bits, v: u64) {
+    let rest = v
+    while rest >= 0x80 {
+        b.put((rest & 0x7f).to_u32(), 7)
+        b.put_bool(true)
+        rest = rest >> 7
+    }
+    b.put(rest.to_u32(), 7)
+    b.put_bool(false)
+}
+
+/// Stops after `groups`, whatever the last says, so bad input can't run on.
+priv fn Bits.varint(mut b: Bits, groups: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..groups {
+        v = v | (b.get(7).to_u64() << (7 * i))
+        if !b.get_bool() { break }
+    }
+    v
+}
+
+pub fn Bits.get_varint(mut b: Bits) -> u32 { b.varint(5).to_u32() }
+pub fn Bits.get_varint64(mut b: Bits) -> u64 { b.varint(10) }
+
+/// 0, -1, 1, -2, 2 become 0, 1, 2, 3, 4. Takes and gives raw two's-complement bits.
+@overflow(wrap)
+pub fn zigzag(v: u32) -> u32 { (v << 1) ^ (0 - (v >> 31)) }
+@overflow(wrap)
+pub fn unzigzag(u: u32) -> u32 { (u >> 1) ^ (0 - (u & 1)) }
+@overflow(wrap)
+pub fn zigzag64(v: u64) -> u64 { (v << 1) ^ (0 - (v >> 63)) }
+@overflow(wrap)
+pub fn unzigzag64(u: u64) -> u64 { (u >> 1) ^ (0 - (u & 1)) }
+
+// Each put_changed_* writes a bit for whether the value changed, then the change. The get_* that
+// goes with it reads the change, once get_bool gave true.
+
+pub fn Bits.put_changed(mut b: Bits, now: u32, was: u32) {
+    b.put_bool(now != was)
+    if now != was { b.put(now, 32) }
+}
+
+pub fn Bits.put_changed_varint(mut b: Bits, now: u32, was: u32) {
+    b.put_bool(now != was)
+    if now != was { b.put_varint(now) }
+}
+
+/// Buckets of the code below before it gives up and sends 32 raw bits.
+priv fn difference_buckets(k: u32) -> u32 { if k > 28 { 0 } else { std.num.min((28 - k) / 2 + 1, 9) } }
+
+priv fn bucket_base(m: u32, k: u32) -> u32 { (0x55555555 & ((1u32 << (2 * m)) - 1)) << k }
+
+/// An int's change as an Exp-Golomb code of order `k`: a small one takes few bits.
+@overflow(wrap)
+pub fn Bits.put_changed_difference_k(mut b: Bits, now: u32, was: u32, k: u32) {
+    b.put_bool(now != was)
+    if now == was { return }
+    let d = now - was
+    let buckets = difference_buckets(k)
+    if buckets != 0 {
+        let u = zigzag(d) - 1
+        let q = u >> k
+        if q < 87381 {
+            let m = (31 - (3 * q + 1).leading_zeros()) >> 1
+            if m < buckets {
+                b.put(1u32 << m, m + 1)
+                b.put(u - bucket_base(m, k), k + 2 * m)
+                return
+            }
+        }
+        b.put(0, buckets)
+    }
+    b.put(d, 32)
+}
+
+@overflow(wrap)
+pub fn Bits.get_difference_k(mut b: Bits, was: u32, k: u32) -> u32 {
+    for m in 0..difference_buckets(k) {
+        let stop = b.get_bool()
+        if b.overflow { return was }
+        if stop {
+            let rest = b.get(k + 2 * m)
+            return if b.overflow { was } else { was + unzigzag(bucket_base(m, k) + rest + 1) }
+        }
+    }
+    let d = b.get(32)
+    if b.overflow { was } else { was + d }
+}
+
+pub fn Bits.put_changed_difference(mut b: Bits, now: u32, was: u32) { b.put_changed_difference_k(now, was, 2) }
+pub fn Bits.get_difference(mut b: Bits, was: u32) -> u32 { b.get_difference_k(was, 2) }
+
+@overflow(wrap)
+pub fn Bits.put_changed_difference64(mut b: Bits, now: u64, was: u64) {
+    b.put_bool(now != was)
+    if now == was { return }
+    let z = zigzag64(now - was)
+    b.put_bool(z <= 4)
+    if z <= 4 { b.put((z - 1).to_u32(), 2) } else { b.put_varint64(z) }
+}
+
+@overflow(wrap)
+pub fn Bits.get_difference64(mut b: Bits, was: u64) -> u64 {
+    let z = if b.get_bool() { b.get(2).to_u64() + 1 } else { b.get_varint64() }
+    was + unzigzag64(z)
+}
+
+/// A float's bits: the part that differs from `was`, or all 32 when that's shorter.
+pub fn Bits.put_changed_xor(mut b: Bits, now: u32, was: u32) {
+    let x = now ^ was
+    b.put_bool(x != 0)
+    if x == 0 { return }
+    let lead = x.leading_zeros()
+    let trail = x.trailing_zeros()
+    let size = 32 - lead - trail
+    let window = 10 + size < 32
+    b.put_bool(window)
+    if !window {
+        b.put(now, 32)
+        return
+    }
+    b.put(lead, 5)
+    b.put(size - 1, 5)
+    b.put(x >> trail, size)
+}
+
+pub fn Bits.get_xor(mut b: Bits, was: u32) -> u32 {
+    if !b.get_bool() { return b.get(32) }
+    let lead = b.get(5)
+    let size = b.get(5) + 1
+    if lead + size > 32 {
+        b.overflow = true
+        return was
+    }
+    was ^ (b.get(size) << (32 - lead - size))
+}

@@ -1,0 +1,105 @@
+/// Endpoints in one process that send each other datagrams: for single-player, and for tests,
+/// which can make it as bad as a real network and repeat it exactly.
+/// Ported from PurrNet Cheetah, engine/src/net.c (MIT).
+namespace be.net
+
+/// Endpoints are numbered from 1 to this.
+pub const LOOPBACK_ENDPOINTS: u32 = 1024
+
+@derive(Copy, Eq)
+pub struct Conditions {
+    /// Seconds each way.
+    pub latency: f64 = 0.0
+    /// Up to this many seconds more, at random, so datagrams come out of order.
+    pub jitter: f64 = 0.0
+    /// The share of datagrams lost, 0 to 1.
+    pub loss: f64 = 0.0
+}
+
+pub struct Datagram {
+    pub from: Address
+    /// When it arrived, by the network's clock.
+    pub at: f64
+    pub data: Vec<u8>
+    priv to: u32
+    priv order: u64
+}
+
+pub struct Loopback {
+    priv now: f64 = 0.0
+    priv conditions: Conditions = Conditions {}
+    priv random: u64
+    priv sent: u64 = 0
+    priv queue: Vec<Datagram>
+    priv is_open: Vec<bool>
+}
+
+/// `seed` decides which datagrams are lost and late.
+pub fn Loopback.new(seed: u64) -> Loopback {
+    Loopback { random: seed, queue: [], is_open: Vec.filled(LOOPBACK_ENDPOINTS.to_u64(), false) }
+}
+
+pub fn Loopback.set_time(mut l: Loopback, now: f64) { l.now = now }
+
+pub fn Loopback.set_conditions(mut l: Loopback, conditions: Conditions) { l.conditions = conditions }
+
+priv fn is_endpoint(number: u32) -> bool { number >= 1 && number <= LOOPBACK_ENDPOINTS }
+
+/// False when there is no endpoint of that number.
+pub fn Loopback.open(mut l: Loopback, number: u32) -> bool {
+    if !is_endpoint(number) { return false }
+    l.is_open[(number - 1).to_u64()] = true
+    true
+}
+
+/// Drops what's on its way to it.
+pub fn Loopback.close(mut l: Loopback, number: u32) {
+    if !is_endpoint(number) { return }
+    l.is_open[(number - 1).to_u64()] = false
+    let i: u64 = 0
+    while i < l.queue.len() {
+        if l.queue[i].to == number { let _ = (try l.queue.swap_remove(i)).ok() } else { i += 1 }
+    }
+}
+
+@overflow(wrap)
+priv fn Loopback.chance(mut l: Loopback) -> f64 {
+    l.random = l.random + 0x9e3779b97f4a7c15
+    let z = l.random
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+pub fn Loopback.send(mut l: Loopback, from: u32, to: Address, data: [u8]) {
+    if to.kind != AddressKind.Loopback || !is_endpoint(to.host) || !l.is_open[(to.host - 1).to_u64()] { return }
+    if l.chance() < l.conditions.loss { return }
+    let delay = l.conditions.latency + l.conditions.jitter * l.chance()
+    let copy: Vec<u8> = []
+    copy.push_bytes(data)
+    l.queue.push(Datagram { from: Address.loopback(from), at: l.now + delay, data: copy, to: to.host, order: l.sent })
+    l.sent += 1
+}
+
+/// The next datagram due at endpoint `number`. Empty ones and those over `capacity` bytes are dropped.
+pub fn Loopback.receive(mut l: Loopback, number: u32, capacity: u64) -> Option<Datagram> {
+    while l.next_due(number) is .Some(i) {
+        let .Some(d) = (try l.queue.swap_remove(i)).ok() else { return .None }
+        if d.data.len() > 0 && d.data.len() <= capacity { return .Some(d) }
+    }
+    .None
+}
+
+priv fn Loopback.next_due(l: Loopback, number: u32) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..l.queue.len() {
+        if l.queue[i].to != number || l.queue[i].at > l.now { continue }
+        let sooner = match best {
+            .None => true
+            .Some(b) => l.queue[i].at < l.queue[b].at || (l.queue[i].at == l.queue[b].at && l.queue[i].order < l.queue[b].order)
+        }
+        if sooner { best = .Some(i) }
+    }
+    best
+}

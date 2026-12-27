@@ -1,0 +1,177 @@
+/// Loads what tools/anim/convert.py writes, and plays a clip from it at any time.
+namespace be.anim
+
+/// The file isn't a set of clips, or is cut short.
+pub struct BadAnim { pub why: str }
+
+/// How a joint's turn goes through a clip: 0 at rest, 1 the same throughout, 2 one for each frame.
+@derive(Copy)
+priv struct Track { kind: u8, at: u64 }
+
+priv struct Clip {
+    name: str
+    /// Seconds from one frame to the next.
+    step: f32
+    frames: u64
+    /// For each frame, how far the hips are from where they are at rest.
+    root: Vec<be.core.Vec3>
+    tracks: Vec<Track>
+}
+
+pub struct Library {
+    pub joint_names: Vec<str>
+    pub clip_names: Vec<str>
+    /// Hip to knee to foot of the body the clips are made for, in metres.
+    pub leg_length: f32
+    priv clips: Vec<Clip>
+    /// Every turn that any track has.
+    priv turns: Vec<Quat>
+}
+
+@derive(Copy)
+struct Cursor { at: u64 = 0 }
+
+fn Cursor.skip(mut c: Cursor, file: [u8], size: u64) -> u64 fails { BadAnim } {
+    if size > file.len() - c.at { fail BadAnim { why: "it ends too soon" } }
+    let from = c.at
+    c.at += size
+    from
+}
+
+fn Cursor.word(mut c: Cursor, file: [u8]) -> u32 fails { BadAnim } { std.bytes.load_u32_le(file, c.skip(file, 4)?) }
+
+/// A count of things that take at least `size` bytes each, so a bad one can't ask for much memory.
+fn Cursor.count(mut c: Cursor, file: [u8], size: u64) -> u64 fails { BadAnim } {
+    let n = c.word(file)?.to_u64()
+    if n * size > file.len() { fail BadAnim { why: "a count is larger than the file" } }
+    n
+}
+
+fn Cursor.float(mut c: Cursor, file: [u8]) -> f32 fails { BadAnim } {
+    let v = std.f32.from_bits(c.word(file)?)
+    if !std.f32.is_finite(v) { fail BadAnim { why: "a number isn't finite" } }
+    v
+}
+
+fn Cursor.name(mut c: Cursor, file: [u8]) -> str fails { BadAnim } {
+    let size = c.count(file, 1)?
+    let from = c.skip(file, size)?
+    std.bytes.to_str(file[from..from + size]) catch { std.Malformed { .. } => fail BadAnim { why: "a name isn't text" } }
+}
+
+fn Cursor.quat(mut c: Cursor, file: [u8]) -> Quat fails { BadAnim } {
+    let at = c.skip(file, 8)?
+    let x = std.bytes.load_i16_le(file, at).to_f32() / 32767.0
+    let y = std.bytes.load_i16_le(file, at + 2).to_f32() / 32767.0
+    let z = std.bytes.load_i16_le(file, at + 4).to_f32() / 32767.0
+    let w = std.bytes.load_i16_le(file, at + 6).to_f32() / 32767.0
+    let length = std.f32.sqrt(x * x + y * y + z * z + w * w)
+    if !(length > 0.9 && length < 1.1) { fail BadAnim { why: "a rotation isn't a turn" } }
+    Quat { x: x / length, y: y / length, z: z / length, w: w / length }
+}
+
+pub fn Library.load(move file: Vec<u8>) -> Library fails { BadAnim } {
+    let c = Cursor {}
+    let magic = c.skip(file, 8)?
+    if !std.bytes.eq(file[magic..magic + 8], b"BEANIM01") { fail BadAnim { why: "it isn't a Blood Engine animation" } }
+    let joints = c.count(file, 4)?
+    let clip_count = c.count(file, 12)?
+    let leg_length = c.float(file)?
+    if joints == 0 || !(leg_length > 0.0) { fail BadAnim { why: "its counts don't fit together" } }
+    let joint_names: Vec<str> = []
+    for _ in 0..joints { joint_names.push(c.name(file)?) }
+    let clip_names: Vec<str> = []
+    let clips: Vec<Clip> = []
+    let turns: Vec<Quat> = []
+    for _ in 0..clip_count {
+        let name = c.name(file)?
+        let frames = c.count(file, 12)?
+        let step = c.float(file)?
+        if frames == 0 || !(step > 0.0) { fail BadAnim { why: "a clip has no time in it" } }
+        let root: Vec<be.core.Vec3> = Vec.with_capacity(frames)
+        for _ in 0..frames {
+            let x = c.float(file)?
+            let y = c.float(file)?
+            let z = c.float(file)?
+            root.push(be.core.Vec3 { x, y, z })
+        }
+        let tracks: Vec<Track> = Vec.with_capacity(joints)
+        for _ in 0..joints {
+            let kind = file[c.skip(file, 1)?]
+            let at = turns.len()
+            if kind == 1 {
+                turns.push(c.quat(file)?)
+            } else if kind == 2 {
+                for _ in 0..frames { turns.push(c.quat(file)?) }
+            } else if kind != 0 {
+                fail BadAnim { why: "a track is of a kind there isn't" }
+            }
+            tracks.push(Track { kind, at })
+        }
+        clip_names.push(name.clone())
+        clips.push(Clip { name, step, frames, root, tracks })
+    }
+    if c.at != file.len() { fail BadAnim { why: "there's more after its end" } }
+    Library { joint_names, clip_names, leg_length, clips, turns }
+}
+
+pub fn Library.joint_count(lib: Library) -> u64 { lib.joint_names.len() }
+
+/// The clip of that name, such as "Walk_Loop", for `sample`.
+pub fn Library.clip(lib: Library, name: str) -> Option<u64> {
+    for i in 0..lib.clip_names.len() {
+        if lib.clip_names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// How long a clip lasts, in seconds.
+pub fn Library.duration(lib: Library, clip: u64) -> f32 { (lib.clips[clip].frames - 1).to_f32() * lib.clips[clip].step }
+
+/// Whether the clips are for this model's joints, in its order.
+pub fn Library.fits(lib: Library, m: be.human.Model) -> bool { lib.joint_names == m.joint_names }
+
+/// How much longer this person's legs are than the body the clips were made for: for `Pose.stride`,
+/// so that feet don't slide.
+pub fn Library.leg_ratio(lib: Library, m: be.human.Model, shape: be.human.Shape) -> f32 {
+    let total: f32 = 0.0
+    for side in ["left", "right"] {
+        let hip = m.joint("${side}_leg") ?? 0
+        let knee = m.joint("${side}_knee") ?? 0
+        let foot = m.joint("${side}_foot") ?? 0
+        total += shape.joints[knee].sub(shape.joints[hip]).length() + shape.joints[foot].sub(shape.joints[knee]).length()
+    }
+    total / 2.0 / lib.leg_length
+}
+
+priv fn Library.turn(lib: Library, c: Clip, joint: u64, frame: u64) -> Quat {
+    let t = c.tracks[joint]
+    if t.kind == 0 { Quat.IDENTITY } else if t.kind == 1 { lib.turns[t.at] } else { lib.turns[t.at + frame] }
+}
+
+/// The pose at `time` seconds into a clip. Looping carries on from the start again, and the hips go on from
+/// where the last loop left them; otherwise the clip holds its last pose. Before 0 is 0.
+pub fn Library.sample(lib: Library, clip: u64, time: f32, looping: bool) -> Pose {
+    let c = lib.clips[clip]
+    let last = c.frames - 1
+    let duration = last.to_f32() * c.step
+    let t = std.f32.max(time, 0.0)
+    let cycles: f32 = 0.0
+    if duration <= 0.0 {
+        t = 0.0
+    } else if looping {
+        cycles = std.f32.floor(t / duration)
+        t = t - cycles * duration
+    } else {
+        t = std.f32.min(t, duration)
+    }
+    let at = t / c.step
+    let i = std.num.min(at.to_u64(), if last > 0 { last - 1 } else { 0 })
+    let j = std.num.min(i + 1, last)
+    let f = std.f32.clamp(at - i.to_f32(), 0.0, 1.0)
+    let turns: Vec<Quat> = Vec.with_capacity(c.tracks.len())
+    for joint in 0..c.tracks.len() { turns.push(lib.turn(c, joint, i).slerp(lib.turn(c, joint, j), f)) }
+    let travel = c.root[last].sub(c.root[0])
+    let root = c.root[i].add(c.root[j].sub(c.root[i]).scale(f)).add(travel.scale(cycles))
+    Pose { turns, root }
+}

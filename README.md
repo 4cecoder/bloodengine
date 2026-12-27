@@ -1,0 +1,34 @@
+# Blood Engine
+
+A multiplayer-first 3D game engine written in [Blood](https://github.com/anomalyco/blood).
+
+The netcode is a port of [PurrNet Cheetah](https://github.com/PurrNet/Cheetah): every machine runs the same
+simulation from the same inputs, predicts ahead and rolls back when it guessed wrong. Early: see
+[docs/PORTING.md](docs/PORTING.md) for what works.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood test
+blood run loopback_demo.main
+
+tools/human/build.sh                    # Once: downloads Google's models, 170 MB
+blood run --release anim_demo.main      # Saves a walk to out/, frame by frame
+blood run --release human_demo.main     # Saves four people to out/people.obj
+```
+
+| Folder | What it holds |
+|---|---|
+| `engine/core` | Hashes, random numbers, deterministic math, entity keys: what machines must agree on |
+| `engine/net` | Addresses, wire formats, the loopback network |
+| `engine/state` | Pages of game state, and deltas that send only what changed |
+| `engine/human` | People of any shape, face and pose: see [docs/HUMAN.md](docs/HUMAN.md) |
+| `engine/anim` | Animation clips, blended and layered: see [docs/ANIMATION.md](docs/ANIMATION.md) |
+| `reference/` | The projects we port from, fetched by `reference/fetch.sh` |
+| `apps/` | Runnable demos |
+| `tools/golden` | Runs Cheetah's C code to generate the tests the port must pass |
+| `tools/human` | Builds the human models from Google's weights, and the tests from Google's code |
+| `tools/anim` | Fits Quaternius's CC0 clips to the body |
+
+Code from Cheetah is MIT licensed: [licenses/PurrNet-Cheetah-MIT.txt](licenses/PurrNet-Cheetah-MIT.txt).
+The human models and their code are from Google GNM, Apache 2.0:
+[licenses/Google-GNM-Apache-2.0.txt](licenses/Google-GNM-Apache-2.0.txt).

@@ -1,0 +1,283 @@
+/// What golden_tests.blood is built from. The same worlds are written and read by
+/// tools/golden/state.c with Cheetah's code, so every function here has a twin there.
+namespace be.state.golden
+
+pub fn hex(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in d { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+pub fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let digits = "0123456789abcdef"
+    for i in 0..s.len() / 2 {
+        let high = digits.find(s[2 * i..2 * i + 1]) ?? 0
+        let low = digits.find(s[2 * i + 1..2 * i + 2]) ?? 0
+        out.push((high * 16 + low).to_u8())
+    }
+    out
+}
+
+/// `n` bytes of kind 0 (sparse), 1 (rows of 12), 2 (noise), 3 (counting words), 4 (zeros) or 5 (one value).
+pub fn gen(kind: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n {
+        let v: u64 = if kind == 0 { if i % 97 == 0 { i * 7 + 1 } else { 0 } }
+            else if kind == 1 { (i % 12) * 17 + 3 + (i / 12 / 16) }
+            else if kind == 2 { (i * i * 40503 + i * 31 + 7) >> 5 }
+            else if kind == 3 { ((i / 4) * 1000) >> (8 * (i % 4)) }
+            else if kind == 4 { 0 }
+            else { 0xab }
+        out.push((v & 255).to_u8())
+    }
+    out
+}
+
+/// A few bytes of `v` changed.
+pub fn mutate(v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..v.len() { out.push(if i % 53 == 5 { v[i] ^ 0x5a } else { v[i] }) }
+    out
+}
+
+/// Every 8th word set to `word`.
+pub fn nanify(v: [u8], word: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(v)
+    for k in 0..v.len() / 32 {
+        for j in 0..4u64 { out[k * 32 + 12 + j] = (word >> (8 * j).to_u32()).to_u8() }
+    }
+    out
+}
+
+/// A region of a world: `now` is `gen(kind, size)` (with x86's NaNs in it for modes 6 and 7), and the
+/// receiver's base for it comes from `mode`: 0 none, 1 equal and known to be, 2 equal, 3 changed
+/// a little, 4 shorter, 5 longer, 6 and 7 with ARM's NaNs (a float's, a double's).
+@derive(Copy)
+pub struct Row {
+    pub kind: u64
+    pub size: u64
+    pub mode: u64
+    pub stride: u32
+    /// Written as the receiver answered (`lacks`, `asked`), not by comparing.
+    pub asked: bool
+}
+
+pub struct Part {
+    pub small: u32
+    pub big: u64
+    pub rows: Vec<Row>
+}
+
+pub struct World {
+    pub base: bool
+    pub need: Option<Vec<u8>>
+    pub parts: Vec<Part>
+}
+
+pub fn Row.now(r: Row) -> Vec<u8> {
+    if r.mode == 6 { nanify(gen(r.kind, r.size), 0xffc00000) } else if r.mode == 7 { nanify(gen(r.kind, r.size), 0xfff80000) } else { gen(r.kind, r.size) }
+}
+
+/// The receiver's base, if it has one.
+pub fn Row.has_base(r: Row) -> bool { r.mode != 0 }
+
+pub fn Row.base_bytes(r: Row) -> Vec<u8> {
+    if r.mode == 3 { return mutate(gen(r.kind, r.size)) }
+    if r.mode == 4 { return gen(r.kind, r.size / 2) }
+    if r.mode == 5 { return gen(r.kind, r.size + 17) }
+    if r.mode == 6 { return nanify(gen(r.kind, r.size), 0x7fc00000) }
+    if r.mode == 7 { return nanify(gen(r.kind, r.size), 0x7ff80000) }
+    gen(r.kind, r.size)
+}
+
+pub const WORLD_HASH: u64 = 0x1122334455667788
+
+/// The delta of a world, by `DeltaWriter`.
+pub fn write_world(w: World) -> Vec<u8> {
+    let need: Option<[u8]> = if w.need is .Some(n) { .Some(n.view_of()) } else { .None }
+    let d = be.state.DeltaWriter.begin(w.base, need, WORLD_HASH)
+    for p in w.parts {
+        d.number(p.small)
+        d.number64(p.big)
+        for r in p.rows {
+            let now = r.now()
+            let base = r.base_bytes()
+            if r.asked {
+                let lacks = d.lacks()
+                d.asked(now.view_of(), lacks)
+            } else {
+                let given: Option<[u8]> = if r.has_base() { .Some(base.view_of()) } else { .None }
+                d.region(now.view_of(), given, r.mode == 1, r.stride)
+            }
+        }
+        d.close()
+    }
+    d.end() ?? []
+}
+
+pub fn fold(h: u64, word: u64) -> u64 { be.core.hash_word(h, word) }
+
+/// Reads `data` as a delta of the world, and folds what it finds into a number: whether each step
+/// worked, and the bytes of each region. Only as far as a step fails.
+pub fn read_fold(w: World, data: [u8]) -> u64 {
+    let h: u64 = be.core.HASH_START
+    let .Some(d) = be.state.DeltaReader.open(data, w.base) else { return fold(h, 0) }
+    h = fold(fold(h, 1), d.hash)
+    for p in w.parts {
+        h = fold(h, d.get_number().to_u64())
+        h = fold(h, d.get_number64())
+        for r in p.rows {
+            let out: Vec<u8> = Vec.filled(r.size, 0)
+            let base = r.base_bytes()
+            let given: Option<[u8]> = if r.has_base() { .Some(base.view_of()) } else { .None }
+            let slot = out.items.slice_mut(0, r.size)
+            let ok = d.get(mut slot, given)
+            h = fold(h, if ok { 1 } else { 0 })
+            if !ok { return h }
+            h = fold(h, be.core.hash(out.view_of()))
+        }
+        h = fold(h, if d.closed() { 1 } else { 0 })
+    }
+    h
+}
+
+/// Whether `data` reads back as the world.
+pub fn reads_back(w: World, data: [u8]) -> bool {
+    let .Some(d) = be.state.DeltaReader.open(data, w.base) else { return false }
+    if d.hash != WORLD_HASH { return false }
+    for p in w.parts {
+        if d.get_number() != p.small || d.get_number64() != p.big { return false }
+        for r in p.rows {
+            let out: Vec<u8> = Vec.filled(r.size, 0)
+            let base = r.base_bytes()
+            let given: Option<[u8]> = if r.has_base() { .Some(base.view_of()) } else { .None }
+            let slot = out.items.slice_mut(0, r.size)
+            if !d.get(mut slot, given) { return false }
+            if out != r.now() { return false }
+        }
+        if !d.closed() { return false }
+    }
+    true
+}
+
+/// `read_fold` of every prefix of the delta but the whole of it, folded together.
+pub fn truncations_fold(w: World, data: [u8]) -> u64 {
+    let h: u64 = be.core.HASH_START
+    for n in 0..data.len() { h = fold(h, read_fold(w, data[0..n])) }
+    h
+}
+
+/// `read_fold` of the delta with each byte in turn changed by each of three masks, folded together.
+pub fn flips_fold(w: World, data: [u8]) -> u64 {
+    let h: u64 = be.core.HASH_START
+    let masks: [u8; 3] = [0x01, 0x80, 0xff]
+    for i in 0..data.len() {
+        for m in masks {
+            let bad: Vec<u8> = []
+            bad.push_bytes(data)
+            bad[i] = bad[i] ^ m
+            h = fold(h, read_fold(w, bad.view_of()))
+        }
+    }
+    h
+}
+
+/// Sets bytes `from` to `from + bytes` of a page to a pattern.
+pub fn fill(mut ps: be.state.Pages, id: be.state.PageId, from: u64, bytes: u64, seed: u64) {
+    let data = ps.data_mut(id, from + bytes)
+    for k in 0..bytes { data[from + k] = ((k * 31 + seed) & 255).to_u8() }
+}
+
+/// Sets a page's first bytes.
+pub fn load(mut ps: be.state.Pages, id: be.state.PageId, bytes: [u8]) {
+    let data = ps.data_mut(id, bytes.len())
+    for i in 0..bytes.len() { data[i] = bytes[i] }
+}
+
+/// A delta of three regions: the first changed from the base's, the second the same, the third
+/// with no base. The bases hold `gen(1, 300)`.
+pub fn page_delta(xor: bool) -> Vec<u8> {
+    let a = gen(1, 300)
+    let b = mutate(a)
+    let c = gen(2, 100)
+    let d = be.state.DeltaWriter.begin(xor, .None, 5)
+    d.region(b.view_of(), if xor { .Some(a.view_of()) } else { .None }, false, 12)
+    d.region(a.view_of(), if xor { .Some(a.view_of()) } else { .None }, xor, 12)
+    d.region(c.view_of(), .None, false, 0)
+    d.close()
+    d.end() ?? []
+}
+
+/// How a delta's pages are read: from a base it was XOR'd with, and sharing the base's pages that are the same.
+@derive(Copy)
+pub struct PageMode {
+    pub xor: bool
+    pub share: bool
+}
+
+pub struct PagesRead {
+    pub opened: bool
+    pub closed: bool
+    pub refused: bool
+    pub made: Vec<Option<be.state.PageId>>
+    pub folded: u64
+}
+
+/// Reads `page_delta`'s three regions as pages of 512 bytes. `budget` of 0 is none.
+pub fn read_pages(mut ps: be.state.Pages, data: [u8], mode: PageMode, b0: be.state.PageId, b1: be.state.PageId, refs: u32, budget: u64) -> PagesRead {
+    let r = PagesRead { opened: false, closed: false, refused: false, made: [], folded: be.core.HASH_START }
+    if budget != 0 { ps.budget_begin(budget) }
+    if be.state.DeltaReader.open(data, mode.xor) is .Some(d) {
+        r.opened = true
+        for i in 0..3u64 {
+            let base: Option<be.state.PageId> = if i == 0 { .Some(b0) } else if i == 1 { .Some(b1) } else { .None }
+            let made = d.page(mut ps, if i == 2 { 100 } else { 300 }, 512, refs, base, if i == 2 { 0 } else { 300 }, mode.share)
+            if made is .Some(id) {
+                r.folded = fold(fold(r.folded, 1), be.core.hash(ps.data(id)))
+            } else {
+                r.folded = fold(r.folded, 0)
+            }
+            r.made.push(made)
+        }
+        r.closed = d.closed()
+        r.folded = fold(r.folded, if r.closed { 1 } else { 0 })
+    } else {
+        r.folded = fold(r.folded, 0)
+    }
+    if budget != 0 { r.refused = ps.budget_end() }
+    r
+}
+
+pub fn let_go(mut ps: be.state.Pages, r: PagesRead, refs: u32) {
+    for made in r.made {
+        if made is .Some(id) { ps.release(id, refs) }
+    }
+}
+
+pub fn pages_fold(mut ps: be.state.Pages, data: [u8], mode: PageMode, b0: be.state.PageId, b1: be.state.PageId) -> u64 {
+    let r = read_pages(mut ps, data, mode, b0, b1, 3, 0)
+    let_go(mut ps, r, 3)
+    r.folded
+}
+
+pub fn pages_truncations_fold(mut ps: be.state.Pages, data: [u8], mode: PageMode, b0: be.state.PageId, b1: be.state.PageId) -> u64 {
+    let h: u64 = be.core.HASH_START
+    for n in 0..data.len() { h = fold(h, pages_fold(mut ps, data[0..n], mode, b0, b1)) }
+    h
+}
+
+pub fn pages_flips_fold(mut ps: be.state.Pages, data: [u8], mode: PageMode, b0: be.state.PageId, b1: be.state.PageId) -> u64 {
+    let h: u64 = be.core.HASH_START
+    let masks: [u8; 3] = [0x01, 0x80, 0xff]
+    for i in 0..data.len() {
+        for m in masks {
+            let bad: Vec<u8> = []
+            bad.push_bytes(data)
+            bad[i] = bad[i] ^ m
+            h = fold(h, pages_fold(mut ps, bad.view_of(), mode, b0, b1))
+        }
+    }
+    h
+}

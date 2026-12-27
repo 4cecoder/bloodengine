@@ -1,0 +1,45 @@
+# Humans
+
+`engine/human` is a port of [Google GNM](https://github.com/google/GNM) v4 at
+`69a73d4e70c0daacdb2af9e71cc8e52260868781`: a body (37,105 vertices, 64 joints) and a more detailed set of
+identities for a head alone (17,821 vertices, 4 joints).
+
+```blood
+let shape = body.shape(body.random_identity(mut random, 0.8))      // Once a person
+body.express(mut shape, faces.sample(mut random, [Amount { of: "happy", is: 1.0 }])?)
+let vertices = body.pose(shape, rotations, at)                     // Every frame
+let normals = body.normals(vertices)
+```
+
+`express` adds to the shape. To change a face, start again from a copy of the shape without one.
+`body.bones(...)` gives only the joints, for hitboxes and held items.
+
+## Files
+
+`tools/human/build.sh` makes these in `assets/human`:
+
+| File | Loaded with | What it holds |
+|---|---|---|
+| `body.behuman`, `head.behuman` | `Model.load` | The models |
+| `faces.benet` | `Net.load` | 20 named expressions, for both models |
+| `people.benet` | `Net.load` | Identities by kind of person, for the head only |
+| `headset.benet` | `Net.load`, then `run` | OpenXR face tracking to expressions, for both models |
+
+## Not ported
+
+- Expressions to OpenXR: Google does it with a TensorFlow Lite model.
+- `gnm/prediction`, which fits heads to photos of people, and GNM's renderers and its JAX, PyTorch and TensorFlow versions.
+- Pose correctives: Google's are all zero in v4. Converting a model that has any is refused.
+
+## Limits
+
+- Shape only: no skin textures, hair or clothes.
+- Google calls the body a preview. Hard bends can lose volume.
+- Most of the people Google scanned were adults in North America and Europe.
+- `pose` runs on the CPU, on one core.
+
+## Tests
+
+`tools/human/golden.py` runs Google's own code to make `engine/human/fixtures`: models cut down to a few hundred
+vertices, with where Google puts them. Run it again if the file format changes. It needs `reference/gnm`, and numpy,
+etils, jaxtyping, absl-py, typeguard and immutabledict.

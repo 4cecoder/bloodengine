@@ -1,0 +1,295 @@
+/// Pages: the memory a world keeps its data in, shared with its snapshots until one of them
+/// changes it. A page keeps the hash of its contents until it changes.
+/// Ported from PurrNet Cheetah, engine/src/page.c and engine/include/purr/page.h (MIT).
+///
+/// Pages live in a `Pages` store and are named by `PageId`. Cheetah's counts are atomic, its pages
+/// pooled per thread and its stale pages hashed on job threads: here one store belongs to one
+/// thread, and its free slots stand in for the pool. The count of hashes made (Cheetah's global
+/// `purr_page_versions`) belongs to the store too.
+namespace be.state
+
+/// Every line of a page.
+pub const PAGE_ALL_LINES: u64 = 0xffffffffffffffff
+
+/// A page's header in Cheetah (`sizeof(purr_page)`): what the budget counts besides its bytes.
+pub const PAGE_HEADER: u64 = 64
+
+/// `hashed` of a page whose hash is out of date.
+pub const NOT_HASHED: u32 = 0xffffffff
+
+pub struct Page {
+    /// References to it: one from each world or snapshot that has it, or more.
+    pub refs: u32 = 0
+    /// Its bytes.
+    pub size: u32 = 0
+    /// A heap's: where it starts, in pages.
+    pub first: u32 = 0
+    /// The bytes `hash` covers, or `NOT_HASHED`.
+    pub hashed: u32 = NOT_HASHED
+    pub hash: u64 = 0
+    /// 0, but while a chunk's rows are written in pieces: the page this one takes the place of.
+    pub was: u64 = 0
+    /// Lines written since `hash` was made, or since the hash before it while it's out of date.
+    pub written: u64 = 0
+    /// When a hash was made: the hash before it, and the lines written between the two.
+    pub before: u64 = 0
+    pub wrote: u64 = 0
+    /// A heap's page of blocks of 1 << grain bytes; 0 for any other.
+    pub grain: u32 = 0
+    /// Which hash of it `hash` is: the low half of its number.
+    pub version: u32 = 0
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub struct PageId { pub index: u64 }
+
+pub struct Pages {
+    /// Indexed by `PageId`; a free slot is empty.
+    pub slots: Vec<Page>
+    priv free: Vec<u64>
+    /// Hashes made so far: the last one's number.
+    pub versions: u64 = 0
+    priv budget_left: u64 = 0
+    priv budget_begun: bool = false
+    priv budget_refused: bool = false
+}
+
+pub fn Pages.new() -> Pages { Pages { slots: [], free: [] } }
+
+// ---------------------------------------------------------------------------
+// What a world another machine sent may take (Cheetah's purr_budget_*, engine/src/memory.c)
+//
+// A few bytes can stand for much memory, so what reads a world says first how much it may take
+// and asks before making anything whose size those bytes decide. With none begun, every asking is
+// granted.
+
+pub fn Pages.budget_begin(mut ps: Pages, bytes: u64) {
+    ps.budget_left = bytes
+    ps.budget_begun = true
+    ps.budget_refused = false
+}
+
+/// Whether `bytes` more may be made. Once one asking was refused, all are.
+pub fn Pages.budget_take(mut ps: Pages, bytes: u64) -> bool {
+    if !ps.budget_begun { return true }
+    if ps.budget_refused || bytes > ps.budget_left {
+        ps.budget_refused = true
+        return false
+    }
+    ps.budget_left -= bytes
+    true
+}
+
+/// The end of it: whether anything was refused.
+pub fn Pages.budget_end(mut ps: Pages) -> bool {
+    ps.budget_begun = false
+    ps.budget_refused
+}
+
+// ---------------------------------------------------------------------------
+// The store
+
+priv fn Pages.put(mut ps: Pages, move page: Page) -> PageId {
+    if ps.free.len() > 0 {
+        let index = ps.free.pop() ?? 0
+        ps.slots[index] = page
+        return PageId { index }
+    }
+    ps.slots.push(page)
+    PageId { index: ps.slots.len() - 1 }
+}
+
+/// How many pages are alive.
+pub fn Pages.count(ps: Pages) -> u64 { ps.slots.len() - ps.free.len() }
+
+/// Its bytes.
+pub fn Pages.data(ps: Pages, id: PageId) -> [u8] { ps.slots[id.index].data.view_of() }
+
+/// Its first `bytes` bytes, to write. Say which were with `wrote`.
+pub fn Pages.data_mut(mut ps: Pages, id: PageId, bytes: u64) -> [u8] {
+    ps.slots[id.index].data.items.slice_mut(0, bytes)
+}
+
+/// A page of `size` bytes, zeroed, with one reference.
+pub fn Pages.new_page(mut ps: Pages, size: u32) -> PageId {
+    ps.put(Page { refs: 1, size, written: PAGE_ALL_LINES, data: Vec.filled(size.to_u64(), 0) })
+}
+
+/// A page whose bytes are about to be set some other way than by a copy: with all of them written.
+pub fn Pages.start(mut ps: Pages, refs: u32, size: u32, first: u32, was: u64) -> PageId {
+    ps.put(Page { refs, size, first, was, written: PAGE_ALL_LINES, data: Vec.filled(size.to_u64(), 0) })
+}
+
+// ---------------------------------------------------------------------------
+// References
+
+pub fn Pages.refs(ps: Pages, id: PageId) -> u32 { ps.slots[id.index].refs }
+
+@overflow(wrap)
+pub fn Pages.retain(mut ps: Pages, id: PageId) { ps.slots[id.index].refs += 1 }
+
+/// Retains one reference while the page stays below saturation (`u32` max - 1), else false.
+pub fn Pages.try_retain(mut ps: Pages, id: PageId) -> bool {
+    if ps.slots[id.index].refs >= 0xfffffffe { return false }
+    ps.slots[id.index].refs += 1
+    true
+}
+
+/// `refs` more references to it, as a world or a delta shares it.
+@overflow(wrap)
+pub fn Pages.retain_more(mut ps: Pages, id: PageId, refs: u32) { ps.slots[id.index].refs += refs }
+
+/// Lets go of a page nothing refers to.
+priv fn Pages.give(mut ps: Pages, id: PageId) {
+    ps.slots[id.index] = Page { data: [] }
+    ps.free.push(id.index)
+}
+
+/// Lets go of `refs` references; the last one lets go of the page.
+@overflow(wrap)
+pub fn Pages.release(mut ps: Pages, id: PageId, refs: u32) {
+    ps.slots[id.index].refs -= refs
+    if ps.slots[id.index].refs == 0 { ps.give(id) }
+}
+
+// ---------------------------------------------------------------------------
+// Lines written
+//
+// A page is 64 lines, each a 64th of it (a page whose size isn't a power of two of 64 bytes or
+// more has every write say all of them).
+
+/// The lines bytes `from` to `from + bytes` of a page of `size` bytes are in.
+pub fn page_lines(size: u32, from: u32, bytes: u32) -> u64 {
+    if size < 64 || (size & (size - 1)) != 0 || bytes == 0 || from >= size {
+        return if bytes != 0 { PAGE_ALL_LINES } else { 0 }
+    }
+    let shift = size.trailing_zeros() - 6
+    let last = (if bytes > size - from { size - 1 } else { from + bytes - 1 }) >> shift
+    let first = from >> shift
+    let to_last = if last == 63 { PAGE_ALL_LINES } else { (1u64 << (last + 1).to_u64()) - 1 }
+    to_last & ~((1u64 << first.to_u64()) - 1)
+}
+
+/// A page's version: only of one whose hash is of what it holds (`hashed` isn't `NOT_HASHED`).
+@overflow(wrap)
+pub fn Pages.version(ps: Pages, id: PageId) -> u64 {
+    let now = ps.versions
+    now - (now & 0xffffffff).to_u32().wrapping_sub(ps.slots[id.index].version).to_u64()
+}
+
+/// Lines of it are about to be written: its hash is out of date.
+pub fn Pages.wrote_lines(mut ps: Pages, id: PageId, lines: u64) {
+    ps.slots[id.index].written = ps.slots[id.index].written | lines
+    ps.slots[id.index].hashed = NOT_HASHED
+}
+
+/// ...bytes `from` to `from + bytes` of it.
+pub fn Pages.wrote(mut ps: Pages, id: PageId, from: u32, bytes: u32) {
+    ps.wrote_lines(id, page_lines(ps.slots[id.index].size, from, bytes))
+}
+
+/// ...any of it.
+pub fn Pages.dirty(mut ps: Pages, id: PageId) { ps.wrote_lines(id, PAGE_ALL_LINES) }
+
+/// Whether the bytes of a page in `lines`, its hash being of what it holds now, are the bytes it
+/// held when it hashed to `kept`: it does now, or did just before, and none of those lines was
+/// written in between. False where nothing says.
+pub fn Pages.lines_same_since(ps: Pages, id: PageId, kept: u64, lines: u64) -> bool {
+    let i = id.index
+    if ps.slots[i].hashed == NOT_HASHED { return false }
+    if ps.slots[i].hash == kept { return true }
+    ps.slots[i].before == kept && (ps.slots[i].wrote & lines) == 0
+}
+
+pub fn Pages.same_since(ps: Pages, id: PageId, kept: u64, from: u32, bytes: u32) -> bool {
+    ps.lines_same_since(id, kept, page_lines(ps.slots[id.index].size, from, bytes))
+}
+
+// ---------------------------------------------------------------------------
+// Copies
+
+/// A copy of the first `keep` bytes of a page (the rest zero), with `refs` references and its hash
+/// out of date: as the page but where it's zeros. The page keeps its own.
+pub fn Pages.duplicate(mut ps: Pages, id: PageId, refs: u32, keep: u32) -> PageId {
+    let size = ps.slots[id.index].size
+    let kept = if keep < size { keep } else { size }
+    let copy = Pages.copied_header(ps, id, refs, kept, size - kept)
+    for i in 0..kept.to_u64() { copy.data[i] = ps.slots[id.index].data[i] }
+    ps.put(copy)
+}
+
+/// A copy's header: the page's hash, its lines written and those of the bytes `from` to
+/// `from + bytes` that aren't copied. Its bytes are zeros.
+priv fn Pages.copied_header(ps: Pages, id: PageId, refs: u32, from: u32, bytes: u32) -> Page {
+    let i = id.index
+    let size = ps.slots[i].size
+    Page {
+        refs, size, first: ps.slots[i].first, hash: ps.slots[i].hash, grain: ps.slots[i].grain
+        written: ps.slots[i].written | page_lines(size, from, bytes)
+        data: Vec.filled(size.to_u64(), 0)
+    }
+}
+
+/// A copy of shared `id` to change, taking `mine` of its references over.
+pub fn Pages.own_copy(mut ps: Pages, id: PageId, mine: u32, keep: u32) -> PageId {
+    let copy = ps.duplicate(id, mine, keep)
+    ps.release(id, mine)
+    copy
+}
+
+/// The same, for whoever is about to write over all of the `bytes` from `from` on: those aren't
+/// copied, and are zeros until they're written.
+pub fn Pages.own_copy_around(mut ps: Pages, id: PageId, mine: u32, keep: u32, from: u32, bytes: u32) -> PageId {
+    let size = ps.slots[id.index].size
+    let kept = if keep < size { keep } else { size }
+    let start = if from < size { from } else { size } // The part left alone: start to end
+    let end = if bytes < size - start { start + bytes } else { size }
+    let copy = Pages.copied_header(ps, id, mine, start, end - start)
+    if kept < size { copy.written = copy.written | page_lines(size, kept, size - kept) }
+    // What's kept is copied and the rest is zeros, as in any copy, on each side of that part
+    let before = if start < kept { start } else { kept }
+    for i in 0..before.to_u64() { copy.data[i] = ps.slots[id.index].data[i] }
+    let after = if end < kept { kept } else { end }
+    for i in end.to_u64()..after.to_u64() { copy.data[i] = ps.slots[id.index].data[i] }
+    let made = ps.put(copy)
+    ps.release(id, mine)
+    made
+}
+
+/// The page to change, through `mine` of its references: itself when nobody else has it, or else a
+/// copy of its first `keep` bytes, which takes those references over. Its hash is out of date
+/// either way, and any of it may be written.
+pub fn Pages.own(mut ps: Pages, id: PageId, mine: u32, keep: u32) -> PageId {
+    let own = if ps.refs(id) != mine { ps.own_copy(id, mine, keep) } else { id }
+    ps.dirty(own)
+    own
+}
+
+/// ...where only bytes `from` to `from + bytes` of it will be written.
+pub fn Pages.own_for(mut ps: Pages, id: PageId, mine: u32, keep: u32, from: u32, bytes: u32) -> PageId {
+    let own = if ps.refs(id) != mine { ps.own_copy(id, mine, keep) } else { id }
+    ps.wrote(own, from, bytes)
+    own
+}
+
+// ---------------------------------------------------------------------------
+// Hashes
+
+/// The hash of its first `bytes` bytes, kept until it changes.
+pub fn Pages.hash(mut ps: Pages, id: PageId, bytes: u32) -> u64 requires bytes <= ps.slots[id.index].size {
+    let i = id.index
+    if ps.slots[i].hashed == bytes { return ps.slots[i].hash }
+    // Where it was written since the hash it had: out of date with nothing said is a write that
+    // didn't say where, so all of it
+    let written = ps.slots[i].written
+    ps.slots[i].wrote = if ps.slots[i].hashed == NOT_HASHED && written == 0 { PAGE_ALL_LINES } else { written }
+    ps.slots[i].before = ps.slots[i].hash
+    ps.slots[i].written = 0
+    let hash = be.core.hash_wide(ps.slots[i].data[0..bytes.to_u64()])
+    ps.versions += 1
+    ps.slots[i].version = (ps.versions & 0xffffffff).to_u32()
+    ps.slots[i].hash = hash
+    ps.slots[i].hashed = bytes
+    hash
+}

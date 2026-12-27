@@ -1,0 +1,93 @@
+/// GNM's small networks, for choosing people and faces by name rather than by hundreds of numbers:
+/// faces.benet    "happy" or "wink_left" to an expression
+/// people.benet   a mix of the kinds of people Google scanned to an identity, for the head model only
+/// headset.benet  OpenXR face tracking to an expression
+/// Ported from Google GNM, gnm/shape/{semantic_sampler,conversion/openxr/openxr_to_pca} (Apache 2.0).
+/// Changed: rewritten in Blood, one person at a time.
+namespace be.human
+
+priv struct Layer {
+    biases: Vec<f32>
+    /// Those of the first input, then the second...
+    weights: Vec<f32>
+    /// Whether negatives become 0.
+    relu: bool
+}
+
+pub struct Net {
+    /// How many random numbers it takes before its named inputs.
+    pub noise: u64
+    pub input_names: Vec<str>
+    pub output_names: Vec<str>
+    priv layers: Vec<Layer>
+}
+
+/// How much of one of a network's named inputs: 1 is all of it.
+pub struct Amount { pub of: str, pub is: f32 }
+
+pub struct UnknownInput { pub name: str }
+
+pub fn Net.load(file: [u8]) -> Net fails { BadModel } {
+    let c = Cursor {}
+    let magic = c.skip(file, 8)?
+    if !std.bytes.eq(file[magic..magic + 8], b"BENET001") { fail BadModel { why: "it isn't a Blood Engine network" } }
+    let noise = c.count(file, 4)?
+    let inputs = c.count(file, 4)?
+    let outputs = c.count(file, 4)?
+    let layer_count = c.count(file, 8)?
+    let input_names = c.names(file, inputs)?
+    let output_names = c.names(file, outputs)?
+    let layers: Vec<Layer> = []
+    let width = noise + inputs
+    for _ in 0..layer_count {
+        let size = c.count(file, 4)?
+        let relu = c.word(file)? != 0
+        if width * size * 4 > file.len() { fail BadModel { why: "a layer is larger than the file" } }
+        let weights: Vec<f32> = Vec.with_capacity(width * size)
+        for _ in 0..width * size { weights.push(c.float(file)?) }
+        let biases: Vec<f32> = []
+        for _ in 0..size { biases.push(c.float(file)?) }
+        layers.push(Layer { biases, weights, relu })
+        width = size
+    }
+    if width != outputs || c.at != file.len() { fail BadModel { why: "its layers don't fit together" } }
+    Net { noise, input_names, output_names, layers }
+}
+
+/// Its outputs for the noise and then the named inputs. Missing ones are 0.
+pub fn Net.run(net: Net, inputs: [f32]) -> Vec<f32> {
+    let values: Vec<f32> = Vec.filled(net.noise + net.input_names.len(), 0.0)
+    for i in 0..std.num.min(inputs.len(), values.len()) { values[i] = inputs[i] }
+    for layer in net.layers {
+        let out = layer.biases.clone()
+        let size = out.len()
+        for i in 0..values.len() {
+            let v = values[i]
+            if v == 0.0 { continue }
+            for j in 0..size { out[j] = out[j] + v * layer.weights[i * size + j] }
+        }
+        if layer.relu {
+            for j in 0..size { out[j] = std.f32.max(out[j], 0.0) }
+        }
+        values = move out
+    }
+    values
+}
+
+/// Someone or something new each time: "happy" twice is two different smiles. Amounts of the same
+/// kind of thing should add up to 1.
+pub fn Net.sample(net: Net, mut random: be.core.Random, mix: [Amount]) -> Vec<f32> fails { UnknownInput } {
+    let inputs: Vec<f32> = []
+    for _ in 0..net.noise { inputs.push(normal(mut random)) }
+    for _ in net.input_names { inputs.push(0.0) }
+    for amount in mix {
+        let .Some(i) = position(net.input_names, amount.of) else { fail UnknownInput { name: amount.of.clone() } }
+        inputs[net.noise + i] = amount.is
+    }
+    net.run(inputs)
+}
+
+/// Whether the network's outputs are this model's expressions. Check once, after loading both.
+pub fn Model.takes_expression(m: Model, net: Net) -> bool { m.expression_names == net.output_names }
+/// Whether they are its identity: the body model's differs from the head's.
+pub fn Model.takes_identity(m: Model, net: Net) -> bool { m.identity_names == net.output_names }

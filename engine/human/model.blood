@@ -1,0 +1,292 @@
+/// Loads what tools/human/convert.py writes.
+/// Ported from Google GNM, gnm/shape (Apache 2.0). Changed: rewritten in Blood, with sparse 16-bit
+/// blendshapes.
+namespace be.human
+
+/// The file isn't a model, or is cut short.
+pub struct BadModel { pub why: str }
+
+/// A skinning joint: it moves with the control joint it `follows`, and may take a share of the
+/// twist of the joint that `driver` names, so limbs don't pinch like a sweet wrapper.
+@derive(Copy)
+priv struct SkinJoint {
+    follows: u64
+    driver: Option<u64>
+    /// How much of the driver's twist to add to what the followed joint already has.
+    twist: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Influence { joint: u64, weight: f32 }
+
+@derive(Copy)
+priv struct JointMove { joint: u64, by: be.core.Vec3 }
+
+/// Where in the file a blendshape's runs of vertices and their moves are.
+@derive(Copy)
+priv struct Blendshape { scale: f32, runs: u64, runs_at: u64, moves_at: u64 }
+
+/// A vertex as a GPU wants it: one for each texture coordinate that a vertex has at a seam.
+@derive(Copy)
+pub struct Corner { pub vertex: u32, pub u: f32, pub v: f32 }
+
+/// What a part of the mesh is made of. Each has a texture of its own.
+@derive(Copy, Eq)
+pub enum Material { Skin, LeftEyeInside, LeftEyeOutside, RightEyeInside, RightEyeOutside, Teeth, Tongue }
+
+priv const MATERIALS: [Material; 7] = [.Skin, .LeftEyeInside, .LeftEyeOutside, .RightEyeInside, .RightEyeOutside, .Teeth, .Tongue]
+
+/// `count` of the model's `indices`, from `first`: one draw call.
+@derive(Copy)
+pub struct Part { pub material: Material, pub first: u64, pub count: u64 }
+
+/// A point on the face, between three vertices.
+@derive(Copy)
+priv struct Landmark { vertices: [u64; 3], weights: [f32; 3] }
+
+pub struct Model {
+    pub corners: Vec<Corner>
+    /// Into `corners`: three to a triangle, counter-clockwise from outside.
+    pub indices: Vec<u32>
+    pub parts: Vec<Part>
+    /// Areas such as "forehead_region" and "left_hand", for `in_group`.
+    pub group_names: Vec<str>
+    /// Bit g is set for the vertices in group g.
+    priv groups: Vec<u64>
+    priv landmarks: Vec<Landmark>
+    pub joint_names: Vec<str>
+    pub identity_names: Vec<str>
+    pub expression_names: Vec<str>
+    /// A joint's parent comes before it. The root, joint 0, has none.
+    pub parents: Vec<Option<u64>>
+    priv vertices: Vec<be.core.Vec3>
+    priv joints: Vec<be.core.Vec3>
+    priv orientations: Vec<be.core.Mat3>
+    priv bone_aligned: bool
+    priv skin_joints: Vec<SkinJoint>
+    /// Vertex v's influences are those from skin_starts[v] up to skin_starts[v + 1].
+    priv skin_starts: Vec<u64>
+    priv influences: Vec<Influence>
+    /// Turns independent numbers into limb lengths that go together, one row each.
+    priv skeletal: Vec<Vec<f32>>
+    priv joint_moves: Vec<Vec<JointMove>>
+    priv identity: Vec<Blendshape>
+    priv expression: Vec<Blendshape>
+    /// The whole file: blendshapes are read from it as they're applied.
+    priv file: Vec<u8>
+}
+
+pub fn Model.vertex_count(m: Model) -> u64 { m.vertices.len() }
+pub fn Model.joint_count(m: Model) -> u64 { m.joints.len() }
+
+/// The joint of that name, such as "left_elbow".
+pub fn Model.joint(m: Model, name: str) -> Option<u64> { position(m.joint_names, name) }
+pub fn Model.identity_index(m: Model, name: str) -> Option<u64> { position(m.identity_names, name) }
+pub fn Model.expression_index(m: Model, name: str) -> Option<u64> { position(m.expression_names, name) }
+
+pub fn Model.group(m: Model, name: str) -> Option<u64> { position(m.group_names, name) }
+pub fn Model.in_group(m: Model, vertex: u64, group: u64) -> bool { m.groups[vertex] >> group & 1 != 0 }
+
+fn position(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Copy)
+struct Cursor { at: u64 = 0 }
+
+fn Cursor.skip(mut c: Cursor, file: [u8], size: u64) -> u64 fails { BadModel } {
+    if size > file.len() - c.at { fail BadModel { why: "it ends too soon" } }
+    let from = c.at
+    c.at += size
+    from
+}
+
+fn Cursor.word(mut c: Cursor, file: [u8]) -> u32 fails { BadModel } { std.bytes.load_u32_le(file, c.skip(file, 4)?) }
+
+/// A count of things that take at least `size` bytes each, so a bad one can't ask for much memory.
+fn Cursor.count(mut c: Cursor, file: [u8], size: u64) -> u64 fails { BadModel } {
+    let n = c.word(file)?.to_u64()
+    if n * size > file.len() { fail BadModel { why: "a count is larger than the file" } }
+    n
+}
+
+/// A number below `limit`.
+fn Cursor.index(mut c: Cursor, file: [u8], limit: u64) -> u64 fails { BadModel } {
+    let n = c.word(file)?.to_u64()
+    if n >= limit { fail BadModel { why: "an index is out of range" } }
+    n
+}
+
+/// An index, or -1 for none.
+fn Cursor.maybe_index(mut c: Cursor, file: [u8], limit: u64) -> Option<u64> fails { BadModel } {
+    if c.at + 4 <= file.len() && std.bytes.load_u32_le(file, c.at) == std.u32.MAX {
+        c.at += 4
+        return .None
+    }
+    .Some(c.index(file, limit)?)
+}
+
+fn Cursor.float(mut c: Cursor, file: [u8]) -> f32 fails { BadModel } {
+    let v = std.f32.from_bits(c.word(file)?)
+    if !std.f32.is_finite(v) { fail BadModel { why: "a number isn't finite" } }
+    v
+}
+
+fn Cursor.vec3(mut c: Cursor, file: [u8]) -> be.core.Vec3 fails { BadModel } {
+    let x = c.float(file)?
+    let y = c.float(file)?
+    let z = c.float(file)?
+    be.core.Vec3 { x, y, z }
+}
+
+fn Cursor.vec3s(mut c: Cursor, file: [u8], n: u64) -> Vec<be.core.Vec3> fails { BadModel } {
+    let out: Vec<be.core.Vec3> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(c.vec3(file)?) }
+    out
+}
+
+fn Cursor.names(mut c: Cursor, file: [u8], n: u64) -> Vec<str> fails { BadModel } {
+    let out: Vec<str> = []
+    for _ in 0..n {
+        let size = c.count(file, 1)?
+        let from = c.skip(file, size)?
+        out.push(std.bytes.to_str(file[from..from + size]) catch { std.Malformed { .. } => fail BadModel { why: "a name isn't text" } })
+    }
+    out
+}
+
+fn Cursor.blendshape(mut c: Cursor, file: [u8], vertices: u64) -> Blendshape fails { BadModel } {
+    let scale = c.float(file)?
+    let runs = c.count(file, 8)?
+    let runs_at = c.at
+    let moved: u64 = 0
+    for _ in 0..runs {
+        let start = c.word(file)?.to_u64()
+        let count = c.word(file)?.to_u64()
+        if start + count > vertices { fail BadModel { why: "a blendshape moves a vertex that isn't there" } }
+        moved += count
+    }
+    Blendshape { scale, runs, runs_at, moves_at: c.skip(file, moved * 6)? }
+}
+
+pub fn Model.load(move file: Vec<u8>) -> Model fails { BadModel } {
+    let c = Cursor {}
+    let magic = c.skip(file, 8)?
+    if !std.bytes.eq(file[magic..magic + 8], b"BEHUMAN2") { fail BadModel { why: "it isn't a Blood Engine human" } }
+    let vertices = c.count(file, 12)?
+    let joints = c.count(file, 12)?
+    let skins = c.count(file, 12)?
+    let identities = c.count(file, 8)?
+    let expressions = c.count(file, 8)?
+    let triangle_count = c.count(file, 12)?
+    let influence_count = c.count(file, 8)?
+    let skeletal_count = c.count(file, 4)?
+    let bone_aligned = c.word(file)? != 0
+    let corner_count = c.count(file, 12)?
+    let group_count = c.count(file, 4)?
+    let landmark_count = c.count(file, 24)?
+    if joints == 0 || group_count > 64 || skeletal_count > identities { fail BadModel { why: "its counts don't fit together" } }
+
+    let vertex_positions = c.vec3s(file, vertices)?
+    let joint_positions = c.vec3s(file, joints)?
+    let parents: Vec<Option<u64>> = []
+    for j in 0..joints {
+        let parent = c.maybe_index(file, joints)?
+        let fits = match parent { .None => j == 0, .Some(p) => p < j }
+        if !fits { fail BadModel { why: "a joint comes before its parent" } }
+        parents.push(parent)
+    }
+    let orientations: Vec<be.core.Mat3> = []
+    for _ in 0..joints {
+        let x = c.vec3(file)?
+        let y = c.vec3(file)?
+        let z = c.vec3(file)?
+        orientations.push(be.core.Mat3 { x, y, z })
+    }
+    let follows: Vec<u64> = []
+    for _ in 0..skins { follows.push(c.index(file, joints)?) }
+    let drivers: Vec<Option<u64>> = []
+    for _ in 0..skins { drivers.push(c.maybe_index(file, joints)?) }
+    let skin_joints: Vec<SkinJoint> = []
+    for i in 0..skins {
+        let fraction = c.float(file)?
+        // A joint driven by itself already has all of its own twist.
+        let own = drivers[i] == .Some(follows[i])
+        skin_joints.push(SkinJoint { follows: follows[i], driver: drivers[i], twist: if own { fraction - 1.0 } else { fraction } })
+    }
+    let skin_starts: Vec<u64> = []
+    let last: u64 = 0
+    for _ in 0..vertices + 1 {
+        let start = c.index(file, influence_count + 1)?
+        if start < last { fail BadModel { why: "its skinning is out of order" } }
+        last = start
+        skin_starts.push(start)
+    }
+    let skin_indices: Vec<u64> = []
+    for _ in 0..influence_count { skin_indices.push(c.index(file, skins)?) }
+    let influences: Vec<Influence> = []
+    for i in 0..influence_count { influences.push(Influence { joint: skin_indices[i], weight: c.float(file)? }) }
+    let corner_vertices: Vec<u32> = []
+    for _ in 0..corner_count { corner_vertices.push(c.index(file, vertices)?.to_u32()) }
+    let us: Vec<f32> = []
+    for _ in 0..corner_count { us.push(c.float(file)?) }
+    let corners: Vec<Corner> = []
+    for i in 0..corner_count { corners.push(Corner { vertex: corner_vertices[i], u: us[i], v: c.float(file)? }) }
+    let indices: Vec<u32> = []
+    for _ in 0..triangle_count * 3 { indices.push(c.index(file, corner_count)?.to_u32()) }
+    let parts: Vec<Part> = []
+    let first: u64 = 0
+    for material in MATERIALS {
+        let count = c.word(file)?.to_u64() * 3
+        parts.push(Part { material, first, count })
+        first += count
+    }
+    if first != indices.len() { fail BadModel { why: "its parts don't add up" } }
+    let groups: Vec<u64> = []
+    for _ in 0..vertices { groups.push(std.bytes.load_u64_le(file, c.skip(file, 8)?)) }
+    let landmark_vertices: Vec<[u64; 3]> = []
+    for _ in 0..landmark_count {
+        let x = c.index(file, vertices)?
+        let y = c.index(file, vertices)?
+        let z = c.index(file, vertices)?
+        landmark_vertices.push([x, y, z])
+    }
+    let landmarks: Vec<Landmark> = []
+    for i in 0..landmark_count {
+        let w = c.vec3(file)?
+        landmarks.push(Landmark { vertices: landmark_vertices[i], weights: [w.x, w.y, w.z] })
+    }
+    let skeletal: Vec<Vec<f32>> = []
+    for _ in 0..skeletal_count {
+        let row: Vec<f32> = []
+        for _ in 0..skeletal_count { row.push(c.float(file)?) }
+        skeletal.push(move row)
+    }
+    let joint_names = c.names(file, joints)?
+    let identity_names = c.names(file, identities)?
+    let expression_names = c.names(file, expressions)?
+    let group_names = c.names(file, group_count)?
+    let joint_moves: Vec<Vec<JointMove>> = []
+    for _ in 0..identities {
+        let moves: Vec<JointMove> = []
+        for _ in 0..c.count(file, 16)? {
+            let joint = c.index(file, joints)?
+            moves.push(JointMove { joint, by: c.vec3(file)? })
+        }
+        joint_moves.push(move moves)
+    }
+    let identity: Vec<Blendshape> = []
+    for _ in 0..identities { identity.push(c.blendshape(file, vertices)?) }
+    let expression: Vec<Blendshape> = []
+    for _ in 0..expressions { expression.push(c.blendshape(file, vertices)?) }
+    if c.at != file.len() { fail BadModel { why: "there's more after its end" } }
+    Model {
+        corners, indices, parts, group_names, groups, landmarks, joint_names, identity_names, expression_names, parents
+        vertices: vertex_positions
+        joints: joint_positions
+        orientations, bone_aligned, skin_joints, skin_starts, influences, skeletal, joint_moves, identity, expression, file
+    }
+}

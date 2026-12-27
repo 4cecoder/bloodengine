@@ -1,0 +1,168 @@
+/// From numbers to a mesh, in three steps by how often each changes: who someone is (`shape`, once),
+/// their face (`express`), and their pose (`pose`, every frame).
+/// Ported from Google GNM, gnm/shape/{gnm_common,gnm_deformation_rig,gnm_xnp}.py (Apache 2.0).
+/// Changed: rewritten in Blood, one person at a time.
+namespace be.human
+
+/// Someone at rest: their vertices and joints, in metres.
+pub struct Shape {
+    pub vertices: Vec<be.core.Vec3>
+    pub joints: Vec<be.core.Vec3>
+}
+
+/// A control joint's place in the world: `turn` is none at rest.
+@derive(Copy)
+pub struct Bone { pub turn: be.core.Mat3, pub at: be.core.Vec3 }
+
+priv fn Model.blend(m: Model, b: Blendshape, amount: f32, mut vertices: Vec<be.core.Vec3>) {
+    if amount == 0.0 { return }
+    let s = b.scale * amount
+    let from = b.moves_at
+    for run in 0..b.runs {
+        let start = std.bytes.load_u32_le(m.file, b.runs_at + run * 8).to_u64()
+        let count = std.bytes.load_u32_le(m.file, b.runs_at + run * 8 + 4).to_u64()
+        for v in start..start + count {
+            let by = be.core.Vec3 {
+                x: std.bytes.load_i16_le(m.file, from).to_f32() * s
+                y: std.bytes.load_i16_le(m.file, from + 2).to_f32() * s
+                z: std.bytes.load_i16_le(m.file, from + 4).to_f32() * s
+            }
+            vertices[v] = vertices[v].add(by)
+            from += 6
+        }
+    }
+}
+
+/// Someone at rest, from how much of each of `identity_names` they have. Missing ones are 0; about
+/// -3 to 3 looks human, but the "skel_" ones are bone lengths: 0.1 is a tenth longer.
+pub fn Model.shape(m: Model, identity: [f32]) -> Shape {
+    let out = Shape { vertices: m.vertices.clone(), joints: m.joints.clone() }
+    for i in 0..std.num.min(identity.len(), m.identity.len()) {
+        m.blend(m.identity[i], identity[i], mut out.vertices)
+        for j in m.joint_moves[i] { out.joints[j.joint] = out.joints[j.joint].add(j.by.scale(identity[i])) }
+    }
+    out
+}
+
+/// Adds a facial expression, from how much of each of `expression_names`.
+pub fn Model.express(m: Model, mut shape: Shape, expression: [f32]) {
+    for i in 0..std.num.min(expression.len(), m.expression.len()) { m.blend(m.expression[i], expression[i], mut shape.vertices) }
+}
+
+/// Rotations as the model's joints take them: world-aligned axes, whichever way it was given them.
+priv fn Model.world_turns(m: Model, rotations: [be.core.Vec3]) -> Vec<be.core.Vec3> {
+    let out: Vec<be.core.Vec3> = Vec.with_capacity(m.joints.len())
+    for j in 0..m.joints.len() {
+        let r = if j < rotations.len() { rotations[j] } else { be.core.Vec3.ZERO }
+        out.push(if m.bone_aligned { m.orientations[j].mul_vec(r) } else { r })
+    }
+    out
+}
+
+priv fn Model.place(m: Model, joints: [be.core.Vec3], turns: [be.core.Vec3], translation: be.core.Vec3) -> Vec<Bone> {
+    let out: Vec<Bone> = Vec.with_capacity(joints.len())
+    for j in 0..joints.len() {
+        let turn = be.core.Mat3.from_axis_angle(turns[j])
+        let bone = match m.parents[j] {
+            .None => Bone { turn, at: joints[j].add(translation) }
+            .Some(p) => Bone { turn: out[p].turn.mul(turn), at: out[p].at.add(out[p].turn.mul_vec(joints[j].sub(joints[p]))) }
+        }
+        out.push(bone)
+    }
+    out
+}
+
+/// Where the joints are: for hitboxes, held items and physics, without the cost of the mesh.
+/// `rotations` has an axis-angle for each joint, in radians; missing ones are at rest.
+pub fn Model.bones(m: Model, shape: Shape, rotations: [be.core.Vec3], translation: be.core.Vec3) -> Vec<Bone> {
+    m.place(shape.joints, m.world_turns(rotations), translation)
+}
+
+/// How far a rotation turns about `axis`, a unit vector.
+priv fn twist_about(r: be.core.Vec3, axis: be.core.Vec3) -> f32 {
+    let h2 = 0.25 * r.dot(r)
+    let small = h2 <= 1.0e-5
+    let h = std.f32.sqrt(h2)
+    let real = if small { 1.0 - h2 * (0.5 - h2 / 24.0) } else { be.core.cos(h) }
+    let scale = if small { 0.5 * (1.0 - h2 * (1.0 / 6.0 - h2 / 120.0)) } else { 0.5 * be.core.sin(h) / h }
+    2.0 * be.core.atan2(scale * r.dot(axis), real)
+}
+
+/// The mesh of someone in a pose: where each vertex is.
+pub fn Model.pose(m: Model, shape: Shape, rotations: [be.core.Vec3], translation: be.core.Vec3) -> Vec<be.core.Vec3> {
+    let turns = m.world_turns(rotations)
+    let bones = m.place(shape.joints, turns, translation)
+    // Each skinning joint as a turn and a move that take a vertex at rest to its place.
+    let skins: Vec<Bone> = Vec.with_capacity(m.skin_joints.len())
+    for s in m.skin_joints {
+        let bone = bones[s.follows]
+        let turn = match s.driver {
+            .None => bone.turn
+            .Some(driver) => {
+                let o = m.orientations[s.follows]
+                let axis = be.core.Vec3.new(o.x.z, o.y.z, o.z.z)
+                bone.turn.mul(be.core.Mat3.from_axis_angle(axis.scale(s.twist * twist_about(turns[driver], axis))))
+            }
+        }
+        skins.push(Bone { turn, at: bone.at.sub(turn.mul_vec(shape.joints[s.follows])) })
+    }
+    let out: Vec<be.core.Vec3> = Vec.with_capacity(shape.vertices.len())
+    for v in 0..shape.vertices.len() {
+        let p = shape.vertices[v]
+        let at = be.core.Vec3.ZERO
+        for i in m.skin_starts[v]..m.skin_starts[v + 1] {
+            let by = m.influences[i]
+            at = at.add(skins[by.joint].turn.mul_vec(p).add(skins[by.joint].at).scale(by.weight))
+        }
+        out.push(at)
+    }
+    out
+}
+
+/// Which way the surface faces at each vertex, for lighting. Larger triangles count for more.
+pub fn Model.normals(m: Model, vertices: [be.core.Vec3]) -> Vec<be.core.Vec3> {
+    let out: Vec<be.core.Vec3> = Vec.filled(vertices.len(), be.core.Vec3.ZERO)
+    for t in 0..m.indices.len() / 3 {
+        let a = m.corners[m.indices[t * 3].to_u64()].vertex.to_u64()
+        let b = m.corners[m.indices[t * 3 + 1].to_u64()].vertex.to_u64()
+        let c = m.corners[m.indices[t * 3 + 2].to_u64()].vertex.to_u64()
+        let faces = vertices[b].sub(vertices[a]).cross(vertices[c].sub(vertices[a]))
+        out[a] = out[a].add(faces)
+        out[b] = out[b].add(faces)
+        out[c] = out[c].add(faces)
+    }
+    for v in 0..out.len() { out[v] = out[v].scale(1.0 / std.f32.max(out[v].length(), 1.0e-8)) }
+    out
+}
+
+/// The 68 points that face tracking usually works with, along the jaw, brows, nose, eyes and lips.
+/// Only the head model has them.
+pub fn Model.landmarks(m: Model, vertices: [be.core.Vec3]) -> Vec<be.core.Vec3> {
+    let out: Vec<be.core.Vec3> = []
+    for l in m.landmarks {
+        let at = be.core.Vec3.ZERO
+        for i in 0..3u64 { at = at.add(vertices[l.vertices[i]].scale(l.weights[i])) }
+        out.push(at)
+    }
+    out
+}
+
+/// About a standard normal, never past 6 either way: twelve numbers from 0 to 1, summed.
+fn normal(mut random: be.core.Random) -> f32 {
+    let sum: f32 = -6.0
+    for _ in 0..12 { sum += random.next_float() }
+    sum
+}
+
+/// The identity of someone made up, whose limbs go together. `variety` 1 is as varied as the
+/// people Google scanned, and 0 is the average.
+pub fn Model.random_identity(m: Model, mut random: be.core.Random, variety: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in m.identity_names { out.push(normal(mut random) * variety) }
+    let lengths: Vec<f32> = Vec.filled(m.skeletal.len(), 0.0)
+    for i in 0..m.skeletal.len() {
+        for j in 0..m.skeletal.len() { lengths[j] = lengths[j] + out[i] * m.skeletal[i][j] }
+    }
+    for j in 0..lengths.len() { out[j] = lengths[j] }
+    out
+}

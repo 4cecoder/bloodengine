@@ -1,0 +1,57 @@
+/// Two machines play the same ticks over a bad network. Each datagram carries every input not
+/// acknowledged yet, so a lost one costs nothing. Both must end with the same world hash.
+namespace loopback_demo
+
+priv const TICKS: u32 = 120
+
+/// The whole world: two positions, moved by inputs.
+priv fn world_hash(inputs: [Vec<u32>]) -> u64 {
+    let world = be.net.Writer.new(8)
+    for mine in inputs {
+        let at: u32 = 0
+        for input in mine { at = at * 3 % 65521 + input }
+        world.put_u32(at)
+    }
+    be.core.hash(world.bytes())
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let l = be.net.Loopback.new(7)
+    l.set_conditions(be.net.Conditions { latency: 0.05, jitter: 0.04, loss: 0.2 })
+    // seen[m][p]: player p's inputs, as machine m knows them. acked[m]: how many of m's the other has.
+    let seen: Vec<Vec<Vec<u32>>> = [[[], []], [[], []]]
+    let acked: Vec<u64> = [0, 0]
+    let random: Vec<be.core.Random> = [be.core.Random.seeded(1), be.core.Random.seeded(2)]
+    l.open(1)
+    l.open(2)
+    for frame in 0..TICKS * 4 {
+        l.set_time(frame.to_f64() / 60.0)
+        for me in 0..2u64 {
+            let other = 1 - me
+            if frame < TICKS { seen[me][me].push(random[me].next() % 16) }
+            while l.receive(me.to_u32() + 1, be.net.MTU.to_u64()) is .Some(d) {
+                let r = be.net.Reader.new(d.data.clone())
+                let ack = r.get_varint().to_u64()
+                let first = r.get_varint().to_u64()
+                if !r.failed { acked[me] = std.num.max(acked[me], ack) }
+                let at = first
+                while !r.failed && r.left() > 0 {
+                    let input = r.get_varint()
+                    if at == seen[me][other].len() { seen[me][other].push(input) }
+                    at += 1
+                }
+            }
+            let w = be.net.Writer.new(be.net.MTU.to_u64())
+            w.put_varint(seen[me][other].len().to_u32())
+            w.put_varint(acked[me].to_u32())
+            for i in acked[me]..seen[me][me].len() { w.put_varint(seen[me][me][i]) }
+            l.send(me.to_u32() + 1, be.net.Address.loopback(other.to_u32() + 1), w.bytes())
+        }
+    }
+    let one = world_hash(seen[0])
+    let two = world_hash(seen[1])
+    let got = seen[0][1].len()
+    let same = one == two && got == TICKS.to_u64()
+    std.sys.Stdio.write_out("machine 1: $one\nmachine 2: $two\n$got of $TICKS remote inputs, same world: $same\n")?
+    if same { 0 } else { 1 }
+}

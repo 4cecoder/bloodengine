@@ -1,0 +1,159 @@
+/// Against what Google's own code gives: see tools/human/golden.py.
+namespace be.human.tests
+
+priv const FIXTURES: str = "engine/human/fixtures"
+
+priv fn floats(file: [u8], mut at: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..n {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(file, at)))
+        at += 4
+    }
+    out
+}
+
+priv fn vec3s(file: [u8], mut at: u64, n: u64) -> Vec<be.core.Vec3> {
+    let f = floats(file, mut at, n * 3)
+    let out: Vec<be.core.Vec3> = []
+    for i in 0..n { out.push(be.core.Vec3.new(f[i * 3], f[i * 3 + 1], f[i * 3 + 2])) }
+    out
+}
+
+priv fn furthest(got: [be.core.Vec3], want: [be.core.Vec3], mut worst: f32) {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        let off = got[i].sub(want[i]).length()
+        if !(off <= worst) { worst = off }
+    }
+}
+
+/// The furthest anything is from where Google's code puts it, over every case.
+@derive(Copy)
+pub struct Worst {
+    /// Vertices and landmarks, in metres.
+    pub place: f32 = 0.0
+    /// Normals, which are 1 long.
+    pub normal: f32 = 0.0
+}
+
+priv fn compare(m: be.human.Model, cases: [u8], landmarks: u64) -> Worst {
+    let at: u64 = 0
+    let worst = Worst {}
+    while at < cases.len() {
+        let identity = floats(cases, mut at, m.identity_names.len())
+        let expression = floats(cases, mut at, m.expression_names.len())
+        let rotations = vec3s(cases, mut at, m.joint_count())
+        let translation = vec3s(cases, mut at, 1)[0]
+        let vertices = vec3s(cases, mut at, m.vertex_count())
+        let normals = vec3s(cases, mut at, m.vertex_count())
+        let points = vec3s(cases, mut at, landmarks)
+        let shape = m.shape(identity)
+        m.express(mut shape, expression)
+        let got = m.pose(shape, rotations, translation)
+        furthest(got, vertices, mut worst.place)
+        furthest(m.landmarks(got), points, mut worst.place)
+        // From Google's vertices, so that this only measures the normals.
+        furthest(m.normals(vertices), normals, mut worst.normal)
+    }
+    worst
+}
+
+test "body matches Google's code to a twentieth of a millimetre" {
+    provide { std.sys.Host } {
+        let m = be.human.Model.load(std.sys.Fs.read("$FIXTURES/body.behuman")?)?
+        assert m.joint_count() == 64 && m.identity_names.len() == 352 && m.expression_names.len() == 383
+        assert m.joint("left_elbow") is .Some(_) && m.joint("tail") is .None
+        let worst = compare(m, std.sys.Fs.read("$FIXTURES/body.cases")?, 0)
+        assert worst.place < 0.00005
+        assert worst.normal < 0.001
+    }
+}
+
+test "head matches Google's code to a twentieth of a millimetre" {
+    provide { std.sys.Host } {
+        let m = be.human.Model.load(std.sys.Fs.read("$FIXTURES/head.behuman")?)?
+        assert m.joint_count() == 4 && m.identity_names.len() == 253
+        let worst = compare(m, std.sys.Fs.read("$FIXTURES/head.cases")?, 68)
+        assert worst.place < 0.00005
+        assert worst.normal < 0.001
+    }
+}
+
+priv fn refused(move file: Vec<u8>) -> bool { (try be.human.Model.load(move file)) is .Err(_) }
+
+test "a damaged model is refused, not trapped on" {
+    provide { std.sys.Host } {
+        let whole = std.sys.Fs.read("$FIXTURES/head.behuman")?
+        assert refused([])
+        assert refused(whole.slice(0, whole.len() - 1))
+        let longer = whole.clone()
+        longer.push(0)
+        assert refused(move longer)
+        for at in 0..56u64 {
+            assert refused(whole.slice(0, at))
+            let bad = whole.clone()
+            bad[at] = 0xff
+            // Bytes 40 to 43 are only a flag
+            assert refused(move bad) == (at < 40 || at >= 44)
+        }
+    }
+}
+
+test "every part of the mesh is made of what its groups say" {
+    provide { std.sys.Host } {
+        let m = be.human.Model.load(std.sys.Fs.read("$FIXTURES/body.behuman")?)?
+        assert m.parts.len() == 7
+        assert m.group("skin") is .Some(_) && m.group("tongue") is .Some(_)
+        let skin = m.group("skin") ?? 0
+        let tongue = m.group("tongue") ?? 0
+        for part in m.parts {
+            assert part.count > 0
+            for i in part.first..part.first + part.count {
+                let vertex = m.corners[m.indices[i].to_u64()].vertex.to_u64()
+                assert m.in_group(vertex, skin) == (part.material == .Skin)
+                assert m.in_group(vertex, tongue) == (part.material == .Tongue)
+            }
+        }
+    }
+}
+
+test "a network gives what Google's code gives" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("$FIXTURES/net.benet")?
+        let net = be.human.Net.load(file)?
+        let cases = std.sys.Fs.read("$FIXTURES/net.cases")?
+        let at: u64 = 0
+        while at < cases.len() {
+            let got = net.run(floats(cases, mut at, net.noise + net.input_names.len()))
+            let want = floats(cases, mut at, net.output_names.len())
+            assert got.len() == want.len()
+            for i in 0..want.len() { assert (got[i] - want[i]).abs() < 0.0001 }
+        }
+        for size in 0..file.len() { assert (try be.human.Net.load(file.slice(0, size))) is .Err(_) }
+    }
+}
+
+test "a network's mix is by name, and noise is from the seed" {
+    provide { std.sys.Host } {
+        let net = be.human.Net.load(std.sys.Fs.read("$FIXTURES/net.benet")?)?
+        let a = be.core.Random.seeded(5)
+        let b = be.core.Random.seeded(5)
+        let two = [be.human.Amount { of: "two", is: 1.0 }]
+        let one = net.sample(mut a, two)?
+        assert one == net.sample(mut b, two)?
+        assert (try net.sample(mut a, [be.human.Amount { of: "ten", is: 1.0 }])) is .Err(_)
+        let head = be.human.Model.load(std.sys.Fs.read("$FIXTURES/head.behuman")?)?
+        assert !head.takes_expression(net) && !head.takes_identity(net)
+    }
+}
+
+test "the same seed makes the same person" {
+    provide { std.sys.Host } {
+        let m = be.human.Model.load(std.sys.Fs.read("$FIXTURES/body.behuman")?)?
+        let a = be.core.Random.seeded(5)
+        let b = be.core.Random.seeded(5)
+        let one = m.random_identity(mut a, 1.0)
+        assert one == m.random_identity(mut b, 1.0)
+        assert one != m.random_identity(mut b, 1.0)
+    }
+}

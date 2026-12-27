@@ -1,0 +1,95 @@
+/// Run tools/human/build.sh and tools/anim/build.sh once, then `blood run --release anim_demo.main`.
+namespace anim_demo
+
+priv const MODEL: str = "assets/human/body.behuman"
+priv const CLIPS: str = "assets/anim/ual.beanim"
+priv const FRAMES: u64 = 8
+
+priv fn material_name(material: be.human.Material) -> str {
+    match material {
+        .Skin => "skin"
+        .LeftEyeInside => "left_eye_inside"
+        .LeftEyeOutside => "left_eye_outside"
+        .RightEyeInside => "right_eye_inside"
+        .RightEyeOutside => "right_eye_outside"
+        .Teeth => "teeth"
+        .Tongue => "tongue"
+    }
+}
+
+priv fn obj(m: be.human.Model, vertices: [be.core.Vec3]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for v in vertices { out.push_str("v ${v.x} ${v.y} ${v.z}\n") }
+    for n in m.normals(vertices) { out.push_str("vn ${n.x} ${n.y} ${n.z}\n") }
+    for c in m.corners { out.push_str("vt ${c.u} ${c.v}\n") }
+    for part in m.parts {
+        out.push_str("usemtl ${material_name(part.material)}\n")
+        for i in part.first..part.first + part.count {
+            let index = m.indices[i].to_u64()
+            let vertex = m.corners[index].vertex.to_u64() + 1
+            out.push_str("${if i % 3 == 0 { "f" } else { "" }} $vertex/${index + 1}/$vertex${if i % 3 == 2 { "\n" } else { "" }}")
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(MODEL)? {
+        std.sys.Stdio.eprintln("$MODEL isn't there: run tools/human/build.sh first")
+        return 1
+    }
+    let m = be.human.Model.load(std.sys.Fs.read(MODEL)?) catch {
+        be.human.BadModel { why } => {
+            std.sys.Stdio.eprintln("$MODEL: $why")
+            return 1
+        }
+        _ => ?
+    }
+    if !std.sys.Fs.exists(CLIPS)? {
+        std.sys.Stdio.eprintln("$CLIPS isn't there: run tools/anim/build.sh first")
+        return 1
+    }
+    let lib = be.anim.Library.load(std.sys.Fs.read(CLIPS)?) catch {
+        be.anim.BadAnim { why } => {
+            std.sys.Stdio.eprintln("$CLIPS: $why")
+            return 1
+        }
+        _ => ?
+    }
+    if !lib.fits(m) {
+        std.sys.Stdio.eprintln("$CLIPS is for another body")
+        return 1
+    }
+    let walk = lib.clip("Walk_Loop") ?? lib.clip_names.len()
+    let punch = lib.clip("Punch_Jab") ?? lib.clip_names.len()
+    if walk >= lib.clip_names.len() || punch >= lib.clip_names.len() {
+        std.sys.Stdio.eprintln("$CLIPS has no Walk_Loop and Punch_Jab")
+        return 1
+    }
+
+    let random = be.core.Random.seeded(2026)
+    let shape = m.shape(m.random_identity(mut random, 0.8))
+    // Longer legs take longer steps.
+    let legs = lib.leg_ratio(m, shape)
+    let upper = be.anim.mask(m, ["spine_1"]) catch { be.anim.NoJoint { name } => {
+        std.sys.Stdio.eprintln("the body has no $name")
+        return 1
+    } }
+    std.sys.Fs.make_dir_all("out")?
+    std.sys.Stdio.write_out("legs ${legs} times the clips' body, walk lasts ${lib.duration(walk)} s\n")?
+
+    for f in 0..FRAMES {
+        let t = lib.duration(walk) * f.to_f32() / FRAMES.to_f32()
+        let plain = lib.sample(walk, t, true).stride(legs)
+        // The punch is quicker than the walk, so it goes round twice.
+        let upper_pose = lib.sample(punch, t * 2.0, true).stride(legs)
+        let mixed = plain.layer(upper_pose, upper, 1.0)
+        for (name, pose) in [("walk", plain), ("walk_punch", mixed)] {
+            let vertices = m.pose(shape, pose.rotations(), pose.root)
+            let path = "out/${name}_${f}.obj"
+            std.sys.Fs.write(path, obj(m, vertices).into_vec())?
+        }
+    }
+    std.sys.Stdio.write_out("saved $FRAMES frames each of out/walk_N.obj and out/walk_punch_N.obj\n")?
+    0
+}

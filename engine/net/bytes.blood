@@ -1,0 +1,102 @@
+/// Whole bytes on the wire, little-endian.
+/// Ported from PurrNet Cheetah, engine/src/net.c (MIT).
+namespace be.net
+
+/// Out of room, it sets `overflow` and writes nothing more.
+pub struct Writer {
+    priv data: std.bytes.Bytes
+    priv capacity: u64
+    pub overflow: bool = false
+}
+
+pub fn Writer.new(capacity: u64) -> Writer { Writer { data: std.bytes.Bytes.new(), capacity } }
+
+pub fn Writer.bytes(w: Writer) -> [u8] { w.data.view_of() }
+
+pub fn Writer.len(w: Writer) -> u64 { w.data.len() }
+
+priv fn Writer.has_room(mut w: Writer, size: u64) -> bool {
+    if w.capacity - w.data.len() < size { w.overflow = true }
+    !w.overflow
+}
+
+pub fn Writer.put_u8(mut w: Writer, v: u8) { if w.has_room(1) { w.data.push_byte(v) } }
+pub fn Writer.put_u16(mut w: Writer, v: u16) { if w.has_room(2) { w.data.push_u16_le(v) } }
+pub fn Writer.put_u32(mut w: Writer, v: u32) { if w.has_room(4) { w.data.push_u32_le(v) } }
+pub fn Writer.put_u64(mut w: Writer, v: u64) { if w.has_room(8) { w.data.push_u64_le(v) } }
+pub fn Writer.put_bytes(mut w: Writer, v: [u8]) { if w.has_room(v.len()) { w.data.push_bytes(v) } }
+
+/// 7 bits a byte, the lowest first: small numbers take one.
+pub fn Writer.put_varint(mut w: Writer, v: u32) { w.put_varint64(v.to_u64()) }
+
+pub fn Writer.put_varint64(mut w: Writer, v: u64) {
+    let size: u64 = 1
+    let rest = v >> 7
+    while rest != 0 {
+        size += 1
+        rest = rest >> 7
+    }
+    if !w.has_room(size) { return }
+    rest = v
+    while rest >= 0x80 {
+        w.data.push_byte((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    w.data.push_byte(rest.to_u8())
+}
+
+/// Reads a datagram that came from anyone: past the end, it sets `failed` and gives zeros.
+pub struct Reader {
+    priv data: Vec<u8>
+    priv at: u64 = 0
+    pub failed: bool = false
+}
+
+pub fn Reader.new(move data: Vec<u8>) -> Reader { Reader { data } }
+
+/// Bytes not read yet.
+pub fn Reader.left(r: Reader) -> u64 { r.data.len() - r.at }
+
+priv fn Reader.take(mut r: Reader, size: u64) -> bool {
+    if r.failed || r.left() < size {
+        r.failed = true
+        return false
+    }
+    r.at += size
+    true
+}
+
+priv fn Reader.number(mut r: Reader, size: u64) -> u64 {
+    if !r.take(size) { return 0 }
+    let v: u64 = 0
+    for i in 0..size { v = v | (r.data[r.at - size + i].to_u64() << (8 * i)) }
+    v
+}
+
+pub fn Reader.get_u8(mut r: Reader) -> u8 { r.number(1).to_u8() }
+pub fn Reader.get_u16(mut r: Reader) -> u16 { r.number(2).to_u16() }
+pub fn Reader.get_u32(mut r: Reader) -> u32 { r.number(4).to_u32() }
+pub fn Reader.get_u64(mut r: Reader) -> u64 { r.number(8) }
+
+/// The next `size` bytes, or none of them when there aren't that many.
+pub fn Reader.get_bytes(mut r: Reader, size: u64) -> Option<Vec<u8>> {
+    if r.take(size) { .Some(r.data.slice(r.at - size, r.at)) } else { .None }
+}
+
+/// `last` is the final group's shift, and `most` the largest byte that fits there.
+priv fn Reader.varint(mut r: Reader, last: u64, most: u8) -> u64 {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while shift <= last {
+        let byte = r.get_u8()
+        if shift == last && byte > most { break }
+        v = v | ((byte & 0x7f).to_u64() << shift)
+        if (byte & 0x80) == 0 { return v }
+        shift += 7
+    }
+    r.failed = true
+    0
+}
+
+pub fn Reader.get_varint(mut r: Reader) -> u32 { r.varint(28, 0x0f).to_u32() }
+pub fn Reader.get_varint64(mut r: Reader) -> u64 { r.varint(63, 0x01) }

@@ -1,0 +1,195 @@
+/// What the golden tests don't reach: published SHA-256 vectors, reading back, and refusing bad input.
+namespace be.state.tests
+
+priv fn hex(d: [u8]) -> str { be.state.golden.hex(d) }
+
+test "sha256 gives the published digests" {
+    // FIPS 180-4's examples and the NIST test vector of a million a's
+    assert hex(be.state.sha256(b"")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert hex(be.state.sha256(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hex(be.state.sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    let a: Vec<u8> = Vec.filled(1000000, 0x61)
+    assert hex(be.state.sha256(a)) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+}
+
+test "sha256 fed a byte at a time gives the digest of the whole" {
+    let all: Vec<u8> = []
+    for i in 0..300u64 { all.push((i * 7 + 1).to_u8()) }
+    let s = be.state.Sha256.new()
+    for i in 0..300u64 { s.add(all.view_of()[i..i + 1]) }
+    s.add([])
+    assert hex(s.end()) == hex(be.state.sha256(all))
+}
+
+priv fn world_of(kind: u64, size: u64, mode: u64, stride: u32) -> be.state.golden.World {
+    be.state.golden.World {
+        base: mode != 0
+        need: .None
+        parts: [be.state.golden.Part { small: 9, big: 1 << 40, rows: [be.state.golden.Row { kind, size, mode, stride, asked: false }] }]
+    }
+}
+
+test "every delta reads back what was written" {
+    for kind in 0..6u64 {
+        for size in [0u64, 1, 2, 3, 7, 8, 9, 31, 32, 33, 64, 100, 129, 700, 1100] {
+            for mode in 0..8u64 {
+                for stride in [0u32, 1, 3, 12, 128, 4000] {
+                    let w = world_of(kind, size, mode, stride)
+                    let data = be.state.golden.write_world(w)
+                    assert be.state.golden.reads_back(w, data.view_of())
+                }
+            }
+        }
+    }
+}
+
+test "a delta cut anywhere short doesn't read back" {
+    let w = world_of(1, 300, 3, 12)
+    let data = be.state.golden.write_world(w)
+    assert data.len() > 30
+    for n in 0..data.len() { assert !be.state.golden.reads_back(w, data.view_of()[0..n]) }
+}
+
+test "a delta with any byte changed reads without trapping" {
+    let w = world_of(3, 120, 3, 4)
+    let data = be.state.golden.write_world(w)
+    let ok: u64 = 0
+    for i in 0..data.len() {
+        for m in 1..256u64 {
+            let bad: Vec<u8> = []
+            bad.push_bytes(data)
+            bad[i] = bad[i] ^ m.to_u8()
+            if be.state.golden.reads_back(w, bad.view_of()) { ok += 1 }
+        }
+    }
+    // Only changes that leave the bytes meaning the same still read back as the world: none here
+    assert ok < data.len() * 255
+}
+
+priv fn raw(flags: u8, hash: u64, rest: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [flags]
+    for i in 0..8u64 { out.push((hash >> (8 * i)).to_u8()) }
+    out.push_bytes(rest)
+    out
+}
+
+test "a delta that isn't one is refused" {
+    // Flags that mean nothing, a delta from a base where there is none, and a hash cut short
+    assert be.state.DeltaReader.open(raw(2, 1, []).view_of(), true) is .None
+    assert be.state.DeltaReader.open(raw(1, 1, []).view_of(), false) is .None
+    assert be.state.DeltaReader.open(raw(1, 1, []).view_of(), true) is .Some(_)
+    assert be.state.DeltaReader.open(raw(0, 1, []).view_of()[0..8], false) is .None
+    assert be.state.DeltaReader.open([], false) is .None
+    assert be.state.DeltaReader.open([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 0, 0, 0, 0, 0, 0, 0], false) is .None
+}
+
+test "a region whose runs don't fit is refused" {
+    let out: Vec<u8> = Vec.filled(10, 0)
+    let slot = out.items.slice_mut(0, 10)
+    // No regions the same, a stride of 200 (past 127)
+    let .Some(d) = be.state.DeltaReader.open(raw(0, 1, [0, 200, 1, 1, 1]).view_of(), false) else {
+        assert false
+        return
+    }
+    assert !d.get(mut slot, .None)
+    // Runs that go past the end: 11 zeros, then a literal of 20
+    let .Some(e) = be.state.DeltaReader.open(raw(0, 1, [0, 0, 11, 0]).view_of(), false) else {
+        assert false
+        return
+    }
+    assert !e.get(mut slot, .None)
+    let .Some(f) = be.state.DeltaReader.open(raw(0, 1, [0, 0, 0, 20]).view_of(), false) else {
+        assert false
+        return
+    }
+    assert !f.get(mut slot, .None)
+    // A run of nothing and nothing, which would never end
+    let .Some(g) = be.state.DeltaReader.open(raw(0, 1, [0, 0, 0, 0]).view_of(), false) else {
+        assert false
+        return
+    }
+    assert !g.get(mut slot, .None)
+    // A literal that isn't all there
+    let .Some(h) = be.state.DeltaReader.open(raw(0, 1, [0, 0, 0, 5, 1, 2]).view_of(), false) else {
+        assert false
+        return
+    }
+    assert !h.get(mut slot, .None)
+    // A region the same as the base's, with no base, or of another size
+    let .Some(i) = be.state.DeltaReader.open(raw(0, 1, [1]).view_of(), false) else {
+        assert false
+        return
+    }
+    assert !i.get(mut slot, .None)
+    let .Some(j) = be.state.DeltaReader.open(raw(0, 1, [1]).view_of(), false) else {
+        assert false
+        return
+    }
+    assert !j.get(mut slot, .Some([1, 2, 3]))
+    // And one that is
+    let .Some(k) = be.state.DeltaReader.open(raw(0, 1, [1, 0]).view_of(), false) else {
+        assert false
+        return
+    }
+    let base: Vec<u8> = Vec.filled(10, 7)
+    assert k.get(mut slot, .Some(base.view_of())) && out == base && k.closed()
+}
+
+test "a delta that claims more regions than it has isn't closed" {
+    let .Some(d) = be.state.DeltaReader.open(raw(0, 1, [3]).view_of(), false) else {
+        assert false
+        return
+    }
+    assert !d.closed()
+}
+
+test "pages a delta would make take none past the budget, however big it says they are" {
+    let ps = be.state.Pages.new()
+    ps.budget_begin(1000)
+    let .Some(d) = be.state.DeltaReader.open(raw(0, 1, [0, 0, 0, 0]).view_of(), false) else {
+        assert false
+        return
+    }
+    // Four gigabytes: it is asked for before any is made
+    assert d.page(mut ps, 0, 0xffffffff, 1, .None, 0, false) is .None
+    assert ps.budget_end()
+    assert ps.count() == 0
+    // A page larger than its size says is refused too
+    let .Some(e) = be.state.DeltaReader.open(raw(0, 1, [0, 0, 0, 0]).view_of(), false) else {
+        assert false
+        return
+    }
+    assert e.page(mut ps, 600, 512, 1, .None, 0, false) is .None
+    assert ps.count() == 0
+}
+
+test "a page made of a broken delta is let go of" {
+    let ps = be.state.Pages.new()
+    let .Some(d) = be.state.DeltaReader.open(raw(0, 1, [0, 0, 0, 5, 1, 2]).view_of(), false) else {
+        assert false
+        return
+    }
+    assert d.page(mut ps, 10, 64, 1, .None, 0, false) is .None
+    assert ps.count() == 0
+}
+
+test "a page let go of makes room for the next" {
+    let ps = be.state.Pages.new()
+    let a = ps.new_page(64)
+    let b = ps.new_page(64)
+    ps.retain(a)
+    ps.release(a, 1)
+    assert ps.count() == 2
+    ps.release(a, 1)
+    assert ps.count() == 1
+    let c = ps.new_page(128)
+    assert c == a && ps.count() == 2
+    assert ps.data(c).len() == 128 && ps.refs(c) == 1
+    assert ps.data(b).len() == 64
+}
+
+test "needs says everything is lacking at hashes that aren't a list" {
+    let n = be.state.Needs.begin([5, 1, 2, 3], 64)
+    assert n.count() == 0
+    assert n.end() == 0
+}
