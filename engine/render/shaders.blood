@@ -1,0 +1,195 @@
+/// The shaders, in Metal Shading Language. Original code. The formulas are published ones, written out here with no
+/// code copied: GGX with Schlick Fresnel, Karis's environment BRDF fit ("Physically Based Shading on Mobile", 2014)
+/// and Narkowicz's ACES tone curve fit (2016).
+namespace be.render
+
+pub const MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant float PI = 3.14159265;
+
+struct Frame {
+    float4x4 view_proj;
+    float4x4 inv_view_proj;
+    float4x4 light_view_proj;
+    float4 cam;
+    float4 sun_dir;     // towards the sun
+    float4 sun_color;   // what a white surface facing the sun shows
+    float4 zenith;
+    float4 horizon;
+    float4 ground;      // light bounced up from the ground
+    float4 params;      // exposure, shadow texel in metres, fog density, sun angular radius
+    float4 shadow;      // light depth range in metres, shadow map size, floor pattern offset x and z
+    float4 contact;     // x, z, radius and strength of the soft dark patch under a standing figure
+    float4 floor_p;     // checker strength
+};
+
+struct Material { float4 base; float4 pbr; };   // pbr: roughness, metalness
+
+struct VIn { float3 pos [[attribute(0)]]; float3 nrm [[attribute(1)]]; };
+struct VOut { float4 clip [[position]]; float3 world; float3 n; };
+
+vertex VOut vs_main(VIn v [[stage_in]], constant Frame& f [[buffer(4)]], constant float4x4& model [[buffer(5)]]) {
+    VOut o;
+    float4 w = model * float4(v.pos, 1.0);
+    o.world = w.xyz;
+    o.n = (model * float4(v.nrm, 0.0)).xyz;
+    o.clip = f.view_proj * w;
+    return o;
+}
+
+struct SIn { float3 pos [[attribute(0)]]; };
+vertex float4 vs_shadow(SIn v [[stage_in]], constant Frame& f [[buffer(4)]], constant float4x4& model [[buffer(5)]]) {
+    return f.light_view_proj * (model * float4(v.pos, 1.0));
+}
+
+float3 sky_color(float3 d, constant Frame& f) {
+    float up = saturate(d.y);
+    float3 c = mix(f.horizon.rgb, f.zenith.rgb, pow(up, 0.55));
+    float s = saturate(dot(d, f.sun_dir.xyz));
+    c += f.sun_color.rgb * (pow(s, 6.0) * 0.12 + pow(s, 64.0) * 0.5);
+    float disc = smoothstep(cos(f.params.w * 2.2), cos(f.params.w * 1.6), dot(d, f.sun_dir.xyz));
+    c += f.sun_color.rgb * 40.0 * disc;
+    return c;
+}
+
+struct SkyOut { float4 clip [[position]]; float2 ndc; };
+vertex SkyOut vs_sky(uint vid [[vertex_id]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    SkyOut o;
+    o.ndc = p * 2.0 - 1.0;
+    o.clip = float4(o.ndc, 0.0, 1.0);
+    return o;
+}
+
+float3 ray_dir(float2 ndc, constant Frame& f) {
+    float4 a = f.inv_view_proj * float4(ndc, 0.0, 1.0);
+    float4 b = f.inv_view_proj * float4(ndc, 1.0, 1.0);
+    return normalize(b.xyz / b.w - a.xyz / a.w);
+}
+
+float3 finish(float3 hdr, float2 frag, constant Frame& f) {
+    float3 x = hdr * f.params.x;
+    float3 c = saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+    // A little noise before 8-bit rounding, so smooth gradients do not band.
+    float n = fract(52.9829189 * fract(dot(frag, float2(0.06711056, 0.00583715))));
+    float n2 = fract(n * 7.31 + 0.37);
+    c = pow(c, 1.0 / 2.2) + (n + n2 - 1.0) / 255.0;
+    return pow(saturate(c), 2.2);
+}
+
+fragment float4 fs_sky(SkyOut in [[stage_in]], constant Frame& f [[buffer(0)]]) {
+    float3 d = ray_dir(in.ndc, f);
+    d.y = max(d.y, 0.0);
+    return float4(finish(sky_color(normalize(d + float3(0, 1e-4, 0)), f), in.clip.xy, f), 1.0);
+}
+
+constexpr sampler pt(filter::nearest, address::clamp_to_edge);
+constexpr sampler cmp(filter::linear, address::clamp_to_edge, compare_func::less_equal);
+
+float2 vogel(int i, int n, float phi) {
+    float r = sqrt((float(i) + 0.5) / float(n));
+    float a = float(i) * 2.399963 + phi;
+    return float2(cos(a), sin(a)) * r;
+}
+
+float shadow_term(float3 world, float3 n, float ndl, depth2d<float> map, constant Frame& f, float2 frag) {
+    float texel = f.params.y;
+    float3 p = world + n * (texel * (1.5 + 3.0 * (1.0 - ndl)));
+    float4 lp = f.light_view_proj * float4(p, 1.0);
+    float2 uv = float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    float z = lp.z;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || z > 1.0) return 1.0;
+    float range = f.shadow.x;
+    float inv_size = 1.0 / f.shadow.y;
+    float metres_to_uv = inv_size / texel;
+    float phi = 6.2831853 * fract(52.9829189 * fract(dot(frag, float2(0.06711056, 0.00583715))));
+    float bias = (texel * 2.0 + texel * 3.0 * (1.0 - ndl)) / range;
+    float search = 0.2 * metres_to_uv;
+    float sum = 0.0; int found = 0;
+    for (int i = 0; i < 24; i++) {
+        float d = map.sample(pt, uv + vogel(i, 24, phi) * search);
+        if (d < z - bias) { sum += d; found++; }
+    }
+    if (found == 0) return 1.0;
+    float blocker = sum / float(found);
+    float penumbra = clamp((z - blocker) * range * f.params.w * 2.0, texel * 2.5, 0.3);
+    float radius = penumbra * metres_to_uv;
+    float lit = 0.0;
+    for (int i = 0; i < 40; i++) lit += map.sample_compare(cmp, uv + vogel(i, 40, phi + 1.7) * radius, z - bias);
+    return lit / 40.0;
+}
+
+float3 ambient_light(float3 n, constant Frame& f) {
+    float t = smoothstep(-0.5, 0.5, n.y);
+    float3 sky = mix(f.horizon.rgb, f.zenith.rgb, saturate(n.y) * 0.7) * 0.62;
+    return mix(f.ground.rgb, sky, t);
+}
+
+float3 shade(float3 world, float3 n, float3 base, float rough, float metal, float ao, constant Frame& f, depth2d<float> map, float2 frag) {
+    float3 v = normalize(f.cam.xyz - world);
+    n = normalize(n);
+    if (dot(n, v) < 0.0) n = -n;
+    float3 l = f.sun_dir.xyz;
+    float ndl = saturate(dot(n, l));
+    float ndv = max(dot(n, v), 1e-4);
+    float a = max(rough * rough, 0.03);
+    float3 f0 = mix(float3(0.04), base, metal);
+    float3 h = normalize(l + v);
+    float ndh = saturate(dot(n, h));
+    float vdh = saturate(dot(v, h));
+    float d = a * a / (PI * pow(ndh * ndh * (a * a - 1.0) + 1.0, 2.0));
+    float k = a * 0.5;
+    float vis = 0.25 / ((ndl * (1.0 - k) + k) * (ndv * (1.0 - k) + k) + 1e-4);
+    float3 fr = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
+    float sh = ndl > 0.0 ? shadow_term(world, n, ndl, map, f, frag) : 0.0;
+    float3 diffuse = base * (1.0 - metal) * (1.0 - fr) / PI;
+    float3 direct = (diffuse + d * vis * fr) * ndl * sh * f.sun_color.rgb * PI;
+    // Sky light: diffuse from the hemisphere, specular from the sky in the mirror direction.
+    float3 amb = ambient_light(n, f) * base * (1.0 - metal) * ao;
+    float3 r = reflect(-v, n);
+    float4 c0 = float4(-1, -0.0275, -0.572, 0.022), c1 = float4(1, 0.0425, 1.04, -0.04);
+    float4 rr = rough * c0 + c1;
+    float aa = min(rr.x * rr.x, exp2(-9.28 * ndv)) * rr.x + rr.y;
+    float2 ab = float2(-1.04, 1.04) * aa + rr.zw;
+    float3 spec_env = sky_color(float3(r.x, max(r.y, 0.0), r.z), f);
+    if (r.y < 0.0) spec_env = mix(spec_env, f.ground.rgb, saturate(-r.y * 3.0));
+    float occl = mix(1.0, saturate(0.4 + 0.6 * sh), 0.5) * ao;
+    float3 amb_spec = spec_env * (f0 * ab.x + ab.y) * occl;
+    return direct + amb + amb_spec;
+}
+
+float3 fog(float3 c, float3 world, constant Frame& f) {
+    float3 to = world - f.cam.xyz;
+    float dist = length(to);
+    float k = 1.0 - exp(-dist * f.params.z);
+    float3 dir = to / dist;
+    float3 far_color = sky_color(normalize(float3(dir.x, max(dir.y, 0.0), dir.z) + float3(0, 1e-4, 0)), f);
+    return mix(c, far_color, k);
+}
+
+fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant Material& m [[buffer(1)]],
+                        depth2d<float> map [[texture(0)]]) {
+    float3 c = shade(in.world, in.n, m.base.rgb, m.pbr.x, m.pbr.y, 1.0, f, map, in.clip.xy);
+    c = fog(c, in.world, f);
+    return float4(finish(c, in.clip.xy, f), 1.0);
+}
+
+fragment float4 fs_ground(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant Material& m [[buffer(1)]],
+                          depth2d<float> map [[texture(0)]]) {
+    float3 base = m.base.rgb;
+    if (f.floor_p.x > 0.0) {
+        // A checker of one-metre squares, fading to flat in the distance where it would shimmer.
+        float2 g = in.world.xz + f.shadow.zw;
+        float fade = saturate(1.0 - length(fwidth(g)) * 1.2);
+        base *= 1.0 - f.floor_p.x * fade * abs(fmod(floor(g.x) + floor(g.y), 2.0));
+    }
+    float ao = 1.0;
+    float2 dxz = in.world.xz - f.contact.xy;
+    ao -= f.contact.w * exp(-dot(dxz, dxz) / (f.contact.z * f.contact.z));
+    float3 c = shade(in.world, in.n, base, m.pbr.x, m.pbr.y, ao, f, map, in.clip.xy);
+    c = fog(c, in.world, f);
+    return float4(finish(c, in.clip.xy, f), 1.0);
+}
+"""

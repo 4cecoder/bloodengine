@@ -1,0 +1,209 @@
+/// Run tools/human/build.sh and tools/anim/build.sh once, then `blood run --release viewer.main`.
+/// Drag to orbit, scroll to zoom, space for the next clip, Escape to quit. Flags: --frames N quits after N frames,
+/// --shot FILE saves an offscreen picture, then --yaw --pitch --dist --time --clip N --size WxH shape it.
+namespace viewer
+
+priv const MODEL: str = "assets/human/body.behuman"
+priv const CLIPS: str = "assets/anim/ual.beanim"
+
+priv struct Options {
+    frames: u64
+    shot: str
+    width: u32
+    height: u32
+    yaw: f32
+    pitch: f32
+    dist: f32
+    time: f32
+    clip: str
+    vsync: bool
+    focus: bool
+    sphere: bool
+    look: f32
+    bench: u64
+}
+
+priv struct BadFlag { pub why: str }
+
+priv fn number(args: [str], i: u64) -> f64 fails { BadFlag } {
+    if i >= args.len() { fail BadFlag { why: "${args[i - 1]} needs a number" } }
+    std.num.parse_f64(args[i]) catch { _ => { fail BadFlag { why: "${args[i - 1]}: '${args[i]}' is not a number" } } }
+}
+
+priv fn parse(args: [str]) -> Options fails { BadFlag } {
+    let o = Options { frames: 0, shot: "", width: 1280, height: 800, yaw: 0.6, pitch: 0.12, dist: 3.6, time: 0.0, clip: "Walk_Loop", vsync: true, focus: true, sphere: false, look: 0.95, bench: 0 }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--frames" { o.frames = number(args, i)?.to_u64(); o.focus = false; i += 1 }
+        else if a == "--shot" {
+            if i >= args.len() { fail BadFlag { why: "--shot needs a file" } }
+            o.shot = args[i].clone()
+            i += 1
+        }
+        else if a == "--clip" {
+            if i >= args.len() { fail BadFlag { why: "--clip needs a name" } }
+            o.clip = args[i].clone()
+            i += 1
+        }
+        else if a == "--size" {
+            if i >= args.len() { fail BadFlag { why: "--size needs WxH" } }
+            let parts = args[i].split("x")
+            if parts.len() != 2 { fail BadFlag { why: "--size needs WxH" } }
+            o.width = (std.num.parse_u64(parts[0]) ?? 0).to_u32()
+            o.height = (std.num.parse_u64(parts[1]) ?? 0).to_u32()
+            i += 1
+        }
+        else if a == "--yaw" { o.yaw = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--pitch" { o.pitch = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--dist" { o.dist = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--look" { o.look = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--time" { o.time = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--bench" { o.bench = number(args, i)?.to_u64(); i += 1 }
+        else if a == "--novsync" { o.vsync = false }
+        else if a == "--sphere" { o.sphere = true }
+        else { fail BadFlag { why: "unknown flag $a" } }
+    }
+    o
+}
+
+priv fn skin(m: be.human.Material) -> Option<be.render.Material> {
+    match m {
+        .Skin => .Some(be.render.Material.srgb(0.62, 0.42, 0.33, 0.5, 0.0))
+        .LeftEyeInside => .Some(be.render.Material.srgb(0.85, 0.84, 0.82, 0.25, 0.0))
+        .RightEyeInside => .Some(be.render.Material.srgb(0.85, 0.84, 0.82, 0.25, 0.0))
+        .Teeth => .Some(be.render.Material.srgb(0.9, 0.88, 0.8, 0.3, 0.0))
+        .Tongue => .Some(be.render.Material.srgb(0.7, 0.3, 0.3, 0.5, 0.0))
+        _ => .None
+    }
+}
+
+priv fn millis(ns: u64) -> f64 { ns.to_f64() / 1.0e6 }
+
+priv fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, be.gfx.Gpu } fails { be.gfx.GpuError, std.sys.IoError } {
+    let offscreen = o.shot != "" || o.bench > 0
+    let scene = be.render.Scene.new()
+    scene.checker = 0.07
+    let (fp, fn_, fi) = be.render.plane(2000.0, 2000.0)
+    let floor = be.render.Mesh.new(fp, fn_, fi, [be.render.Part { first: 0, count: 6, material: be.render.Material.srgb(0.46, 0.44, 0.41, 0.9, 0.0) }], false)?
+    scene.objects.push(be.render.Object { mesh: floor, model: be.core.Float4x4.IDENTITY, casts_shadow: false, floor: true })
+
+    if !offscreen { be.gfx.Gpu.open_window(o.width, o.height, "Blood Engine", o.focus, o.vsync)? }
+    let input = be.gfx.Input.new()
+    be.gfx.Gpu.poll(mut input)
+    let (w, h) = if offscreen { (o.width, o.height) } else { (input.width, input.height) }
+    let renderer = be.render.Renderer.new(w, h, offscreen)?
+    let camera = be.render.Camera.orbiting(be.core.Vec3 { x: 0.0, y: o.look, z: 0.0 }, o.dist)
+    camera.yaw = o.yaw
+    camera.pitch = o.pitch
+
+    if o.sphere {
+        let (sp, sn, si) = be.render.sphere(0.8, 48)
+        let ball = be.render.Mesh.new(sp, sn, si, [be.render.Part { first: 0, count: si.len().to_u32(), material: be.render.Material.srgb(0.8, 0.25, 0.2, 0.4, 0.0) }], false)?
+        scene.objects.push(be.render.Object { mesh: ball, model: be.core.Float4x4.translate(be.core.Vec3 { x: 0.0, y: 0.8, z: 0.0 }), casts_shadow: true, floor: false })
+        renderer.frame(scene, camera)?
+        renderer.save_png(o.shot)?
+        return 0
+    }
+
+    let m = be.human.Model.load(std.sys.Fs.read(MODEL)?) catch {
+        be.human.BadModel { why } => {
+            std.sys.Stdio.eprintln("$MODEL: $why")
+            return 1
+        }
+        _ => ?
+    }
+    let lib = be.anim.Library.load(std.sys.Fs.read(CLIPS)?) catch {
+        be.anim.BadAnim { why } => {
+            std.sys.Stdio.eprintln("$CLIPS: $why")
+            return 1
+        }
+        _ => ?
+    }
+    if !lib.fits(m) { std.sys.Stdio.eprintln("$CLIPS is for another body"); return 1 }
+    let clip = lib.clip(o.clip) ?? 0
+    let random = be.core.Random.seeded(2026)
+    let shape = m.shape(m.random_identity(mut random, 0.8))
+    let legs = lib.leg_ratio(m, shape)
+
+    let idx: Vec<u32> = []
+    for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+    let parts: Vec<be.render.Part> = []
+    for p in m.parts {
+        if skin(p.material) is .Some(mat) { parts.push(be.render.Part { first: p.first.to_u32(), count: p.count.to_u32(), material: mat }) }
+    }
+    let rest = m.pose(shape, [], be.core.Vec3.ZERO)
+    let rest_normals = m.normals(rest)
+    let body = be.render.Mesh.new(rest, rest_normals, idx, parts, true)?
+    scene.objects.push(be.render.Object { mesh: body, model: be.core.Float4x4.IDENTITY, casts_shadow: true, floor: false })
+    scene.contact = (0.0, 0.0, 0.5, 0.6)
+
+    let pose_ns: u64 = 0
+    let upload_ns: u64 = 0
+    let draw_ns: u64 = 0
+    let n: u64 = 0
+    let waited0 = be.gfx.Gpu.stats().waited_ms
+    let gpu_total: f64 = 0.0
+    let start = std.perf.now_ns()
+    let last = start
+    let clock = o.time
+    while true {
+        let t0 = std.perf.now_ns()
+        let dt = (t0 - last).to_f32() / 1.0e9
+        last = t0
+        if !offscreen {
+            be.gfx.Gpu.poll(mut input)
+            if input.closed || input.pressed(be.gfx.KEY_ESCAPE) { break }
+            if input.pressed(be.gfx.KEY_SPACE) { clip = (clip + 1) % lib.clip_names.len() }
+            if input.left || input.right { camera.orbit(input.mouse_dx, input.mouse_dy) }
+            if input.scroll != 0.0 { camera.zoom(input.scroll) }
+            renderer.resize(input.width, input.height)?
+            clock += dt
+        }
+        let dur = lib.duration(clip)
+        let t = if dur > 0.0 { clock - dur * be.core.floor(clock / dur) } else { 0.0 }
+        let pose = lib.sample(clip, t, true).stride(legs)
+        // Walks in place: the figure stays put and the floor pattern moves under it.
+        scene.floor_scroll = (pose.root.x, pose.root.z)
+        let at = be.core.Vec3 { x: 0.0, y: pose.root.y, z: 0.0 }
+        let vertices = m.pose(shape, pose.rotations(), at)
+        let normals = m.normals(vertices)
+        let t1 = std.perf.now_ns()
+        scene.objects[1].mesh.update(vertices, normals)?
+        let t2 = std.perf.now_ns()
+        renderer.frame(scene, camera)?
+        let t3 = std.perf.now_ns()
+        pose_ns += t1 - t0
+        upload_ns += t2 - t1
+        draw_ns += t3 - t2
+        n += 1
+        gpu_total += be.gfx.Gpu.stats().gpu_ms
+        if o.bench > 0 {
+            clock += 1.0 / 60.0
+            if n >= o.bench { break }
+            continue
+        }
+        if offscreen { break }
+        if o.frames > 0 && n >= o.frames { break }
+    }
+    if o.shot != "" { renderer.save_png(o.shot)? }
+    if o.shot == "" {
+        if !offscreen { be.gfx.Gpu.close_window() }
+        let total = std.perf.now_ns() - start
+        let per = std.num.max(n, 1)
+        let waited = (be.gfx.Gpu.stats().waited_ms - waited0) / per.to_f64()
+        std.sys.Stdio.write_out("frames $n, average ${millis(total / per)} ms: pose ${millis(pose_ns / per)}, upload ${millis(upload_ns / per)}, draw ${millis(draw_ns / per)} (of which waiting for the card or window $waited; the card itself took ${gpu_total / per.to_f64()})\n")?
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let o = try { parse(std.os.args())? } catch { BadFlag { why } => { std.sys.Stdio.eprintln(why); return 2 } }
+    provide { be.gfx.Native, be.gfx.Gpu.Metal } {
+        try { run(o)? } catch {
+            be.gfx.GpuError { why } => { std.sys.Stdio.eprintln("graphics: $why"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: could not be read"); 1 }
+        }
+    }
+}

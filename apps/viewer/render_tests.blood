@@ -1,0 +1,229 @@
+/// Offscreen renders of simple scenes, checked by pixel. Each passes at once when the machine has no graphics card.
+namespace viewer
+
+priv fn v3(x: f32, y: f32, z: f32) -> be.core.Vec3 { be.core.Vec3 { x, y, z } }
+
+priv const W: u32 = 400
+priv const H: u32 = 300
+
+priv fn have_device() -> bool needs { be.gfx.Gpu } { try { be.gfx.Gpu.open()?; true } catch { be.gfx.GpuError { .. } => false } }
+
+priv fn matte(r: f32, g: f32, b: f32) -> be.render.Material { be.render.Material.new(v3(r, g, b), 0.9, 0.0) }
+
+priv fn solid(mesh: (Vec<be.core.Vec3>, Vec<be.core.Vec3>, Vec<u32>), m: be.render.Material, at: be.core.Vec3, casts: bool, floor: bool) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let count = mesh.2.len().to_u32()
+    be.render.Object {
+        mesh: be.render.Mesh.new(mesh.0, mesh.1, mesh.2, [be.render.Part { first: 0, count, material: m }], false)?
+        model: be.core.Float4x4.translate(at)
+        casts_shadow: casts
+        floor
+    }
+}
+
+priv fn bare_scene() -> be.render.Scene {
+    let s = be.render.Scene.new()
+    s.haze = 0.0
+    s
+}
+
+/// Draws `scene` and returns its pixels.
+priv fn render(scene: be.render.Scene, camera: be.render.Camera) -> Vec<u8> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let r = be.render.Renderer.new(W, H, true)?
+    r.frame(scene, camera)?
+    r.pixels()?
+}
+
+/// Where a world point lands in the picture.
+priv fn pixel_of(camera: be.render.Camera, p: be.core.Vec3) -> (u64, u64) {
+    let n = be.render.project(camera.projection(W.to_f32() / H.to_f32()).mul(camera.view()), p)
+    (((n.x * 0.5 + 0.5) * W.to_f32()).to_u64(), ((0.5 - n.y * 0.5) * H.to_f32()).to_u64())
+}
+
+/// Brightness at a pixel: the sum of red, green and blue, 0 to 765.
+priv fn light(px: [u8], at: (u64, u64)) -> f32 {
+    let i = (at.1 * W.to_u64() + at.0) * 4
+    px[i].to_f32() + px[i + 1].to_f32() + px[i + 2].to_f32()
+}
+
+/// Like `light`, but undoing the sRGB encoding: proportional to the energy on the screen.
+priv fn energy(px: [u8], at: (u64, u64)) -> f32 {
+    let i = (at.1 * W.to_u64() + at.0) * 4
+    let total: f32 = 0.0
+    for c in 0..3u64 {
+        let v = px[i + c].to_f32() / 255.0
+        total += if v <= 0.04045 { v / 12.92 } else { be.core.pow((v + 0.055) / 1.055, 2.4) }
+    }
+    total
+}
+
+priv fn channel(px: [u8], at: (u64, u64), c: u64) -> f32 { px[(at.1 * W.to_u64() + at.0) * 4 + c].to_f32() }
+
+test "the sky is blue overhead and paler at the horizon" {
+    provide { be.gfx.Metal } {
+        if !have_device() { return }
+        let cam = be.render.Camera.orbiting(v3(0.0, 1.0, 0.0), 3.0)
+        cam.pitch = 0.0
+        let px = render(bare_scene(), cam)?
+        let top: (u64, u64) = (200, 5)
+        let mid: (u64, u64) = (200, 150)
+        assert channel(px, top, 2) > channel(px, top, 0) + 40.0
+        assert light(px, mid) > light(px, top)
+        // The colour changes smoothly up the sky: no step bigger than a few levels between neighbouring rows.
+        for y in 1..150 { assert be.core.abs(light(px, (200, y)) - light(px, (200, y - 1))) < 12.0 }
+    }
+}
+
+test "a sphere is bright on the side facing the sun and dim on the other" {
+    provide { be.gfx.Metal } {
+        if !have_device() { return }
+        let scene = bare_scene()
+        let ball = solid(be.render.sphere(1.0, 48), matte(0.8, 0.8, 0.8), v3(0.0, 0.0, 0.0), false, false)?
+        scene.objects.push(ball)
+        scene.focus = v3(0.0, 0.0, 0.0)
+        let cam = be.render.Camera.orbiting(v3(0.0, 0.0, 0.0), 6.0)
+        cam.pitch = 0.0
+        // The camera sits 70 degrees round from the sun, so each side is in view.
+        let sun = scene.sun.toward
+        let across = be.render.norm(v3(0.0, 1.0, 0.0).cross(sun))
+        let look_dir = be.render.norm(sun.scale(0.34).add(across.scale(0.94)))
+        cam.yaw = be.core.atan2(look_dir.x, look_dir.z)
+        cam.pitch = be.core.asin(look_dir.y)
+        let px = render(scene, cam)?
+        let lit = energy(px, pixel_of(cam, be.render.norm(look_dir.scale(0.5).add(sun.scale(0.5)))))
+        let dark = energy(px, pixel_of(cam, be.render.norm(look_dir.scale(0.5).sub(sun.scale(0.5)))))
+        assert lit > dark * 2.0 && lit > 0.5
+    }
+}
+
+test "a shadow falls where the geometry says, and only when the object casts one" {
+    provide { be.gfx.Metal } {
+        if !have_device() { return }
+        let sun = be.render.Scene.new().sun.toward
+        let centre = v3(0.0, 1.5, 0.0)
+        // Down the light from the middle of the ball to the floor.
+        let hit = centre.sub(sun.scale(centre.y / sun.y))
+        let side = be.render.norm(sun.cross(v3(0.0, 1.0, 0.0)))
+        let cam = be.render.Camera.orbiting(v3(0.0, 0.0, 0.0), 9.0)
+        cam.pitch = 1.1
+        cam.yaw = 0.3
+        let in_shadow = pixel_of(cam, hit)
+        let in_sun = pixel_of(cam, hit.add(side.scale(2.2)))
+        let levels: Vec<f32> = []
+        for casts in [true, false] {
+            let scene = bare_scene()
+            scene.focus = v3(0.0, 0.5, 0.0)
+            scene.objects.push(solid(be.render.plane(60.0, 60.0), matte(0.7, 0.7, 0.7), v3(0.0, 0.0, 0.0), false, true)?)
+            scene.objects.push(solid(be.render.sphere(0.6, 32), matte(0.8, 0.2, 0.2), centre, casts, false)?)
+            let px = render(scene, cam)?
+            levels.push(energy(px, in_shadow) / energy(px, in_sun))
+        }
+        assert levels[0] < 0.5
+        assert levels[1] > 0.9
+    }
+}
+
+test "a flat floor that also casts shadows has none of them on itself (no acne)" {
+    provide { be.gfx.Metal } {
+        if !have_device() { return }
+        let scene = bare_scene()
+        scene.focus = v3(0.0, 0.0, 0.0)
+        scene.objects.push(solid(be.render.plane(8.0, 8.0), matte(0.6, 0.6, 0.6), v3(0.0, 0.0, 0.0), true, false)?)
+        let cam = be.render.Camera.orbiting(v3(0.0, 0.0, 0.0), 5.0)
+        cam.pitch = 0.5
+        cam.yaw = 2.5
+        let px = render(scene, cam)?
+        let mean: f32 = 0.0
+        let lo: f32 = 765.0
+        let hi: f32 = 0.0
+        let n: f32 = 0.0
+        for gx in 0..8 {
+            for gz in 0..8 {
+                let l = light(px, pixel_of(cam, v3(-1.4 + gx.to_f32() * 0.4, 0.0, -1.4 + gz.to_f32() * 0.4)))
+                mean += l
+                n += 1.0
+                lo = be.core.min(lo, l)
+                hi = be.core.max(hi, l)
+            }
+        }
+        mean = mean / n
+        assert mean > 100.0
+        assert (hi - lo) / mean < 0.06
+    }
+}
+
+test "the floor fades into the sky at the horizon" {
+    provide { be.gfx.Metal } {
+        if !have_device() { return }
+        let scene = be.render.Scene.new()
+        scene.objects.push(solid(be.render.plane(2000.0, 2000.0), matte(0.02, 0.02, 0.02), v3(0.0, 0.0, 0.0), false, true)?)
+        let cam = be.render.Camera.orbiting(v3(0.0, 1.0, 0.0), 0.01)
+        cam.pitch = 0.0
+        cam.yaw = 0.0
+        let px = render(scene, cam)?
+        // Just above and just below the horizon, in the middle of the picture, the brightness barely changes;
+        // in the near floor it is much darker.
+        let above = light(px, (200, 148))
+        let below = light(px, (200, 153))
+        assert be.core.abs(above - below) / above < 0.05
+        assert light(px, (200, 290)) < above * 0.8
+    }
+}
+
+test "updating a mesh moves what is drawn" {
+    provide { be.gfx.Metal } {
+        if !have_device() { return }
+        let scene = bare_scene()
+        let s = be.render.sphere(0.5, 24)
+        let red = be.render.Part { first: 0, count: s.2.len().to_u32(), material: matte(0.9, 0.05, 0.05) }
+        let ball = be.render.Mesh.new(s.0, s.1, s.2, [red], true)?
+        scene.objects.push(be.render.Object { mesh: ball, model: be.core.Float4x4.IDENTITY, casts_shadow: false, floor: false })
+        let cam = be.render.Camera.orbiting(v3(0.0, 0.0, 0.0), 4.0)
+        cam.pitch = 0.0
+        let r = be.render.Renderer.new(W, H, true)?
+        r.frame(scene, cam)?
+        let before = r.pixels()?
+        let moved: Vec<be.core.Vec3> = []
+        for p in s.0 { moved.push(p.add(v3(1.2, 0.0, 0.0))) }
+        scene.objects[0].mesh.update(moved, s.1)?
+        r.frame(scene, cam)?
+        let after = r.pixels()?
+        let old_centre = pixel_of(cam, v3(0.0, 0.0, 0.0))
+        let new_centre = pixel_of(cam, v3(1.2, 0.0, 0.0))
+        assert be.core.abs(light(after, old_centre) - light(before, old_centre)) > 50.0
+        assert be.core.abs(light(after, new_centre) - light(before, new_centre)) > 50.0
+        // The red ball was in the middle before: it is not any more, and it is where it moved to.
+        assert channel(before, old_centre, 0) > channel(before, old_centre, 2) + 60.0
+        assert channel(after, old_centre, 0) < channel(after, old_centre, 2) + 20.0
+        assert channel(after, new_centre, 0) > channel(after, new_centre, 2) + 60.0
+    }
+}
+
+test "bad meshes and misuse come back as failures" {
+    provide { be.gfx.Metal } {
+        if !have_device() { return }
+        let s = be.render.sphere(0.5, 8)
+        assert try { be.render.Mesh.new([], [], [], [], false)? }.is_err()
+        assert try { be.render.Mesh.new(s.0, [], s.2, [], false)? }.is_err()
+        let off: Vec<u32> = [0, 1, 99999]
+        assert try { be.render.Mesh.new(s.0, s.1, off, [], false)? }.is_err()
+        let part = be.render.Part { first: 0, count: 6000000, material: matte(1.0, 1.0, 1.0) }
+        assert try { be.render.Mesh.new(s.0, s.1, s.2, [part], false)? }.is_err()
+        let m = be.render.Mesh.new(s.0, s.1, s.2, [], true)?
+        assert try { m.update([], [])? }.is_err()
+        assert try { m.update(s.0, [])? }.is_err()
+        assert try { m.update(s.0, s.1)? }.is_ok()
+        let windowed = be.render.Renderer.new(64, 64, false)?
+        assert try { windowed.pixels()? }.is_err()
+        let off_screen = be.render.Renderer.new(64, 64, true)?
+        assert try { off_screen.save_png("/nonexistent-dir/x.png")? }.is_err()
+    }
+}
+
+
+test "with no graphics device the renderer and meshes fail to start, cleanly" {
+    provide { be.gfx.Gpu.None } {
+        assert try { be.render.Renderer.new(64, 64, true)? }.is_err()
+        let s = be.render.sphere(0.5, 8)
+        assert try { be.render.Mesh.new(s.0, s.1, s.2, [], false)? }.is_err()
+    }
+}

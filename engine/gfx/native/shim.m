@@ -1,0 +1,411 @@
+// Blood Engine's graphics shim: a window, and a small flat Metal interface for Blood to call.
+// Original code (no third-party source). Handles are small ints; 0 is "none" and failures return 0 or -1.
+#import <Cocoa/Cocoa.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <string.h>
+
+#define FRAMES 3
+
+static id<MTLDevice> dev;
+static id<MTLCommandQueue> queue;
+static dispatch_semaphore_t inflight;
+static int frame_no;
+static char err[512];
+static double gpu_ms_last, wait_ms_total;
+
+static double now_ms(void) { return CACurrentMediaTime() * 1000.0; }
+
+static void fail(NSString *s) { strlcpy(err, s.UTF8String, sizeof err); }
+
+// Resources live in tables; the id is the index.
+@interface BgBuf : NSObject
+@property NSArray<id<MTLBuffer>> *slots;
+@property int dynamic;
+@end
+@implementation BgBuf @end
+@interface BgTex : NSObject
+@property id<MTLTexture> tex;
+@property int fmt, w, h;
+@end
+@implementation BgTex @end
+@interface BgPipe : NSObject
+@property id<MTLRenderPipelineState> state;
+@property id<MTLDepthStencilState> depth;
+@property int cull;
+@end
+@implementation BgPipe @end
+
+static NSMutableArray *bufs, *texs, *pipes;
+static NSMutableDictionary<NSString *, id<MTLLibrary>> *libs;
+
+static int add(NSMutableArray *t, id o) { [t addObject:o]; return (int)t.count - 1; }
+
+int bg_error(char *out, size_t n) { strlcpy(out, err, n); return (int)strlen(err); }
+
+int bg_init(void) {
+    if (dev) return 1;
+    dev = MTLCreateSystemDefaultDevice();
+    if (!dev) { fail(@"no Metal device"); return 0; }
+    queue = [dev newCommandQueue];
+    inflight = dispatch_semaphore_create(FRAMES);
+    bufs = [NSMutableArray arrayWithObject:[NSNull null]];
+    texs = [NSMutableArray arrayWithObject:[NSNull null]];
+    pipes = [NSMutableArray arrayWithObject:[NSNull null]];
+    libs = [NSMutableDictionary new];
+    return 1;
+}
+
+// ---- window ----
+@interface BgView : NSView @end
+@implementation BgView
+- (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+@end
+@interface BgDelegate : NSObject <NSWindowDelegate> @end
+
+static NSWindow *win;
+static BgView *view;
+static CAMetalLayer *layer;
+static BgDelegate *delegate;
+static int closed, buttons;
+static float mouse_dx, mouse_dy, scroll_acc;
+static unsigned char down[256], pressed[256];
+@implementation BgDelegate
+- (BOOL)windowShouldClose:(id)s { closed = 1; return NO; }
+@end
+
+// flags: 1 take focus, 2 no vsync
+int bg_window(int w, int h, const unsigned char *title, int flags) {
+    if (!bg_init()) return 0;
+    if (win) return 1;
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [NSApp finishLaunching];
+    win = [[NSWindow alloc] initWithContentRect:NSMakeRect(200, 200, w, h)
+                                      styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
+                                        backing:NSBackingStoreBuffered defer:NO];
+    win.title = [NSString stringWithUTF8String:(const char *)title];
+    win.releasedWhenClosed = NO;
+    view = [[BgView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    view.wantsLayer = YES;
+    layer = (CAMetalLayer *)view.layer;
+    layer.device = dev;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+    layer.framebufferOnly = YES;
+    layer.displaySyncEnabled = !(flags & 2);
+    delegate = [BgDelegate new];
+    win.delegate = delegate;
+    win.contentView = view;
+    [win makeFirstResponder:view];
+    if (flags & 1) { [NSApp activateIgnoringOtherApps:YES]; [win makeKeyAndOrderFront:nil]; }
+    else [win orderFrontRegardless];
+    return 1;
+}
+
+// st: width, height, scale, closed, mouse x, y, dx, dy, scroll, buttons, focused, shift
+void bg_poll(float *st, unsigned char *keys) {
+    if (!win) return;
+    memset(pressed, 0, sizeof pressed);
+    mouse_dx = mouse_dy = scroll_acc = 0;
+    @autoreleasepool {
+        NSEvent *e;
+        while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:nil inMode:NSDefaultRunLoopMode dequeue:YES])) {
+            switch (e.type) {
+            case NSEventTypeKeyDown: if (!e.isARepeat && e.keyCode < 256) { down[e.keyCode] = 1; pressed[e.keyCode] = 1; } continue;
+            case NSEventTypeKeyUp: if (e.keyCode < 256) down[e.keyCode] = 0; continue;
+            case NSEventTypeLeftMouseDown: if (e.window == win) buttons |= 1; break;
+            case NSEventTypeLeftMouseUp: buttons &= ~1; break;
+            case NSEventTypeRightMouseDown: if (e.window == win) buttons |= 2; break;
+            case NSEventTypeRightMouseUp: buttons &= ~2; break;
+            case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeMouseMoved:
+                mouse_dx += e.deltaX; mouse_dy += e.deltaY; break;
+            case NSEventTypeScrollWheel:
+                if (e.window == win) scroll_acc += e.hasPreciseScrollingDeltas ? e.scrollingDeltaY * 0.1 : e.scrollingDeltaY;
+                break;
+            default: break;
+            }
+            [NSApp sendEvent:e];
+        }
+    }
+    float s = (float)win.backingScaleFactor;
+    NSSize b = view.bounds.size;
+    layer.contentsScale = s;
+    layer.drawableSize = CGSizeMake(b.width * s, b.height * s);
+    NSPoint p = win.mouseLocationOutsideOfEventStream;
+    st[0] = b.width * s; st[1] = b.height * s; st[2] = s; st[3] = closed;
+    st[4] = p.x * s; st[5] = (b.height - p.y) * s; st[6] = mouse_dx; st[7] = mouse_dy; st[8] = scroll_acc;
+    st[9] = buttons; st[10] = win.isKeyWindow; st[11] = (NSEvent.modifierFlags & NSEventModifierFlagShift) != 0;
+    for (int i = 0; i < 256; i++) keys[i] = down[i] | (pressed[i] << 1);
+}
+
+void bg_close(void) { if (win) { [win orderOut:nil]; win = nil; } }
+
+// ---- resources ----
+int bg_buffer(int size, int dynamic) {
+    if (!bg_init() || size <= 0) { fail(@"bad buffer size"); return 0; }
+    NSMutableArray *a = [NSMutableArray new];
+    for (int i = 0; i < (dynamic ? FRAMES : 1); i++) {
+        id<MTLBuffer> b = [dev newBufferWithLength:size options:MTLResourceStorageModeShared];
+        if (!b) { fail(@"out of memory for buffer"); return 0; }
+        [a addObject:b];
+    }
+    BgBuf *o = [BgBuf new]; o.slots = a; o.dynamic = dynamic;
+    return add(bufs, o);
+}
+
+static id<MTLBuffer> slot(int ix) { BgBuf *b = bufs[ix]; return b.slots[b.dynamic ? frame_no % FRAMES : 0]; }
+static BgBuf *getbuf(int ix) { return ix > 0 && ix < (int)bufs.count && [bufs[ix] isKindOfClass:BgBuf.class] ? bufs[ix] : nil; }
+static BgTex *gettex(int ix) { return ix > 0 && ix < (int)texs.count && [texs[ix] isKindOfClass:BgTex.class] ? texs[ix] : nil; }
+static BgPipe *getpipe(int ix) { return ix > 0 && ix < (int)pipes.count && [pipes[ix] isKindOfClass:BgPipe.class] ? pipes[ix] : nil; }
+
+int bg_buffer_write(int ix, int offset, const void *data, int n) {
+    BgBuf *b = getbuf(ix);
+    if (!b) { fail(@"write to a missing buffer"); return 0; }
+    if (offset < 0 || n < 0 || (size_t)offset + n > b.slots[0].length) { fail(@"write past the end of a buffer"); return 0; }
+    memcpy((char *)slot(ix).contents + offset, data, n);
+    return 1;
+}
+
+// formats: 1 rgba8, 2 rgba8 sRGB, 3 bgra8 sRGB, 4 rgba16f, 5 depth32f, 6 r32f
+static MTLPixelFormat pf(int f) {
+    switch (f) {
+    case 1: return MTLPixelFormatRGBA8Unorm; case 2: return MTLPixelFormatRGBA8Unorm_sRGB;
+    case 3: return MTLPixelFormatBGRA8Unorm_sRGB; case 4: return MTLPixelFormatRGBA16Float;
+    case 5: return MTLPixelFormatDepth32Float; case 6: return MTLPixelFormatR32Float;
+    }
+    return MTLPixelFormatInvalid;
+}
+static int bpp(int f) { return f == 4 ? 8 : 4; }
+
+// usage: 1 sampled, 2 render target, 4 readable
+int bg_texture(int w, int h, int fmt, int usage, int samples) {
+    if (!bg_init()) return 0;
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || pf(fmt) == MTLPixelFormatInvalid) { fail(@"bad texture size or format"); return 0; }
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf(fmt) width:w height:h mipmapped:NO];
+    d.usage = ((usage & 1) ? MTLTextureUsageShaderRead : 0) | ((usage & 2) ? MTLTextureUsageRenderTarget : 0);
+    if (samples > 1) { d.textureType = MTLTextureType2DMultisample; d.sampleCount = samples; }
+    d.storageMode = (usage & 2) ? MTLStorageModePrivate : MTLStorageModeShared;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:d];
+    if (!t) { fail(@"could not make texture"); return 0; }
+    BgTex *o = [BgTex new]; o.tex = t; o.fmt = fmt; o.w = w; o.h = h;
+    return add(texs, o);
+}
+
+int bg_texture_write(int ix, const void *data, int n) {
+    BgTex *t = gettex(ix);
+    if (!t) { fail(@"write to a missing texture"); return 0; }
+    if (t.tex.storageMode == MTLStorageModePrivate) { fail(@"render targets can't be written"); return 0; }
+    if (n != t.w * t.h * bpp(t.fmt)) { fail(@"texture data is the wrong size"); return 0; }
+    [t.tex replaceRegion:MTLRegionMake2D(0, 0, t.w, t.h) mipmapLevel:0 withBytes:data bytesPerRow:t.w * bpp(t.fmt)];
+    return 1;
+}
+
+static id<MTLCommandBuffer> cb;
+static id<MTLRenderCommandEncoder> enc;
+static id<CAMetalDrawable> drawable;
+
+static void commit_wait(void) {
+    if (cb) { [cb commit]; [cb waitUntilCompleted]; cb = nil; }
+}
+
+// Waits for the GPU, then copies a texture's pixels out.
+int bg_texture_read(int ix, void *out, int n) {
+    BgTex *t = gettex(ix);
+    if (!t || t.tex.sampleCount > 1) { fail(@"read of a missing or multisampled texture"); return 0; }
+    if (n != t.w * t.h * bpp(t.fmt)) { fail(@"read buffer is the wrong size"); return 0; }
+    if (enc) { fail(@"read inside a pass"); return 0; }
+    commit_wait();
+    if (t.tex.storageMode == MTLStorageModeShared) {
+        [t.tex getBytes:out bytesPerRow:t.w * bpp(t.fmt) fromRegion:MTLRegionMake2D(0, 0, t.w, t.h) mipmapLevel:0];
+        return 1;
+    }
+    id<MTLBuffer> tmp = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> c = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [c blitCommandEncoder];
+    [bl copyFromTexture:t.tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.w, t.h, 1)
+               toBuffer:tmp destinationOffset:0 destinationBytesPerRow:t.w * bpp(t.fmt) destinationBytesPerImage:n];
+    [bl endEncoding];
+    [c commit]; [c waitUntilCompleted];
+    memcpy(out, tmp.contents, n);
+    return 1;
+}
+
+void bg_free(int kind, int ix) {
+    NSMutableArray *t = kind == 0 ? bufs : kind == 1 ? texs : pipes;
+    if (ix > 0 && ix < (int)t.count) t[ix] = [NSNull null];
+}
+
+// desc: color fmt, depth fmt, samples, depth test (0 off, 1 less, 2 less-equal), depth write, cull (0 none, 1 back,
+// 2 front), blend, vertex buffer count (up to 4), attribute count, a stride per buffer, then per attribute:
+// format (1..4 floats, 5 unorm8x4), offset, buffer.
+int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigned char *fs, const int *d, int nd) {
+    if (!bg_init()) return 0;
+    if (nd < 9 || d[7] < 0 || d[7] > 4 || d[8] < 0 || nd != 9 + d[7] + 3 * d[8]) { fail(@"bad pipeline description"); return 0; }
+    NSString *source = [NSString stringWithUTF8String:(const char *)src];
+    id<MTLLibrary> lib = libs[source];
+    if (!lib) {
+        NSError *e = nil;
+        lib = [dev newLibraryWithSource:source options:nil error:&e];
+        if (!lib) { fail([NSString stringWithFormat:@"shader: %@", e.localizedDescription]); return 0; }
+        libs[source] = lib;
+    }
+    id<MTLFunction> v = [lib newFunctionWithName:[NSString stringWithUTF8String:(const char *)vs]];
+    id<MTLFunction> f = fs[0] ? [lib newFunctionWithName:[NSString stringWithUTF8String:(const char *)fs]] : nil;
+    if (!v || (fs[0] && !f)) { fail(@"shader function not found"); return 0; }
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.vertexFunction = v; p.fragmentFunction = f;
+    if (d[0]) {
+        p.colorAttachments[0].pixelFormat = pf(d[0]);
+        if (d[6]) {
+            p.colorAttachments[0].blendingEnabled = YES;
+            p.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            p.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        }
+    }
+    if (d[1]) p.depthAttachmentPixelFormat = pf(d[1]);
+    p.rasterSampleCount = d[2] > 1 ? d[2] : 1;
+    if (d[8] > 0) {
+        MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+        static const MTLVertexFormat vf[] = { MTLVertexFormatInvalid, MTLVertexFormatFloat, MTLVertexFormatFloat2, MTLVertexFormatFloat3, MTLVertexFormatFloat4, MTLVertexFormatUChar4Normalized };
+        for (int i = 0; i < d[7]; i++) vd.layouts[i].stride = d[9 + i];
+        for (int i = 0; i < d[8]; i++) {
+            const int *a = d + 9 + d[7] + 3 * i;
+            if (a[0] < 1 || a[0] > 5 || a[2] < 0 || a[2] >= d[7]) { fail(@"bad vertex attribute"); return 0; }
+            vd.attributes[i].format = vf[a[0]]; vd.attributes[i].offset = a[1]; vd.attributes[i].bufferIndex = a[2];
+        }
+        p.vertexDescriptor = vd;
+    }
+    NSError *e = nil;
+    BgPipe *o = [BgPipe new];
+    o.state = [dev newRenderPipelineStateWithDescriptor:p error:&e];
+    if (!o.state) { fail([NSString stringWithFormat:@"pipeline: %@", e.localizedDescription]); return 0; }
+    MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+    ds.depthCompareFunction = d[3] == 0 ? MTLCompareFunctionAlways : d[3] == 1 ? MTLCompareFunctionLess : MTLCompareFunctionLessEqual;
+    ds.depthWriteEnabled = d[4] != 0;
+    o.depth = [dev newDepthStencilStateWithDescriptor:ds];
+    o.cull = d[5];
+    return add(pipes, o);
+}
+
+// ---- passes ----
+static void need_cb(void) {
+    if (cb) return;
+    double t = now_ms();
+    dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
+    wait_ms_total += now_ms() - t;
+    cb = [queue commandBuffer];
+}
+
+static id<MTLTexture> swap(void) {
+    if (!drawable) { double t = now_ms(); drawable = layer ? [layer nextDrawable] : nil; wait_ms_total += now_ms() - t; }
+    return drawable.texture;
+}
+
+// clear: r, g, b, a, depth. flags: 1 clear color, 2 clear depth, 4 keep depth, 8 resolve into the window
+// (color 0 draws straight to the window).
+int bg_pass_begin(int color, int resolve, int depth, const float *clear, int flags) {
+    if (!bg_init()) return 0;
+    if (enc) { fail(@"a pass is already open"); return 0; }
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    need_cb();
+    int w = 0, h = 0; (void)h;
+    if (color || (flags & 8) || resolve) {
+        id<MTLTexture> ct = nil, rt = nil;
+        if (color) { BgTex *t = gettex(color); if (!t) { fail(@"missing colour target"); return 0; } ct = t.tex; w = t.w; h = t.h; }
+        if (resolve) { BgTex *t = gettex(resolve); if (!t) { fail(@"missing resolve target"); return 0; } rt = t.tex; }
+        else if (flags & 8) { rt = swap(); if (!rt) { fail(@"no window to draw to"); return 0; } }
+        if (!color) { ct = rt; rt = nil; w = (int)ct.width; h = (int)ct.height; }
+        rp.colorAttachments[0].texture = ct;
+        rp.colorAttachments[0].loadAction = (flags & 1) ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(clear[0], clear[1], clear[2], clear[3]);
+        if (rt) { rp.colorAttachments[0].resolveTexture = rt; rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve; }
+        else rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    }
+    if (depth) {
+        BgTex *t = gettex(depth);
+        if (!t) { fail(@"missing depth target"); return 0; }
+        rp.depthAttachment.texture = t.tex;
+        rp.depthAttachment.loadAction = (flags & 2) ? MTLLoadActionClear : MTLLoadActionLoad;
+        rp.depthAttachment.clearDepth = clear[4];
+        rp.depthAttachment.storeAction = (flags & 4) ? MTLStoreActionStore : MTLStoreActionDontCare;
+        if (!w) { w = t.w; h = t.h; }
+    }
+    enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!enc) { fail(@"could not begin a pass"); return 0; }
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    return 1;
+}
+
+void bg_set_pipeline(int ix) {
+    BgPipe *p = getpipe(ix);
+    if (!enc || !p) return;
+    [enc setRenderPipelineState:p.state];
+    [enc setDepthStencilState:p.depth];
+    [enc setCullMode:p.cull == 0 ? MTLCullModeNone : p.cull == 1 ? MTLCullModeBack : MTLCullModeFront];
+}
+void bg_set_vertices(int idx, int ix, int offset) { if (enc && idx >= 0 && idx < 4 && getbuf(ix)) [enc setVertexBuffer:slot(ix) offset:offset atIndex:idx]; }
+// stage 0 vertex, 1 fragment. Vertex constants start at index 4: 0 to 3 are vertex buffers.
+void bg_set_uniforms(int stage, int idx, const void *data, int n) {
+    if (!enc) return;
+    if (stage == 0) [enc setVertexBytes:data length:n atIndex:idx + 4];
+    else [enc setFragmentBytes:data length:n atIndex:idx];
+}
+void bg_set_texture(int idx, int ix) { BgTex *t = gettex(ix); if (enc && t) [enc setFragmentTexture:t.tex atIndex:idx]; }
+void bg_set_bias(float constant, float slope) { if (enc) [enc setDepthBias:constant slopeScale:slope clamp:0]; }
+void bg_set_viewport(int x, int y, int w, int h) {
+    if (!enc) return;
+    [enc setViewport:(MTLViewport){ x, y, w, h, 0, 1 }];
+    [enc setScissorRect:(MTLScissorRect){ x, y, w, h }];
+}
+// index buffer 0 draws `count` vertices without indices.
+void bg_draw(int index, int first, int count) {
+    if (!enc) return;
+    if (index) [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32 indexBuffer:slot(index) indexBufferOffset:first * 4];
+    else [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count];
+}
+void bg_pass_end(void) { if (enc) { [enc endEncoding]; enc = nil; } }
+
+// Ends the frame: shows the window's picture, or (offscreen) waits for the GPU.
+void bg_present(void) {
+    if (enc) bg_pass_end();
+    if (!cb) return;
+    if (drawable) [cb presentDrawable:drawable];
+    dispatch_semaphore_t s = inflight;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { gpu_ms_last = (c.GPUEndTime - c.GPUStartTime) * 1000.0; dispatch_semaphore_signal(s); }];
+    [cb commit];
+    cb = nil; drawable = nil;
+    frame_no++;
+}
+
+void bg_finish(void) {
+    if (enc) bg_pass_end();
+    if (!cb) return;
+    dispatch_semaphore_t s = inflight;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { gpu_ms_last = (c.GPUEndTime - c.GPUStartTime) * 1000.0; dispatch_semaphore_signal(s); }];
+    commit_wait();
+    drawable = nil;
+    frame_no++;
+}
+
+int bg_png(const unsigned char *path, const void *rgba, int w, int h) {
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef c = CGBitmapContextCreate((void *)rgba, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+    CGImageRef img = c ? CGBitmapContextCreateImage(c) : NULL;
+    NSURL *u = [NSURL fileURLWithFileSystemRepresentation:(const char *)path isDirectory:NO relativeToURL:nil];
+    CGImageDestinationRef dst = img ? CGImageDestinationCreateWithURL((__bridge CFURLRef)u, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL) : NULL;
+    int ok = 0;
+    if (dst) { CGImageDestinationAddImage(dst, img, NULL); ok = CGImageDestinationFinalize(dst); CFRelease(dst); }
+    if (img) CGImageRelease(img);
+    if (c) CGContextRelease(c);
+    CGColorSpaceRelease(cs);
+    if (!ok) fail(@"could not write the PNG");
+    return ok;
+}
+
+// Timing: the last finished frame's time on the card, and the total time CPU calls spent waiting for the card or the
+// window, both in milliseconds.
+void bg_stats(double *out) { out[0] = gpu_ms_last; out[1] = wait_ms_total; }

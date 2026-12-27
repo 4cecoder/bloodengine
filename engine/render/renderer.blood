@@ -1,0 +1,201 @@
+/// Draws a `Scene` from a `Camera`: a shadow pass from the sun, then sky, floor and objects with 4x multisampling,
+/// into the window or into a texture you can save.
+namespace be.render
+
+priv const SHADOW_SIZE: u32 = 2048
+
+@derive(Copy)
+pub struct Renderer {
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    /// Draws into a texture (`pixels`, `save_png`) rather than the window.
+    pub offscreen: bool
+    priv shadow_map: be.gfx.Texture
+    priv colour: be.gfx.Texture
+    priv depth: be.gfx.Texture
+    priv target: be.gfx.Texture
+    priv sky: be.gfx.Pipeline
+    priv shadow: be.gfx.Pipeline
+    priv lit: be.gfx.Pipeline
+    priv floor: be.gfx.Pipeline
+}
+
+priv fn Renderer.targets(r: Renderer, width: u32, height: u32) -> (be.gfx.Texture, be.gfx.Texture, be.gfx.Texture) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let colour = be.gfx.Gpu.texture(width, height, .Rgba8Srgb, false, true, r.samples)?
+    let depth = be.gfx.Gpu.texture(width, height, .Depth32f, false, true, r.samples)?
+    let target = if r.offscreen { be.gfx.Gpu.texture(width, height, .Rgba8Srgb, true, true, 1)? } else { be.gfx.NONE_TEXTURE }
+    (colour, depth, target)
+}
+
+/// `offscreen` renders to a texture and needs no window; otherwise open the window first.
+pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    be.gfx.Gpu.open()?
+    let samples = 4
+    let attrs: Vec<be.gfx.Attribute> = [
+        be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 0 }
+        be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 1 }
+    ]
+    let main_format: be.gfx.Format = .Rgba8Srgb
+    let sky = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_sky")
+    sky.color = .Some(main_format)
+    sky.depth_format = .Some(.Depth32f)
+    sky.samples = samples
+    let lit = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_main")
+    lit.color = .Some(main_format)
+    lit.depth_format = .Some(.Depth32f)
+    lit.samples = samples
+    lit.depth = .Less
+    lit.depth_write = true
+    lit.cull = .Back
+    lit.strides = [12, 12]
+    lit.attributes = attrs.clone()
+    let floor = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_ground")
+    floor.color = lit.color
+    floor.depth_format = lit.depth_format
+    floor.samples = samples
+    floor.depth = .Less
+    floor.depth_write = true
+    floor.cull = .None
+    floor.strides = [12, 12]
+    floor.attributes = attrs
+    let shadow = be.gfx.PipelineDesc.new(MSL, "vs_shadow", "")
+    shadow.depth_format = .Some(.Depth32f)
+    shadow.depth = .Less
+    shadow.depth_write = true
+    shadow.cull = .Back
+    shadow.strides = [12]
+    shadow.attributes = [be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 0 }]
+    let r = Renderer {
+        width, height, samples, offscreen
+        shadow_map: be.gfx.Gpu.texture(SHADOW_SIZE, SHADOW_SIZE, .Depth32f, true, true, 1)?
+        colour: be.gfx.NONE_TEXTURE, depth: be.gfx.NONE_TEXTURE, target: be.gfx.NONE_TEXTURE
+        sky: be.gfx.Gpu.pipeline(sky)?, shadow: be.gfx.Gpu.pipeline(shadow)?
+        lit: be.gfx.Gpu.pipeline(lit)?, floor: be.gfx.Gpu.pipeline(floor)?
+    }
+    let t = r.targets(width, height)?
+    r.colour = t.0
+    r.depth = t.1
+    r.target = t.2
+    r
+}
+
+/// Changes the picture's size (when the window does).
+pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if width == r.width && height == r.height || width == 0 || height == 0 { return }
+    let t = r.targets(width, height)?
+    be.gfx.Gpu.free_texture(r.colour)
+    be.gfx.Gpu.free_texture(r.depth)
+    be.gfx.Gpu.free_texture(r.target)
+    r.colour = t.0
+    r.depth = t.1
+    r.target = t.2
+    r.width = width
+    r.height = height
+}
+
+/// The sun's view of the scene: a box `shadow_radius` each way around the focus, looking down the light.
+pub fn light_matrix(scene: Scene) -> be.core.Float4x4 {
+    let d = 8.0
+    let r = scene.shadow_radius
+    let eye = scene.focus.add(scene.sun.toward.scale(d))
+    let view = look_at(eye, scene.focus, be.core.Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    ortho(2.0 * r, 2.0 * r, d - r - 1.0, d + r + 1.0).mul(view)
+}
+
+/// How far the light's depth range reaches, in metres.
+pub fn light_range(scene: Scene) -> f32 { 2.0 * scene.shadow_radius + 2.0 }
+
+priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32) -> Vec<f32> {
+    let vp = camera.projection(aspect).mul(camera.view())
+    let out: Vec<f32> = []
+    push_matrix(mut out, vp)
+    push_matrix(mut out, vp.inverse())
+    push_matrix(mut out, light_matrix(scene))
+    push_vec4(mut out, camera.position(), 1.0)
+    push_vec4(mut out, scene.sun.toward, 0.0)
+    push_vec4(mut out, scene.sun.color, 0.0)
+    push_vec4(mut out, scene.sky.zenith, 0.0)
+    push_vec4(mut out, scene.sky.horizon, 0.0)
+    push_vec4(mut out, scene.sky.ground, 0.0)
+    let range = light_range(scene)
+    out.push(scene.exposure)
+    out.push(2.0 * scene.shadow_radius / SHADOW_SIZE.to_f32())
+    out.push(scene.haze)
+    out.push(scene.sun.radius)
+    out.push(range)
+    out.push(SHADOW_SIZE.to_f32())
+    out.push(scene.floor_scroll.0)
+    out.push(scene.floor_scroll.1)
+    out.push(scene.contact.0)
+    out.push(scene.contact.1)
+    out.push(scene.contact.2)
+    out.push(scene.contact.3)
+    out.push(scene.checker)
+    out.push(0.0)
+    out.push(0.0)
+    out.push(0.0)
+    out
+}
+
+priv fn model_constants(o: Object) -> Vec<f32> {
+    let out: Vec<f32> = []
+    push_matrix(mut out, o.model)
+    out
+}
+
+/// Draws one frame and shows it (in the window) or finishes it (offscreen).
+pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let aspect = r.width.to_f32() / std.num.max(r.height, 1).to_f32()
+    let consts = frame_constants(scene, camera, aspect)
+
+    let sp = be.gfx.Pass.new()
+    sp.depth = r.shadow_map
+    sp.clear_depth = .Some(1.0)
+    sp.keep_depth = true
+    be.gfx.Gpu.begin_pass(sp)?
+    be.gfx.Gpu.set_pipeline(r.shadow)
+    be.gfx.Gpu.set_bias(2.0, 2.0)
+    be.gfx.Gpu.vertex_constants(0, consts)
+    for o in scene.objects {
+        if o.casts_shadow {
+            be.gfx.Gpu.vertex_constants(1, model_constants(o))
+            o.mesh.draw(.Shadow)
+        }
+    }
+    be.gfx.Gpu.end_pass()
+
+    let pass = be.gfx.Pass.new()
+    pass.color = r.colour
+    pass.depth = r.depth
+    pass.clear_color = .Some((0.0, 0.0, 0.0, 1.0))
+    pass.clear_depth = .Some(1.0)
+    if r.offscreen { pass.resolve = r.target } else { pass.resolve_window = true }
+    be.gfx.Gpu.begin_pass(pass)?
+    be.gfx.Gpu.set_pipeline(r.sky)
+    be.gfx.Gpu.fragment_constants(0, consts)
+    be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+    be.gfx.Gpu.set_texture(0, r.shadow_map)
+    for o in scene.objects {
+        be.gfx.Gpu.set_pipeline(if o.floor { r.floor } else { r.lit })
+        be.gfx.Gpu.vertex_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        be.gfx.Gpu.vertex_constants(1, model_constants(o))
+        if o.floor { be.gfx.Gpu.set_bias(0.0, 0.0) }
+        o.mesh.draw(.Lit)
+    }
+    be.gfx.Gpu.end_pass()
+    if r.offscreen { be.gfx.Gpu.finish() } else { be.gfx.Gpu.present() }
+}
+
+/// The finished picture, offscreen: RGBA bytes, top row first, sRGB encoded.
+pub fn Renderer.pixels(r: Renderer) -> Vec<u8> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if !r.offscreen { fail be.gfx.GpuError { why: "only an offscreen renderer can be read back" } }
+    let out: Vec<u8> = Vec.filled(r.width.to_u64() * r.height.to_u64() * 4, 0)
+    be.gfx.Gpu.read_texture(r.target, mut out)?
+    out
+}
+
+pub fn Renderer.save_png(r: Renderer, path: str) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    be.gfx.Gpu.save_png(path, r.pixels()?, r.width, r.height)?
+}

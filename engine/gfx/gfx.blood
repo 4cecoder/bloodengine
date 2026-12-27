@@ -1,0 +1,339 @@
+/// The graphics interface: a `Gpu` service shaped like Blood's own `gpu` package (buffers, textures, pipelines,
+/// passes, submit), a window with input, and `Gpu.Metal`, which implements it with the Metal shim in native/.
+namespace be.gfx
+
+/// Why a graphics call failed: a bad handle or size, a shader that didn't compile, or no device.
+pub struct GpuError { pub why: str }
+
+@derive(Copy, Eq)
+pub struct Buffer { pub id: i32 }
+@derive(Copy, Eq)
+pub struct Texture { pub id: i32 }
+@derive(Copy, Eq)
+pub struct Pipeline { pub id: i32 }
+
+/// The window's own picture, or no buffer/texture.
+pub const NONE_TEXTURE: Texture = Texture { id: 0 }
+pub const NONE_BUFFER: Buffer = Buffer { id: 0 }
+
+/// Pixel formats. Colours in the `Srgb` ones are written linear and stored encoded.
+@derive(Copy, Eq)
+pub enum Format { Rgba8, Rgba8Srgb, Bgra8Srgb, Rgba16f, Depth32f, R32f }
+
+pub fn Format.code(f: Format) -> i32 {
+    match f { .Rgba8 => 1, .Rgba8Srgb => 2, .Bgra8Srgb => 3, .Rgba16f => 4, .Depth32f => 5, .R32f => 6 }
+}
+
+/// What a vertex attribute holds, read from one of the vertex buffers: `Float3` is three f32.
+@derive(Copy, Eq)
+pub enum Attr { Float, Float2, Float3, Float4, Unorm8x4 }
+
+@derive(Copy)
+pub struct Attribute { pub kind: Attr, pub offset: u32, pub buffer: u32 }
+
+@derive(Copy, Eq)
+pub enum Depth { Off, Less, LessEqual }
+@derive(Copy, Eq)
+pub enum Cull { None, Back, Front }
+
+/// A pipeline: shader entry points in MSL `source`, the render target formats it draws to and the fixed state.
+/// `color` or `depth` as `None` draws no colour or depth. no attributes
+/// means vertices come from `vertex_id`.
+pub struct PipelineDesc {
+    pub source: str
+    pub vertex: str
+    pub fragment: str
+    pub color: Option<Format>
+    pub depth_format: Option<Format>
+    pub samples: u32
+    pub depth: Depth
+    pub depth_write: bool
+    pub cull: Cull
+    pub blend: bool
+    /// The size of one vertex in each vertex buffer (up to 4).
+    pub strides: Vec<u32>
+    pub attributes: Vec<Attribute>
+}
+
+pub fn PipelineDesc.new(source: str, vertex: str, fragment: str) -> PipelineDesc {
+    PipelineDesc { source: source.clone(), vertex: vertex.clone(), fragment: fragment.clone(), color: .None, depth_format: .None, samples: 1, depth: .Off, depth_write: false, cull: .None, blend: false, strides: [], attributes: [] }
+}
+
+/// A render pass: where it draws and what it starts from. `color` `NONE_TEXTURE` with `window` draws to the window;
+/// `resolve_window` resolves a multisampled `color` into the window. `keep_depth` stores the depth for sampling later.
+@derive(Copy)
+pub struct Pass {
+    pub color: Texture
+    pub resolve: Texture
+    pub depth: Texture
+    pub window: bool
+    pub resolve_window: bool
+    pub clear_color: Option<(f32, f32, f32, f32)>
+    pub clear_depth: Option<f32>
+    pub keep_depth: bool
+}
+
+pub fn Pass.new() -> Pass {
+    Pass { color: NONE_TEXTURE, resolve: NONE_TEXTURE, depth: NONE_TEXTURE, window: false, resolve_window: false, clear_color: .None, clear_depth: .None, keep_depth: false }
+}
+
+/// The window and input, as of the last `poll`. Positions are in pixels from the top left.
+pub struct Input {
+    pub width: u32
+    pub height: u32
+    pub scale: f32
+    pub closed: bool
+    pub focused: bool
+    pub shift: bool
+    pub mouse_x: f32
+    pub mouse_y: f32
+    /// How far the mouse moved since the last poll, and how far the wheel turned.
+    pub mouse_dx: f32
+    pub mouse_dy: f32
+    pub scroll: f32
+    pub left: bool
+    pub right: bool
+    priv keys: Vec<u8>
+}
+
+pub fn Input.new() -> Input {
+    Input { width: 0, height: 0, scale: 1.0, closed: false, focused: false, shift: false, mouse_x: 0.0, mouse_y: 0.0, mouse_dx: 0.0, mouse_dy: 0.0, scroll: 0.0, left: false, right: false, keys: Vec.filled(256, 0) }
+}
+
+/// Key codes are macOS's virtual key codes.
+pub const KEY_SPACE: u64 = 49
+pub const KEY_ESCAPE: u64 = 53
+pub const KEY_LEFT: u64 = 123
+pub const KEY_RIGHT: u64 = 124
+pub const KEY_DOWN: u64 = 125
+pub const KEY_UP: u64 = 126
+
+pub fn Input.down(i: Input, key: u64) -> bool { key < 256 && i.keys[key] & 1 != 0 }
+/// Went down since the last poll.
+pub fn Input.pressed(i: Input, key: u64) -> bool { key < 256 && i.keys[key] & 2 != 0 }
+
+/// See `Gpu.stats`.
+@derive(Copy)
+pub struct Stats { pub gpu_ms: f64, pub waited_ms: f64 }
+
+/// The graphics card. Every resource call can fail with `GpuError`; none crashes.
+pub service Gpu {
+    /// Opens the window (`focus` takes keyboard focus; `vsync` false lets frames run as fast as they can).
+    fn open_window(width: u32, height: u32, title: str, focus: bool, vsync: bool) -> () fails { GpuError };
+    fn poll(mut input: Input);
+    fn close_window();
+    /// Checks there is a graphics card, without a window: for offscreen work and tests.
+    fn open() -> () fails { GpuError };
+    /// `dynamic` buffers are rewritten every frame, safely while the card still draws the last one.
+    fn buffer(size: u64, dynamic: bool) -> Buffer fails { GpuError };
+    fn write_f32(b: Buffer, offset: u64, data: [f32]) fails { GpuError };
+    fn write_u32(b: Buffer, offset: u64, data: [u32]) fails { GpuError };
+    fn write_vec3(b: Buffer, offset: u64, data: [be.core.Vec3]) fails { GpuError };
+    fn texture(width: u32, height: u32, format: Format, sampled: bool, target: bool, samples: u32) -> Texture fails { GpuError };
+    fn write_texture(t: Texture, data: [u8]) fails { GpuError };
+    /// Waits for the card, then copies the whole texture out.
+    fn read_texture(t: Texture, mut out: [u8]) fails { GpuError };
+    fn pipeline(desc: PipelineDesc) -> Pipeline fails { GpuError };
+    fn begin_pass(pass: Pass) fails { GpuError };
+    fn set_pipeline(p: Pipeline);
+    /// Vertex buffer `slot` (0 to 3).
+    fn set_vertices(slot: u32, b: Buffer, offset: u32);
+    /// Small constants, up to 4 KB. Vertex slots and fragment slots count separately from 0.
+    fn vertex_constants(slot: u32, data: [f32]);
+    fn fragment_constants(slot: u32, data: [f32]);
+    fn set_texture(slot: u32, t: Texture);
+    fn set_bias(constant: f32, slope: f32);
+    fn set_viewport(x: u32, y: u32, width: u32, height: u32);
+    /// Draws triangles: from `indices` (u32), or if that is `NONE_BUFFER`, `count` vertices in order.
+    fn draw(indices: Buffer, first: u32, count: u32);
+    fn end_pass();
+    /// Ends the frame and shows it in the window.
+    fn present();
+    /// Ends the frame and waits for the card: offscreen.
+    fn finish();
+    fn free_buffer(b: Buffer);
+    fn free_texture(t: Texture);
+    /// Timing: how long the card took on the last finished frame, and how long calls have waited for the card or window in all, in milliseconds.
+    fn stats() -> Stats;
+    fn save_png(path: str, rgba: [u8], width: u32, height: u32) -> () fails { GpuError };
+}
+
+extern service Native {
+    fn init() -> i32 = "bg_init"
+    fn error(@ptr mut out: [u8]) -> i32 = "bg_error"
+    fn window(w: i32, h: i32, @ptr title: [u8], flags: i32) -> i32 = "bg_window"
+    fn poll(@ptr mut state: [f32], @ptr mut keys: [u8]) = "bg_poll"
+    fn close() = "bg_close"
+    fn buffer(size: i32, dynamic: i32) -> i32 = "bg_buffer"
+    fn buffer_write_f32(ix: i32, offset: i32, @ptr data: [f32], n: i32) -> i32 = "bg_buffer_write"
+    fn buffer_write_vec3(ix: i32, offset: i32, @ptr data: [be.core.Vec3], n: i32) -> i32 = "bg_buffer_write"
+    fn buffer_write_u32(ix: i32, offset: i32, @ptr data: [u32], n: i32) -> i32 = "bg_buffer_write"
+    fn texture(w: i32, h: i32, format: i32, usage: i32, samples: i32) -> i32 = "bg_texture"
+    fn texture_write(ix: i32, @ptr data: [u8], n: i32) -> i32 = "bg_texture_write"
+    fn texture_read(ix: i32, @ptr mut out: [u8], n: i32) -> i32 = "bg_texture_read"
+    fn free(kind: i32, ix: i32) = "bg_free"
+    fn pipeline(@ptr source: [u8], @ptr vertex: [u8], @ptr fragment: [u8], @ptr desc: [i32], n: i32) -> i32 = "bg_pipeline"
+    fn pass_begin(color: i32, resolve: i32, depth: i32, @ptr clear: [f32], flags: i32) -> i32 = "bg_pass_begin"
+    fn set_pipeline(ix: i32) = "bg_set_pipeline"
+    fn set_vertices(slot: i32, ix: i32, offset: i32) = "bg_set_vertices"
+    fn uniforms(stage: i32, slot: i32, @ptr data: [f32], n: i32) = "bg_set_uniforms"
+    fn set_texture(slot: i32, ix: i32) = "bg_set_texture"
+    fn set_bias(c: f32, s: f32) = "bg_set_bias"
+    fn set_viewport(x: i32, y: i32, w: i32, h: i32) = "bg_set_viewport"
+    fn draw(indices: i32, first: i32, count: i32) = "bg_draw"
+    fn pass_end() = "bg_pass_end"
+    fn present() = "bg_present"
+    fn finish() = "bg_finish"
+    fn stats(@ptr mut out: [f64]) = "bg_stats"
+    fn png(@ptr path: [u8], @ptr rgba: [u8], w: i32, h: i32) -> i32 = "bg_png"
+}
+
+/// NUL-terminated bytes, for C.
+priv fn cstr(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    b.push(0)
+    b
+}
+
+priv fn last_error() -> str needs { Native } {
+    let out: Vec<u8> = Vec.filled(512, 0)
+    let n = Native.error(mut out).to_u64()
+    std.text.from_utf8_slice(out.slice(0, n)) catch { std.Malformed { .. } => "unknown graphics error" }
+}
+
+priv fn ok(r: i32) -> () needs { Native } fails { GpuError } {
+    if r == 0 { fail GpuError { why: last_error() } }
+}
+
+priv fn made(r: i32) -> i32 needs { Native } fails { GpuError } {
+    if r == 0 { fail GpuError { why: last_error() } }
+    r
+}
+
+priv fn code(f: Option<Format>) -> i32 { match f { .None => 0, .Some(x) => x.code() } }
+priv fn flag(b: bool, v: i32) -> i32 { if b { v } else { 0 } }
+
+pub layer Gpu.Metal: Gpu needs { Native } {
+    fn open_window(width: u32, height: u32, title: str, focus: bool, vsync: bool) -> () fails { GpuError } {
+        ok(Native.window(width.to_i32(), height.to_i32(), cstr(title), flag(focus, 1) + flag(!vsync, 2)))?
+    }
+    fn poll(mut input: Input) {
+        let st: Vec<f32> = Vec.filled(16, 0.0)
+        Native.poll(mut st, mut input.keys)
+        input.width = st[0].to_u32()
+        input.height = st[1].to_u32()
+        input.scale = st[2]
+        input.closed = st[3] != 0.0
+        input.mouse_dx = st[6]
+        input.mouse_dy = st[7]
+        input.mouse_x = st[4]
+        input.mouse_y = st[5]
+        input.scroll = st[8]
+        let buttons = st[9].to_u32()
+        input.left = buttons & 1 != 0
+        input.right = buttons & 2 != 0
+        input.focused = st[10] != 0.0
+        input.shift = st[11] != 0.0
+    }
+    fn close_window() { Native.close() }
+    fn open() -> () fails { GpuError } { ok(Native.init())? }
+    fn buffer(size: u64, dynamic: bool) -> Buffer fails { GpuError } {
+        Buffer { id: made(Native.buffer(size.to_i32(), flag(dynamic, 1)))? }
+    }
+    fn write_f32(b: Buffer, offset: u64, data: [f32]) fails { GpuError } {
+        ok(Native.buffer_write_f32(b.id, offset.to_i32(), data, (data.len() * 4).to_i32()))?
+    }
+    fn write_u32(b: Buffer, offset: u64, data: [u32]) fails { GpuError } {
+        ok(Native.buffer_write_u32(b.id, offset.to_i32(), data, (data.len() * 4).to_i32()))?
+    }
+    fn write_vec3(b: Buffer, offset: u64, data: [be.core.Vec3]) fails { GpuError } {
+        ok(Native.buffer_write_vec3(b.id, offset.to_i32(), data, (data.len() * 12).to_i32()))?
+    }
+    fn texture(width: u32, height: u32, format: Format, sampled: bool, target: bool, samples: u32) -> Texture fails { GpuError } {
+        Texture { id: made(Native.texture(width.to_i32(), height.to_i32(), format.code(), flag(sampled, 1) + flag(target, 2), samples.to_i32()))? }
+    }
+    fn write_texture(t: Texture, data: [u8]) fails { GpuError } { ok(Native.texture_write(t.id, data, data.len().to_i32()))? }
+    fn read_texture(t: Texture, mut out: [u8]) fails { GpuError } { ok(Native.texture_read(t.id, mut out, out.len().to_i32()))? }
+    fn pipeline(desc: PipelineDesc) -> Pipeline fails { GpuError } {
+        let d: Vec<i32> = [
+            code(desc.color), code(desc.depth_format), desc.samples.to_i32()
+            match desc.depth { .Off => 0, .Less => 1, .LessEqual => 2 }
+            flag(desc.depth_write, 1)
+            match desc.cull { .None => 0, .Back => 1, .Front => 2 }
+            flag(desc.blend, 1), desc.strides.len().to_i32(), desc.attributes.len().to_i32()
+        ]
+        for st in desc.strides { d.push(st.to_i32()) }
+        for a in desc.attributes {
+            d.push(match a.kind { .Float => 1, .Float2 => 2, .Float3 => 3, .Float4 => 4, .Unorm8x4 => 5 })
+            d.push(a.offset.to_i32())
+            d.push(a.buffer.to_i32())
+        }
+        Pipeline { id: made(Native.pipeline(cstr(desc.source), cstr(desc.vertex), cstr(desc.fragment), d, d.len().to_i32()))? }
+    }
+    fn begin_pass(pass: Pass) -> () fails { GpuError } {
+        let clear: Vec<f32> = [0.0, 0.0, 0.0, 1.0, 1.0]
+        if pass.clear_color is .Some(c) { clear[0] = c.0; clear[1] = c.1; clear[2] = c.2; clear[3] = c.3 }
+        if pass.clear_depth is .Some(d) { clear[4] = d }
+        let flags = flag(pass.clear_color.is_some(), 1) + flag(pass.clear_depth.is_some(), 2) + flag(pass.keep_depth, 4) + flag(pass.window || pass.resolve_window, 8)
+        ok(Native.pass_begin(pass.color.id, pass.resolve.id, pass.depth.id, clear, flags))?
+    }
+    fn set_pipeline(p: Pipeline) { Native.set_pipeline(p.id) }
+    fn set_vertices(slot: u32, b: Buffer, offset: u32) { Native.set_vertices(slot.to_i32(), b.id, offset.to_i32()) }
+    fn vertex_constants(slot: u32, data: [f32]) { Native.uniforms(0, slot.to_i32(), data, (data.len() * 4).to_i32()) }
+    fn fragment_constants(slot: u32, data: [f32]) { Native.uniforms(1, slot.to_i32(), data, (data.len() * 4).to_i32()) }
+    fn set_texture(slot: u32, t: Texture) { Native.set_texture(slot.to_i32(), t.id) }
+    fn set_bias(constant: f32, slope: f32) { Native.set_bias(constant, slope) }
+    fn set_viewport(x: u32, y: u32, width: u32, height: u32) { Native.set_viewport(x.to_i32(), y.to_i32(), width.to_i32(), height.to_i32()) }
+    fn draw(indices: Buffer, first: u32, count: u32) { Native.draw(indices.id, first.to_i32(), count.to_i32()) }
+    fn end_pass() { Native.pass_end() }
+    fn present() { Native.present() }
+    fn finish() { Native.finish() }
+    fn free_buffer(b: Buffer) { Native.free(0, b.id) }
+    fn free_texture(t: Texture) { Native.free(1, t.id) }
+    fn stats() -> Stats {
+        let out: Vec<f64> = [0.0, 0.0]
+        Native.stats(mut out)
+        Stats { gpu_ms: out[0], waited_ms: out[1] }
+    }
+    fn save_png(path: str, rgba: [u8], width: u32, height: u32) -> () fails { GpuError } {
+        ok(Native.png(cstr(path), rgba, width.to_i32(), height.to_i32()))?
+    }
+}
+
+priv fn nothing() -> GpuError { GpuError { why: "no graphics device" } }
+
+/// No graphics card at all, for servers and machines without one: every call that can fail does, and drawing does
+/// nothing. A program picks `Gpu.None` or `Metal` once at the top.
+pub layer Gpu.None: Gpu {
+    fn open_window(width: u32, height: u32, title: str, focus: bool, vsync: bool) -> () fails { GpuError } { fail nothing() }
+    fn poll(mut input: Input) { input.closed = true }
+    fn close_window() {}
+    fn open() -> () fails { GpuError } { fail nothing() }
+    fn buffer(size: u64, dynamic: bool) -> Buffer fails { GpuError } { fail nothing() }
+    fn write_f32(b: Buffer, offset: u64, data: [f32]) fails { GpuError } { fail nothing() }
+    fn write_u32(b: Buffer, offset: u64, data: [u32]) fails { GpuError } { fail nothing() }
+    fn write_vec3(b: Buffer, offset: u64, data: [be.core.Vec3]) fails { GpuError } { fail nothing() }
+    fn texture(width: u32, height: u32, format: Format, sampled: bool, target: bool, samples: u32) -> Texture fails { GpuError } { fail nothing() }
+    fn write_texture(t: Texture, data: [u8]) fails { GpuError } { fail nothing() }
+    fn read_texture(t: Texture, mut out: [u8]) fails { GpuError } { fail nothing() }
+    fn pipeline(desc: PipelineDesc) -> Pipeline fails { GpuError } { fail nothing() }
+    fn begin_pass(pass: Pass) -> () fails { GpuError } { fail nothing() }
+    fn set_pipeline(p: Pipeline) {}
+    fn set_vertices(slot: u32, b: Buffer, offset: u32) {}
+    fn vertex_constants(slot: u32, data: [f32]) {}
+    fn fragment_constants(slot: u32, data: [f32]) {}
+    fn set_texture(slot: u32, t: Texture) {}
+    fn set_bias(constant: f32, slope: f32) {}
+    fn set_viewport(x: u32, y: u32, width: u32, height: u32) {}
+    fn draw(indices: Buffer, first: u32, count: u32) {}
+    fn end_pass() {}
+    fn present() {}
+    fn finish() {}
+    fn free_buffer(b: Buffer) {}
+    fn free_texture(t: Texture) {}
+    fn stats() -> Stats { Stats { gpu_ms: 0.0, waited_ms: 0.0 } }
+    fn save_png(path: str, rgba: [u8], width: u32, height: u32) -> () fails { GpuError } { fail nothing() }
+}
+
+/// The real graphics card: what a program or test provides to draw.
+pub bundle Metal = { Native, Gpu.Metal }
