@@ -1,0 +1,200 @@
+/// What skin needs to know about the mesh it's on: how round it is, how thick, and how much of the room each point sees.
+/// Ported from NeuralShaders, src/mesh.js (Apache 2.0). Changed: rewritten in Blood.
+namespace be.render
+
+/// `curve` is 1 / radius, per metre, and 0 where it's flat or hollow. `thick` is metres of flesh behind it, at most 0.1.
+/// `open` goes from 0, in a deep fold, to 1.
+@derive(Copy)
+pub struct Shape { pub curve: f32, pub thick: f32, pub open: f32 }
+
+priv const RAYS: u64 = 14
+/// How far a ray looks for something in the way, in metres.
+priv const REACH: f32 = 0.12
+priv const CELL: f32 = 0.006
+
+/// Triangles in a grid of boxes, to find what a ray meets.
+priv struct Grid {
+    lo: be.core.Vec3
+    size: [i32; 3]
+    /// Box b's triangles are those from starts[b] up to starts[b + 1].
+    starts: Vec<u32>
+    triangles: Vec<u32>
+    /// The last ray that tried each triangle, as a triangle lies in several boxes.
+    asked: Vec<u32>
+    ray: u32
+}
+
+priv fn box_of(x: f32) -> i32 { be.core.floor(x / CELL).to_i32() }
+
+/// The boxes that a triangle's bounds touch, along each axis.
+priv fn touched(p: [be.core.Vec3], ix: [u32], t: u64, lo: be.core.Vec3) -> ([i32; 3], [i32; 3]) {
+    let a = p[ix[t * 3].to_u64()].sub(lo)
+    let b = p[ix[t * 3 + 1].to_u64()].sub(lo)
+    let c = p[ix[t * 3 + 2].to_u64()].sub(lo)
+    let low = a.min(b).min(c)
+    let high = a.max(b).max(c)
+    ([box_of(low.x), box_of(low.y), box_of(low.z)], [box_of(high.x), box_of(high.y), box_of(high.z)])
+}
+
+priv fn Grid.new(p: [be.core.Vec3], ix: [u32]) -> Grid {
+    let lo = p[ix[0].to_u64()]
+    let hi = lo
+    for i in ix { lo = lo.min(p[i.to_u64()]); hi = hi.max(p[i.to_u64()]) }
+    let d = hi.sub(lo)
+    let size: [i32; 3] = [box_of(d.x) + 1, box_of(d.y) + 1, box_of(d.z) + 1]
+    let starts: Vec<u32> = Vec.filled((size[0].to_i64() * size[1].to_i64() * size[2].to_i64()).to_u64() + 1, 0)
+    let n = ix.len() / 3
+    for t in 0..n {
+        let (from, to) = touched(p, ix, t, lo)
+        for k in from[2]..=to[2] { for j in from[1]..=to[1] { for i in from[0]..=to[0] { starts[(i + size[0] * (j + size[1] * k)).to_u64() + 1] += 1 } } }
+    }
+    for b in 1..starts.len() { starts[b] += starts[b - 1] }
+    let next = starts.clone()
+    let triangles: Vec<u32> = Vec.filled(starts[starts.len() - 1].to_u64(), 0)
+    for t in 0..n {
+        let (from, to) = touched(p, ix, t, lo)
+        for k in from[2]..=to[2] { for j in from[1]..=to[1] { for i in from[0]..=to[0] {
+            let b = (i + size[0] * (j + size[1] * k)).to_u64()
+            triangles[next[b].to_u64()] = t.to_u32()
+            next[b] += 1
+        } } }
+    }
+    Grid { lo, size, starts, triangles, asked: Vec.filled(n, 0), ray: 0 }
+}
+
+/// How far it is along the ray to triangle t, if it's further than nothing and nearer than `best`; else `best`.
+priv fn meets(p: [be.core.Vec3], ix: [u32], t: u64, from: be.core.Vec3, way: be.core.Vec3, best: f32) -> f32 {
+    let a = p[ix[t * 3].to_u64()]
+    let e = p[ix[t * 3 + 1].to_u64()].sub(a)
+    let f = p[ix[t * 3 + 2].to_u64()].sub(a)
+    let h = way.cross(f)
+    let det = e.dot(h)
+    if be.core.abs(det) < 1.0e-14 { return best }
+    let s = from.sub(a)
+    let u = s.dot(h) / det
+    if u < 0.0 || u > 1.0 { return best }
+    let q = s.cross(e)
+    let v = way.dot(q) / det
+    if v < 0.0 || u + v > 1.0 { return best }
+    let far = f.dot(q) / det
+    if far > 0.00001 && far < best { far } else { best }
+}
+
+/// Along one axis of the grid: which way the ray steps, how far it goes for one box, and how far to the first wall.
+priv fn walk(from: f32, way: f32, at: i32) -> (i32, f32, f32) {
+    if be.core.abs(way) < 1.0e-9 { return (1, 1.0e9, 1.0e9) }
+    let up: i32 = if way > 0.0 { 1 } else { 0 }
+    (if way > 0.0 { 1 } else { -1 }, CELL / be.core.abs(way), ((at + up).to_f32() * CELL - from) / way)
+}
+
+/// How far from `from` along `way`, of length 1, to the first triangle, at most `most`.
+priv fn Grid.reach(mut g: Grid, p: [be.core.Vec3], ix: [u32], from: be.core.Vec3, way: be.core.Vec3, most: f32) -> f32 {
+    g.ray += 1
+    let o = from.sub(g.lo)
+    let at: [i32; 3] = [box_of(o.x), box_of(o.y), box_of(o.z)]
+    let (sx, wx, tx) = walk(o.x, way.x, at[0])
+    let (sy, wy, ty) = walk(o.y, way.y, at[1])
+    let (sz, wz, tz) = walk(o.z, way.z, at[2])
+    let best = most
+    let gone: f32 = 0.0
+    while gone < best {
+        // Rays start on the mesh, so one that has left the grid never comes back.
+        if at[0] < 0 || at[1] < 0 || at[2] < 0 || at[0] >= g.size[0] || at[1] >= g.size[1] || at[2] >= g.size[2] { break }
+        let b = (at[0] + g.size[0] * (at[1] + g.size[1] * at[2])).to_u64()
+        for e in g.starts[b].to_u64()..g.starts[b + 1].to_u64() {
+            let t = g.triangles[e].to_u64()
+            if g.asked[t] == g.ray { continue }
+            g.asked[t] = g.ray
+            best = meets(p, ix, t, from, way, best)
+        }
+        gone = be.core.min(tx, be.core.min(ty, tz))
+        if tx <= ty && tx <= tz { at[0] += sx; tx += wx } else if ty <= tz { at[1] += sy; ty += wy } else { at[2] += sz; tz += wz }
+    }
+    best
+}
+
+/// The middle of each vertex and its neighbours, `rounds` times: single rays and edges are coarse.
+priv fn smooth(mut v: [f32], edges: [(u32, u32)], count: [f32], rounds: u64) {
+    for _ in 0..rounds {
+        let sum: Vec<f32> = Vec.filled(v.len(), 0.0)
+        for (a, b) in edges {
+            sum[a.to_u64()] += v[b.to_u64()]
+            sum[b.to_u64()] += v[a.to_u64()]
+        }
+        for i in 0..v.len() { if count[i] > 0.0 { v[i] = 0.5 * v[i] + 0.5 * sum[i] / count[i] } }
+    }
+}
+
+/// Each edge of the triangles once, the lower vertex first.
+priv fn edges_of(ix: [u32], vertices: u64) -> Vec<(u32, u32)> {
+    // By the lower vertex, chained: `last[a]` is the newest edge of a, and `before[e]` the one before e.
+    let last: Vec<u32> = Vec.filled(vertices, 0)
+    let before: Vec<u32> = []
+    let out: Vec<(u32, u32)> = []
+    for i in 0..ix.len() {
+        let p = ix[i]
+        let q = ix[if i % 3 == 2 { i - 2 } else { i + 1 }]
+        if p == q { continue }
+        let (a, b) = if p < q { (p, q) } else { (q, p) }
+        let e = last[a.to_u64()]
+        while e != 0 && out[(e - 1).to_u64()].1 != b { e = before[(e - 1).to_u64()] }
+        if e != 0 { continue }
+        out.push((a, b))
+        before.push(last[a.to_u64()])
+        last[a.to_u64()] = out.len().to_u32()
+    }
+    out
+}
+
+/// The shape at every vertex. Takes a while for a whole body, so do it once: people are alike enough to share it.
+pub fn shape_of(positions: [be.core.Vec3], normals: [be.core.Vec3], indices: [u32]) -> Vec<Shape> {
+    let n = positions.len()
+    let edges = edges_of(indices, n)
+    let count: Vec<f32> = Vec.filled(n, 0.0)
+    let curve: Vec<f32> = Vec.filled(n, 0.0)
+    let thick: Vec<f32> = Vec.filled(n, 0.0)
+    let open: Vec<f32> = Vec.filled(n, 1.0)
+    for (a, b) in edges {
+        let p = a.to_u64()
+        let q = b.to_u64()
+        let d = positions[q].sub(positions[p])
+        let k = normals[q].sub(normals[p]).dot(d) / be.core.max(d.dot(d), 1.0e-12)
+        curve[p] += k
+        curve[q] += k
+        count[p] += 1.0
+        count[q] += 1.0
+    }
+    // Evenly over the half ball, more where they count more.
+    let ways: Vec<be.core.Vec3> = []
+    for i in 0..RAYS {
+        let r = std.f32.sqrt((i.to_f32() + 0.5) / RAYS.to_f32())
+        let a = i.to_f32() * 2.39996
+        ways.push(be.core.Vec3 { x: r * be.core.cos(a), y: r * be.core.sin(a), z: std.f32.sqrt(1.0 - r * r) })
+    }
+    if indices.len() > 0 {
+        let grid = Grid.new(positions, indices)
+        for v in 0..n {
+            if count[v] == 0.0 { continue }
+            curve[v] = be.core.max(0.0, curve[v] / count[v])
+            let up = normals[v]
+            thick[v] = grid.reach(positions, indices, positions[v].sub(up.scale(0.0002)), up.scale(-1.0), 0.1)
+            let side = norm(if be.core.abs(up.z) > 0.9 { be.core.Vec3 { x: 0.0, y: up.z, z: -up.y } } else { be.core.Vec3 { x: up.y, y: -up.x, z: 0.0 } })
+            let other = up.cross(side)
+            let from = positions[v].add(up.scale(0.0008))
+            let sum: f32 = 0.0
+            for w in ways {
+                let way = side.scale(w.x).add(other.scale(w.y)).add(up.scale(w.z))
+                sum += grid.reach(positions, indices, from, way, REACH) / REACH
+            }
+            open[v] = sum / RAYS.to_f32()
+        }
+    }
+    smooth(mut curve, edges, count, 2)
+    // In logarithms thin parts count, so an ear stays an ear next to the head.
+    for v in 0..n { thick[v] = be.core.log(be.core.max(thick[v], 0.0001)) }
+    smooth(mut thick, edges, count, 2)
+    smooth(mut open, edges, count, 2)
+    let out: Vec<Shape> = Vec.with_capacity(n)
+    for v in 0..n { out.push(Shape { curve: curve[v], thick: be.core.exp(thick[v]), open: open[v] }) }
+    out
+}

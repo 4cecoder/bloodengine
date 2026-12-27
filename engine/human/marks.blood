@@ -1,0 +1,150 @@
+/// Which vertices are lips, or always moist, and where the nails are, for drawing them as such.
+namespace be.human
+
+@derive(Copy)
+pub struct Mark {
+    pub lip: f32
+    pub moist: f32
+    /// 1 on the back of a finger's last part, and 0 elsewhere. There the nail goes from -1 to 1 across the finger, and
+    /// from 0 at its root to 1 at its tip along it.
+    pub finger: f32 = 0.0
+    pub across: f32 = 0.0
+    pub along: f32 = 0.0
+}
+
+priv const FINGERS: [str; 5] = ["thumb", "index", "middle", "ring", "pinky"]
+
+/// Finds the ten nails among `vertices` by the finger joints. `hands` says whose each is: 1 left, 2 right, 0 neither.
+priv fn Model.mark_nails(m: Model, vertices: [be.core.Vec3], hands: [u8], mut out: [Mark]) {
+    let sides: Vec<(str, f32)> = [("left", 1.0), ("right", -1.0)]
+    for (side, sign) in sides {
+        let hand: u8 = if sign > 0.0 { 1 } else { 2 }
+        let w = m.joint("${side}_hand") ?? return
+        let i = m.joint("${side}_hand_index_1") ?? return
+        let p = m.joint("${side}_hand_pinky_1") ?? return
+        let wrist = m.joints[w]
+        let back = m.joints[i].sub(wrist).cross(m.joints[p].sub(wrist)).normalize().scale(sign)
+        let thumb_side = m.joints[i].sub(m.joints[p]).normalize()
+        // Each finger's last joint and which way it points, to tell whose skin is whose.
+        let bones: Vec<(be.core.Vec3, be.core.Vec3)> = []
+        for finger in FINGERS {
+            let near = m.joint("${side}_hand_${finger}_3") ?? return
+            let end = m.joint("${side}_hand_${finger}_4") ?? return
+            bones.push((m.joints[near], m.joints[end].sub(m.joints[near]).normalize()))
+        }
+        for f in 0..FINGERS.len() {
+            let finger = FINGERS[f]
+            let (from, way) = bones[f]
+            // A thumb's nail looks mostly to the side.
+            let up = if finger == "thumb" { back.scale(0.5).add(thumb_side.scale(0.8)) } else { back }
+            up = up.sub(way.scale(up.dot(way))).normalize()
+            let right = way.cross(up)
+            // The last part's own vertices: how far it reaches, and how wide it is.
+            let own: Vec<u64> = []
+            let tip: f32 = 0.0
+            let low: f32 = 1.0
+            let high: f32 = -1.0
+            for v in 0..vertices.len() {
+                if hands[v] != hand { continue }
+                let d = vertices[v].sub(from)
+                let t = d.dot(way)
+                if t < 0.002 || t > 0.05 || d.sub(way.scale(t)).length() > 0.014 { continue }
+                let far = d.sub(way.scale(t)).length()
+                let ours = true
+                for (o, w) in bones {
+                    let e = vertices[v].sub(o)
+                    if e.sub(w.scale(e.dot(w))).length() < far { ours = false }
+                }
+                if !ours { continue }
+                own.push(v)
+                tip = be.core.max(tip, t)
+                low = be.core.min(low, d.dot(right))
+                high = be.core.max(high, d.dot(right))
+            }
+            let half = (high - low) * 0.5
+            if own.len() == 0 || half <= 0.0 { continue }
+            let long = half * 1.35
+            for v in own {
+                let d = vertices[v].sub(from)
+                let side = d.dot(right) - (low + high) * 0.5
+                // The middle of the finger is halfway through it, so what's above is its back.
+                out[v].finger = if d.dot(up) > 0.0 { 1.0 } else { 0.0 }
+                out[v].across = side / (half * 0.74)
+                out[v].along = (d.dot(way) - (tip - 0.0004 - long)) / long
+            }
+        }
+    }
+}
+
+/// The marks at every vertex: 1 inside, and 0.5 on the vertices next to it, so that edges are soft.
+pub fn Model.marks(m: Model) -> Vec<Mark> {
+    let lips = [m.group("upper_lip"), m.group("lower_lip")]
+    let mouth = m.group("mouth_sock")
+    let out: Vec<Mark> = []
+    for v in 0..m.vertices.len() {
+        let lip = false
+        for g in lips { if g is .Some(i) && m.in_group(v, i) { lip = true } }
+        let moist = match mouth { .Some(i) => m.in_group(v, i), .None => false }
+        out.push(Mark { lip: if lip { 1.0 } else { 0.0 }, moist: if moist { 1.0 } else { 0.0 } })
+    }
+    let hard = out.clone()
+    for i in 0..m.indices.len() {
+        let a = m.corners[m.indices[i].to_u64()].vertex.to_u64()
+        let b = m.corners[m.indices[if i % 3 == 2 { i - 2 } else { i + 1 }].to_u64()].vertex.to_u64()
+        for (p, q) in [(a, b), (b, a)] {
+            if hard[q].lip > out[p].lip { out[p].lip = 0.5 }
+            if hard[q].moist > out[p].moist { out[p].moist = 0.5 }
+        }
+    }
+    let hands: Vec<u8> = Vec.filled(m.vertices.len(), 0)
+    if m.group("left_hand") is .Some(left) && m.group("right_hand") is .Some(right) {
+        for v in 0..hands.len() { if m.in_group(v, left) { hands[v] = 1 } else if m.in_group(v, right) { hands[v] = 2 } }
+    }
+    m.mark_nails(m.vertices, hands, mut out)
+    out
+}
+
+test "each finger has its own nail, on its back and at its tip" {
+    provide { std.sys.Host } {
+        let m = Model.load(std.sys.Fs.read("engine/human/fixtures/body.behuman")?)?
+        // The cut-down body has no fingertips: put a tube of points, 7 mm in radius, round the last part of each finger.
+        let points: Vec<be.core.Vec3> = []
+        let hands: Vec<u8> = []
+        let long: Vec<f32> = []
+        for side in ["left", "right"] {
+            for finger in FINGERS {
+                let near = m.joints[m.joint("${side}_hand_${finger}_3") ?? 0]
+                let bone = m.joints[m.joint("${side}_hand_${finger}_4") ?? 0].sub(near)
+                let way = bone.normalize()
+                let a = way.cross(be.core.Vec3.new(0.0, 0.0, 1.0)).normalize()
+                let b = way.cross(a)
+                long.push(bone.length())
+                for i in 0..12 {
+                    for k in 0..16 {
+                        let turn = k.to_f32() * be.core.PI / 8.0
+                        let out = a.scale(be.core.cos(turn)).add(b.scale(be.core.sin(turn))).scale(0.007)
+                        points.push(near.add(bone.scale(i.to_f32() / 11.0)).add(out))
+                        hands.push(if side == "left" { 1 } else { 2 })
+                    }
+                }
+            }
+        }
+        let marks: Vec<Mark> = Vec.filled(points.len(), Mark { lip: 0.0, moist: 0.0 })
+        m.mark_nails(points, hands, mut marks)
+        for f in 0..10u64 {
+            let backs: u64 = 0
+            let nails: u64 = 0
+            for i in 0..12u64 {
+                for k in 0..16u64 {
+                    let mark = marks[(f * 12 + i) * 16 + k]
+                    if mark.finger == 1.0 { backs += 1 }
+                    if mark.finger != 1.0 || be.core.abs(mark.across) > 1.0 || mark.along < 0.0 { continue }
+                    nails += 1
+                    assert mark.along < 1.1 && i.to_f32() / 11.0 * long[f] > long[f] - 0.0105
+                }
+            }
+            // Half of what's past the joint is the back.
+            assert backs > 60 && backs < 100 && nails > 5
+        }
+    }
+}

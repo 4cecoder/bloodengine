@@ -1,0 +1,200 @@
+/// Skin: a tone from melanin and blood, light that travels inside it, pores, oil, goosebumps, sweat and water. The shader
+/// is `SKIN_MSL`.
+/// Ported from NeuralShaders, src/tile.js and src/skin.wgsl.js (Apache 2.0). Changed: rewritten in Blood.
+namespace be.render
+
+/// How skin looks now. All from 0 to 1 unless it says so.
+@derive(Copy)
+pub struct SkinLook {
+    /// From very light to very dark.
+    pub tone: f32
+    pub oil: f32
+    /// How deep the pores and fine lines are; 1 is usual.
+    pub pores: f32
+    /// -1 is pale, 0 at rest and 1 flushed.
+    pub blood: f32
+    /// A sheen first, then beads, then drops that run.
+    pub sweat: f32
+    /// Water: a film, with drops that run.
+    pub wet: f32
+    /// Goosebumps, and less blood.
+    pub cold: f32
+    /// Seconds, which move the drops.
+    pub time: f32
+}
+
+/// Dry skin at rest.
+pub fn SkinLook.of(tone: f32) -> SkinLook { SkinLook { tone, oil: 0.35, pores: 1.0, blood: 0.0, sweat: 0.0, wet: 0.0, cold: 0.0, time: 0.0 } }
+
+/// What skin needs to know at one vertex, besides where it is: the shape there, and how much of it is lip, or always
+/// moist like the inside of the mouth. Where `finger` is 1 there's a nail: from -1 to 1 `across`, and from 0 at its root
+/// to 1 at its tip `along`.
+@derive(Copy)
+pub struct SkinPoint {
+    pub shape: Shape
+    pub lip: f32 = 0.0
+    pub moist: f32 = 0.0
+    pub finger: f32 = 0.0
+    pub across: f32 = 0.0
+    pub along: f32 = 0.0
+}
+
+/// The buffers that a mesh with skin has besides its positions and normals now: how it was made, which pores and drops
+/// keep to when it moves, and its points.
+@derive(Copy)
+pub struct SkinBuffers { priv rest: be.gfx.Buffer, priv points: be.gfx.Buffer }
+
+/// Lets parts of `m` be skin. All three lists have as many entries as the mesh has vertices.
+pub fn Mesh.give_skin(mut m: Mesh, rest: [be.core.Vec3], normals: [be.core.Vec3], points: [SkinPoint]) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let n = m.vertices.to_u64()
+    if rest.len() != n || normals.len() != n || points.len() != n { fail be.gfx.GpuError { why: "skin needs a place, a normal and a point for every vertex" } }
+    let still: Vec<be.core.Vec3> = Vec.with_capacity(n * 2)
+    let data: Vec<f32> = Vec.with_capacity(n * 8)
+    for v in 0..n {
+        still.push(rest[v])
+        still.push(normals[v])
+        let p = points[v]
+        data.push(p.shape.curve)
+        data.push(p.shape.thick)
+        data.push(p.shape.open)
+        data.push(p.finger)
+        data.push(p.lip)
+        data.push(p.across)
+        data.push(p.moist)
+        data.push(p.along)
+    }
+    let a = be.gfx.Gpu.buffer(n * 24, false)?
+    let b = be.gfx.Gpu.buffer(n * 32, false)?
+    be.gfx.Gpu.write_vec3(a, 0, still)?
+    be.gfx.Gpu.write_f32(b, 0, data)?
+    m.free_skin()
+    m.skin = .Some(SkinBuffers { rest: a, points: b })
+}
+
+/// Takes the skin buffers away.
+pub fn Mesh.free_skin(mut m: Mesh) needs { be.gfx.Gpu } {
+    if m.skin is .Some(s) {
+        be.gfx.Gpu.free_buffer(s.rest)
+        be.gfx.Gpu.free_buffer(s.points)
+    }
+    m.skin = .None
+}
+
+pub fn SkinBuffers.bind(s: SkinBuffers) needs { be.gfx.Gpu } {
+    be.gfx.Gpu.set_vertices(2, s.rest, 0)
+    be.gfx.Gpu.set_vertices(3, s.points, 0)
+}
+
+/// The numbers the shader takes, in the order of its `SkinLook`.
+pub fn SkinLook.constants(l: SkinLook) -> Vec<f32> { [l.tone, l.oil, l.pores, l.blood, l.sweat, l.wet, l.cold, l.time] }
+
+pub const TILE: u64 = 512
+/// Skin cells along each side of the tile.
+priv const CELLS: u64 = 30
+
+/// The next number from 0 up to 1.
+@overflow(wrap)
+priv fn chance(mut seed: u32) -> f32 {
+    seed = seed * 1664525 + 1013904223
+    (seed.to_f64() / 4294967296.0).to_f32()
+}
+
+priv fn within(v: f32) -> f32 { be.core.clamp(v, -1.0, 1.0) }
+priv fn ease(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+priv fn byte(v: f32) -> u8 { be.core.floor(v * 255.0 + 0.5).to_u8() }
+
+/// A tile of skin 16 mm wide, `TILE` pixels each way, that repeats: small cells with a net of fine lines between them, and
+/// pores where some of them meet. Red and green are the slopes, blue how far they spread, so that the shine widens where
+/// the lines are too small to see, and alpha is blotches of all sizes.
+pub fn skin_tile() -> Vec<u8> {
+    let n = TILE.to_f32()
+    let side = n / CELLS.to_f32()
+    let seed: u32 = 7
+    let px: Vec<f32> = []
+    let py: Vec<f32> = []
+    for i in 0..CELLS * CELLS {
+        px.push(((i % CELLS).to_f32() + 0.15 + 0.7 * chance(mut seed)) * side)
+        py.push(((i / CELLS).to_f32() + 0.15 + 0.7 * chance(mut seed)) * side)
+    }
+    let skin: Vec<f32> = Vec.with_capacity(TILE * TILE)
+    for yi in 0..TILE {
+        for xi in 0..TILE {
+            let x = xi.to_f32()
+            let y = yi.to_f32()
+            let cx = be.core.floor(x / side).to_u64()
+            let cy = be.core.floor(y / side).to_u64()
+            // The squared distances to the nearest middle of a cell, and the next.
+            let a: f32 = 1.0e9
+            let b: f32 = 1.0e9
+            for j in 0..3u64 {
+                for i in 0..3u64 {
+                    let k = (cy + j + CELLS - 1) % CELLS * CELLS + (cx + i + CELLS - 1) % CELLS
+                    let dx = be.core.abs(px[k] - x)
+                    let dy = be.core.abs(py[k] - y)
+                    if dx > n * 0.5 { dx = n - dx }
+                    if dy > n * 0.5 { dy = n - dy }
+                    let d = dx * dx + dy * dy
+                    if d < a { b = a; a = d } else if d < b { b = d }
+                }
+            }
+            let near = std.f32.sqrt(a)
+            let gap = (std.f32.sqrt(b) - near) / 2.6
+            skin.push(-0.55 * be.core.exp(-gap * gap) + 0.35 * (1.0 - a / (side * side)))
+        }
+    }
+    for _ in 0..420 {
+        let x0 = be.core.floor(chance(mut seed) * n + 0.5).to_u64()
+        let y0 = be.core.floor(chance(mut seed) * n + 0.5).to_u64()
+        let r = 3.2 + 3.4 * chance(mut seed)
+        let deep = 0.7 + 0.9 * chance(mut seed)
+        let long = 1.0 + 0.5 * chance(mut seed)
+        let turned = chance(mut seed) * be.core.PI
+        let c = be.core.cos(turned)
+        let s = be.core.sin(turned)
+        for j in 0..33u64 {
+            for i in 0..33u64 {
+                let x = i.to_f32() - 16.0
+                let y = j.to_f32() - 16.0
+                let u = (x * c + y * s) / long
+                let v = y * c - x * s
+                skin[(y0 + j + TILE - 16) % TILE * TILE + (x0 + i + TILE - 16) % TILE] -= deep * be.core.exp(-(u * u + v * v) / (r * r))
+            }
+        }
+    }
+    let blotch: Vec<f32> = Vec.filled(TILE * TILE, 0.0)
+    let grid: u64 = 4
+    let part: f32 = 1.0
+    while grid <= 64 {
+        let g: Vec<f32> = []
+        for _ in 0..grid * grid { g.push(chance(mut seed) * 2.0 - 1.0) }
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let u = x.to_f32() / n * grid.to_f32()
+                let v = y.to_f32() / n * grid.to_f32()
+                let i = be.core.floor(u).to_u64()
+                let j = be.core.floor(v).to_u64()
+                let a = ease(u - i.to_f32())
+                let b = ease(v - j.to_f32())
+                let right = (i + 1) % grid
+                let below = (j + 1) % grid
+                blotch[y * TILE + x] += part * ((g[j * grid + i] * (1.0 - a) + g[j * grid + right] * a) * (1.0 - b) + (g[below * grid + i] * (1.0 - a) + g[below * grid + right] * a) * b)
+            }
+        }
+        grid *= 2
+        part *= 0.62
+    }
+    // From heights, 0.05 mm for each 1, to slopes.
+    let rise = 0.00005 * 0.5 * n / 0.016
+    let out: Vec<u8> = Vec.with_capacity(TILE * TILE * 4)
+    for y in 0..TILE {
+        for x in 0..TILE {
+            let sx = within(rise * (skin[y * TILE + (x + 1) % TILE] - skin[y * TILE + (x + TILE - 1) % TILE]))
+            let sy = within(rise * (skin[(y + 1) % TILE * TILE + x] - skin[(y + TILE - 1) % TILE * TILE + x]))
+            out.push(byte(sx * 0.5 + 0.5))
+            out.push(byte(sy * 0.5 + 0.5))
+            out.push(byte(be.core.min(1.0, sx * sx + sy * sy)))
+            out.push(byte(within(blotch[y * TILE + x] * 0.8) * 0.5 + 0.5))
+        }
+    }
+    out
+}

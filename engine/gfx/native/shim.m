@@ -185,7 +185,9 @@ static int bpp(int f) { return f == 4 ? 8 : 4; }
 int bg_texture(int w, int h, int fmt, int usage, int samples) {
     if (!bg_init()) return 0;
     if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || pf(fmt) == MTLPixelFormatInvalid) { fail(@"bad texture size or format"); return 0; }
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf(fmt) width:w height:h mipmapped:NO];
+    // Colours that we write get smaller copies of themselves, for drawing them from afar.
+    BOOL mips = usage == 1 && samples <= 1 && fmt <= 4;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf(fmt) width:w height:h mipmapped:mips];
     d.usage = ((usage & 1) ? MTLTextureUsageShaderRead : 0) | ((usage & 2) ? MTLTextureUsageRenderTarget : 0);
     if (samples > 1) { d.textureType = MTLTextureType2DMultisample; d.sampleCount = samples; }
     d.storageMode = (usage & 2) ? MTLStorageModePrivate : MTLStorageModeShared;
@@ -201,6 +203,13 @@ int bg_texture_write(int ix, const void *data, int n) {
     if (t.tex.storageMode == MTLStorageModePrivate) { fail(@"render targets can't be written"); return 0; }
     if (n != t.w * t.h * bpp(t.fmt)) { fail(@"texture data is the wrong size"); return 0; }
     [t.tex replaceRegion:MTLRegionMake2D(0, 0, t.w, t.h) mipmapLevel:0 withBytes:data bytesPerRow:t.w * bpp(t.fmt)];
+    if (t.tex.mipmapLevelCount > 1) {
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [c blitCommandEncoder];
+        [bl generateMipmapsForTexture:t.tex];
+        [bl endEncoding];
+        [c commit]; [c waitUntilCompleted];
+    }
     return 1;
 }
 

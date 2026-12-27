@@ -3,13 +3,38 @@
 What Blood Engine is going to have, and where each part comes from. Names in `code` are folders of
 [reference/](../reference/README.md), whose licences allow porting. The order within a table is the order of work.
 
-The game it's for: a beautiful world where you can't tell who is a player and who isn't. So a player's hands and an
+The game it's for: a beautiful, ordinary-looking modern world where you can't tell who is a player and who isn't. So a player's hands and an
 NPC's mind steer the same body through the same few inputs (where to go, what to look at, what to do, what to say), and
 glances, blinks, gait, hesitation and talk come from the body, the same for both. Nothing sent over the network says
-which is which either.
+which is which either. Nobody is told when another player comes or goes: a player steps into someone who already lives in
+the world, and when they leave, that person's own mind takes over again in the middle of whatever they were doing.
+
+The bar for how it looks and feels, not for porting, since they're closed: CryEngine for nature and light, Decima (Death
+Stranding) for terrain and faces, REDengine (Cyberpunk 2077) and GTA VI for dense towns, bodies and crowds, Havok for physics.
+
+It's a sandbox somewhat like Kenshi: nobody is special, and the world gets on without you. Nothing holds the player's hand: no HUD, no markers, no floating names. What there is to know is in the world, on things
+that can be found, picked up, read, used, shown to someone, lost or wrong: maps, phones and satnavs, signs, letters, books,
+clocks, and people to ask. NPCs learn things the same way, and know only what they've seen, read or been told.
 
 Everything that affects play runs the same on every machine, since the netcode depends on it. Looks (cloth folds, jiggle,
 sweat, hair) may differ, and run on the graphics card where they can.
+
+The first place is an invented tropical city on the sea, a mixture of Rio de Janeiro (granite peaks straight out of the
+water, beaches, neighbourhoods climbing the hills), Kuala Lumpur (towers among rainforest, daily storms) and Shenzhen (dense
+high-rises, old villages swallowed by the city, markets), with a drier end learnt from Lima (cliffs over the ocean, sea
+mist, bare hills). The map is to be about 10 by 10 km, as big as today's large open worlds; at that size a position is
+still exact to a millimetre. Its weather is one system that everything reads: heat, humidity,
+wind and rain decide the haze, the clouds, how wet streets and clothes are, how much people sweat, what grows, and where
+people go.
+
+Shops and services are real places with people working in them. You go in, choose from what's on the shelves or ask, and
+someone does it while you sit there: paints your nails, cuts your hair, does make-up, pierces ears, tailors a jacket. What
+you leave with is on your body for others to see: rings, watches, earrings, glasses, bags. It wears off as it really would:
+polish chips, hair grows. NPCs are customers too.
+
+Not decided yet: how carrying things works. A suggestion that needs no screen: you have what your body carries. Two hands,
+pockets, a belt and a bag, each with room for so much. Open the bag and the things themselves are in it, to look through and
+take out. Weight shows in how someone walks. NPCs carry the same way, and people can see what you hold.
 
 ## People
 
@@ -17,9 +42,15 @@ sweat, hair) may differ, and run on the graphics card where they can.
 |---|---|---|
 | Body, face, 383 expressions, moods, blinks, breathing | Works: `engine/human`, `engine/life` | Google GNM |
 | Eyes: iris, cornea, pupil size, colours, slits | Works: `engine/render/eye.blood` | Ours |
-| Skin: tone, blood, pores, sweat from a sheen to running drops | Next | `neural-shaders` |
-| Eyebrows, lashes, lips, nails | Next, with the skin | `neural-shaders` |
-| Clothes: fitted ones, then cloth that hangs and swings | Cloth in progress | `nedo`, `tiny-nedo`, `open-cloth-sim` |
+| Skin: tone, blood, pores, goosebumps, sweat from a sheen to running drops; lips | Works: `engine/render/skin.blood` | `neural-shaders` |
+| Eyebrows and lashes | Works: `engine/human/strands.blood` | Ours |
+| Make-up, nails, beards, freckles, moles, veins | Next: layers in the skin, and more strands | `neural-shaders` |
+| Clothes: each piece a thing of its own, worn in layers and slots (shirt, jacket, coat, trousers, socks, shoes, hat, gloves, bag), put on, taken off, dropped, traded, on any body shape. Underwear always stays on. Skin under them isn't drawn | After the cloth | `open-cloth-sim`, `human-gen` |
+| Cloth that hangs, folds and swings | In progress | `nedo`, `tiny-nedo` |
+| Feet with five toes and their nails: Google's body has none, and its mesh is too coarse there to push into shape, so a new forefoot is joined on | Next | `human-gen` |
+| A muscle and fat layer over Google's body: calves, thighs, seat, back, chest, arms, collarbones and knuckles closer to real anatomy, by build, and moving as muscles tighten | After the nails | Ours |
+| Beards and stubble that grow by the day; fine hair on arms and legs | With the strands | Ours |
+| Freckles, moles, scars and tan lines | After the nails | Ours |
 | Hair in strands | After the cloth: they share contact with the body | `strand-hair`, `tressfx`, `neural-shaders` |
 | Ragdolls, then active ones that stagger, brace and get up | After joints | `jolt`, `emil-ragdoll` |
 | Soft bodies: muscle and fat that move a little after the bones | After ragdolls | `physx`, `newton` |
@@ -33,6 +64,8 @@ sweat, hair) may differ, and run on the graphics card where they can.
 | Finding the way: walkable ground, paths, crowds that step aside | Next | `recast` |
 | Minds: needs, habits, memory, who they like, and what each place and thing lets them do | Next | `behavior-tree`, and ours |
 | Talk: anyone can start one with anyone, players too; faces and eyes follow it | With the minds | `engine/life`, `engine/ik` |
+| Things to use: pick up, open, read, write, give, show; what each one offers, the same to players and NPCs | With the minds | Ours |
+| Pages and screens in the world: books, maps, signs, phones, drawn sharp from any distance | After textures | `rmlui`, `msdfgen` |
 | Director: watches the whole world, sets the pace, sends people and events where the story needs them | On top of the minds | Ours |
 | Thinking less far away: near people every tick, far ones now and then, the furthest as numbers only | From the first day of the minds | Ours |
 
@@ -42,6 +75,7 @@ sweat, hair) may differ, and run on the graphics card where they can.
 |---|---|---|
 | Trees: 406 kinds | Works: `engine/trees`. Bark and leaf pictures, distant versions and more kinds to come | TreeGen |
 | Terrain to sketch with: shape, erosion and rivers in moments | Next | `terraforge`, `geotransport`, `rivers`, `fast-noise` |
+| Climate and weather: heat, humidity, sea wind, storms, wetness; biomes come from it | With the terrain | `sky`, and ours |
 | Grass and scattering | After the terrain | `grass` |
 | Inside and outside: rooms joined by openings, which decide what is drawn, lit, heard and simulated | After the terrain | `occlusion`, `steam-audio` |
 | Doors, drawers and gates | After hinge joints | Box3D |
@@ -77,3 +111,89 @@ sweat, hair) may differ, and run on the graphics card where they can.
 ## Netcode
 
 See [PORTING.md](PORTING.md).
+
+## Bodies that act and get hurt
+
+- **Nothing passes through anything.** Each body part has a solid shape. An animation is only a wish: before it's drawn, hands,
+  arms and what they hold are pushed out of other people, their own body, walls and things. A blade or an arrow is the
+  exception, and goes in only as far as its speed and sharpness, and what it hits, allow.
+- **Bones** carry the weight and have limits. **Muscles** pull on them, with only so much strength, and tire; they bulge as they
+  tighten. So drawing a heavy bow looks heavy, and a tired arm shakes.
+- **A bow**, as the first whole scene to get right: hands that hold the bow and string, limbs that bend and store the energy,
+  an arrow that flies with drag and drop, and someone it hits who staggers from the push at the place it struck.
+- **Injury** follows from where, how deep and how hard: bruise, cut, puncture, sprain, break. Blood is lost at a rate, soaks cloth
+  and stains the ground. A hurt leg limps, a hurt arm drops things, and wounds are bandaged, treated and heal over days or
+  scar. Everyone has the same body, so it tells nobody who is a player.
+
+- **Doctors do the job, not a gesture.** A body has measurable state: blood volume, pressure, pulse, breathing, oxygen,
+  temperature, pain, and each wound with its depth and bleeding. A doctor NPC finds it out by looking, asking and measuring,
+  and only knows what they found. They choose what to do by published first-aid and triage steps, with the supplies they have,
+  and each act changes the numbers: pressure slows bleeding, a splint holds a bone, fluid raises pressure. They can be wrong.
+  Other trades work the same way: a job is state to find out, steps to choose from, and acts that change it.
+- **The way to hospital**, as the second whole scene: someone is hurt, a passer-by calls, a crew drives there through the traffic,
+  treats and loads them, and hands them over; nurses and doctors work out among themselves who does what, by who is near, free
+  and able. You can follow all of it without a cut, or walk away, and it goes on. What nobody watches is worked out in less
+  detail, with the same outcome.
+- **What happened stays.** If a leg can't be saved, that person has one leg from then on: they heal, learn crutches or a
+  prosthesis, walk differently, and others remember. The body, its movement and its clothes all have to allow for a missing part.
+- **People talk and act by who they are, what they do and where they are.** Doctors among themselves are quick, use the trade's
+  words, argue over what's wrong and rule things out; to a patient the same doctor is plainer and slower. Nurses hand over in a
+  set order and say what they've seen. A market seller, a driver or a teenager sounds like none of them, and a doctor off duty
+  sounds like anyone. So each way of talking is data: words, pace, how direct, who outranks whom, what stress does to it. Medical
+  dramas such as House are an inspiration for the pace, the disagreements and how scenes are staged; the lines and
+  characters are our own.
+- **Personality is numbers that change choices.** Each person has steady traits (the five that psychology measures: openness,
+  conscientiousness, extraversion, agreeableness, neuroticism), values, skills, habits and a past. Moods come and go on top, and
+  what happens to someone slowly shifts who they are. Traits weigh what they want and choose, how they stand, look, walk and
+  speak, and whom they like. It has to show: two people in the same scene with different traits do visibly different things,
+  and a test checks that they do.
+- **The director** sees the whole and never forces an outcome. It chooses what gets computing time, keeps the city's services
+  going, and nudges chances (who happens to walk by), never what someone knows or decides.
+- **Movement for all this** comes from generated animation (`ardy` and the like, made ahead of time or on the card), then goes
+  through the same solid-body, strength and reach rules, so hands land on the actual wound, tool or string.
+
+## Every world has a seed
+
+As in Minecraft, a world grows from one number: the streets, the people with their personalities, families, jobs and pasts, and
+what is about to happen. A place on your own machine can have its own seed; everyone on a shared server is in the same one.
+
+- The director makes people and situations as they're needed, from the seed, the place and what has happened so far. Whoever
+  goes there first finds the same as they would have later.
+- Only what has changed since is saved, so a whole city's save stays small.
+- What the seed decides is made by the engine's own exact maths. Anything an AI model writes on the fly, such as a line of talk
+  or a movement, can differ between machines, so the server makes it once, and it's saved and sent like any other event.
+
+## Easy to make things with
+
+- **A scene is a short text file**: a place, the people and what each wants, the things there, and what has just happened. "A
+  street clinic at night, a surgeon and a nurse, someone brought in with a severed forearm on ice." The NPCs then act it out
+  with what they know and have; nobody animates it by hand. The same scene and seed always play the same way, so it can be
+  watched again, paused, slowed, seen from anywhere, and used as a test.
+- **Save and see it.** Change a scene, a person, a material or a shader, and the running world changes within a second.
+- **One command each**: `new`, `run`, `watch`, `test`, `shot`. One small runnable example for every feature.
+- **Artists use their own tools**: Blender in, with glTF and images picked up as they're saved. Problems are said in plain words
+  with the file and what to do.
+- **Tools may have panels and sliders; the game doesn't.** An inspector shows why an NPC did what it did: what it saw, wanted
+  and chose.
+
+## How it stays fast
+
+There is no fast travel, so the world is one place without loading screens: what's ahead of someone is loaded and grown while
+they go there. Everything costs in proportion to how much of it a player can notice.
+
+| | Next to you | Across the street | Far away | Out of sight |
+|---|---|---|---|---|
+| Skin | Pores, sweat, light inside the skin | Tone, shine | One colour | Nothing |
+| Brows, lashes, hair | Each hair | Fewer, thicker hairs, then a shell | Part of the head's colour | Nothing |
+| Make-up | A layer in the skin | The same | Part of the skin's colour | Nothing |
+| Face | All expressions, blinks | Main expressions, less often | Still | Nothing |
+| Body | Every joint, feet on the ground, cloth, jiggle | Main joints, cloth that follows the bones | A picture from a few sides | Nothing |
+| Mind | Every tick: what they see, hear and say | A few times a second | Every few seconds: where they're going | As numbers: where they should be by now |
+| Terrain and buildings | Full detail | Simpler meshes | Simplest meshes | Not loaded |
+| Water | Waves, wakes, splashes | Waves | A moving picture of waves | Nothing |
+
+- Pores, sweat and make-up are worked out for each pixel, so they cost by how much of the screen skin covers, not by how many
+  people there are.
+- Changing between levels must never show, and never change what happens: a far mind takes the same decisions, less often.
+- A server runs minds and physics but draws nothing.
+- Each part has a budget in milliseconds and a benchmark that measures it. Sixty frames a second on a plain laptop is the aim.

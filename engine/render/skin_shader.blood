@@ -1,0 +1,390 @@
+/// Skin, lips, nails, sweat and water, in Metal Shading Language: it goes after `MSL`, whose sky, shadows and tone curve
+/// it uses.
+/// Ported from NeuralShaders (Apache 2.0): src/common, skin_colour, light_spread, moisture and skin (.wgsl.js), weights
+/// of its small network included. Changed: from WGSL to Metal, lit by this engine's sun and sky.
+namespace be.render
+
+pub const SKIN_MSL: str = """
+constexpr sampler tiled(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(4));
+// The sky as a surface of this roughness mirrors it.
+float3 mirror_sky(float3 r, float rough, constant Frame& f) {
+    float3 sharp = r.y > 0.0 ? sky_glow(r, f) : mix(f.horizon.rgb, f.ground.rgb, saturate(-r.y * 6.0));
+    return mix(sharp, ambient_light(r, f), saturate(rough * 1.4));
+}
+
+
+struct Light { float3 to; float3 colour; float shown;};   // to: towards the light, length 1; shown: 0 in shadow .. 1
+
+// ---- shine ----
+// GGX. a: roughness squared; f0: what is thrown back straight on. Holds the cosine to the light, and the pi that this strength of light asks for: do not multiply again.
+float ggx(float3 n, float3 v, float3 l, float a, float f0) {
+  auto h = normalize(v + l); auto nl = clamp(dot(n, l), 0.0, 1.0); auto nv = clamp(dot(n, v), 0.02, 1.0);
+  auto nh = clamp(dot(n, h), 0.0, 1.0); auto vh = clamp(dot(v, h), 0.0, 1.0);
+  auto d = nh * nh * (a * a - 1.0) + 1.0;
+  auto see = 0.5 / max(mix(2.0 * nl * nv, nl + nv, a), 1e-4);
+  return a * a / max(d * d, 1e-9) * see * (f0 + (1.0 - f0) * pow(1.0 - vh, 5.0)) * nl;
+}
+// How much of all the light around a surface throws back towards v, by Karis' fit ("Physically based shading on mobile", 2014).
+float mirrored(float nv, float rough, float f0) {
+  auto r = rough * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);
+  auto a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+  return clamp(f0 * (-1.04 * a + r.z) + 1.04 * a + r.w, 0.0, 1.0);
+}
+
+// ---- chance ----
+float3 chance3(float3 p) {
+  auto q = as_type<uint3>(int3(p)) * uint3(1597334673u, 3812015801u, 2798796415u);
+  q = (q.x ^ q.y ^ q.z) * uint3(1597334673u, 3812015801u, 2798796415u);
+  q = (q ^ (q >> uint3(15u))) * uint3(2246822519u, 3266489917u, 668265263u);
+  return float3(q >> uint3(8u)) / 16777216.0;
+}
+float chance(float2 p) { return chance3(float3(p, 7.0)).x; }
+float noise(float2 p) {
+  auto i = floor(p); auto f = p - i; auto s = f * f * (3.0 - 2.0 * f);
+  return mix(mix(chance(i), chance(i + float2(1.0, 0.0)), s.x), mix(chance(i + float2(0.0, 1.0)), chance(i + float2(1.0, 1.0)), s.x), s.y);
+}
+// The same, closed after so many steps of x.
+float noiseRound(float2 p, float round) {
+  auto i = floor(p); auto f = p - i; auto s = f * f * (3.0 - 2.0 * f);
+  auto a = i.x - round * floor(i.x / round); auto b = i.x + 1.0 - round * floor((i.x + 1.0) / round);
+  return mix(mix(chance(float2(a, i.y)), chance(float2(b, i.y)), s.x), mix(chance(float2(a, i.y + 1.0)), chance(float2(b, i.y + 1.0)), s.x), s.y);
+}
+
+// ---- small bumps ----
+// Tilts a surface by a height that rises by rise.x and rise.y metres from one pixel to the next. px, py: how the place moves with the pixel.
+float3 tilt(float3 n, float3 px, float3 py, float2 rise) {
+  auto a = cross(py, n); auto b = cross(n, px); auto whole = dot(px, a);
+  if (abs(whole) < 1e-18) { return n; }
+  auto up = (rise.x * a + rise.y * b) / whole;
+  up *= min(1.0, 1.2 / max(length(up), 1e-6));
+  return normalize(n - up);
+}
+
+
+// melanin: 0 very light .. 1 very dark; blood: -1 pale .. 0 at rest .. 1 flushed. Linear red, green and blue.
+float3 skinColour(float melanin, float blood) {
+  auto m = exp2(5.0 * (clamp(melanin, 0.0, 1.0) - 1.0)); auto b = clamp(blood, -1.0, 1.0);
+  return exp(float3(-0.54584, -0.99621, -1.3061)
+    + float3(-1.3594, -2.0269, -2.8995) * m
+    + float3(0.4064, 0.78233, 1.221) * m * m
+    + float3(-0.11647, -0.22085, -0.17655) * m * m * m
+    + float3(-0.17649, -0.56412, -0.58067) * b
+    + float3(-0.077771, -0.21729, -0.18833) * b * b
+    + float3(-0.01786, -0.025037, -0.01648) * b * b * b
+    + float3(0.069086, 0.26387, 0.51102) * m * b
+    + float3(0.020411, 0.098354, 0.13969) * m * b * b
+    + float3(-0.62127, -0.65691, -0.95116) * sqrt(m));
+}
+
+
+float4 bend(float4 v) { return v / (1.0 + abs(v)); }
+
+// The network: learned from light walking at random through curved sheets of skin, see train/.
+float3 spreadLearned(float cos, float curve, float thick, float blood) {
+  auto k = clamp(curve * 0.001, 0.0, 0.6); auto w = 0.02 + 0.9 * k / (k + 1.0);
+  auto i = float4(cos, k / (k + 0.15) * 2.0 - 1.0, exp(-max(thick, 0.0006) * 250.0) * 2.0 - 1.0, clamp(blood, -1.0, 1.0));
+  auto p0 = bend(float4x4(-2.0769, -0.41589, 0.38888, -0.79454, -0.24472, 0.06964, 0.12202, 0.13812, -0.06356, 1.2035, -0.97178, -0.42852, 0.00879, 0.19365, 0.01671, 0.2123) * i + float4(-0.34726, -1.3331, 0.40494, -0.62514));
+  auto p1 = bend(float4x4(-0.54941, 0.14869, -1.4624, -1.072, 0.393, -1.5458, 0.03624, -0.0227, -0.07095, 0.05041, -0.00531, -0.01861, 0.22232, 0.07027, 0.03834, -0.03887) * i + float4(0.0218, 0.72881, 0.13346, 1.0021));
+  auto p2 = bend(float4x4(-0.58128, -0.54961, 0.27166, 0.51984, -0.42013, -1.0102, 0.04457, 0.13466, -0.20664, 0.21065, -0.60349, -0.80015, -0.03766, 0.07462, -0.02158, 0.10033) * i + float4(0.37759, 0.21863, 0.57006, 0.77531));
+  auto p3 = bend(float4x4(0.14679, -0.65342, -0.73807, 0.5114, 0.01618, -0.07374, 0.25923, -0.01619, 2.065, 0.61916, 0.07283, -1.015, -0.83303, -0.16806, -0.11842, 0.0132) * i + float4(-0.45781, 0.15842, -0.08551, 1.2058));
+  auto q0 = bend(float4x4(-0.27912, 0.15015, -0.0913, -0.05273, -0.09687, 0.18227, -0.20005, -0.05355, -1.2436, -0.01786, -0.15375, 0.10383, -0.12495, -0.34773, -0.34386, 0.24151) * p0 + float4x4(-0.31822, -0.24779, -0.02325, 0.8039, -0.08249, -0.34736, 0.38473, 0.22374, 0.431, 0.03547, -0.31974, -0.10725, -0.94693, -0.20823, 0.37446, 0.1609) * p1 + float4x4(-0.57347, 0.25368, 0.24865, 0.06544, -0.0464, -0.08566, -0.55966, 0.04843, -0.4054, -0.07216, 0.05663, -0.11372, -0.08956, -0.18884, -0.13235, 0.09743) * p2 + float4x4(0.19527, 0.13651, -0.43828, -0.24229, 0.59114, -0.25119, -0.61108, 0.11235, -0.51428, 0.09165, -0.08025, -0.09506, -0.05738, 0.17885, -0.04819, 0.30522) * p3 + float4(-0.34738, 0.20564, 0.36527, 0.24552));
+  auto q1 = bend(float4x4(0.59166, -0.9869, -0.07892, -0.06391, 0.02494, 0.10307, 0.11921, -0.11714, 0.2907, 0.2293, -0.11066, -0.36214, 0.00652, 0.08371, -0.23002, -0.19364) * p0 + float4x4(0.03779, 0.16742, 0.61074, -0.20606, 0.28872, 0.01288, -0.5135, -0.07947, -0.46244, 0.89421, 0.25474, -0.78107, 0.14693, -0.35157, 0.23751, 0.37751) * p1 + float4x4(-0.01188, 0.04934, -0.15765, -0.17194, 0.57384, -0.13885, -0.13541, 0.33158, 0.32496, -0.07272, 0.04115, 0.46048, -0.17723, 0.02793, 0.23769, 0.27171) * p2 + float4x4(0.21982, -0.05345, -0.16388, 0.1601, -0.37749, 0.26161, 0.12154, 0.03104, -0.0753, 0.32784, 0.33153, 0.41508, -0.07387, 0.07974, -0.11903, -0.13868) * p3 + float4(-0.25163, -0.22691, 0.10799, -0.02104));
+  auto q2 = bend(float4x4(-0.64591, -0.01457, 0.76148, 1.0019, -0.73303, -0.21622, 1.135, 1.0385, 0.03739, 0.23051, -0.92397, -0.23838, -0.32313, 0.63433, -0.42821, -0.32828) * p0 + float4x4(0.06037, -0.19988, -0.02669, -0.21147, -0.12796, -0.69898, 0.11653, 0.17761, 0.1186, -0.09812, -0.18652, -0.18356, -0.0619, 0.26048, 0.03939, 0.05638) * p1 + float4x4(0.0678, 0.36624, -0.5165, -0.1002, -0.07961, 0.40356, -0.0024, -0.13911, 0.10094, -0.02235, -0.03527, -0.29066, 0.5234, 0.47746, -0.37491, -0.52209) * p2 + float4x4(-0.40082, 0.00504, 1.0279, 0.21286, 0.54502, -0.02902, -1.089, -0.30135, -0.00453, -0.09357, -0.03715, 0.20149, 0.62803, 0.41862, -1.1208, -0.73385) * p3 + float4(0.24856, -0.23553, -0.34118, -0.43841));
+  auto q3 = bend(float4x4(-0.27869, 0.326, 0.34951, 0.30953, 0.07176, -0.12764, 0.37947, -0.05337, 0.53725, -0.16848, -0.00707, -0.68179, -0.14576, -0.29774, -0.39949, 0.15758) * p0 + float4x4(-0.50231, -0.6377, 0.18848, 0.62445, 0.09733, 0.32381, 0.26603, -0.58423, 0.35676, 0.6178, -0.28357, 0.54796, -0.36543, -0.50457, 0.03519, -0.32677) * p1 + float4x4(0.02073, -0.31271, 0.27745, -0.06564, 0.42126, 0.74346, -0.31957, -0.43532, -0.10057, 0.07808, -0.38622, -0.53738, -0.19714, 0.53346, -0.3288, -0.0994) * p2 + float4x4(0.17716, -0.0429, 0.18636, 0.24417, -0.38845, -0.10724, 0.52137, -0.49148, 0.2845, -0.72557, 0.00991, -0.23521, 0.17092, 0.25613, -0.13367, 0.19651) * p3 + float4(-0.35239, 0.08244, -0.0653, -0.41633));
+  return max(0.5 * (cos + sqrt(cos * cos + w * w)) + float4x3(-0.56437, -0.29359, -0.2095, -0.0811, 0.15237, -0.15058, 0.39524, -0.06721, -0.00129, 0.16494, 0.19977, -0.06111) * q0 + float4x3(0.15263, 0.09544, -0.03258, 0.10831, -0.08048, -0.26366, -0.16778, -0.05027, 0.0301, -0.05582, 0.20533, 0.18887) * q1 + float4x3(-0.47759, -0.30726, -0.05708, -0.30441, -0.04517, 0.0584, -0.01837, 0.67935, 0.57902, 0.48499, 0.21929, 0.13905) * q2 + float4x3(0.06329, -0.28641, -0.19767, -0.58985, -0.23424, -0.11001, 0.289, -0.29894, -0.16676, -0.37715, -0.51719, -0.31842) * q3 + float3(0.22778, 0.21494, 0.1109), float3(0.0));
+}
+
+// The usual cheap way, fitted to the same light: a soft step, and light from behind that fades with the thickness.
+float3 spreadCheap(float cos, float curve, float thick, float blood) {
+  auto k = clamp(curve * 0.001, 0.0, 0.6); auto b = clamp(blood, -1.0, 1.0);
+  auto w = k / (k + 0.15) * exp(float3(-0.97013, -1.2058, -1.473) + float3(0.020131, -0.20299, -0.16169) * b) + 0.02;
+  return 0.5 * (cos + sqrt(cos * cos + w * w)) + max(-cos, 0.0) * exp(float3(0.21641, 0.73838, 0.68022) - max(thick, 0.0006) * 1000.0 * exp(float3(-0.1198, 0.66079, 0.98192) + float3(0.032626, 0.22662, 0.2323) * b));
+}
+
+
+struct Bumps { float3 slope; float cover;};   // slope: rise per metre along the surface; cover: 0 none .. 1
+
+// Domes as if sprinkled on the surface. size: metres between them; wide: radius, as a share of that; high: height, as a share of the radius;
+// grown 0..1: how many are there and how big they are. foot: metres a pixel covers; domes much smaller than that are left out.
+Bumps domes(float3 at, float3 normal, float size, float wide, float high, float grown, float foot, float seed) {
+  auto out = Bumps{float3(0.0), 0.0};
+  auto seen = 1.0 - smoothstep(0.35, 1.1, foot / (wide * size));
+  if (grown <= 0.0 || seen <= 0.0) { return out; }
+  const float3x3 LEAN = float3x3(0.539320, 0.784676, -0.305642, -0.386614, 0.553161, 0.737931, 0.748106, -0.279816, 0.601698);   // so that no flat side of a body lies along the lattice
+  auto q = LEAN * at / size; auto n = LEAN * normal; auto first = floor(q - 0.5);
+  auto slope = float3(0.0);
+  for (int k = 0; k < 8; k++) {
+    auto cell = first + float3(float(k & 1), float((k >> 1) & 1), float(k >> 2));
+    auto c = chance3(cell + seed);
+    auto to = cell + 0.5 + (c - 0.5) * 0.5 - q; auto off = dot(to, n);
+    auto there = 1.0 - smoothstep(0.30, 0.52, abs(off));
+    auto when = c.x * 0.75; auto r = wide * there * mix(0.45, 1.0, c.y * c.y) * smoothstep(when, when + 0.35, grown);
+    if (r < 0.02) { continue; }
+    auto side = to - off * n; auto d = length(side) / r;
+    if (d >= 1.0) { continue; }
+    auto edge = 1.0 - smoothstep(0.82, 1.0, d);
+    slope += side / r * 2.0 * high * mix(0.55, 1.0, edge) * seen;   // down from the middle
+    out.cover = max(out.cover, edge * seen);
+  }
+  out.slope = slope * LEAN;   // back: the lattice was only turned
+  return out;
+}
+
+// Drops that run down and leave a trail. down: where gravity points on the body as it was made, length 1.
+Bumps runs(float3 at, float3 normal, float3 down, float grown, float time, float foot) {
+  auto out = Bumps{float3(0.0), 0.0};
+  auto seen = 1.0 - smoothstep(0.0009, 0.0030, foot);
+  if (grown <= 0.0 || seen <= 0.0) { return out; }
+  // The columns stand along the nearest of 26 directions: when a limb turns, drops stay where they are, fade, and begin anew, instead of sliding sideways.
+  auto big = max(abs(down.x), max(abs(down.y), abs(down.z))); auto k = down / max(big, 1e-6);
+  auto far = smoothstep(float3(0.0), float3(0.08), abs(abs(k) - 0.5)); auto steady = far.x * far.y * far.z;
+  auto axis = normalize(round(k));
+  auto u = normalize(cross(axis, select(float3(0.0, 0.0, 1.0), float3(1.0, 0.0, 0.0), abs(axis.x) < 0.6))); auto w = cross(axis, u);
+  auto flat = float2(dot(normal, u), dot(normal, w)); auto steep = length(flat);
+  if (steep < 0.2 || steady <= 0.0) { return out; }
+  const float GAP = 0.017;   // metres between columns
+  auto n = flat / steep; auto q = float2(dot(at, u), dot(at, w)) / GAP; auto y = dot(at, axis); auto first = floor(q - 0.5);
+  for (int i = 0; i < 4; i++) {
+    auto cell = first + float2(float(i & 1), float(i >> 1));
+    auto c = chance3(float3(cell, dot(round(k), float3(1.0, 3.0, 9.0)) + 40.0)); auto e = chance3(float3(cell, 77.0));
+    if (c.x > grown * 1.1) { continue; }
+    // It wanders a little: skin is not smooth.
+    auto bend = 0.16 * (noise(float2(y * 55.0, c.y * 91.0)) - 0.5) + 0.10 * (noise(float2(y * 160.0, c.z * 57.0)) - 0.5);
+    auto to = cell + 0.5 + (c.yz - 0.5) * 0.45 - q; auto off = dot(to, n);
+    auto there = (1.0 - smoothstep(0.34, 0.54, abs(off))) * smoothstep(0.2, 0.5, steep) * steady;
+    if (there <= 0.0) { continue; }
+    auto side = (dot(to, float2(-n.y, n.x)) + bend) * GAP;            // metres to the middle of the run
+    // It sticks and slips: the way never goes back.
+    auto period = 0.07 + 0.08 * e.x; auto pace = mix(0.004, 0.016, e.y); auto beat = 0.9 + e.z;
+    auto gone = pace * (time + 0.85 / beat * sin(time * beat + 6.28 * e.x)) + e.z * period;
+    auto back = fract((gone - y) / period) * period;                  // metres above the head of the drop
+    auto before = period - back;                                      // metres below the head
+    auto r = (0.0011 + 0.0008 * e.y) * there;
+    auto along = select(-before / r, back / (2.4 * r), back < before);   // round below, drawn out above
+    auto d = length(float2(side / r, along));
+    auto sideways = (u * -n.y + w * n.x); auto downhill = normalize(axis - normal * dot(axis, normal));
+    if (d < 1.0) {
+      out.slope += (sideways * side / r + downhill * along) * 1.1 * seen;
+      out.cover = max(out.cover, (1.0 - smoothstep(0.8, 1.0, d)) * seen);
+    }
+    // The trail thins out behind it and breaks up.
+    auto left = 1.0 - smoothstep(0.25, 0.95, back / period); auto broken = smoothstep(0.15, 0.6, left + 0.7 * (noise(float2(y * 900.0, c.x * 31.0)) - 0.5));
+    auto t = r * 0.5 * (0.5 + 0.5 * left) * broken; auto s = abs(side) / max(t, 1e-6);
+    if (s < 1.0) {
+      out.slope += sideways * side / t * 0.5 * seen;
+      out.cover = max(out.cover, (1.0 - smoothstep(0.6, 1.0, s)) * 0.85 * seen);
+    }
+  }
+  return out;
+}
+
+struct Film {
+  float cover;        // how much of the skin lies under water
+  float rough;
+  float3 slope;      // of beads and drops
+  float smoother;     // how far the film fills the small bumps
+  float f0;           // what it throws back straight on: water 0.02
+};
+// sweat: a sheen first, then beads, then drops that run. wet: a closed film, and drops on it.
+Film film(float3 at, float3 normal, float3 down, float sweat, float wet, float time, float foot) {
+  auto out = Film{0.0, 0.3, float3(0.0), 0.0, 0.02};
+  if (sweat + wet <= 0.001) { return out; }
+  auto sheen = 0.8 * smoothstep(0.0, 0.4, sweat);
+  auto beads = max(smoothstep(0.22, 0.95, sweat), 0.75 * smoothstep(0.35, 1.0, wet));
+  auto running = max(smoothstep(0.62, 1.0, sweat), smoothstep(0.55, 1.0, wet));
+  auto fine = domes(at, normal, 0.0030, 0.34, 0.50, beads, foot, 11.0);
+  auto large = domes(at, normal, 0.0085, 0.24, 0.55, beads * 0.85, foot, 29.0);
+  auto run = runs(at, normal, down, running, time, foot);
+  auto drops = max(run.cover, max(fine.cover, large.cover));
+  // Beads too small to be drawn still shine, as a rougher film.
+  auto lost = smoothstep(0.0004, 0.0014, foot) * beads * 0.25;
+  out.cover = clamp(max(max(sheen, 0.96 * smoothstep(0.0, 0.7, wet)) + lost, drops), 0.0, 1.0);
+  out.slope = select(select(fine.slope, large.slope, large.cover > 0.0), run.slope, run.cover > 0.0);
+  out.rough = mix(mix(mix(0.38, 0.25, sheen / 0.8), 0.13, smoothstep(0.0, 0.7, wet)), 0.15, drops);   // drops are smoother than that, but a lamp is wide
+  out.rough = mix(out.rough, max(out.rough, 0.30), clamp(lost * 3.0, 0.0, 1.0));
+  out.smoother = clamp(0.25 * sheen + 0.8 * wet + drops, 0.0, 1.0);
+  return out;
+}
+
+// The colour of skin under water: light that wants to leave is thrown back by the film, and the skin takes its part again.
+// A closed film on a rough, open body throws back 0.47; skin is already smooth and moist inside, so only a part of that is new. 0.2 was chosen by eye.
+float3 underWater(float3 base, float cover) { auto back = 0.2 * cover; return base * (1.0 - back) / (1.0 - back * base); }
+
+
+struct SkinSurface {
+  float3 at; float3 normal; float3 toEye;          // in the room, metres; both directions of length 1
+  float3 rest; float3 restNormal; float3 down;     // the same point on the body as it was made, and where gravity points there: pores and drops keep to it
+  float3 atX; float3 atY; float3 restX; float3 restY;   // dpdx and dpdy of at and rest
+  float curve;      // 1 / radius, per metre; 0 flat
+  float thick;      // metres of flesh behind it; 0.1 and more: nothing shines through
+  float open;       // how much of the room it sees, 0 to 1
+  float melanin;    // 0 very light .. 1 very dark
+  float blood;      // -1 pale .. 0 at rest .. 1 flushed
+  float oil; float sweat; float wet; float cold;       // 0 to 1; cold: goosebumps, and less blood
+  float pores;      // depth of pores and lines, 1 is usual
+  float lip; float nail; float nailUp;                // which part of it is lip or nail; nailUp: 0 at the root .. 1 at the tip
+  float moist;      // always wet: the inside of the mouth, the rims of the lids
+  float3 tint;     // from a map, if there is one; else 1
+  float painted;    // 1: the map is a picture of this very skin, which has its own lips, nails and freckles
+  float learned;    // 1: light spreads by the network, 0: the cheap way
+  float time;       // seconds, for drops that run
+};
+struct SkinReady {
+  SkinSurface s;
+  float3 base; float blood;
+  float3 fine; float3 red; float3 green; float3 blue;   // with all small bumps, and as each colour of light sees them
+  float rough; float shine; float f0;
+  Film film; float3 wetNormal;};
+
+// The tile laid on from three sides. xyz: slopes, w: how far they spread.
+float4 grainAt(SkinSurface s, float size, texture2d<float> grain) {
+  auto w = max(pow(abs(s.restNormal), float3(5.0)) - 0.02, float3(0.0)); w /= max(w.x + w.y + w.z, 1e-6);
+  auto p = s.rest / size; auto x = s.restX / size; auto y = s.restY / size; auto out = float4(0.0);
+  if (w.x > 0.0) { auto t = grain.sample(tiled, p.zy, gradient2d(x.zy, y.zy)); out += w.x * float4(0.0, t.y * 2.0 - 1.0, t.x * 2.0 - 1.0, t.z); }
+  if (w.y > 0.0) { auto t = grain.sample(tiled, p.xz, gradient2d(x.xz, y.xz)); out += w.y * float4(t.x * 2.0 - 1.0, 0.0, t.y * 2.0 - 1.0, t.z); }
+  if (w.z > 0.0) { auto t = grain.sample(tiled, p.xy, gradient2d(x.xy, y.xy)); out += w.z * float4(t.x * 2.0 - 1.0, t.y * 2.0 - 1.0, 0.0, t.z); }
+  return out;
+}
+float blotchAt(SkinSurface s, float size, texture2d<float> grain) {
+  auto w = max(pow(abs(s.restNormal), float3(3.0)) - 0.05, float3(0.0)); w /= max(w.x + w.y + w.z, 1e-6);
+  auto p = s.rest / size; auto x = s.restX / size; auto y = s.restY / size;
+  auto t = float3(grain.sample(tiled, p.zy, gradient2d(x.zy, y.zy)).a, grain.sample(tiled, p.xz, gradient2d(x.xz, y.xz)).a, grain.sample(tiled, p.xy, gradient2d(x.xy, y.xy)).a);
+  return dot(w, t) * 2.0 - 1.0;
+}
+
+SkinReady skinReady(SkinSurface given, texture2d<float> grain) {
+  SkinReady r; auto s = given;
+  auto foot = max(length(s.restX), length(s.restY)); auto bare = 1.0 - s.nail;
+  if (dot(s.normal, s.toEye) < 0.0) { s.normal = normalize(s.normal - 1.02 * dot(s.normal, s.toEye) * s.toEye); }
+
+  // Pores and the net of fine lines, near and a size larger, so that something is left from afar.
+  auto near = grainAt(s, 0.016, grain); auto wide = grainAt(s, 0.0437, grain);
+  auto much = s.pores * bare * mix(0.75, 1.0, s.oil) * mix(1.0, 0.8, s.lip);
+  auto slope = (near.xyz * 0.42 + wide.xyz * 0.30) * much; auto lost = (near.w * 0.10 + wide.w * 0.05) * much * much;
+  auto goose = domes(s.rest, s.restNormal, 0.0029, 0.36, 0.17, s.cold * bare * (1.0 - s.lip), foot, 3.0);
+  slope += goose.slope;
+  lost += 0.05 * s.cold * bare * smoothstep(0.0004, 0.0012, foot);
+
+  // Colour: brown lies in the top layer, blood under it, both uneven.
+  auto own = 1.0 - 0.75 * s.painted; auto one = blotchAt(s, 0.23, grain) * bare * own; auto two = blotchAt(s, 0.071, grain) * bare * own;
+  auto flush = s.blood - 0.45 * s.cold + 0.16 * two - 0.08 * one; auto full = 0.75 * s.lip + 0.2 * s.nail;
+  r.blood = clamp(flush + full, -1.0, 1.0);
+  auto lip = s.lip * (1.0 - s.painted); auto nail = s.nail * (1.0 - s.painted);
+  auto melanin = clamp(s.melanin + 0.035 * one + 0.025 * two, 0.0, 1.0) * mix(1.0, 0.85, lip) * mix(1.0, 0.45, nail);
+  r.base = skinColour(melanin, flush + full * (1.0 - s.painted)) * s.tint;
+
+  // Water, sweat, the moist film of lips, the smooth plate of a nail.
+  r.film = film(s.rest, s.restNormal, s.down, s.sweat * bare, s.wet, s.time, foot);
+  auto moist = 0.45 * s.lip * mix(0.6, 1.0, s.oil);
+  r.film.rough = mix(r.film.rough, 0.27, moist * (1.0 - r.film.cover)); r.film.cover = max(r.film.cover, moist);
+  r.film.rough = mix(r.film.rough, 0.16, s.moist); r.film.cover = max(r.film.cover, 0.85 * s.moist);
+  if (s.nail > 0.0) {
+    auto moon = smoothstep(0.24, 0.12, s.nailUp); auto tip = smoothstep(0.90, 0.93, s.nailUp);
+    auto plate = mix(mix(r.base, float3(0.62, 0.50, 0.44), 0.25 + 0.35 * moon), float3(0.66, 0.60, 0.52), tip);
+    r.base = mix(r.base, plate, nail);
+    r.film.cover = max(r.film.cover, s.nail); r.film.rough = mix(r.film.rough, mix(0.24, 0.10, s.wet), s.nail); r.film.f0 = mix(0.02, 0.045, s.nail);
+  }
+  // The way light spreads was learned for skin: with a colour whiter than any skin more would come out than went in.
+  r.base = clamp(underWater(r.base, r.film.cover * bare), float3(0.002), float3(0.9));
+
+  r.fine = tilt(s.normal, s.atX, s.atY, float2(dot(slope, s.restX), dot(slope, s.restY)));
+  // Red light has forgotten the bumps when it comes out again, blue still shows them.
+  r.red = normalize(mix(s.normal, r.fine, 0.18)); r.green = normalize(mix(s.normal, r.fine, 0.50)); r.blue = normalize(mix(s.normal, r.fine, 0.68));
+  auto drop = slope * (1.0 - r.film.smoother) * 0.5 + r.film.slope;
+  r.wetNormal = tilt(s.normal, s.atX, s.atY, float2(dot(drop, s.restX), dot(drop, s.restY)));
+
+  auto rough = clamp(mix(0.60, 0.37, s.oil) - 0.03 * one, 0.2, 0.8);
+  r.rough = sqrt(sqrt(clamp(pow(rough, 4.0) + min(lost, 0.14), 0.00004, 1.0)));
+  r.shine = mix(0.72, 1.0, s.oil); r.f0 = 0.028; r.s = s;
+  return r;
+}
+
+// How much of the light from one direction is thrown back by the surface itself and never reaches the flesh.
+float skinGlance(SkinReady r, float c) {
+  return mix(r.shine * mirrored(c, r.rough, r.f0), mirrored(c, r.film.rough, r.film.f0), r.film.cover);
+}
+
+float3 skinLit(SkinReady r, Light l) {
+  auto s = r.s; auto c = dot(s.normal, l.to);
+  float3 inside;
+  if (s.learned > 0.5) { inside = spreadLearned(c, s.curve, s.thick, r.blood); } else { inside = spreadCheap(c, s.curve, s.thick, r.blood); }
+  inside += max(float3(dot(r.red, l.to), dot(r.green, l.to), dot(r.blue, l.to)), float3(0.0)) - max(c, 0.0);
+  // Drops gather light on the side away from the lamp.
+  inside *= 1.0 + clamp(0.8 * dot(s.normal - r.wetNormal, l.to), -0.3, 0.3) * r.film.cover;
+  // The edge of a shadow bleeds red into the dark.
+  auto sun = pow(float3(l.shown), float3(0.80, 0.97, 1.03));
+  auto out = (1.0 - skinGlance(r, clamp(dot(s.normal, s.toEye), 0.0, 1.0))) * (1.0 - skinGlance(r, clamp(c, 0.0, 1.0)));
+  auto colour = r.base * max(inside, float3(0.0)) * sun * out;
+  if (l.shown > 0.0 && c > -0.3) {
+    auto a = max(r.rough * r.rough, 0.02); auto w = max(r.film.rough * r.film.rough, 0.004);
+    auto dry = r.shine * (0.82 * ggx(r.fine, s.toEye, l.to, a, r.f0) + 0.18 * ggx(r.fine, s.toEye, l.to, a * 0.35, r.f0));
+    colour += mix(dry, ggx(r.wetNormal, s.toEye, l.to, w, r.film.f0), r.film.cover) * l.shown * smoothstep(-0.05, 0.05, c);
+  }
+  return colour * l.colour;
+}
+
+float3 skinAround(SkinReady r, constant Frame& f) {
+  auto s = r.s; auto nv = clamp(dot(s.normal, s.toEye), 0.0, 1.0); auto glance = skinGlance(r, nv);
+  // What is shaded by skin is lit by skin: warm, not grey.
+  auto colour = r.base * ambient_light(r.green, f) * pow(float3(s.open), float3(0.72, 1.12, 1.25)) * (1.0 - glance);
+  auto hidden = clamp(pow(nv + s.open, exp2(-16.0 * r.rough - 1.0)) - 1.0 + s.open, 0.0, 1.0);
+  colour += r.shine * (1.0 - r.film.cover) * mirrored(nv, r.rough, r.f0) * mirror_sky(reflect(-s.toEye, r.fine), r.rough, f) * hidden;
+  colour += r.film.cover * mirrored(nv, r.film.rough, r.film.f0) * mirror_sky(reflect(-s.toEye, r.wetNormal), r.film.rough, f) * hidden;
+  return colour;
+}
+
+struct SkinIn {
+    float3 pos [[attribute(0)]]; float3 nrm [[attribute(1)]]; float3 rest [[attribute(2)]]; float3 rest_n [[attribute(3)]];
+    float4 shape [[attribute(4)]]; float4 marks [[attribute(5)]];
+};
+struct SkinOut { float4 clip [[position]]; float3 world; float3 n; float3 rest; float3 rest_n; float4 shape; float4 marks; };
+struct SkinLook { float4 a; float4 b; };   // tone, oil, pores, blood; sweat, wet, cold, seconds
+
+vertex SkinOut vs_skin(SkinIn v [[stage_in]], constant Frame& f [[buffer(4)]], constant float4x4& model [[buffer(5)]]) {
+    float4 w = model * float4(v.pos, 1.0);
+    return SkinOut{f.view_proj * w, w.xyz, (model * float4(v.nrm, 0.0)).xyz, v.rest, v.rest_n, v.shape, v.marks};
+}
+
+// Which way is down on the body as it was made, from how the triangle lies now and lay then.
+float3 down_at_rest(SkinSurface s) {
+    float3 n = s.normal, d = float3(0, -1, 0);
+    float xx = dot(s.atX, s.atX), yy = dot(s.atY, s.atY), xy = dot(s.atX, s.atY);
+    float whole = xx * yy - xy * xy;
+    if (abs(whole) < 1e-24) return d;
+    float a = (dot(d, s.atX) * yy - dot(d, s.atY) * xy) / whole, b = (dot(d, s.atY) * xx - dot(d, s.atX) * xy) / whole;
+    return normalize(a * s.restX + b * s.restY + dot(d, n) * s.restNormal);
+}
+
+fragment float4 fs_skin(SkinOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant SkinLook& look [[buffer(1)]],
+                        depth2d<float> map [[texture(0)]], texture2d<float> grain [[texture(1)]]) {
+    SkinSurface s;
+    s.at = in.world; s.normal = normalize(in.n); s.toEye = normalize(f.cam.xyz - in.world);
+    s.rest = in.rest; s.restNormal = normalize(in.rest_n);
+    s.atX = dfdx(in.world); s.atY = dfdy(in.world); s.restX = dfdx(in.rest); s.restY = dfdy(in.rest);
+    s.down = down_at_rest(s);
+    s.curve = in.shape.x; s.thick = in.shape.y; s.open = saturate(in.shape.z);
+    s.lip = in.marks.x; s.moist = in.marks.z;
+    // How far outside the nail this is: its sides are straight, its root and tip round.
+    float across = in.marks.y, along = in.marks.w;
+    float beyond = in.shape.w > 0.01 ? max(max(abs(across) - 1.0, 0.22 * across * across - along), along - 1.08 + 0.18 * across * across) : 1.0;
+    float edge = 0.03 + fwidth(beyond);
+    s.nail = (1.0 - smoothstep(-edge, edge, beyond)) * smoothstep(0.3, 0.6, in.shape.w);
+    s.nailUp = saturate(along);
+    s.melanin = look.a.x; s.oil = look.a.y; s.pores = look.a.z; s.blood = look.a.w;
+    s.sweat = look.b.x; s.wet = look.b.y; s.cold = look.b.z; s.time = look.b.w;
+    s.tint = float3(1); s.painted = 0.0; s.learned = 1.0;
+    // The fold of skin round a nail lies in shade, except at its tip.
+    float fold = exp(-pow(beyond / 0.09, 2.0)) * (1.0 - smoothstep(0.75, 0.95, along)) * smoothstep(0.6, 0.95, in.shape.w);
+    s.open *= 1.0 - 0.45 * fold;
+    s.tint *= 1.0 - 0.25 * fold;
+    SkinReady r = skinReady(s, grain);
+    // On the side away from the sun, what counts is whether light reaches the other side of the flesh.
+    float c = dot(s.normal, f.sun_dir.xyz), front = smoothstep(-0.12, 0.05, c), shown = 0.0;
+    if (front > 0.0) shown += front * shadow_term(in.world, s.normal, saturate(c), map, f, in.clip.xy);
+    if (front < 1.0 && s.thick < 0.05) shown += (1.0 - front) * shadow_term(in.world - s.normal * (s.thick + 0.004), -s.normal, saturate(-c), map, f, in.clip.xy);
+    // Deep inside, as in a nostril, the sun gets nowhere, though the map of shadows is too coarse to know.
+    shown *= smoothstep(0.12, 0.45, s.open);
+    float3 colour = skinAround(r, f) + skinLit(r, Light{f.sun_dir.xyz, f.sun_color.rgb, shown});
+    return float4(finish(fog(colour, in.world, f), in.clip.xy, f), 1.0);
+}
+"""

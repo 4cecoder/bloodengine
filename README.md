@@ -29,7 +29,7 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `engine/life` | What makes people seem alive: moods, blinks, breathing, small eye movements, walk to sprint |
 | `engine/trees` | 406 kinds of tree, grown from a seed exactly as TreeGen grows them: see [docs/TREES.md](docs/TREES.md) |
 | `engine/gfx` | A window and the graphics card, on Metal so far: see [docs/RENDERING.md](docs/RENDERING.md) |
-| `engine/render` | Meshes, materials, eyes, sun, soft shadows and sky, on top of `gfx` |
+| `engine/render` | Meshes, materials, eyes, skin that sweats, sun, soft shadows and sky, on top of `gfx` |
 | `reference/` | The projects we port from, fetched by `reference/fetch.sh` |
 | `apps/` | Runnable demos |
 | `tools/golden` | Runs Cheetah's C code to generate the tests the port must pass |
@@ -45,4 +45,5 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 |---|---|---|
 | PurrNet Cheetah | Netcode, game state, deterministic math | [MIT](licenses/PurrNet-Cheetah-MIT.txt) |
 | Google GNM | The human models and their code | [Apache 2.0](licenses/Google-GNM-Apache-2.0.txt) |
+| NeuralShaders | Skin, sweat and water on it | [Apache 2.0](licenses/NeuralShaders-Apache-2.0.txt) |
 | Box3D | Physics | [MIT](licenses/Box3D-MIT.txt) |

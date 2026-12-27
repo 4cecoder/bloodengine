@@ -1,7 +1,8 @@
 /// Run tools/human/build.sh and tools/anim/build.sh once, then `blood run --release viewer.main`.
 /// Drag to orbit, scroll to zoom, F for the face and back, N for another person, E for other eyes, space for the next
 /// clip, Escape to quit. Flags: --frames N quits after N frames, --shot FILE saves an offscreen picture, and then
-/// --face --yaw --pitch --dist --time --clip NAME --person N --eyes COLOUR --pupil P --slit S --size WxH shape it.
+/// --face --hand --yaw --pitch --dist --time --clip NAME --person N --eyes COLOUR --pupil P --slit S --tone --sweat --wet --cold --size WxH
+/// shape it.
 namespace viewer
 
 priv const MODEL: str = "assets/human/body.behuman"
@@ -28,8 +29,13 @@ priv struct Options {
     pupil: f32
     slit: f32
     face: bool
+    hand: bool
     person: i64
     near: f32
+    tone: f32
+    sweat: f32
+    wet: f32
+    cold: f32
 }
 
 priv struct BadFlag { pub why: str }
@@ -40,7 +46,7 @@ priv fn number(args: [str], i: u64) -> f64 fails { BadFlag } {
 }
 
 priv fn parse(args: [str]) -> Options fails { BadFlag } {
-    let o = Options { frames: 0, shot: "", width: 1280, height: 800, yaw: 0.6, pitch: 0.12, dist: 3.6, time: 0.0, clip: "Walk_Loop", vsync: true, focus: true, sphere: false, look: 0.95, bench: 0, eyes: "", pupil: -1.0, slit: 0.0, face: false, person: 2026, near: 0.5 }
+    let o = Options { frames: 0, shot: "", width: 1280, height: 800, yaw: 0.6, pitch: 0.12, dist: 3.6, time: 0.0, clip: "Walk_Loop", vsync: true, focus: true, sphere: false, look: 0.95, bench: 0, eyes: "", pupil: -1.0, slit: 0.0, face: false, hand: false, person: 2026, near: 0.5, tone: -1.0, sweat: 0.0, wet: 0.0, cold: 0.0 }
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -78,6 +84,11 @@ priv fn parse(args: [str]) -> Options fails { BadFlag } {
         else if a == "--time" { o.time = number(args, i)?.to_f32(); i += 1 }
         else if a == "--bench" { o.bench = number(args, i)?.to_u64(); i += 1 }
         else if a == "--person" { o.person = number(args, i)?.to_i64(); i += 1 }
+        else if a == "--tone" { o.tone = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--sweat" { o.sweat = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--wet" { o.wet = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--cold" { o.cold = number(args, i)?.to_f32(); i += 1 }
+        else if a == "--hand" { o.hand = true }
         else if a == "--face" { o.face = true }
         else if a == "--novsync" { o.vsync = false }
         else if a == "--sphere" { o.sphere = true }
@@ -88,6 +99,7 @@ priv fn parse(args: [str]) -> Options fails { BadFlag } {
 
 priv fn skin(m: be.human.Material) -> Option<be.render.Material> {
     match m {
+        // Drawn as skin.
         .Skin => .Some(be.render.Material.srgb(0.62, 0.42, 0.33, 0.5, 0.0))
         // The whole eye is drawn on its outside.
         .LeftEyeOutside => .Some(be.render.Material.srgb(0.85, 0.84, 0.82, 0.25, 0.0))
@@ -108,6 +120,9 @@ priv struct Person {
     life: be.life.Life
     gaze: be.ik.LookState
     look: be.render.EyeLook
+    skin: be.render.SkinLook
+    strands: be.human.Strands
+    hair: be.render.Material
 }
 
 /// A person made up from the number `who`.
@@ -117,12 +132,29 @@ priv fn person(m: be.human.Model, kit: be.life.Kit, who: i64, o: Options) -> Opt
     let look = if o.eyes == "" { be.render.EyeLook.random(mut random) } else { be.render.EyeLook.of(o.eyes, 7.0) }
     if o.pupil >= 0.0 { look.dilation = o.pupil }
     look.slit = o.slit
+    let skin = be.render.SkinLook.of(if o.tone >= 0.0 { o.tone } else { 0.1 + 0.8 * random.next_float() })
+    skin.sweat = o.sweat
+    skin.wet = o.wet
+    skin.cold = o.cold
+    skin.blood = 0.12
+    let brow = be.human.BrowLook { thickness: 0.6 + 0.8 * random.next_float(), length: 0.85 + 0.3 * random.next_float(), lift: 0.003 * (random.next_float() - 0.5) }
+    let strands = m.brows_and_lashes(brow, mut random)
+    let grey = random.next_float()
+    let hair = be.render.Material.srgb(0.13 + 0.10 * grey, 0.09 + 0.06 * grey, 0.07 + 0.03 * grey, 0.65, 0.0)
     let body = be.ik.Body.new(m, shape) catch { be.ik.NoJoint { name } => {
         std.sys.Stdio.eprintln("$MODEL has no $name")
         return .None
     } }
     let now = be.human.Shape { vertices: shape.vertices.clone(), joints: shape.joints.clone() }
-    .Some(Person { legs: kit.lib.leg_ratio(m, shape), now, body, life: be.life.Life.born(who, kit), gaze: be.ik.LookState.new(), look, shape })
+    .Some(Person { legs: kit.lib.leg_ratio(m, shape), now, body, life: be.life.Life.born(who, kit), gaze: be.ik.LookState.new(), look, skin, strands, hair, shape })
+}
+
+/// Their brows and lashes.
+priv fn hairs(p: Person, rest: [be.core.Vec3], normals: [be.core.Vec3]) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let (at, out) = p.strands.ribbons(rest, normals, be.core.Vec3.new(0.0, 1.6, 2.0), 0.0)
+    let ix = p.strands.indices()
+    let mesh = be.render.Mesh.new(at, out, ix, [be.render.Part { first: 0, count: ix.len().to_u32(), material: p.hair }], true)?
+    be.render.Object { mesh, model: be.core.Float4x4.IDENTITY, casts_shadow: false, floor: false }
 }
 
 priv fn net(path: str) -> Option<be.human.Net> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -195,13 +227,20 @@ priv fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, be.gfx.Gpu } fa
     let rigs: Vec<(u64, be.human.EyeRig)> = []
     for p in m.parts {
         if m.eye_rig(p.material) is .Some(rig) { rigs.push((parts.len(), rig)) }
-        if skin(p.material) is .Some(mat) { parts.push(be.render.Part { first: p.first.to_u32(), count: p.count.to_u32(), material: mat }) }
+        if skin(p.material) is .Some(mat) { parts.push(be.render.Part { first: p.first.to_u32(), count: p.count.to_u32(), material: mat, skin: if p.material == .Skin { .Some(one.skin) } else { .None } }) }
     }
     let rest = m.pose(one.shape, [], be.core.Vec3.ZERO)
     let rest_normals = m.normals(rest)
     let body = be.render.Mesh.new(rest, rest_normals, idx, parts, true)?
+    let points: Vec<be.render.SkinPoint> = []
+    let marks = m.marks()
+    let shapes = be.render.shape_of(rest, rest_normals, idx)
+    for v in 0..rest.len() { points.push(be.render.SkinPoint { shape: shapes[v], lip: marks[v].lip, moist: marks[v].moist, finger: marks[v].finger, across: marks[v].across, along: marks[v].along }) }
+    body.give_skin(rest, rest_normals, points)?
     scene.objects.push(be.render.Object { mesh: body, model: be.core.Float4x4.IDENTITY, casts_shadow: true, floor: false })
     scene.contact = (0.0, 0.0, 0.5, 0.6)
+
+    scene.objects.push(hairs(one, rest, rest_normals)?)
 
     let pose_ns: u64 = 0
     let upload_ns: u64 = 0
@@ -227,7 +266,12 @@ priv fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, be.gfx.Gpu } fa
         if !offscreen {
             be.gfx.Gpu.poll(mut input)
             if input.closed || input.pressed(be.gfx.KEY_ESCAPE) { break }
-            if input.pressed(be.gfx.KEY_N) { who += 1; one = person(m, kit, who, o) ?? return 1 }
+            if input.pressed(be.gfx.KEY_N) { 
+                who += 1
+                one = person(m, kit, who, o) ?? return 1
+                scene.objects[2].mesh.free()
+                scene.objects[2] = hairs(one, rest, rest_normals)?
+            }
             if input.pressed(be.gfx.KEY_E) {
                 eyes = (eyes + 1) % be.render.EYE_COLOURS.len()
                 one.look = be.render.EyeLook.of(be.render.EYE_COLOURS[eyes], one.look.seed)
@@ -250,6 +294,10 @@ priv fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, be.gfx.Gpu } fa
         scene.floor_scroll = (pose.root.x, pose.root.z)
         let at = be.core.Vec3 { x: 0.0, y: pose.root.y, z: 0.0 }
         while behind >= be.life.STEP { one.life.step(kit); behind -= be.life.STEP }
+        if o.hand {
+            // Held open, to look at.
+            for j in 0..m.joint_names.len() { if m.joint_names[j].starts_with("left_hand_") { pose.turns[j] = be.anim.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } } }
+        }
         // The body breathes and sways on top of the clip, and the head and eyes follow the camera.
         let placed = one.life.layer(kit, be.anim.Pose { turns: pose.turns, root: at })
         let watching = be.ik.look_at(one.body, limits, placed, mut one.gaze, .Some(camera.position()), if offscreen { 10.0 } else { dt }, 1.0)
@@ -264,14 +312,24 @@ priv fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, be.gfx.Gpu } fa
         let vertices = m.pose(one.now, turns, watching.root)
         let normals = m.normals(vertices)
         let between = be.core.Vec3.ZERO
+        for p in 0..parts.len() {
+            if parts[p].skin is .Some(_) {
+                let look = one.skin
+                look.time = clock
+                scene.objects[1].mesh.parts[p].skin = .Some(look)
+            }
+        }
         for (part, rig) in rigs {
             let s = rig.spot(vertices)
             scene.objects[1].mesh.parts[part].eye = .Some(be.render.Eye { look: one.look, at: s.at, forward: s.forward, up: s.up, radius: s.radius })
             between = between.add(s.at.scale(0.5))
         }
-        if near { camera.target = between.add(be.core.Vec3.new(0.0, -0.035, 0.0)) } else { camera.target = be.core.Vec3.new(0.0, o.look, 0.0) }
+        if near { camera.target = between.add(be.core.Vec3.new(0.0, -0.035, 0.0)) } else if o.hand { camera.target = one.body.forward(watching).at[m.joint("left_hand_middle_2") ?? 0] } else { camera.target = be.core.Vec3.new(0.0, o.look, 0.0) }
         let t1 = std.perf.now_ns()
         scene.objects[1].mesh.update(vertices, normals)?
+        let far = camera.position().sub(between).length()
+        let (ribbons, ribbon_normals) = one.strands.ribbons(vertices, normals, camera.position(), far * 2.0 * be.core.tan(camera.fov_y * 0.5) / renderer.height.to_f32())
+        scene.objects[2].mesh.update(ribbons, ribbon_normals)?
         let t2 = std.perf.now_ns()
         renderer.frame(scene, camera)?
         let t3 = std.perf.now_ns()
