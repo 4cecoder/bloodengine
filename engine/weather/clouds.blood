@@ -1,0 +1,101 @@
+namespace be.weather
+
+// Magnus inversion and Lawrence (2005) parcel approximation.
+pub fn dewpoint(temp: f64, humidity: f64) -> f64 {
+    let g = be.core.log_f64(be.core.clamp_f64(humidity, 0.001, 1.0)) + 17.625 * temp / (243.04 + temp)
+    243.04 * g / (17.625 - g)
+}
+
+pub fn lcl(temp: f64, humidity: f64) -> f64 {
+    be.core.max_f64(0.0, 125.0 * (temp - dewpoint(temp, humidity)))
+}
+
+@derive(Copy)
+pub struct Layer {
+    pub base: f64
+    pub top: f64
+    pub cover: f64
+    pub east: f64
+    pub south: f64
+    pub water: f64
+}
+
+pub struct Clouds {
+    pub fog: Layer
+    pub stratus: Layer
+    pub cumulus: Layer
+    pub cirrus: Layer
+    pub tower: Layer
+    pub anvil: Layer
+    pub core: Core
+    pub seconds: f64
+    pub shift: f64
+}
+
+/// Prepare once per time sample. Water is peak condensate in g/m³.
+pub fn clouds(seed: u64, time: f64) -> Clouds {
+    let t = time - 0.125
+    let air = background(seed, t)
+    let base = lcl(air.temperature, air.humidity)
+    let cell = storm(seed, time)
+    let core = cell.at(time)
+    let lift = sat(air.heat) * air.cloud
+    let peak = base + 13500.0 * core.tower
+    // NWS Advection Fog. Cool marine skin temperature proxy, including upwelling.
+    let sea = 19.0 + 4.0 * season(t)
+    let fog = sat((dewpoint(air.temperature, air.humidity) - sea) / 2.0) * sat((air.humidity - 0.86) * 10.0)
+    let age = (time - cell.start) * 1440.0
+    let spread = smooth((age - 13.0) / 8.0) * smooth((65.0 - age) / 25.0) * cell.power
+    let cap = base + 13500.0 * cell.power
+    let sheets = sat((air.humidity - 0.79) * 3.0 + air.front + air.rain)
+    let seconds = time * 86400.0
+    // Integrate the periodic breeze analytically to keep texture motion continuous.
+    let angle = TAU * (t - 0.625)
+    Clouds {
+        fog: Layer { base: 0.0, top: 140.0, cover: fog, east: 0.5, south: -0.5, water: 0.16 },
+        stratus: Layer { base, top: base + 450.0, cover: sheets, east: 2.0, south: -1.0, water: 0.38 },
+        cumulus: Layer { base, top: base + 600.0 + 2400.0 * lift, cover: lift, east: 2.0, south: -1.0 - 3.0 * air.heat, water: 1.3 },
+        cirrus: Layer { base: 9100.0, top: 10100.0, cover: air.cirrus, east: 19.0, south: 3.0, water: 0.05 },
+        tower: Layer { base, top: peak, cover: core.tower, east: cell.east, south: cell.south, water: 2.5 },
+        anvil: Layer { base: cap - 1300.0, top: cap, cover: spread, east: cell.east, south: cell.south, water: 0.36 },
+        core, seconds, shift: -seconds - 3.0 * 86400.0 / TAU * be.core.sin_f64(angle) }
+}
+
+// Nubis-style coverage threshold with two bands of cheap, periodic lobes.
+priv fn lobe(x: f64) -> f64 {
+    let u = 2.0 * be.core.frac_f64(x) - 1.0
+    1.0 - u * u
+}
+
+priv fn deck(layer: Layer, x: f64, y: f64, z: f64, drift: f64, scale: f64, puff: bool) -> f64 {
+    if layer.cover <= 0.0 || y <= layer.base || y >= layer.top { return 0.0 }
+    let h = (y - layer.base) / (layer.top - layer.base)
+    let u = (x - layer.east * drift) / scale
+    let v = (z - layer.south * drift) / 3800.0
+    let field = 0.7 * lobe(u + 0.21 * v) * lobe(v - 0.17 * u) + 0.3 * lobe(3.1 * u + h) * lobe(2.7 * v)
+    let erosion = if puff { 0.55 * h * h } else { 0.0 }
+    let mask = sat(4.0 * (field + layer.cover - 0.9 - erosion))
+    // Subadiabatic growth from cloud base, diluted at entraining edges.
+    layer.water * mask * sat(h * 3.0) * sat((1.0 - h) * 5.0) * sat(layer.cover * 5.0)
+}
+
+priv fn plume(layer: Layer, core: Core, x: f64, y: f64, z: f64, wide: bool) -> f64 {
+    if layer.cover <= 0.0 || y <= layer.base || y >= layer.top { return 0.0 }
+    let h = (y - layer.base) / (layer.top - layer.base)
+    let radius = if wide { 8000.0 } else { (2150.0 + 950.0 * lobe(h * 3.0)) * (1.0 - 0.45 * h * h) }
+    let offset = if wide { 3500.0 } else { h * h * 1800.0 }
+    let edge = footprint(core, x - offset, z, radius)
+    layer.cover * layer.water * sat(3.0 * edge) * sat(h * 5.0) * sat((1.0 - h) * 7.0)
+}
+
+/// World metres. Ridge at z=-4200, coast around z=0, sea to the south.
+pub fn Clouds.density(a: Clouds, x: f64, y: f64, z: f64) -> f64 {
+    let cu = a.cumulus
+    cu.cover = sat(cu.cover * (sat(1.0 - z / 1000.0) + pulse((z + 4200.0) / 2600.0)))
+    cu.south = 0.0
+    let fog = deck(a.fog, x, y, z, a.seconds, 6000.0, false) * sat(1.0 + z / 1200.0)
+    fog + deck(a.stratus, x, y, z, a.seconds, 4500.0, false)
+        + deck(cu, x, y, z - a.shift, a.seconds, 3200.0, true)
+        + deck(a.cirrus, x, y, z, a.seconds, 18000.0, false)
+        + plume(a.tower, a.core, x, y, z, false) + plume(a.anvil, a.core, x, y, z, true)
+}

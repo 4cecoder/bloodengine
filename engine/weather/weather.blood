@@ -1,0 +1,179 @@
+namespace be.weather
+
+priv const TAU: f64 = 6.283185307179586
+
+priv fn draw(seed: u64, day: f64, stream: u64) -> f64 {
+    let key = be.core.hash_word(be.core.hash_word(be.core.HASH_START, seed), (day + 10000000.0).to_bits())
+    (be.core.hash_end(be.core.hash_word(key, stream)) >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn sat(x: f64) -> f64 { be.core.saturate_f64(x) }
+
+priv fn pulse(x: f64) -> f64 { sat(1.0 - be.core.abs_f64(x)) }
+
+priv fn smooth(x: f64) -> f64 {
+    let t = sat(x)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn season(day: f64) -> f64 {
+    0.5 + 0.5 * be.core.cos_f64(TAU * (day - 26.0) / 365.2425)
+}
+
+priv fn noise(seed: u64, t: f64, stream: u64) -> f64 {
+    let day = be.core.floor_f64(t)
+    let a = draw(seed, day, stream)
+    a + (draw(seed, day + 1.0, stream) - a) * smooth(t - day)
+}
+
+pub struct Air {
+    pub temperature: f64
+    pub humidity: f64
+    pub east: f64
+    pub south: f64
+    pub front: f64
+    pub cirrus: f64
+    pub cloud: f64
+    pub haze: f64
+    pub rain: f64
+    pub heat: f64
+    pub gust: f64 = 0.0
+}
+
+// Local standard day. Each passage contributes a warm-side veil, a rain
+// band and a longer cool wake. The preceding two days bound its memory.
+priv fn background(seed: u64, t: f64) -> Air {
+    let heat = be.core.cos_f64(TAU * (t - 0.625))
+    let moisture = noise(seed, t - 0.625, 1)
+    let front: f64 = 0.0
+    let veil: f64 = 0.0
+    let rain: f64 = 0.0
+    for i in 0..4 {
+        let d = be.core.floor_f64(t) + 1.0 - i.to_f64()
+        let hours = (t - d - draw(seed, d, 2)) * 24.0
+        let chance = draw(seed, d, 3)
+        if chance < 0.14 - 0.05 * season(d) {
+            front = be.core.max_f64(front, smooth((hours + 3.0) / 6.0) * sat(1.0 - hours / 36.0))
+            veil = be.core.max_f64(veil, pulse((hours + 9.0) / 9.0))
+        }
+        if chance < 0.13 + 0.17 * season(d) {
+            rain += pulse(hours / 4.0) * (0.8 + 2.4 * draw(seed, d, 4))
+        }
+    }
+    let cloud = sat(0.06 + 0.55 * moisture + 0.13 * heat + 0.36 * front + 0.6 * rain)
+    let humidity = be.core.clamp_f64(0.775 + 0.17 * (moisture - 0.5) - 0.115 * heat + 0.055 * front + 0.1 * rain, 0.3, 1.0)
+    let temp = 22.9 + 5.4 * season(t - 7.0) + 3.9 * heat + 5.0 * (noise(seed, t - 0.625, 5) - 0.5)
+    Air { temperature: temp - 4.5 * front - 1.8 * sat(rain), humidity,
+        east: 5.0 * (noise(seed, t, 6) - 0.5) + 2.0 * front,
+        south: -1.0 - 3.0 * heat - 4.0 * front, front, cirrus: veil, cloud,
+        haze: sat((humidity - 0.55) * 1.8) * (1.0 - sat(rain)), rain, heat }
+}
+
+@derive(Copy)
+pub struct Cell {
+    pub start: f64
+    pub power: f64
+    pub x: f64
+    pub z: f64
+    pub east: f64
+    pub south: f64
+}
+
+/// One candidate per Rio afternoon. Start is UTC, origin on the inland ridge.
+pub fn storm(seed: u64, time: f64) -> Cell {
+    let day = be.core.floor_f64(time - 0.125)
+    let air = background(seed, day + 0.625)
+    let fuel = sat((air.temperature - 26.0) / 5.0) * sat((air.humidity - 0.55) / 0.14)
+    let power = if draw(seed, day, 7) < 0.36 * fuel { 0.55 + 0.45 * fuel } else { 0.0 }
+    Cell { start: day + (17.0 + 4.0 * draw(seed, day, 8)) / 24.0, power,
+        x: 5000.0 * (draw(seed, day, 9) - 0.5), z: -4200.0,
+        east: air.east * 0.6, south: 1.7 + draw(seed, day, 10) }
+}
+
+@derive(Copy)
+pub struct Core {
+    pub x: f64
+    pub z: f64
+    pub tower: f64
+    pub mature: f64
+    pub outflow: f64
+}
+
+// NOAA Life Cycle of a Thunderstorm, stretched to 50 minutes.
+// The downdraft spreads ahead of the rain and survives it.
+pub fn Cell.at(cell: Cell, time: f64) -> Core {
+    let age = (time - cell.start) * 1440.0
+    Core { x: cell.x + age * 60.0 * cell.east, z: cell.z + age * 60.0 * cell.south,
+        tower: cell.power * smooth(age / 16.0) * smooth((50.0 - age) / 18.0),
+        mature: cell.power * smooth((age - 14.0) / 9.0) * smooth((46.0 - age) / 17.0),
+        outflow: cell.power * smooth((age - 10.0) / 8.0) * smooth((55.0 - age) / 25.0) }
+}
+
+priv fn footprint(core: Core, x: f64, z: f64, radius: f64) -> f64 {
+    let a = (x - core.x) / radius
+    let b = (z - core.z) / radius
+    sat(1.0 - a * a - b * b)
+}
+
+pub fn sample(seed: u64, time: f64, x: f64, z: f64) -> Air {
+    let air = background(seed, time - 0.125)
+    let core = storm(seed, time).at(time)
+    let wind = core.outflow * footprint(core, x, z, 6500.0)
+    let rain = core.mature * footprint(core, x, z, 3800.0)
+    air.rain += 40.0 * rain
+    air.gust = 14.0 * wind
+    air.east += air.gust * be.core.clamp_f64((x - core.x) / 1500.0, -1.0, 1.0)
+    air.south += air.gust * be.core.clamp_f64((z - core.z) / 1500.0, -1.0, 1.0)
+    air.temperature -= 5.0 * wind
+    air.humidity = sat(air.humidity + 0.3 * rain)
+    air.cloud = sat(air.cloud + core.tower * footprint(core, x, z, 6000.0))
+    air.haze *= 1.0 - rain
+    air
+}
+
+/// Replay only the last twelve hours. A 2 mm film drains or evaporates
+/// at >= 0.2 mm/hour. Anchor samples to the clock for smooth seeks.
+pub fn wetness(seed: u64, time: f64, x: f64, z: f64) -> f64 {
+    let end = time * 288.0
+    let film: f64 = 0.0
+    for i in 0..145 {
+        let tick = be.core.floor_f64(end) - 144.0 + i.to_f64()
+        let air = sample(seed, tick / 288.0, x, z)
+        let loss = 0.2 + (1.0 - air.humidity) * (1.0 + sat(air.heat) + be.core.abs_f64(air.south) * 0.15)
+        film = be.core.clamp_f64(film + (air.rain - loss) * sat(end - tick) / 12.0, 0.0, 2.0)
+    }
+    film * 0.5
+}
+
+@derive(Copy)
+pub struct Strike {
+    pub time: f64
+    pub x: f64
+    pub z: f64
+    pub strength: f64
+}
+
+pub fn Strike.delay(hit: Strike, x: f64, z: f64) -> f64 {
+    let dx = hit.x - x
+    let dz = hit.z - z
+    std.f64.sqrt(dx * dx + dz * dz) / 343.0
+}
+
+/// Ordered flashes for the local day containing time. Filter by UTC
+/// interval so a tick that spans a flash still delivers it once.
+pub fn strikes(seed: u64, time: f64) -> Vec<Strike> {
+    let cell = storm(seed, time)
+    let hits: Vec<Strike> = []
+    if cell.power == 0.0 { return hits }
+    let day = be.core.floor_f64(time - 0.125)
+    for i in 0..32 {
+        let key = 20 + i * 5
+        let when = cell.start + (14.0 + i.to_f64() + draw(seed, day, key)) / 1440.0
+        let p = cell.at(when)
+        if draw(seed, day, key + 1) < p.mature * p.mature {
+            hits.push(Strike { time: when, x: p.x + 4000.0 * (draw(seed, day, key + 2) - 0.5),
+                z: p.z + 4000.0 * (draw(seed, day, key + 3) - 0.5), strength: p.mature * (0.4 + 0.6 * draw(seed, day, key + 4)) })
+        }
+    }
+    hits
+}
