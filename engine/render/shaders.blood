@@ -3,7 +3,7 @@
 /// and Narkowicz's ACES tone curve fit (2016).
 namespace be.render
 
-pub const MSL: str = """
+const LIGHT_MSL: str = """
 #include <metal_stdlib>
 using namespace metal;
 
@@ -23,21 +23,23 @@ struct Frame {
     float4 shadow;      // light depth range in metres, shadow map size, floor pattern offset x and z
     float4 contact;     // x, z, radius and strength of the soft dark patch under a standing figure
     float4 floor_p;     // checker strength
-    float4 room_low;    // the inside of a building, a box; w: whether there is one
-    float4 room_high;
-    float4 room_light;
+    float4 room_light;  // and how many rooms there are
+    float4 rooms[24];   // three each: middle and softness, half its size and brightness, its turn
+    float4 screen;      // one over its width and height, and whether there's soft shade to read
 };
 
-struct Material { float4 base; float4 pbr; };   // pbr: roughness, metalness
+struct Material { float4 base; float4 pbr; };   // pbr: roughness, metalness, surface
 
 struct VIn { float3 pos [[attribute(0)]]; float3 nrm [[attribute(1)]]; };
-struct VOut { float4 clip [[position]]; float3 world; float3 n; };
+struct VOut { float4 clip [[position]]; float3 world; float3 n; float3 local; float3 ln; };
 
 vertex VOut vs_main(VIn v [[stage_in]], constant Frame& f [[buffer(4)]], constant float4x4& model [[buffer(5)]]) {
     VOut o;
     float4 w = model * float4(v.pos, 1.0);
     o.world = w.xyz;
     o.n = (model * float4(v.nrm, 0.0)).xyz;
+    o.local = v.pos;
+    o.ln = v.nrm;
     o.clip = f.view_proj * w;
     return o;
 }
@@ -117,8 +119,11 @@ float shadow_term(float3 world, float3 n, float ndl, depth2d<float> map, constan
     float bias = (texel * 2.0 + texel * 3.0 * (1.0 - ndl)) / range;
     float search = 0.2 * metres_to_uv;
     float sum = 0.0; int found = 0;
-    for (int i = 0; i < 24; i++) {
-        float d = map.sample(pt, uv + vogel(i, 24, phi) * search);
+    // Far off, the edge's width is a pixel or so, and few looks find it.
+    float away = distance(world, f.cam.xyz);
+    int look = away < 4.0 ? 24 : away < 14.0 ? 12 : 8, taps = away < 4.0 ? 40 : away < 14.0 ? 20 : 10;
+    for (int i = 0; i < look; i++) {
+        float d = map.sample(pt, uv + vogel(i, look, phi) * search);
         if (d < z - bias) { sum += d; found++; }
     }
     if (found == 0) {
@@ -131,26 +136,47 @@ float shadow_term(float3 world, float3 n, float ndl, depth2d<float> map, constan
     float penumbra = clamp((z - blocker) * range * f.params.w * 2.0, texel * 2.5, 0.3);
     float radius = penumbra * metres_to_uv;
     float lit = 0.0;
-    for (int i = 0; i < 40; i++) lit += map.sample_compare(cmp, uv + vogel(i, 40, phi + 1.7) * radius, z - bias);
-    return lit / 40.0;
+    for (int i = 0; i < taps; i++) lit += map.sample_compare(cmp, uv + vogel(i, taps, phi + 1.7) * radius, z - bias);
+    return lit / float(taps);
 }
 
 float3 ambient_light(float3 n, constant Frame& f) {
     float t = smoothstep(-0.5, 0.5, n.y);
     float3 sky = mix(f.horizon.rgb, f.zenith.rgb, saturate(n.y) * 0.7) * 0.62;
+    // Clouds, haze and lit ground send back whiter light than the blue overhead.
+    sky = mix(float3(dot(sky, float3(0.25, 0.60, 0.15))) * float3(1.04, 1.0, 0.95), sky, 0.45);
     return mix(f.ground.rgb, sky, t);
 }
 
-// How far indoors a place is, 0 to 1: within a hand's width of the box's edge it is between.
-float indoors(float3 world, constant Frame& f) {
-    if (f.room_low.w == 0.0) return 0.0;
-    float3 in = min(world - f.room_low.xyz, f.room_high.xyz - world);
-    return smoothstep(-0.06, 0.06, min(in.x, min(in.y, in.z)));
+// The light indoors at a place, and how far indoors it is, 0 to 1.
+float4 indoors(float3 world, constant Frame& f) {
+    float4 best = float4(f.room_light.rgb, 0.0);
+    for (int i = 0; i < int(f.room_light.w); i++) {
+        float4 a = f.rooms[i * 3], b = f.rooms[i * 3 + 1], t = f.rooms[i * 3 + 2];
+        float3 d = world - a.xyz;
+        float3 in = b.xyz - abs(float3(d.x * t.x + d.z * t.y, d.y, d.z * t.x - d.x * t.y));
+        float k = smoothstep(-0.06, a.w, min(in.x, in.z)) * smoothstep(-0.06, 0.06, in.y);
+        if (k > best.w) best = float4(f.room_light.rgb * b.w, k);
+    }
+    return best;
 }
 
 // The light all around: the sky and ground outside, and the walls, floor and lamps inside.
 float3 ambient_at(float3 world, float3 n, constant Frame& f) {
-    return mix(ambient_light(n, f), f.room_light.rgb * (0.9 - 0.1 * n.y + 0.06 * n.x), indoors(world, f));
+    float4 room = indoors(world, f);
+    return mix(ambient_light(n, f), room.rgb * (0.9 - 0.1 * n.y + 0.06 * n.x), room.w);
+}
+
+constexpr sampler smooth_s(filter::linear, address::clamp_to_edge);
+
+float soft_shade(float2 frag, texture2d<float> shades, constant Frame& f) {
+    return f.screen.z > 0.0 ? shades.sample(smooth_s, frag * f.screen.xy).x : 1.0;
+}
+
+// Pale things pass light on into their own corners, so those are less dark and more coloured (Jimenez et al. 2016).
+float3 shade_colour(float open, float3 base) {
+    float3 a = 2.0404 * base - 0.3324, b = -4.7951 * base + 0.6417, c = 2.7552 * base + 0.6903;
+    return max(float3(open), ((open * a + b) * open + c) * open);
 }
 
 float3 shade(float3 world, float3 n, float3 base, float rough, float metal, float ao, constant Frame& f, depth2d<float> map, float2 frag) {
@@ -173,7 +199,7 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     float3 diffuse = base * (1.0 - metal) * (1.0 - fr) / PI;
     float3 direct = (diffuse + d * vis * fr) * ndl * sh * f.sun_color.rgb * PI;
     // Sky light: diffuse from the hemisphere, specular from the sky in the mirror direction.
-    float3 amb = ambient_at(world, n, f) * base * (1.0 - metal) * ao;
+    float3 amb = ambient_at(world, n, f) * base * (1.0 - metal) * shade_colour(ao, base);
     float3 r = reflect(-v, n);
     float4 c0 = float4(-1, -0.0275, -0.572, 0.022), c1 = float4(1, 0.0425, 1.04, -0.04);
     float4 rr = rough * c0 + c1;
@@ -181,7 +207,8 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     float2 ab = float2(-1.04, 1.04) * aa + rr.zw;
     float3 spec_env = sky_glow(float3(r.x, max(r.y, 0.0), r.z), f);
     if (r.y < 0.0) spec_env = mix(spec_env, f.ground.rgb, saturate(-r.y * 3.0));
-    spec_env = mix(spec_env, f.room_light.rgb, indoors(world, f));
+    float4 room = indoors(world, f);
+    spec_env = mix(spec_env, room.rgb, room.w);
     float occl = mix(1.0, saturate(0.4 + 0.6 * sh), 0.5) * ao;
     float3 amb_spec = spec_env * (f0 * ab.x + ab.y) * occl;
     return direct + amb + amb_spec;
@@ -195,27 +222,37 @@ float3 fog(float3 c, float3 world, constant Frame& f) {
     float3 far_color = sky_color(normalize(float3(dir.x, max(dir.y, 0.0), dir.z) + float3(0, 1e-4, 0)), f);
     return mix(c, far_color, k);
 }
+"""
 
+/// All of it: light and sky, then the patterns of surfaces, then what draws with both.
+pub const MSL: str = "$LIGHT_MSL$SURFACE_MSL$DRAW_MSL"
+
+const DRAW_MSL: str = """
 fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant Material& m [[buffer(1)]],
-                        depth2d<float> map [[texture(0)]]) {
-    float3 c = shade(in.world, in.n, m.base.rgb, m.pbr.x, m.pbr.y, 1.0, f, map, in.clip.xy);
+                        depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]]) {
+    float3 base = m.base.rgb, n = in.n;
+    float rough = m.pbr.x;
+    dress(int(m.pbr.z), in.local, in.ln, in.world, base, rough, n);
+    float3 c = shade(in.world, n, base, rough, m.pbr.y, soft_shade(in.clip.xy, shades, f), f, map, in.clip.xy);
     c = fog(c, in.world, f);
     return float4(finish(c, in.clip.xy, f), 1.0);
 }
 
 fragment float4 fs_ground(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant Material& m [[buffer(1)]],
-                          depth2d<float> map [[texture(0)]]) {
-    float3 base = m.base.rgb;
+                          depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]]) {
+    float3 base = m.base.rgb, n = in.n;
+    float rough = m.pbr.x;
+    dress(int(m.pbr.z), in.local, in.ln, in.world, base, rough, n);
     if (f.floor_p.x > 0.0) {
         // A checker of one-metre squares, fading to flat in the distance where it would shimmer.
         float2 g = in.world.xz + f.shadow.zw;
         float fade = saturate(1.0 - length(fwidth(g)) * 1.2);
         base *= 1.0 - f.floor_p.x * fade * abs(fmod(floor(g.x) + floor(g.y), 2.0));
     }
-    float ao = 1.0;
+    float ao = soft_shade(in.clip.xy, shades, f);
     float2 dxz = in.world.xz - f.contact.xy;
     ao -= f.contact.w * exp(-dot(dxz, dxz) / (f.contact.z * f.contact.z));
-    float3 c = shade(in.world, in.n, base, m.pbr.x, m.pbr.y, ao, f, map, in.clip.xy);
+    float3 c = shade(in.world, n, base, rough, m.pbr.y, ao, f, map, in.clip.xy);
     c = fog(c, in.world, f);
     return float4(finish(c, in.clip.xy, f), 1.0);
 }
@@ -330,7 +367,8 @@ fragment float4 fs_eye(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], co
     c += sun * saturate(ndl) * min(d * 0.25 * (0.025 + 0.975 * pow(1.0 - saturate(dot(v, h)), 5.0)), 60.0);
     float3 mirror = to_world * reflect(-v, n);
     float3 seen = mirror.y > 0.0 ? sky_glow(mirror, f) : mix(f.horizon.rgb, f.ground.rgb, saturate(-mirror.y * 6.0));
-    seen = mix(seen, f.room_light.rgb * (1.2 + 0.8 * mirror.y), indoors(in.world, f));
+    float4 room = indoors(in.world, f);
+    seen = mix(seen, room.rgb * (1.2 + 0.8 * mirror.y), room.w);
     float brow = 1.0 - 0.75 * smoothstep(0.35, 0.8, mirror.y);
     c += seen * fres * brow * open;
     c = fog(c, in.world, f);

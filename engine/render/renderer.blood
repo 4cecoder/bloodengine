@@ -14,11 +14,18 @@ pub struct Renderer {
     priv shadow_map: be.gfx.Texture
     priv colour: be.gfx.Texture
     priv depth: be.gfx.Texture
+    /// The picture's depth at half its size, and the soft shade found from it, rough and smoothed.
+    priv half_depth: be.gfx.Texture
+    priv shade_raw: be.gfx.Texture
+    priv shades: be.gfx.Texture
+    priv shade_pass: be.gfx.Pipeline
+    priv smooth_pass: be.gfx.Pipeline
     priv target: be.gfx.Texture
     priv sky: be.gfx.Pipeline
     priv shadow: be.gfx.Pipeline
     priv lit: be.gfx.Pipeline
     priv floor: be.gfx.Pipeline
+    priv grass: be.gfx.Pipeline
     priv eye: be.gfx.Pipeline
     priv skin: be.gfx.Pipeline
     /// The same four, for meshes that the card poses (`Mesh.posed`).
@@ -30,11 +37,25 @@ pub struct Renderer {
     priv grain: be.gfx.Texture
 }
 
-priv fn Renderer.targets(r: Renderer, width: u32, height: u32) -> (be.gfx.Texture, be.gfx.Texture, be.gfx.Texture) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+/// Makes the textures that are the picture's size, in place of any it has.
+priv fn Renderer.fit(mut r: Renderer, width: u32, height: u32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let colour = be.gfx.Gpu.texture(width, height, .Rgba8Srgb, false, true, r.samples)?
     let depth = be.gfx.Gpu.texture(width, height, .Depth32f, false, true, r.samples)?
     let target = if r.offscreen { be.gfx.Gpu.texture(width, height, .Rgba8Srgb, true, true, 1)? } else { be.gfx.NONE_TEXTURE }
-    (colour, depth, target)
+    let w = std.num.max(width / 2, 1)
+    let h = std.num.max(height / 2, 1)
+    let half_depth = be.gfx.Gpu.texture(w, h, .Depth32f, true, true, 1)?
+    let shade_raw = be.gfx.Gpu.texture(w, h, .Rgba16f, true, true, 1)?
+    let shades = be.gfx.Gpu.texture(w, h, .Rgba16f, true, true, 1)?
+    if r.colour.id != be.gfx.NONE_TEXTURE.id { for t in [r.colour, r.depth, r.target, r.half_depth, r.shade_raw, r.shades] { be.gfx.Gpu.free_texture(t) } }
+    r.colour = colour
+    r.depth = depth
+    r.target = target
+    r.half_depth = half_depth
+    r.shade_raw = shade_raw
+    r.shades = shades
+    r.width = width
+    r.height = height
 }
 
 /// `offscreen` renders to a texture and needs no window; otherwise open the window first.
@@ -92,6 +113,16 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
     floor.cull = .None
     floor.strides = [12, 12]
     floor.attributes = attrs
+    let shade_pass = be.gfx.PipelineDesc.new("$MSL$SHADE_MSL", "vs_sky", "fs_shade")
+    shade_pass.color = .Some(.Rgba16f)
+    let smooth_pass = be.gfx.PipelineDesc.new("$MSL$SHADE_MSL", "vs_sky", "fs_shade_smooth")
+    smooth_pass.color = .Some(.Rgba16f)
+    let grass = be.gfx.PipelineDesc.new("$MSL$GRASS_MSL", "vs_grass", "fs_grass")
+    grass.color = lit.color
+    grass.depth_format = lit.depth_format
+    grass.samples = samples
+    grass.depth = .Less
+    grass.depth_write = true
     let shadow = be.gfx.PipelineDesc.new(MSL, "vs_shadow", "")
     shadow.depth_format = .Some(.Depth32f)
     shadow.depth = .Less
@@ -158,30 +189,21 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
         width, height, samples, offscreen
         shadow_map: be.gfx.Gpu.texture(SHADOW_SIZE, SHADOW_SIZE, .Depth32f, true, true, 1)?
         colour: be.gfx.NONE_TEXTURE, depth: be.gfx.NONE_TEXTURE, target: be.gfx.NONE_TEXTURE
+        half_depth: be.gfx.NONE_TEXTURE, shade_raw: be.gfx.NONE_TEXTURE, shades: be.gfx.NONE_TEXTURE
+        shade_pass: be.gfx.Gpu.pipeline(shade_pass)?, smooth_pass: be.gfx.Gpu.pipeline(smooth_pass)?
         sky: be.gfx.Gpu.pipeline(sky)?, shadow: be.gfx.Gpu.pipeline(shadow)?
-        lit: be.gfx.Gpu.pipeline(lit)?, floor: be.gfx.Gpu.pipeline(floor)?, eye: be.gfx.Gpu.pipeline(eye)?, skin: be.gfx.Gpu.pipeline(skin)?, grain
+        lit: be.gfx.Gpu.pipeline(lit)?, floor: be.gfx.Gpu.pipeline(floor)?, grass: be.gfx.Gpu.pipeline(grass)?, eye: be.gfx.Gpu.pipeline(eye)?, skin: be.gfx.Gpu.pipeline(skin)?, grain
         shadow_posed: be.gfx.Gpu.pipeline(shadow_posed)?, lit_posed: be.gfx.Gpu.pipeline(lit_posed)?
         eye_posed: be.gfx.Gpu.pipeline(eye_posed)?, skin_posed: be.gfx.Gpu.pipeline(skin_posed)?
     }
-    let t = r.targets(width, height)?
-    r.colour = t.0
-    r.depth = t.1
-    r.target = t.2
+    r.fit(width, height)?
     r
 }
 
 /// Changes the picture's size (when the window does).
 pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     if width == r.width && height == r.height || width == 0 || height == 0 { return }
-    let t = r.targets(width, height)?
-    be.gfx.Gpu.free_texture(r.colour)
-    be.gfx.Gpu.free_texture(r.depth)
-    be.gfx.Gpu.free_texture(r.target)
-    r.colour = t.0
-    r.depth = t.1
-    r.target = t.2
-    r.width = width
-    r.height = height
+    r.fit(width, height)?
 }
 
 /// The sun's view of the scene: a box `shadow_radius` each way around the focus, looking down the light.
@@ -196,7 +218,7 @@ pub fn light_matrix(scene: Scene) -> be.core.Float4x4 {
 /// How far the light's depth range reaches, in metres.
 pub fn light_range(scene: Scene) -> f32 { 2.0 * scene.shadow_radius + 2.0 }
 
-priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32) -> Vec<f32> {
+priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, height: u32) -> Vec<f32> {
     let vp = camera.projection(aspect).mul(camera.view())
     let out: Vec<f32> = []
     push_matrix(mut out, vp)
@@ -225,11 +247,37 @@ priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32) -> Vec<f32> {
     out.push(0.0)
     out.push(0.0)
     out.push(0.0)
-    let inside = scene.indoors ?? Indoors { low: be.core.Vec3.ZERO, high: be.core.Vec3.ZERO }
-    push_vec4(mut out, inside.low, if scene.indoors is .Some(_) { 1.0 } else { 0.0 })
-    push_vec4(mut out, inside.high, 0.0)
-    push_vec4(mut out, scene.room_light, 0.0)
+    let n = be.core.min(scene.indoors.len().to_f32(), ROOMS.to_f32())
+    push_vec4(mut out, scene.room_light, n)
+    for i in 0..ROOMS {
+        let r = if i < scene.indoors.len() { scene.indoors[i] } else { Indoors { low: be.core.Vec3.ZERO, high: be.core.Vec3.ZERO } }
+        push_vec4(mut out, r.low.add(r.high).scale(0.5), r.soft)
+        push_vec4(mut out, r.high.sub(r.low).scale(0.5), r.light)
+        push_vec4(mut out, be.core.Vec3.new(be.core.cos(r.turn), be.core.sin(r.turn), 0.0), 0.0)
+    }
+    push_vec4(mut out, be.core.Vec3.new(1.0 / width.to_f32(), 1.0 / height.to_f32(), if scene.soft_shade { 1.0 } else { 0.0 }), 0.0)
     out
+}
+
+/// Whether any of an object may be in the view whose matrix starts at `at` in the frame's constants. `level` leaves out near and
+/// far, for the sun, since what's behind its view still casts into it.
+priv fn in_view(o: Object, consts: [f32], at: u64, level: bool) -> bool {
+    let (middle, radius) = o.mesh.ball ?? return true
+    let m = o.model
+    let p = be.core.Vec3.new(m.c0.x * middle.x + m.c1.x * middle.y + m.c2.x * middle.z + m.c3.x, m.c0.y * middle.x + m.c1.y * middle.y + m.c2.y * middle.z + m.c3.y, m.c0.z * middle.x + m.c1.z * middle.y + m.c2.z * middle.z + m.c3.z)
+    let grown = be.core.max(be.core.Vec3.new(m.c0.x, m.c0.y, m.c0.z).length(), be.core.max(be.core.Vec3.new(m.c1.x, m.c1.y, m.c1.z).length(), be.core.Vec3.new(m.c2.x, m.c2.y, m.c2.z).length()))
+    let r = radius * grown
+    // Each side of the view is a plane: the matrix's last row, plus or minus one of the others.
+    let sides: u64 = if level { 4 } else { 5 }
+    for side in 0..sides {
+        let row = side / 2
+        let sign: f32 = if side == 4 { 0.0 } else if side % 2 == 0 { 1.0 } else { -1.0 }
+        let q: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for c in 0..4u64 { q[c] = consts[at + c * 4 + 3] + sign * consts[at + c * 4 + row % 3] }
+        let long = be.core.Vec3.new(q[0], q[1], q[2]).length()
+        if q[0] * p.x + q[1] * p.y + q[2] * p.z + q[3] < -r * long { return false }
+    }
+    true
 }
 
 priv fn model_constants(o: Object) -> Vec<f32> {
@@ -238,10 +286,47 @@ priv fn model_constants(o: Object) -> Vec<f32> {
     out
 }
 
+/// Draws the depth of what's in view, small, and finds from it how open each place is to the light all around.
+priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let first = be.gfx.Pass.new()
+    first.depth = r.half_depth
+    first.clear_depth = .Some(1.0)
+    first.keep_depth = true
+    be.gfx.Gpu.begin_pass(first)?
+    // The shadow's shaders, looking from the camera in place of the sun: the third matrix is the one they use.
+    let eye = consts.clone()
+    for i in 0..16u64 { eye[32 + i] = consts[i] }
+    let set: u8 = 2
+    for o in scene.objects {
+        if !o.visible || !in_view(o, consts, 0, false) { continue }
+        let want: u8 = if o.mesh.is_posed() { 1 } else { 0 }
+        if set != want {
+            be.gfx.Gpu.set_pipeline(if want == 1 { r.shadow_posed } else { r.shadow })
+            be.gfx.Gpu.set_bias(0.0, 0.0)
+            be.gfx.Gpu.vertex_constants(0, eye)
+            set = want
+        }
+        be.gfx.Gpu.vertex_constants(1, model_constants(o))
+        o.mesh.draw(.Shadow)
+    }
+    be.gfx.Gpu.end_pass()
+    for step in 0..2u64 {
+        let p = be.gfx.Pass.new()
+        p.color = if step == 0 { r.shade_raw } else { r.shades }
+        p.clear_color = .Some((1.0, 1.0, 1.0, 1.0))
+        be.gfx.Gpu.begin_pass(p)?
+        be.gfx.Gpu.set_pipeline(if step == 0 { r.shade_pass } else { r.smooth_pass })
+        be.gfx.Gpu.set_texture(0, if step == 0 { r.half_depth } else { r.shade_raw })
+        be.gfx.Gpu.fragment_constants(0, consts)
+        be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+        be.gfx.Gpu.end_pass()
+    }
+}
+
 /// Draws one frame and shows it (in the window) or finishes it (offscreen).
 pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let aspect = r.width.to_f32() / std.num.max(r.height, 1).to_f32()
-    let consts = frame_constants(scene, camera, aspect)
+    let consts = frame_constants(scene, camera, aspect, r.width, r.height)
 
     let sp = be.gfx.Pass.new()
     sp.depth = r.shadow_map
@@ -254,7 +339,7 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
     // Which shadow pipeline is set: 0 for plain meshes, 1 for posed ones, 2 for neither yet.
     let shadow_set: u8 = 2
     for o in scene.objects {
-        if o.casts_shadow {
+        if o.casts_shadow && in_view(o, consts, 32, true) {
             let posed = if o.shadow is .Some(sm) { sm.is_posed() } else { o.mesh.is_posed() }
             let want: u8 = if posed { 1 } else { 0 }
             if shadow_set != want {
@@ -267,6 +352,8 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
     }
     be.gfx.Gpu.end_pass()
 
+    if scene.soft_shade { r.soft_shade(scene, consts)? }
+
     let pass = be.gfx.Pass.new()
     pass.color = r.colour
     pass.depth = r.depth
@@ -278,8 +365,19 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
     be.gfx.Gpu.fragment_constants(0, consts)
     be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
     be.gfx.Gpu.set_texture(0, r.shadow_map)
-    for o in scene.objects {
-        if !o.visible { continue }
+    be.gfx.Gpu.set_texture(2, r.shades)
+    // Nearest first, so that the card needn't colour what turns out to be behind something.
+    let order: Vec<(i64, u64)> = []
+    let eye = camera.position()
+    for i in 0..scene.objects.len() {
+        let o = scene.objects[i]
+        if !o.visible || !in_view(o, consts, 0, false) { continue }
+        let far: f32 = if o.floor { 1.0e9 } else if o.mesh.ball is .Some(b) { be.core.Vec3.new(o.model.c3.x, o.model.c3.y, o.model.c3.z).add(b.0).sub(eye).length() - b.1 } else { 0.0 }
+        order.push(((far * 1000.0).to_i64(), i))
+    }
+    order.sort_by_key({ k => k.0 })
+    for (_, i) in order {
+        let o = scene.objects[i]
         let posed = o.mesh.is_posed()
         be.gfx.Gpu.set_pipeline(if o.floor { r.floor } else if posed { r.lit_posed } else { r.lit })
         be.gfx.Gpu.vertex_constants(0, consts)
@@ -296,6 +394,12 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
             be.gfx.Gpu.set_texture(1, r.grain)
             o.mesh.draw(.Skin)
         }
+    }
+    if scene.lawn is .Some(lawn) {
+        be.gfx.Gpu.set_pipeline(r.grass)
+        be.gfx.Gpu.vertex_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        lawn.draw(scene.time, scene.treads, eye)
     }
     be.gfx.Gpu.end_pass()
     if r.offscreen { be.gfx.Gpu.finish() } else { be.gfx.Gpu.present() }

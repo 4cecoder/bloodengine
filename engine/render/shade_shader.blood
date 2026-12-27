@@ -1,0 +1,83 @@
+/// Soft shade where surfaces meet: how much of the light all around reaches a place, found from the picture's own depth.
+/// The method is that of Jimenez, Wu, Pesce and Jarabo, "Practical Real-Time Strategies for Accurate Indirect Occlusion"
+/// (SIGGRAPH 2016), written from its formulas.
+namespace be.render
+
+const SHADE_MSL: str = """
+constant float AO_REACH = 1.4;   // metres
+
+float3 place_at(float2 uv, float depth, constant Frame& f) {
+    float4 p = f.inv_view_proj * float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    return p.xyz / p.w - f.cam.xyz;
+}
+
+fragment float4 fs_shade(SkyOut in [[stage_in]], constant Frame& f [[buffer(0)]], depth2d<float> depth [[texture(0)]]) {
+    float2 size = float2(depth.get_width(), depth.get_height());
+    float2 uv = in.clip.xy / size;
+    float d = depth.sample(pt, uv);
+    if (d >= 1.0) return float4(1.0);
+    float3 p = place_at(uv, d, f);
+    float far = length(p);
+    // The normal from whichever neighbours are on the same surface.
+    float2 px = 1.0 / size;
+    float3 r = place_at(uv + float2(px.x, 0), depth.sample(pt, uv + float2(px.x, 0)), f) - p, l = p - place_at(uv - float2(px.x, 0), depth.sample(pt, uv - float2(px.x, 0)), f);
+    float3 t = place_at(uv + float2(0, px.y), depth.sample(pt, uv + float2(0, px.y)), f) - p, b = p - place_at(uv - float2(0, px.y), depth.sample(pt, uv - float2(0, px.y)), f);
+    float3 n = normalize(cross(dot(r, r) < dot(l, l) ? r : l, dot(t, t) < dot(b, b) ? t : b));
+    float3 v = -p / far;
+    if (dot(n, v) < 0.0) n = -n;
+    p += n * far * 0.0015;
+
+    // The reach in pixels, from how large a metre looks here.
+    float metre = length(place_at(uv + float2(8.0 * px.x, 0), d, f) - place_at(uv, d, f)) / 8.0;
+    float reach = min(AO_REACH / max(metre, 1e-6), size.y * 0.22);
+    if (reach < 1.5) return float4(1.0);
+    int2 cell = int2(in.clip.xy) & 3;
+    float turn = float((cell.x * 4 + cell.y * 7 + ((cell.x ^ cell.y) << 1)) & 15) / 16.0;
+    float jump = float((cell.x * 5 + cell.y * 3) & 7) / 8.0;
+    float sum = 0.0;
+    const int SLICES = 3, STEPS = 7;
+    for (int s = 0; s < SLICES; s++) {
+        float a = (float(s) + turn) * PI / float(SLICES);
+        float2 w = float2(cos(a), sin(a));
+        float3 dir = place_at(uv + w * px * 4.0, d, f) - place_at(uv, d, f);
+        float3 ortho = normalize(dir - v * dot(dir, v));
+        float3 axis = cross(ortho, v);
+        float3 pn = n - axis * dot(n, axis);
+        float weight = length(pn);
+        float bend = (dot(ortho, pn) >= 0.0 ? 1.0 : -1.0) * acos(clamp(dot(pn, v) / max(weight, 1e-5), -1.0, 1.0));
+        float2 horizon = float2(-1.0);
+        for (int side = 0; side < 2; side++) {
+            for (int k = 0; k < STEPS; k++) {
+                float q = (float(k) + jump) / float(STEPS);
+                float2 at = uv + (side == 0 ? -w : w) * px * (q * q * reach + 1.0);
+                if (any(at < 0.0) || any(at > 1.0)) break;
+                float3 to = place_at(at, depth.sample(pt, at), f) - p;
+                float away = length(to);
+                // What's farther than the reach fades out rather than ending in a line.
+                float c = mix(-1.0, dot(to, v) / max(away, 1e-5), saturate(1.4 - away * away * 1.4 / (AO_REACH * AO_REACH)));
+                horizon[side] = c > horizon[side] ? c : mix(horizon[side], c, 0.12);
+            }
+        }
+        float h0 = -acos(clamp(horizon.x, -1.0, 1.0)), h1 = acos(clamp(horizon.y, -1.0, 1.0));
+        h0 = bend + max(h0 - bend, -PI * 0.5);
+        h1 = bend + min(h1 - bend, PI * 0.5);
+        sum += weight * 0.25 * (-cos(2.0 * h0 - bend) + cos(bend) + 2.0 * h0 * sin(bend) - cos(2.0 * h1 - bend) + cos(bend) + 2.0 * h1 * sin(bend));
+    }
+    float open = saturate(sum / float(SLICES));
+    return float4(mix(1.0, open, smoothstep(1.5, 6.0, reach)), saturate(far / 400.0), 0.0, 1.0);
+}
+
+// Averages the four by four pixels whose patterns differ, but not across edges.
+fragment float4 fs_shade_smooth(SkyOut in [[stage_in]], texture2d<float> raw [[texture(0)]]) {
+    float2 size = float2(raw.get_width(), raw.get_height());
+    float2 uv = in.clip.xy / size;
+    float2 mid = raw.sample(pt, uv).xy;
+    float sum = 0.0, all = 0.0;
+    for (int y = -2; y < 2; y++) for (int x = -2; x < 2; x++) {
+        float2 s = raw.sample(pt, uv + float2(x, y) / size).xy;
+        float w = 1.0 / (0.002 + abs(s.y - mid.y));
+        sum += s.x * w; all += w;
+    }
+    return float4(sum / all, mid.y, 0.0, 1.0);
+}
+"""

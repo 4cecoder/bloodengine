@@ -1,0 +1,335 @@
+/// What a surface is like close up: boards with grain, bricks in mortar, tiles and grout. Each is worked out in the shader from
+/// where the surface is, in metres, so there are no pictures to load, nothing repeats, and it's sharp however close you stand.
+/// Original code.
+namespace be.render
+
+/// Give one to a material with `Material.with`. Sizes are real ones. A mesh's own space is used, so what moves takes its grain
+/// along; for flat faces the pattern runs level and upright.
+@derive(Copy, Eq)
+pub enum Surface { Plain, Planks, Grain, Brick, Tile, Asphalt, Concrete, Grass, Carpet, Vinyl, Plaster, Brushed, Stone, Weave, Paving, Cladding, Terracotta, CeilingTile, Sidewalk, Mosaic }
+
+pub const SURFACES: [Surface; 20] = [.Plain, .Planks, .Grain, .Brick, .Tile, .Asphalt, .Concrete, .Grass, .Carpet, .Vinyl, .Plaster, .Brushed, .Stone, .Weave, .Paving, .Cladding, .Terracotta, .CeilingTile, .Sidewalk, .Mosaic]
+
+pub fn Material.with(m: Material, surface: Surface) -> Material { Material { base: m.base, roughness: m.roughness, metalness: m.metalness, surface } }
+
+pub const SURFACE_NAMES: [str; 20] = ["Plain", "Planks", "Grain", "Brick", "Tile", "Asphalt", "Concrete", "Grass", "Carpet", "Vinyl", "Plaster", "Brushed", "Stone", "Weave", "Paving", "Cladding", "Terracotta", "CeilingTile", "Sidewalk", "Mosaic"]
+
+/// Reads materials, a line each: a name, red, green, blue, roughness, metalness and a surface. What's wrong is said with its line.
+pub fn read_materials(text: str) -> Result<Map<str, Material>, str> {
+    let out: Map<str, Material> = Map.new()
+    let at: u64 = 0
+    for raw in text.lines() {
+        at += 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let ws: Vec<str> = []
+        for w in line.split(" ") { if !w.is_empty() { ws.push(w.clone()) } }
+        if ws.len() != 7 { return .Err("line $at: a material is a name, five numbers and a surface") }
+        let v: Vec<f32> = []
+        for i in 1..6u64 {
+            let n = std.num.parse_f64(ws[i]) ?? return .Err("line $at: ${ws[i]} isn't a number")
+            if !(n >= 0.0 && n <= 1.0) { return .Err("line $at: ${ws[i]} isn't between 0 and 1") }
+            v.push(n.to_f32())
+        }
+        let found: Option<Surface> = .None
+        for i in 0..SURFACES.len() { if SURFACE_NAMES[i] == ws[6] { found = .Some(SURFACES[i]) } }
+        let surface = found ?? return .Err("line $at: no surface called ${ws[6]}")
+        out.insert(ws[0].clone(), Material.srgb(v[0], v[1], v[2], v[3], v[4]).with(surface))
+    }
+    .Ok(out)
+}
+
+test "materials are read by name, and a wrong line is named" {
+    assert read_materials("# x\nOak 0.5 0.4 0.3 0.6 0 Planks\n") is .Ok(m) && m.len() == 1 && (m.get("Oak") ?? Material.srgb(0.0, 0.0, 0.0, 1.0, 0.0)).surface == .Planks
+    for bad in ["Oak 0.5 0.4", "\nOak 0.5 0.4 0.3 2 0 Planks", "Oak 0.5 0.4 0.3 0.6 0 Lava"] { assert read_materials(bad) is .Err(_) }
+}
+
+/// The number that the shader knows it by.
+pub fn Surface.number(s: Surface) -> f32 {
+    for i in 0..SURFACES.len() { if SURFACES[i] == s { return i.to_f32() } }
+    0.0
+}
+
+pub const SURFACE_MSL: str = """
+float hash21(float2 p) {
+    // Adding nought makes minus nought the same as nought.
+    uint2 q = as_type<uint2>(p + 0.0);
+    uint h = q.x * 0x9E3779B1u ^ (q.y * 0x85EBCA77u + 0x27D4EB2Fu);
+    h = (h ^ (h >> 15)) * 0x2C1B3C6Du;
+    h = (h ^ (h >> 12)) * 0x297A2D39u;
+    return float((h ^ (h >> 15)) >> 8) / 16777216.0;
+}
+
+float noise2(float2 p) {
+    float2 i = floor(p), u = fract(p);
+    u = u * u * (3.0 - 2.0 * u);
+    return mix(mix(hash21(i), hash21(i + float2(1, 0)), u.x), mix(hash21(i + float2(0, 1)), hash21(i + float2(1, 1)), u.x), u.y);
+}
+
+float cloud2(float2 p) { return noise2(p) * 0.5 + noise2(p * 2.1 + 7.3) * 0.3 + noise2(p * 4.3 + 19.1) * 0.2; }
+
+// colour, height in metres, roughness
+struct Surf { float3 c; float h; float r; };
+
+// How much of something `size` metres across shows when a pixel covers `w`.
+float shows(float size, float w) { return 1.0 - smoothstep(size * 0.35, size * 1.1, w); }
+
+// 1 inside a cell of `size`, 0 in the joint of `gap` round it. `q` is the place in the cell.
+float in_cell(float2 q, float2 size, float gap, float w) {
+    float2 d = min(q, size - q);
+    float soft = max(w * 0.7, 0.0008);
+    return smoothstep(gap * 0.5 - soft, gap * 0.5 + soft, min(d.x, d.y));
+}
+
+float3 wood(float3 base, float2 p, float seed, float w, thread float& relief) {
+    // Growth rings cut lengthways make long arches; pores are short dark scratches along the grain.
+    float2 q = float2(p.x * 0.55 + seed * 37.0, p.y * 9.0 + seed * 11.0);
+    float ring = noise2(q) * 5.0 + noise2(q * float2(3.0, 2.0)) * 0.7;
+    float line = abs(fract(ring) - 0.5) * 2.0;
+    line = mix(0.5, smoothstep(0.1, 0.95, line), shows(0.012, w));
+    float pore = noise2(float2(p.x * 28.0 + seed * 91.0, p.y * 900.0));
+    pore = smoothstep(0.62, 0.9, pore) * shows(0.0022, w);
+    float streak = noise2(float2(p.x * 2.0 + seed * 5.0, p.y * 70.0)) - 0.5;
+    seed = mix(0.5, seed, shows(0.18, w));
+    relief = -0.00012 * pore - 0.00005 * line;
+    float3 c = base * (1.0 - 0.26 * line - 0.30 * pore + 0.16 * streak * shows(0.02, w));
+    return c * mix(float3(1.05, 1.0, 0.93), float3(0.97, 1.0, 1.05), seed);
+}
+
+Surf surface_at(int id, float2 p, float3 base, float rough, float w) {
+    Surf s = {base, 0.0, rough};
+    if (id == 1 || id == 2) {
+        float relief = 0.0;
+        if (id == 2) { s.c = wood(base, p, 0.37, w, relief); s.h = relief; return s; }
+        float2 size = float2(2.2, 0.185);
+        float row = floor(p.y / size.y);
+        float2 q = float2(p.x + hash21(float2(row, 3.1)) * size.x, p.y);
+        float col = floor(q.x / size.x);
+        float seed = hash21(float2(row, col) + 0.5);
+        q -= float2(col, row) * size;
+        float in = in_cell(q, size, 0.003, w);
+        s.c = wood(base * mix(0.98, mix(0.80, 1.16, seed), shows(size.y, w)), q, seed, w, relief) * mix(0.42, 1.0, mix(0.985, in, shows(0.02, w)));
+        // Long edges are eased, and no board is quite flat.
+        float edge = min(q.y, size.y - q.y);
+        s.h = relief + (in - 1.0) * 0.0012 * shows(0.02, w) - 0.0005 * (1.0 - smoothstep(0.0, 0.006, edge)) * shows(0.012, w) + 0.00025 * q.y * (seed - 0.5) * shows(0.05, w);
+        s.r = rough + 0.10 * (noise2(p * 3.0) - 0.5) + (1.0 - in) * 0.4;
+    } else if (id == 3 || id == 12) {
+        bool brick = id == 3;
+        float2 size = brick ? float2(0.225, 0.075) : float2(0.46, 0.17);
+        float row = floor(p.y / size.y);
+        float2 q = float2(p.x + (brick ? fmod(abs(row), 2.0) * 0.5 : hash21(float2(row, 7.7))) * size.x, p.y);
+        float col = floor(q.x / size.x);
+        if (!brick) {
+            // Some stones are cut in two.
+            float cut = hash21(float2(col, row) + 5.0);
+            float2 r = q - float2(col, row) * size;
+            if (cut > 0.45) { float at = size.x * (0.35 + 0.3 * fract(cut * 13.0)); if (r.x > at) { q.x = q.x - at; size.x -= at; col += 0.5; q.x = r.x - at; } else { q.x = r.x; size.x = at; } } else q.x = r.x;
+            q.y = r.y;
+        } else q -= float2(col, row) * size;
+        float seed = hash21(float2(col, row) + 0.5), tone = hash21(float2(row, col) + 9.5);
+        float rag = (noise2(p * 60.0) - 0.5) * (brick ? 0.003 : 0.008) * shows(0.02, w);
+        float in = in_cell(q + rag, size, brick ? 0.010 : 0.012, w);
+        float grit = noise2(p * 420.0) * shows(0.0035, w) + 0.5 * (1.0 - shows(0.0035, w));
+        float3 stone = base * mix(brick ? 0.72 : 0.62, brick ? 1.22 : 1.30, seed) * (0.86 + 0.28 * grit) * (0.9 + 0.2 * cloud2(p * 14.0));
+        stone *= mix(float3(1.06, 0.98, 0.92), float3(0.96, 1.0, 1.05), tone);
+        float3 mortar = float3(0.42, 0.39, 0.35) * (0.85 + 0.3 * grit);
+        float seen = shows(size.y, w);
+        s.c = mix(mix(base, mortar, 0.13), mix(mortar, stone, in), seen);
+        s.h = seen * (in * (brick ? 0.005 : 0.010) + in * grit * 0.0008 + (brick ? 0.0 : in * 0.007 * cloud2(p * 9.0 + seed * 40.0)));
+    } else if (id == 4 || id == 14 || id == 15 || id == 16 || id == 17) {
+        // Set in a grid: glazed tiles, paving slabs, metal panels, terracotta planks, ceiling tiles.
+        float2 size = id == 4 ? float2(0.30, 0.30) : id == 14 ? float2(0.90, 0.60) : id == 15 ? float2(1.50, 0.75) : id == 16 ? float2(1.20, 0.30) : float2(0.60, 0.60);
+        float gap = id == 4 ? 0.004 : id == 14 ? 0.008 : id == 15 ? 0.014 : id == 16 ? 0.010 : 0.0;
+        float row = floor(p.y / size.y);
+        float2 q = float2(p.x + ((id == 14 || id == 16) ? fmod(abs(row), 2.0) * 0.5 * size.x : 0.0), p.y);
+        float col = floor(q.x / size.x);
+        q -= float2(col, row) * size;
+        float seed = hash21(float2(col, row) + 0.5);
+        float in = gap > 0.0 ? in_cell(q, size, gap, w) : 1.0;
+        float seen = shows(gap * 3.0 + 0.004, w);
+        float fine = noise2(p * 300.0) * shows(0.005, w) + 0.5 * (1.0 - shows(0.005, w));
+        if (id == 4) {
+            s.c = mix(float3(0.50, 0.49, 0.46), base * (0.95 + 0.09 * seed) * (0.98 + 0.04 * cloud2(p * 5.0)), mix(0.975, in, seen));
+            s.r = mix(0.85, rough, in);
+            float2 d = min(q, size - q);
+            s.h = seen * (in * 0.0012 + 0.0006 * smoothstep(0.0, 0.006, min(d.x, d.y)));
+        } else if (id == 14) {
+            s.c = base * mix(0.86, 1.10, seed) * (0.84 + 0.18 * fine + 0.18 * cloud2(p * 2.0)) * mix(0.45, 1.0, mix(0.98, in, seen));
+            s.h = seen * in * 0.004 + (fine - 0.5) * 0.0004;
+        } else if (id == 15) {
+            s.c = base * (0.96 + 0.07 * seed) * mix(0.25, 1.0, mix(0.96, in, shows(0.08, w)));
+            s.h = in * 0.004 * seen;
+        } else if (id == 16) {
+            float rib = 0.5 + 0.5 * sin(q.y * 6.2831853 / 0.05);
+            float r = shows(0.05, w);
+            s.c = base * mix(0.86, 1.13, seed) * (0.90 + 0.16 * fine) * mix(0.3, 1.0, mix(0.95, in, shows(0.06, w))) * (1.0 - 0.14 * (1.0 - rib) * r);
+            s.h = in * 0.005 * seen + rib * 0.0020 * r;
+        } else {
+            float pit = smoothstep(0.70, 0.84, noise2(p * 170.0)) * shows(0.008, w);
+            s.c = base * (0.97 + 0.03 * seed) * (1.0 - 0.38 * pit);
+            s.h = -pit * 0.0009;
+        }
+    } else if (id == 5) {
+        // Stones in tar, worn paler where wheels go, with patches, sealed cracks, oil and the odd manhole.
+        float k = shows(0.012, w), k2 = shows(0.03, w);
+        float2 g = p * 95.0, gi = floor(g);
+        float stone = 1.0, tone = 0.5;
+        if (k > 0.0) {
+            stone = 9.0;
+            for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+                float2 c = gi + float2(x, y);
+                float2 at = c + 0.5 + 0.38 * (float2(hash21(c), hash21(c + 57.3)) * 2.0 - 1.0);
+                float d2 = length(g - at) / (0.75 + 0.5 * hash21(c + 11.9));
+                if (d2 < stone) { stone = d2; tone = hash21(c + 31.7); }
+            }
+        }
+        float top = 1.0 - smoothstep(0.30, 0.62, stone);
+        float wear = cloud2(p * 0.22), blot = cloud2(p * 1.3 + 9.0), oil = smoothstep(0.68, 0.92, cloud2(p * 0.7 + 40.0));
+        // Repairs: squared-off patches of a newer, darker mix with a tarred edge.
+        float2 cell = floor(p / 9.0), in9 = p - cell * 9.0;
+        float2 mid = 3.0 + 3.0 * float2(hash21(cell + 3.3), hash21(cell + 8.8)), half_ = 0.5 + 1.4 * float2(hash21(cell + 21.0), hash21(cell + 43.0));
+        float2 e = half_ - abs(in9 - mid);
+        float edge = min(e.x, e.y) + 0.03 * (noise2(p * 7.0) - 0.5);
+        bool has_patch = hash21(cell + 77.0) > 0.72;
+        float fixed_ = has_patch ? smoothstep(-0.005 - w, 0.005 + w, edge) : 0.0, seam = has_patch ? 1.0 - smoothstep(0.02, 0.045 + w, abs(edge)) : 0.0;
+        float2 cp = p * 0.55 + 0.35 * float2(noise2(p * 2.6), noise2(p * 2.6 + 9.0));
+        float crack = abs(noise2(cp) - 0.5) / 0.55, where_ = smoothstep(0.42, 0.62, noise2(p * 0.13 + 3.0));
+        float sealed_ = (1.0 - smoothstep(0.006, 0.011 + w, crack)) * where_;
+        float open_ = (1.0 - smoothstep(0.002, 0.006 + w * 0.7, abs(noise2(cp * 2.7 + 4.0) - 0.5))) * where_ * shows(0.04, w) * smoothstep(0.45, 0.6, blot);
+        float3 tar = base * 0.42;
+        float3 rock = mix(float3(0.13, 0.125, 0.12), float3(0.30, 0.285, 0.26), tone) * (base / 0.06) * 0.75;
+        float3 near = mix(tar, rock, top * (0.55 + 0.35 * wear));
+        float3 flat_ = base * (0.98 + 0.30 * wear);
+        s.c = mix(flat_, near, k) * (0.80 + 0.40 * blot) * (1.0 - 0.45 * oil * k2 - 0.25 * oil * (1.0 - k2));
+        s.c = mix(s.c, s.c * 0.62, fixed_ * 0.8);
+        s.c = mix(s.c, base * 0.22, max(seam * 0.8, max(sealed_ * 0.85, open_)));
+        s.h = k * top * 0.0030 * (1.0 - 0.5 * wear) - open_ * 0.004 + sealed_ * 0.0015 + 0.006 * cloud2(p * 0.8) + fixed_ * 0.002 * k2;
+        s.r = mix(rough, 0.50, max(oil * 0.5, max(sealed_, seam) * 0.8));
+        float2 mc = floor(p / 23.0);
+        float2 at = p - (mc + 0.25 + 0.5 * float2(hash21(mc + 5.1), hash21(mc + 6.2))) * 23.0;
+        if (hash21(mc + 91.0) > 0.55 && dot(at, at) < 0.16) {
+            float rad = length(at), rim = 1.0 - smoothstep(0.012, 0.02 + w, abs(rad - 0.345));
+            float2 t = abs(fract(at / 0.05) - 0.5);
+            float stud = smoothstep(0.30, 0.22, max(t.x, t.y)) * shows(0.03, w) * step(rad, 0.31);
+            if (rad < 0.36) { s.c = float3(0.075, 0.068, 0.062) * (0.8 + 0.5 * stud) * (0.8 + 0.4 * noise2(p * 30.0)) * (1.0 - 0.6 * rim); s.h = 0.004 * stud - 0.006 * rim; s.r = 0.45; }
+        }
+    } else if (id == 6) {
+        float fine = noise2(p * 240.0) * shows(0.006, w) + 0.5 * (1.0 - shows(0.006, w));
+        float hole = smoothstep(0.90, 0.97, noise2(p * 85.0)) * shows(0.02, w);
+        s.c = base * (0.78 + 0.34 * cloud2(p * 0.8) + 0.10 * (fine - 0.5)) * (1.0 - 0.4 * hole);
+        s.h = fine * 0.0003 - hole * 0.0020;
+        s.r = rough - 0.12 * cloud2(p * 1.7 + 11.0);
+    } else if (id == 7) {
+        // Near, blades stand on it, and it's the damp thatch between them; from afar it's the lawn's own colour.
+        float near = shows(0.05, w), field = cloud2(p * 0.12), patch_ = cloud2(p * 0.45), dry = smoothstep(0.52, 0.8, cloud2(p * 0.4 + 31.0));
+        float bits = noise2(p * 90.0) * 0.6 + noise2(p * 37.0) * 0.4;
+        float3 lawn = base * (0.80 + 0.25 * field + 0.25 * patch_);
+        lawn = mix(lawn, lawn * float3(1.50, 1.12, 0.75), dry * 0.5);
+        float3 thatch = mix(float3(0.030, 0.056, 0.012), float3(0.082, 0.100, 0.030), bits) * (0.7 + 0.5 * patch_);
+        s.c = mix(lawn, thatch, near);
+        s.h = near * bits * 0.006;
+    } else if (id == 18) {
+        // Poured sidewalk: five-foot flags with tooled edges and a broomed top, stained, chipped, and mossy in the joints.
+        float2 size = float2(1.52, 1.52), c = floor(p / size), q = p - c * size;
+        float seed = hash21(c + 0.5);
+        float2 d2 = min(q, size - q);
+        float ed = min(d2.x, d2.y), seen = shows(0.05, w);
+        float joint = 1.0 - smoothstep(0.004, 0.008 + w, ed);
+        float tooled = 1.0 - smoothstep(0.055, 0.062 + w, ed);
+        float broom = (noise2(float2(q.x * 6.0, q.y * 520.0)) - 0.5) * (1.0 - tooled) * shows(0.004, w);
+        float stain = cloud2(p * 1.1 + 5.0), drip = smoothstep(0.62, 0.85, cloud2(p * 3.3 + 17.0));
+        float sand = noise2(p * 520.0) * shows(0.003, w) + 0.5 * (1.0 - shows(0.003, w));
+        s.c = base * mix(0.88, 1.08, seed) * (0.80 + 0.34 * stain) * (1.0 - 0.18 * drip) * (0.93 + 0.14 * sand) * (1.0 + 0.12 * broom);
+        // Gum, trodden flat.
+        float2 gc = floor(p / 0.35), gp = p - (gc + 0.2 + 0.6 * float2(hash21(gc + 1.0), hash21(gc + 2.0))) * 0.35;
+        if (hash21(gc + 40.0) > 0.86) s.c *= 1.0 - 0.42 * (1.0 - smoothstep(0.012, 0.018 + w, length(gp * float2(1.0, 1.25)))) * shows(0.05, w);
+        // Some flags have cracked across.
+        if (seed > 0.8) { float line = abs(q.x - q.y * (seed * 6.0 - 5.3) - 0.5 + 0.10 * (noise2(p * 5.0) - 0.5)); s.c *= 1.0 - 0.6 * (1.0 - smoothstep(0.001, 0.004 + w, line)) * seen; }
+        s.c = mix(s.c, mix(float3(0.055, 0.050, 0.040), float3(0.050, 0.075, 0.022), smoothstep(0.45, 0.65, stain)), joint * mix(0.10, 0.92, seen));
+        s.h = seen * (-joint * 0.007 - 0.0014 * tooled * smoothstep(0.03, 0.0, ed)) + broom * 0.0006 + sand * 0.0002 + (seed - 0.5) * 0.004 * q.x * seen;
+    } else if (id == 19) {
+        // Portuguese pavement: small hand-cut stones, white limestone and black basalt laid in waves, as along Rio's beaches.
+        float2 g = p / 0.055, c = floor(g);
+        g.x += 0.5 * fmod(abs(c.y), 2.0); c = floor(g);
+        float2 q = fract(g) - 0.5 + 0.16 * (float2(hash21(c), hash21(c + 19.0)) - 0.5);
+        float2 at = (c + 0.5) * 0.055;
+        float wave = sin(at.x * 6.2831853 / 3.2) * 0.55 + at.y;
+        bool dark = fract(wave / 1.5) > 0.5;
+        float seen = shows(0.04, w), tone = hash21(c + 7.0);
+        float body = 1.0 - smoothstep(0.38, 0.47 + w * 8.0, max(abs(q.x), abs(q.y)) + 0.05 * hash21(c + 3.0));
+        float3 rock = dark ? float3(0.055, 0.055, 0.058) * mix(0.7, 1.4, tone) : base * mix(0.82, 1.08, tone);
+        s.c = mix(rock * 0.92, mix(float3(0.14, 0.12, 0.09), rock * (0.9 + 0.2 * noise2(p * 200.0)), body), seen);
+        s.h = seen * body * (0.003 + 0.002 * tone);
+        s.r = rough - 0.15 * tone * body;
+    } else if (id == 8) {
+        // Half-metre carpet tiles, each laid a quarter turn from the last.
+        float2 cell = floor(p / 0.5);
+        float2 q = p - cell * 0.5;
+        if (fmod(abs(cell.x + cell.y), 2.0) > 0.5) q = q.yx;
+        float seed = hash21(cell + 0.5);
+        float loop = (0.5 + 0.5 * sin(q.x * 6.2831853 / 0.005)) * (0.55 + 0.45 * sin(q.y * 6.2831853 / 0.007));
+        float k = shows(0.006, w);
+        float fleck = noise2(floor(q / float2(0.005, 0.021)) + cell * 17.0);
+        float band = noise2(float2(q.x * 26.0 + seed * 50.0, q.y * 2.2));
+        s.c = base * (0.80 + 0.42 * band * shows(0.04, w) + 0.21 * (1.0 - shows(0.04, w))) * (1.0 + (fleck - 0.5) * 0.5 * shows(0.012, w)) * (1.0 - 0.32 * k * (1.0 - loop));
+        s.h = k * loop * 0.0016;
+    } else if (id == 9) {
+        float a = noise2(p * 120.0), b = noise2(p * 95.0 + 31.0), k = shows(0.012, w);
+        float dark = smoothstep(0.72, 0.80, a) * k, pale = smoothstep(0.74, 0.82, b) * k;
+        s.c = base * (0.95 + 0.08 * cloud2(p * 1.5)) * (1.0 - 0.22 * dark + 0.16 * pale);
+        float seam = abs(fract(p.x / 2.0) - 0.5) * 2.0;
+        s.c *= 1.0 - 0.18 * (1.0 - smoothstep(0.001, 0.003 + w, abs(1.0 - seam))) * shows(0.02, w);
+        s.r = rough + 0.08 * (cloud2(p * 2.3) - 0.5);
+    } else if (id == 10) {
+        float k = shows(0.006, w);
+        s.h = (noise2(p * 190.0) * 0.6 + noise2(p * 90.0) * 0.4) * 0.00022 * k;
+        s.c = base * (0.975 + 0.04 * cloud2(p * 0.7));
+    } else if (id == 11) {
+        float k = shows(0.002, w);
+        float scratch = noise2(float2(p.x * 14.0, p.y * 1300.0));
+        s.c = base * (1.0 + 0.10 * (scratch - 0.5) * k);
+        s.r = rough + 0.14 * (scratch - 0.5) * k + 0.10 * (cloud2(p * 6.0) - 0.5);
+    } else if (id == 13) {
+        float2 q = p * 6.2831853 / 0.0032;
+        float k = shows(0.0032, w);
+        float over = sin(q.x) * sin(q.y);
+        s.c = base * (1.0 + 0.16 * over * k) * (0.92 + 0.16 * cloud2(p * 9.0));
+        // Cloth is never quite flat.
+        s.h = over * 0.0002 * k + 0.004 * cloud2(p * 5.0);
+    }
+    return s;
+}
+
+// Finds the pattern for a place `p` with normal `ln` in the mesh's own space, and changes the colour, roughness and world normal.
+void dress(int id, float3 p, float3 ln, float3 world, thread float3& base, thread float& rough, thread float3& n) {
+    if (id == 0) return;
+    float3 a = normalize(ln);
+    float2 q;
+    if (abs(a.y) > 0.7) q = p.xz;
+    else { float3 t = normalize(cross(float3(0, 1, 0), a)); q = float2(dot(p, t), p.y); }
+    // Doors, slats and uprights are cut with the grain going up.
+    if (id == 2 && abs(a.y) <= 0.7) q = q.yx;
+    float2 qx = dfdx(q), qy = dfdy(q);
+    float w = max(length(qx), length(qy));
+    // At a grazing look the far axis is what counts, but not wholly, or floors would go flat too soon.
+    w = mix(w, min(length(qx), length(qy)), 0.45);
+    float e = max(w * 0.6, 0.0004);
+    Surf s = surface_at(id, q, base, rough, w);
+    float hx = surface_at(id, q + float2(e, 0), base, rough, w).h, hy = surface_at(id, q + float2(0, e), base, rough, w).h;
+    base = s.c;
+    rough = clamp(s.r, 0.05, 1.0);
+    // Which way the pattern's two axes go in the world.
+    float3 wx = dfdx(world), wy = dfdy(world);
+    float det = qx.x * qy.y - qx.y * qy.x;
+    if (abs(det) < 1e-14) return;
+    float3 tu = (wx * qy.y - wy * qx.y) / det, tv = (wy * qx.x - wx * qy.x) / det;
+    float2 slope = clamp(float2(hx - s.h, hy - s.h) / e, -1.2, 1.2);
+    n = normalize(normalize(n) - tu * slope.x - tv * slope.y);
+}
+"""
+
+test "every surface has a number of its own, and a plain material stays plain" {
+    for i in 0..SURFACES.len() { assert SURFACES[i].number() == i.to_f32() }
+    let m = Material.srgb(0.5, 0.4, 0.3, 0.6, 0.0)
+    assert m.surface == .Plain && m.with(.Planks).surface == .Planks && m.with(.Planks).base.x == m.base.x
+}
