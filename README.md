@@ -28,6 +28,9 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `engine/physics` | Rigid bodies, exactly as Box3D moves them, with joints, sleep and ray casts: see [docs/PHYSICS.md](docs/PHYSICS.md) |
 | `engine/cloth` | Cloth that can't pass through a body or itself; on the processor so far, so a reference and not yet fast: see [docs/CLOTH.md](docs/CLOTH.md) |
 | `engine/life` | What makes people seem alive: moods, blinks, breathing, small eye movements, walk to sprint |
+| `engine/mind` | What people know, want, decide and say, alone and in teams; partly done: see [docs/MIND.md](docs/MIND.md) |
+| `engine/crowd` | Many people at once, skinned on the graphics card; partly done: see [docs/CROWD.md](docs/CROWD.md) |
+| `engine/place` | Buildings in 3D from a text file, storey on storey, and walking about in them |
 | `engine/trees` | 406 kinds of tree, grown from a seed exactly as TreeGen grows them: see [docs/TREES.md](docs/TREES.md) |
 | `engine/gfx` | A window and the graphics card, on Metal so far: see [docs/RENDERING.md](docs/RENDERING.md) |
 | `engine/render` | Meshes, materials, eyes, skin that sweats, sun, soft shadows and sky, on top of `gfx` |

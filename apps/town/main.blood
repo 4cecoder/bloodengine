@@ -1,0 +1,335 @@
+/// The first playable: the hospital, to walk about in. `blood run --release town.main`.
+/// W A S D to walk, Shift to run, drag or the left and right arrows to look, E to open a door or call a lift, the up and down
+/// arrows in a lift to go a floor up or down, Escape to quit.
+/// Flags: --place FILE; --shot FILE for an offscreen picture, --open to leave the top ceilings off, --level NAME for the
+/// highest storey shown, --x --y --z for where you stand (or what a picture looks at), --yaw --pitch --dist, --size WxH.
+namespace town
+
+priv struct Options { place: str, level: str, shot: str, open: bool, x: f32, y: f32, z: f32, yaw: f32, pitch: f32, dist: f32, width: u32, height: u32 }
+
+priv fn options(args: [str]) -> Option<Options> {
+    let o = Options { place: "assets/world/hospital.txt", level: "", shot: "", open: false, x: 52.0, y: 0.0, z: 93.0, yaw: 0.0, pitch: 0.0, dist: -1.0, width: 1280, height: 800 }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--open" { o.open = true; continue }
+        if i >= args.len() { return .None }
+        let v = args[i].clone()
+        i += 1
+        if a == "--place" { o.place = v }
+        else if a == "--level" { o.level = v }
+        else if a == "--shot" { o.shot = v }
+        else if a == "--size" {
+            let x = v.find("x") ?? return .None
+            o.width = (std.num.parse_u64(v[0..x]) ?? return .None).to_u32()
+            o.height = (std.num.parse_u64(v[x + 1..]) ?? return .None).to_u32()
+        } else {
+            let n = (std.num.parse_f64(v) ?? return .None).to_f32()
+            if a == "--x" { o.x = n }
+            else if a == "--y" { o.y = n }
+            else if a == "--z" { o.z = n }
+            else if a == "--yaw" { o.yaw = n }
+            else if a == "--pitch" { o.pitch = n }
+            else if a == "--dist" { o.dist = n }
+            else { return .None }
+        }
+    }
+    .Some(o)
+}
+
+priv fn material(s: be.place.Stuff) -> be.render.Material {
+    match s {
+        .Plaster => be.render.Material.srgb(0.90, 0.89, 0.85, 0.9, 0.0)
+        .Outside => be.render.Material.srgb(0.93, 0.86, 0.74, 0.92, 0.0)
+        .Tile => be.render.Material.srgb(0.70, 0.76, 0.74, 0.35, 0.0)
+        .Wood => be.render.Material.srgb(0.56, 0.40, 0.26, 0.55, 0.0)
+        .Paving => be.render.Material.srgb(0.66, 0.64, 0.60, 0.9, 0.0)
+        .Road => be.render.Material.srgb(0.27, 0.27, 0.28, 0.95, 0.0)
+        .Grass => be.render.Material.srgb(0.30, 0.42, 0.17, 0.95, 0.0)
+        .Trim => be.render.Material.srgb(0.95, 0.95, 0.93, 0.5, 0.0)
+        .Metal => be.render.Material.srgb(0.72, 0.73, 0.75, 0.35, 0.9)
+        .Cloth => be.render.Material.srgb(0.22, 0.47, 0.52, 0.9, 0.0)
+        .Sheet => be.render.Material.srgb(0.93, 0.94, 0.95, 0.85, 0.0)
+        .Plastic => be.render.Material.srgb(0.80, 0.82, 0.83, 0.45, 0.0)
+        .Leaf => be.render.Material.srgb(0.17, 0.37, 0.13, 0.6, 0.0)
+        .Screen => be.render.Material.srgb(0.05, 0.07, 0.09, 0.15, 0.0)
+        .Red => be.render.Material.srgb(0.72, 0.16, 0.12, 0.6, 0.0)
+        .Terracotta => be.render.Material.srgb(0.66, 0.29, 0.19, 0.75, 0.0)
+        .Panel => be.render.Material.srgb(0.80, 0.82, 0.84, 0.45, 0.2)
+        .Brick => be.render.Material.srgb(0.52, 0.27, 0.19, 0.92, 0.0)
+        .Stone => be.render.Material.srgb(0.55, 0.47, 0.37, 0.95, 0.0)
+        .Lamp => be.render.Material.srgb(1.0, 1.0, 0.98, 0.5, 0.0)
+        .Carpet => be.render.Material.srgb(0.40, 0.47, 0.53, 0.97, 0.0)
+    }
+}
+
+priv fn object(blocks: [be.place.Block], casts: bool) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let s = be.place.solid(blocks)
+    let parts: Vec<be.render.Part> = []
+    for (stuff, first, count) in s.runs { parts.push(be.render.Part { first, count, material: material(stuff) }) }
+    be.render.Object { mesh: be.render.Mesh.new(s.points, s.normals, s.indices, parts, false)?, model: be.core.Float4x4.IDENTITY, casts_shadow: casts, floor: false }
+}
+
+priv fn run(o: Options) -> u8 needs { be.gfx.Gpu, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError, std.sys.IoError, std.Malformed } {
+    let all = be.place.storeys(std.sys.Fs.read_text(o.place)?) catch {
+        be.mind.PlaceError { line, why } => {
+            std.sys.Stdio.eprintln("${o.place}:$line: $why")
+            return 1
+        }
+        _ => ?
+    }
+    let scene = be.render.Scene.new()
+    scene.haze = 0.0008
+    scene.shadow_radius = if o.shot.is_empty() { 34.0 } else { be.core.clamp(o.dist * 0.9, 14.0, 110.0) }
+    scene.focus = be.core.Vec3.new(o.x, o.y, o.z)
+    let (gp, gn, gi) = be.render.plane(900.0, 900.0)
+    scene.objects.push(be.render.Object { mesh: be.render.Mesh.new(gp, gn, gi, [be.render.Part { first: 0, count: gi.len().to_u32(), material: material(.Grass) }], false)?, model: be.core.Float4x4.IDENTITY, casts_shadow: false, floor: true })
+    let top: f32 = 0.0
+    let count: u64 = 0
+    let walking = o.shot.is_empty()
+    let solids: Vec<be.place.Block> = []
+    let doors: Vec<Door> = []
+    let cars = lifts(all[0])
+    // Where each storey's objects start in the scene.
+    let from: Vec<u64> = []
+    for i in 0..all.len() {
+        // With --level, that storey is the highest shown, and has no ceilings.
+        let last = all[i].name == o.level
+        let b = be.place.build_storey(all, i)
+        if walking {
+            // Linings and frames are too thin to matter.
+            for k in b.blocks { if be.core.min(k.size.x, k.size.z) >= 0.05 { solids.push(k) } }
+            for k in b.floors { solids.push(k) }
+            for k in 0..b.leaves.len() { doors.push(Door { leaf: b.leaves[k].clone(), storey: i, car: car_of(cars, all[i].place, k), open: 0.0, goal: 0.0, since: 0.0 }) }
+        } else {
+            for l in b.leaves { for k in l.blocks { b.blocks.push(k.moved(l.hinge.x, l.hinge.y, l.hinge.z, l.heading)) } }
+        }
+        count += b.blocks.len() + b.floors.len() + b.ceilings.len()
+        from.push(scene.objects.len())
+        scene.objects.push(object(b.floors, false)?)
+        scene.objects.push(object(b.blocks, true)?)
+        if !(o.open && (last || i + 1 == all.len())) && b.ceilings.len() > 0 { scene.objects.push(object(b.ceilings, true)?) }
+        top = all[i].floor + all[i].height
+        if last { break }
+    }
+    from.push(scene.objects.len())
+    std.sys.Stdio.eprintln("$count boxes in ${all.len()} storeys")
+    if walking { return walk(o, all, mut scene, be.place.Ground.new(solids), mut doors, mut cars, from)? }
+    // The renderer knows one box of rooms: the tower's when looking there, or the podium's.
+    if !o.open {
+        scene.indoors = .Some(if o.y > 19.2 { be.render.Indoors { low: be.core.Vec3.new(4.1, 19.2, 34.1), high: be.core.Vec3.new(105.9, top, 59.9) } }
+        else { be.render.Indoors { low: be.core.Vec3.new(0.1, -0.5, 0.1), high: be.core.Vec3.new(113.9, be.core.min(top, 19.1), 77.9) } })
+    }
+    let camera = be.render.Camera.orbiting(be.core.Vec3.new(o.x, o.y, o.z), be.core.max(o.dist, 0.5))
+    camera.yaw = o.yaw
+    camera.pitch = o.pitch
+    camera.fov_y = 0.9
+    let r = be.render.Renderer.new(o.width, o.height, true)?
+    r.frame(scene, camera)?
+    r.save_png(o.shot)?
+    0
+}
+
+/// A door that can swing, or slide if it's a lift's.
+priv struct Door { leaf: be.place.Leaf, storey: u64, car: Option<u64>, open: f32, goal: f32, since: f32 }
+
+@derive(Copy)
+priv struct Car { shaft: be.place.Box2, y: f32, goal: f32 }
+
+priv const LIFT_SPEED: f32 = 2.0
+priv const EYES: f32 = 1.63
+priv const KEY_A: u64 = 0
+priv const KEY_S: u64 = 1
+priv const KEY_D: u64 = 2
+priv const KEY_W: u64 = 13
+priv const KEY_DOWN: u64 = 125
+priv const KEY_UP: u64 = 126
+
+/// A car for every lift shaft that starts on the ground.
+priv fn lifts(s: be.place.Storey) -> Vec<Car> {
+    let out: Vec<Car> = []
+    for r in s.place.rooms { if r.kind == "lift" { out.push(Car { shaft: be.place.bounds(r), y: s.floor, goal: s.floor }) } }
+    out
+}
+
+/// Which lift a door belongs to.
+priv fn car_of(cars: [Car], p: be.mind.Place, door: u64) -> Option<u64> {
+    let d = p.doors[door]
+    for r in [d.a, d.b] {
+        if p.rooms[r.to_u64()].kind != "lift" { continue }
+        let b = be.place.bounds(p.rooms[r.to_u64()])
+        for i in 0..cars.len() { if be.core.abs(cars[i].shaft.x0 - b.x0) < 0.1 && be.core.abs(cars[i].shaft.y0 - b.y0) < 0.1 { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn holds(b: be.place.Box2, p: be.core.Vec3) -> bool { p.x > b.x0 && p.x < b.x1 && p.z > b.y0 && p.z < b.y1 }
+
+/// A lift car's floor, roof, and sides, about its shaft's middle.
+priv fn car_blocks(b: be.place.Box2) -> Vec<be.place.Block> {
+    let w = b.x1 - b.x0 - 0.2
+    let d = b.y1 - b.y0 - 0.2
+    let out: Vec<be.place.Block> = [be.place.block(0.0, -0.07, 0.0, w, 0.1, d, 0.0, .Carpet), be.place.block(0.0, 2.4, 0.0, w, 0.06, d, 0.0, .Lamp)]
+    for s in [-1.0f32, 1.0] {
+        out.push(be.place.block(s * (w * 0.5 - 0.02), 0.03, 0.0, 0.04, 2.4, d, 0.0, .Panel))
+        out.push(be.place.block(s * (w * 0.5 - 0.07), 0.9, 0.0, 0.03, 0.05, d - 0.2, 0.0, .Metal))
+    }
+    out
+}
+
+/// Goes from `a` towards `b` by at most `by`.
+priv fn towards(a: f32, b: f32, by: f32) -> f32 { a + be.core.clamp(b - a, -by, by) }
+
+/// Where the middle of a door's opening is.
+priv fn doorway(d: Door) -> be.core.Vec3 {
+    let half = d.leaf.blocks[0].size.x * 0.5
+    d.leaf.hinge.add(be.core.Vec3.new(half * be.core.cos(d.leaf.heading), 0.0, half * be.core.sin(d.leaf.heading)))
+}
+
+priv fn walk(o: Options, all: [be.place.Storey], mut scene: be.render.Scene, ground: be.place.Ground, mut doors: Vec<Door>, mut cars: Vec<Car>, from: [u64]) -> u8 needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let first_door = scene.objects.len()
+    for d in doors { scene.objects.push(object(d.leaf.blocks, true)?) }
+    let first_car = scene.objects.len()
+    for c in cars { scene.objects.push(object(car_blocks(c.shaft), false)?) }
+    be.gfx.Gpu.open_window(o.width, o.height, "Blood Engine", true, true)?
+    let input = be.gfx.Input.new()
+    be.gfx.Gpu.poll(mut input)
+    let r = be.render.Renderer.new(input.width, input.height, false)?
+    let body = be.place.Body { at: be.core.Vec3.new(o.x, o.y, o.z), falling: 0.0 }
+    let yaw = o.yaw
+    let pitch = o.pitch
+    let camera = be.render.Camera.orbiting(body.at, 0.5)
+    camera.near = 0.05
+    camera.fov_y = 1.0
+    let last = std.perf.now_ns()
+    while true {
+        let now = std.perf.now_ns()
+        let dt = be.core.min((now - last).to_f32() / 1.0e9, 0.05)
+        last = now
+        be.gfx.Gpu.poll(mut input)
+        if input.closed || input.pressed(be.gfx.KEY_ESCAPE) { break }
+        r.resize(input.width, input.height)?
+        if input.left || input.right {
+            yaw += input.mouse_dx * -0.004
+            pitch = be.core.clamp(pitch + input.mouse_dy * 0.004, -1.4, 1.4)
+        }
+        if input.down(be.gfx.KEY_LEFT) { yaw += 1.8 * dt }
+        if input.down(be.gfx.KEY_RIGHT) { yaw -= 1.8 * dt }
+        let on = axis(input, KEY_W, KEY_S)
+        let side = axis(input, KEY_D, KEY_A)
+        let ahead = be.core.Vec3.new(-be.core.sin(yaw), 0.0, -be.core.cos(yaw))
+        let way = ahead.scale(on).add(be.core.Vec3.new(-ahead.z, 0.0, ahead.x).scale(side))
+        let long = way.length()
+        let step = if long > 0.0 { way.scale((if input.shift { 4.2 } else { 1.5 }) * dt / long) } else { way }
+
+        // E: the nearest door within reach. A lift's opens once its car is there.
+        if input.pressed(be.gfx.KEY_E) {
+            let best: Option<u64> = .None
+            let near: f32 = 2.0
+            for i in 0..doors.len() {
+                let far = doorway(doors[i]).sub(body.at).length()
+                if far < near { near = far; best = .Some(i) }
+            }
+            if best is .Some(i) {
+                doors[i].goal = if doors[i].goal > 0.0 { 0.0 } else { 1.0 }
+                doors[i].since = 0.0
+                if doors[i].car is .Some(c) { cars[c].goal = doors[i].leaf.hinge.y }
+            }
+        }
+        let more: Vec<be.place.Block> = []
+        for i in 0..cars.len() {
+            let c = cars[i]
+            let aboard = holds(c.shaft, body.at) && be.core.abs(body.at.y - c.y) < 0.6
+            if aboard && c.y == c.goal {
+                for k in 0..all.len() {
+                    if all[k].floor != c.y { continue }
+                    if input.pressed(KEY_UP) && k + 1 < all.len() { c.goal = all[k + 1].floor }
+                    if input.pressed(KEY_DOWN) && k > 0 { c.goal = all[k - 1].floor }
+                }
+            }
+            let clear = true
+            for d in doors { if d.car == .Some(i) && d.open > 0.02 && c.y != c.goal { clear = false } }
+            if clear { c.y = towards(c.y, c.goal, LIFT_SPEED * dt) }
+            if aboard { body.at.y = c.y + 0.03 }
+            cars[i] = c
+            let mx = (c.shaft.x0 + c.shaft.x1) * 0.5
+            let mz = (c.shaft.y0 + c.shaft.y1) * 0.5
+            for b in car_blocks(c.shaft) { more.push(b.moved(mx, c.y, mz, 0.0)) }
+            scene.objects[first_car + i].model = placed(be.core.Vec3.new(mx, c.y, mz), 0.0)
+        }
+        for i in 0..doors.len() {
+            let at = doorway(doors[i])
+            let far = at.sub(body.at).length()
+            let goal = doors[i].goal
+            doors[i].since += dt
+            // Doors shut behind you, and a lift's stay shut until the car is level.
+            if goal > 0.0 && doors[i].since > 3.5 && far > 1.3 { doors[i].goal = 0.0 }
+            if doors[i].car is .Some(c) {
+                let here = cars[c].y == doors[i].leaf.hinge.y
+                if !here || cars[c].goal != cars[c].y { goal = 0.0 }
+                // Arriving opens them.
+                if here && holds(cars[c].shaft, body.at) && cars[c].goal == cars[c].y && doors[i].since > 5.0 { doors[i].goal = 1.0; doors[i].since = 0.0 }
+            }
+            doors[i].open = towards(doors[i].open, goal, 1.6 * dt)
+            let k = first_door + i
+            let seen = far < 45.0 && be.core.abs(at.y - body.at.y) < 6.0
+            scene.objects[k].visible = seen
+            scene.objects[k].casts_shadow = seen
+            if !seen { continue }
+            let hinge = doors[i].leaf.hinge
+            let wide = doors[i].leaf.blocks[0].size.x
+            let along = be.core.Vec3.new(be.core.cos(doors[i].leaf.heading), 0.0, be.core.sin(doors[i].leaf.heading))
+            scene.objects[k].model = if doors[i].car is .Some(_) { placed(hinge.add(along.scale(-wide * 0.95 * doors[i].open)), doors[i].leaf.heading) } else { placed(hinge, doors[i].leaf.heading - 1.6 * doors[i].open) }
+            if doors[i].open < 0.6 { more.push(doors[i].leaf.blocks[0].moved(hinge.x, hinge.y, hinge.z, doors[i].leaf.heading)) }
+        }
+        body = ground.walk(body, step, more, dt)
+
+        // From inside, only the storeys that could be seen are drawn.
+        let mine: u64 = 0
+        for i in 0..all.len() { if all[i].floor <= body.at.y + 0.5 { mine = i } }
+        let inside = body.at.x > 0.0 && body.at.x < 114.0 && body.at.z > 0.0 && body.at.z < 78.0 && mine < 11
+        for i in 0..all.len() {
+            for k in from[i]..from[i + 1] {
+                let seen = !inside || i + 1 >= mine && i <= mine + 1
+                scene.objects[k].visible = seen
+                if k != from[i] { scene.objects[k].casts_shadow = seen || i <= mine + 3 && i >= mine }
+            }
+        }
+        scene.indoors = .Some(if body.at.y > 19.0 { be.render.Indoors { low: be.core.Vec3.new(4.1, 19.2, 34.1), high: be.core.Vec3.new(105.9, 53.5, 59.9) } }
+        else { be.render.Indoors { low: be.core.Vec3.new(0.1, -0.5, 0.1), high: be.core.Vec3.new(113.9, 19.1, 77.9) } })
+        camera.yaw = yaw
+        camera.pitch = pitch
+        let eye = body.at.add(be.core.Vec3.new(0.0, EYES, 0.0))
+        camera.target = be.core.Vec3.new(0.0, 0.0, 0.0)
+        camera.target = eye.sub(camera.position())
+        scene.focus = body.at.add(ahead.scale(12.0))
+        r.frame(scene, camera)?
+    }
+    0
+}
+
+priv fn axis(i: be.gfx.Input, up: u64, down: u64) -> f32 {
+    let v: f32 = 0.0
+    if i.down(up) { v += 1.0 }
+    if i.down(down) { v -= 1.0 }
+    v
+}
+
+priv fn placed(at: be.core.Vec3, turn: f32) -> be.core.Float4x4 {
+    be.core.Float4x4.trs_quat(at, be.core.Quat.axis_angle(be.core.Vec3.new(0.0, 1.0, 0.0), -turn), be.core.Vec3.new(1.0, 1.0, 1.0))
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let o = options(std.os.args()) ?? {
+        std.sys.Stdio.eprintln("a flag is unknown, or has no value; see the top of apps/town/main.blood")
+        return 2
+    }
+    provide { be.gfx.Native, be.gfx.Gpu.Metal } {
+        try { run(o)? } catch {
+            be.gfx.GpuError { why } => { std.sys.Stdio.eprintln("graphics: $why"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: could not be read"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("${o.place} is not text"); 1 }
+        }
+    }
+}

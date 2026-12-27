@@ -1,0 +1,219 @@
+/// Walking about in a building: a body that walls, furniture and shut doors stop, that climbs steps and stands on floors.
+namespace be.place
+
+priv const CELL: f32 = 2.0
+/// How high a step can be taken without a jump, the body's half width, and its height.
+pub const STEP: f32 = 0.24
+pub const GIRTH: f32 = 0.24
+pub const TALL: f32 = 1.75
+
+/// Boxes that stop a body, sorted by where they stand.
+pub struct Ground {
+    blocks: Vec<Block>
+    x0: f32
+    z0: f32
+    nx: u64
+    nz: u64
+    start: Vec<u32>
+    items: Vec<u32>
+}
+
+priv fn reach(b: Block) -> (f32, f32) {
+    let c = be.core.abs(be.core.cos(b.turn))
+    let s = be.core.abs(be.core.sin(b.turn))
+    ((b.size.x * c + b.size.z * s) * 0.5, (b.size.x * s + b.size.z * c) * 0.5)
+}
+
+priv fn cell(v: f32, from: f32, n: u64) -> u64 { be.core.clamp(((v - from) / CELL).floor(), 0.0, (n - 1).to_f32()).to_u64() }
+
+pub fn Ground.new(blocks: Vec<Block>) -> Ground {
+    let lo = be.core.Vec3.new(1.0e9, 0.0, 1.0e9)
+    let hi = be.core.Vec3.new(-1.0e9, 0.0, -1.0e9)
+    for b in blocks {
+        let (rx, rz) = reach(b)
+        lo = be.core.Vec3.new(be.core.min(lo.x, b.at.x - rx), 0.0, be.core.min(lo.z, b.at.z - rz))
+        hi = be.core.Vec3.new(be.core.max(hi.x, b.at.x + rx), 0.0, be.core.max(hi.z, b.at.z + rz))
+    }
+    if blocks.len() == 0 { lo = be.core.Vec3.new(0.0, 0.0, 0.0); hi = lo }
+    let nx = ((hi.x - lo.x) / CELL).to_u64() + 1
+    let nz = ((hi.z - lo.z) / CELL).to_u64() + 1
+    let start: Vec<u32> = Vec.filled(nx * nz + 1, 0)
+    let items: Vec<u32> = []
+    // Counted first, then placed.
+    for pass in 0..2u64 {
+        let fill: Vec<u32> = if pass == 1 { Vec.filled(nx * nz, 0) } else { [] }
+        if pass == 1 {
+            for i in 0..nx * nz { start[i + 1] += start[i] }
+            items = Vec.filled(start[nx * nz].to_u64(), 0)
+        }
+        for i in 0..blocks.len() {
+            let b = blocks[i]
+            let (rx, rz) = reach(b)
+            for z in cell(b.at.z - rz, lo.z, nz)..=cell(b.at.z + rz, lo.z, nz) {
+                for x in cell(b.at.x - rx, lo.x, nx)..=cell(b.at.x + rx, lo.x, nx) {
+                    let k = z * nx + x
+                    if pass == 0 { start[k + 1] += 1 } else {
+                        items[(start[k] + fill[k]).to_u64()] = i.to_u32()
+                        fill[k] += 1
+                    }
+                }
+            }
+        }
+    }
+    Ground { blocks: blocks.clone(), x0: lo.x, z0: lo.z, nx, nz, start, items }
+}
+
+/// Where the box is nearest to `p`, level with it: how far `p` is outside it, and which way to go to get out.
+priv fn Block.away(b: Block, p: be.core.Vec3) -> (f32, be.core.Vec3) {
+    let a = b.axes()
+    let d = p.sub(b.at)
+    let u = d.dot(a[0])
+    let v = d.dot(a[2])
+    let hu = b.size.x * 0.5
+    let hv = b.size.z * 0.5
+    let ou = u - be.core.clamp(u, -hu, hu)
+    let ov = v - be.core.clamp(v, -hv, hv)
+    let far = std.f32.sqrt(ou * ou + ov * ov)
+    if far > 0.00001 { return (far, a[0].scale(ou / far).add(a[2].scale(ov / far))) }
+    // Inside: out by the nearest side.
+    let su: f32 = if u < 0.0 { -1.0 } else { 1.0 }
+    let sv: f32 = if v < 0.0 { -1.0 } else { 1.0 }
+    if hu - be.core.abs(u) < hv - be.core.abs(v) { (be.core.abs(u) - hu, a[0].scale(su)) } else { (be.core.abs(v) - hv, a[2].scale(sv)) }
+}
+
+@derive(Copy)
+pub struct Body { pub at: be.core.Vec3, pub falling: f32 }
+
+/// Moves the body by `step` (level), out of anything solid, and up or down on to what it stands on. `more` are boxes that move,
+/// such as doors and lift cars.
+pub fn Ground.walk(g: Ground, body: Body, step: be.core.Vec3, more: [Block], dt: f32) -> Body {
+    let out = body
+    // Short strides, so that nothing thin is passed over.
+    let long = std.f32.sqrt(step.x * step.x + step.z * step.z)
+    let n = (long / 0.1).ceil().to_u64() + 1
+    for _ in 0..n {
+        out.at = out.at.add(be.core.Vec3.new(step.x / n.to_f32(), 0.0, step.z / n.to_f32()))
+        for _ in 0..3u64 {
+            for k in g.around(out.at) { out.at = pushed(g.blocks[k.to_u64()], out.at) }
+            for b in more { out.at = pushed(b, out.at) }
+        }
+    }
+    let floor: f32 = -1.0e9
+    let feet = out.at
+    for k in g.around(out.at) {
+        let b = g.blocks[k.to_u64()]
+        if carries(b, feet) { floor = be.core.max(floor, b.at.y + b.size.y) }
+    }
+    for b in more { if carries(b, feet) { floor = be.core.max(floor, b.at.y + b.size.y) } }
+    floor = be.core.max(floor, 0.0)
+    if out.at.y <= floor + 0.02 {
+        // Up a step in a few frames rather than at once.
+        out.at.y = be.core.min(floor, out.at.y + 2.2 * dt)
+        if floor - out.at.y < 0.0 { out.at.y = floor }
+        out.falling = 0.0
+    } else if out.falling == 0.0 && out.at.y - floor < STEP + 0.02 {
+        out.at.y = be.core.max(floor, out.at.y - 2.2 * dt)
+    } else {
+        out.falling += 9.81 * dt
+        out.at.y = be.core.max(floor, out.at.y - out.falling * dt)
+    }
+    out
+}
+
+/// The boxes in the cells that a body at `p` touches, each once or more.
+priv fn Ground.around(g: Ground, p: be.core.Vec3) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for z in cell(p.z - GIRTH, g.z0, g.nz)..=cell(p.z + GIRTH, g.z0, g.nz) {
+        for x in cell(p.x - GIRTH, g.x0, g.nx)..=cell(p.x + GIRTH, g.x0, g.nx) {
+            let k = z * g.nx + x
+            for i in g.start[k].to_u64()..g.start[k + 1].to_u64() { out.push(g.items[i]) }
+        }
+    }
+    out
+}
+
+/// Is the box under feet at `p`, or low enough to step on to?
+priv fn carries(b: Block, p: be.core.Vec3) -> bool { b.at.y + b.size.y <= p.y + STEP && b.away(p).0 < GIRTH * 0.5 }
+
+priv fn pushed(b: Block, p: be.core.Vec3) -> be.core.Vec3 {
+    if b.at.y + b.size.y <= p.y + STEP || b.at.y >= p.y + TALL { return p }
+    let (far, way) = b.away(p)
+    if far >= GIRTH { p } else { p.add(way.scale(GIRTH - far)) }
+}
+
+priv fn go(g: Ground, from: be.core.Vec3, way: be.core.Vec3, seconds: f32, more: [Block]) -> be.core.Vec3 {
+    let b = Body { at: from, falling: 0.0 }
+    let dt: f32 = 1.0 / 60.0
+    for _ in 0..(seconds * 60.0).to_u64() { b = g.walk(b, way.scale(1.4 * dt), more, dt) }
+    b.at
+}
+
+test "a wall stops you, and you slide along it" {
+    let g = Ground.new([block(0.0, 0.0, 0.0, 10.0, 3.0, 0.2, 0.0, .Plaster)])
+    let at = go(g, be.core.Vec3.new(0.0, 0.0, -2.0), be.core.Vec3.new(0.6, 0.0, 0.8), 3.0, [])
+    assert be.core.abs(at.z + 0.1 + GIRTH) < 0.01 && at.x > 2.4
+}
+
+test "a doorway lets you through when its door is out of the way, and not when it's shut" {
+    let g = Ground.new([block(-3.0, 0.0, 0.0, 5.0, 3.0, 0.2, 0.0, .Plaster), block(3.0, 0.0, 0.0, 5.0, 3.0, 0.2, 0.0, .Plaster), block(0.0, 2.1, 0.0, 1.0, 0.9, 0.2, 0.0, .Plaster)])
+    let from = be.core.Vec3.new(0.0, 0.0, -2.0)
+    let on = be.core.Vec3.new(0.0, 0.0, 1.0)
+    assert go(g, from, on, 3.0, []).z > 1.5
+    assert go(g, from, on, 3.0, [block(0.0, 0.0, 0.0, 1.0, 2.1, 0.05, 0.0, .Wood)]).z < -0.2
+}
+
+test "you can walk up both flights of a stairwell to the next floor" {
+    let b = Box2 { x0: 0.0, y0: 0.0, x1: 6.0, y1: 7.6 }
+    let blocks = flights(b, 0.0, 4.8)
+    blocks.push(block(3.0, 4.72, LANDING * 0.5, 6.0, 0.08, LANDING, 0.0, .Stone))
+    let g = Ground.new(blocks)
+    let half = go(g, be.core.Vec3.new(1.5, 0.0, 0.5), be.core.Vec3.new(0.0, 0.0, 1.0), 5.0, [])
+    assert be.core.abs(half.y - 2.4) < 0.01
+    let turned = go(g, half, be.core.Vec3.new(1.0, 0.0, 0.0), 2.2, [])
+    let top = go(g, turned, be.core.Vec3.new(0.0, 0.0, -1.0), 4.5, [])
+    assert be.core.abs(top.y - 4.8) < 0.01 && top.z < LANDING
+}
+
+test "off an edge you fall to the ground and stop there" {
+    let g = Ground.new([block(0.0, 0.0, 0.0, 2.0, 3.0, 2.0, 0.0, .Stone)])
+    let at = go(g, be.core.Vec3.new(0.0, 3.0, 0.0), be.core.Vec3.new(1.0, 0.0, 0.0), 3.0, [])
+    assert at.x > 1.5 && at.y == 0.0
+}
+
+/// Walks to each point in turn, and gives up on one after 40 seconds.
+priv fn follow(g: Ground, from: be.core.Vec3, points: [(f32, f32)]) -> be.core.Vec3 {
+    let b = Body { at: from, falling: 0.0 }
+    let dt: f32 = 1.0 / 60.0
+    for (x, z) in points {
+        for _ in 0..2400u64 {
+            let d = be.core.Vec3.new(x - b.at.x, 0.0, z - b.at.z)
+            if d.length() < 0.1 { break }
+            b = g.walk(b, d.normalize().scale(1.4 * dt), [], dt)
+        }
+    }
+    b.at
+}
+
+test "someone can walk in at the hospital's front door, through the lobby, and up the stairs to surgery" {
+    provide { std.sys.Host } {
+        let all = storeys(std.sys.Fs.read_text("assets/world/hospital.txt")?)?
+        let solids: Vec<Block> = []
+        for i in 0..4u64 {
+            let b = build_storey(all, i)
+            for k in b.blocks { if be.core.min(k.size.x, k.size.z) >= 0.05 { solids.push(k) } }
+            for k in b.floors { solids.push(k) }
+        }
+        let g = Ground.new(solids)
+        // The west stairs, and the hall behind them that their doors open to.
+        let climb: [(f32, f32); 5] = [(7.0, 44.0), (5.5, 44.2), (5.5, 50.1), (8.5, 50.1), (8.5, 44.0)]
+        let path: Vec<(f32, f32)> = [(51.7, 90.0), (51.7, 72.0), (46.0, 62.0), (46.0, 52.1), (31.3, 52.1), (31.3, 41.8), (7.0, 41.8)]
+        for p in climb { path.push(p) }
+        let one = follow(g, be.core.Vec3.new(52.0, 0.0, 93.0), path)
+        assert be.core.abs(one.y - 4.83) < 0.02
+        let two = follow(g, one, climb)
+        assert be.core.abs(two.y - 9.63) < 0.02
+        // Out of the stairwell into the hall by the theatres.
+        let out = follow(g, two, [(7.0, 44.0), (7.0, 41.8), (20.0, 41.8)])
+        assert be.core.abs(out.y - 9.63) < 0.02 && out.x > 19.0
+    }
+}

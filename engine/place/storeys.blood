@@ -1,0 +1,238 @@
+/// A building of many storeys: each is a place of its own, stood on the one below, with stairs and shafts through them.
+namespace be.place
+
+pub struct Storey {
+    pub name: str
+    /// Height of its floor, and from there to the next.
+    pub floor: f32
+    pub height: f32
+    pub place: be.mind.Place
+    /// What each wall is faced with, by its `look=` word; empty for none.
+    pub looks: Vec<str>
+}
+
+/// The storeys of a file: its text is cut at the `level` lines. Links from one storey to another are left out, since stairs and
+/// lifts are known by their rooms. A file without `level` lines is one storey on the ground.
+pub fn storeys(text: str) -> Vec<Storey> fails { be.mind.PlaceError } {
+    let out: Vec<Storey> = []
+    let name = ""
+    let floor: f32 = 0.0
+    let height: f32 = 3.0
+    let part: Vec<str> = []
+    let looks: Vec<str> = []
+    let at: u64 = 0
+    let any = false
+    for raw in text.lines() {
+        at += 1
+        let line = raw.trim()
+        if line.starts_with("level ") {
+            if any { out.push(Storey { name: name.clone(), floor, height, place: be.mind.Place.parse(std.text.join(part, "\n"))?, looks: looks.clone() }) }
+            let ws = be.mind.words(line)
+            if ws.len() < 2 { fail be.mind.PlaceError { line: at, why: "a level needs a name: level NAME floor=0 h=3" } }
+            name = ws[1].clone()
+            floor = be.mind.number_or(ws, "floor", 0.0, at)?
+            height = be.mind.number_or(ws, "h", 3.0, at)?
+            part = []
+            looks = []
+            any = false
+            continue
+        }
+        if line.starts_with("link ") && line.contains(" kind=") { continue }
+        if line.starts_with("wall ") { looks.push(be.mind.value_of(be.mind.words(line), "look") ?? "") }
+        if line.starts_with("room ") { any = true }
+        part.push(line)
+    }
+    if any { out.push(Storey { name, floor, height, place: be.mind.Place.parse(std.text.join(part, "\n"))?, looks }) }
+    out
+}
+
+@derive(Copy)
+pub struct Box2 { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+pub fn bounds(r: be.mind.Room) -> Box2 {
+    let b = Box2 { x0: r.xs[0], y0: r.ys[0], x1: r.xs[0], y1: r.ys[0] }
+    for x in r.xs { b.x0 = be.core.min(b.x0, x); b.x1 = be.core.max(b.x1, x) }
+    for y in r.ys { b.y0 = be.core.min(b.y0, y); b.y1 = be.core.max(b.y1, y) }
+    b
+}
+
+/// The room of that kind in the storey that holds the middle of `b`.
+priv fn has(s: Storey, kind: str, b: Box2) -> bool {
+    for r in s.place.rooms { if r.kind == kind && r.contains((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5) { return true } }
+    false
+}
+
+priv fn slab(b: Box2, y: f32, thick: f32, stuff: Stuff) -> Block {
+    block((b.x0 + b.x1) * 0.5, y, (b.y0 + b.y1) * 0.5, b.x1 - b.x0, thick, b.y1 - b.y0, 0.0, stuff)
+}
+
+pub const LANDING: f32 = 1.6
+pub const STEPS: u64 = 14
+
+/// Two flights with a landing between: up along +z on the low-x side, and back on the other. `rise` is from floor to floor.
+pub fn flights(b: Box2, floor: f32, rise: f32) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let half = (b.x1 - b.x0) * 0.5
+    let tread = (b.y1 - b.y0 - 2.0 * LANDING) / STEPS.to_f32()
+    let up = rise / (2 * STEPS).to_f32()
+    for i in 0..STEPS {
+        let k = i.to_f32()
+        let z = b.y0 + LANDING + (k + 0.5) * tread
+        out.push(block(b.x0 + half * 0.5, floor + up * k, z, half - 0.1, up, tread + 0.02, 0.0, .Stone))
+        out.push(block(b.x0 + half * 1.5, floor + rise * 0.5 + up * k, b.y0 + b.y1 - z, half - 0.1, up, tread + 0.02, 0.0, .Stone))
+        // Rails beside the well, one post a step.
+        out.push(block(b.x0 + half - 0.08, floor + up * (k + 1.0), z, 0.03, 0.92, 0.03, 0.0, .Metal))
+        out.push(block(b.x0 + half + 0.08, floor + rise * 0.5 + up * (k + 1.0), b.y0 + b.y1 - z, 0.03, 0.92, 0.03, 0.0, .Metal))
+    }
+    out.push(block(b.x0 + half, floor + rise * 0.5 - 0.15, b.y1 - LANDING * 0.5, half * 2.0, 0.15, LANDING, 0.0, .Stone))
+    out
+}
+
+priv fn facing(look: str) -> Option<Stuff> {
+    if look == "terracotta" { return .Some(.Terracotta) }
+    if look == "panel" { return .Some(.Panel) }
+    if look == "brick" { return .Some(.Brick) }
+    if look == "stone" { return .Some(.Stone) }
+    .None
+}
+
+priv fn floor_of(kind: str) -> Stuff {
+    if kind == "street" || kind == "terrace" || kind == "outside" { return .Paving }
+    if kind == "ambulance_bay" || kind == "road" { return .Road }
+    if kind == "waiting" || kind == "office" || kind == "chapel" || kind == "consult" { return .Carpet }
+    if kind == "lobby" || kind == "patient" || kind == "icu" || kind == "corridor" || kind == "station" || kind == "lounge" || kind == "cafe" || kind == "reception" || kind == "staff" { return .Wood }
+    .Tile
+}
+
+priv fn in_the_open(kind: str) -> bool { kind == "street" || kind == "terrace" || kind == "ambulance_bay" || kind == "outside" }
+
+/// Level, and square to the wall.
+priv fn across(w: be.mind.Wall) -> be.core.Vec3 { be.core.Vec3.new(w.y1 - w.y2, 0.0, w.x2 - w.x1).normalize() }
+
+/// A thin layer on the side of a stretch of wall that `n` points to, from `low` above the stretch's foot.
+priv fn skin(b: Block, n: be.core.Vec3, thick: f32, low: f32, up: f32, deep: f32, stuff: Stuff) -> Block {
+    let at = b.at.add(n.scale((thick + deep) * 0.5))
+    Block { at: be.core.Vec3.new(at.x, b.at.y + low, at.z), size: be.core.Vec3.new(b.size.x, up, deep), turn: b.turn, stuff }
+}
+
+/// Lamps let into a ceiling whose underside is at `y`, a grid of tiles' edges, and slats of wood where visitors wait.
+priv fn fit_ceiling(kind: str, b: Box2, y: f32, mut out: Vec<Block>) {
+    if kind == "plant" || kind == "stairs" || kind == "lift" || kind == "shaft" { return }
+    let wide = b.x1 - b.x0
+    let deep = b.y1 - b.y0
+    if kind == "void" || kind == "lounge" {
+        // Two bands of slats along the hall.
+        let n = (wide / 0.24).to_u64()
+        for i in 0..n { out.push(block(b.x0 + (i.to_f32() + 0.5) * 0.24, y - 0.14, (b.y0 + b.y1) * 0.5, 0.11, 0.09, deep * 0.62, 0.0, .Wood)) }
+        return
+    }
+    let nx = be.core.max((wide / 2.4).round(), 1.0).to_u64()
+    let ny = be.core.max((deep / 2.4).round(), 1.0).to_u64()
+    for i in 0..nx {
+        for j in 0..ny {
+            let x = b.x0 + (i.to_f32() + 0.5) * wide / nx.to_f32()
+            let z = b.y0 + (j.to_f32() + 0.5) * deep / ny.to_f32()
+            out.push(block(x, y - 0.02, z, be.core.min(1.2, wide * 0.6), 0.02, be.core.min(0.6, deep * 0.4), 0.0, .Lamp))
+        }
+    }
+    let gx = (wide / 0.6).to_u64()
+    let gy = (deep / 0.6).to_u64()
+    for i in 1..gx { out.push(block(b.x0 + i.to_f32() * 0.6, y - 0.008, (b.y0 + b.y1) * 0.5, 0.02, 0.008, deep, 0.0, .Panel)) }
+    for j in 1..gy { out.push(block((b.x0 + b.x1) * 0.5, y - 0.008, b.y0 + j.to_f32() * 0.6, wide, 0.008, 0.02, 0.0, .Panel)) }
+}
+
+/// One storey of `all`, as boxes at its true height. Ceilings carry the floor above, and are left out over stairs that go on
+/// up, lift shafts, and rooms two storeys high.
+pub fn build_storey(all: [Storey], i: u64) -> Building {
+    let s = all[i]
+    let y = s.floor
+    let flat = build(s.place)
+    let out = Building { blocks: [], floors: [], ceilings: [], leaves: [], things: [] }
+    // `build` paints a wall by what's beside it; one with a look of its own is made again.
+    let faced: Vec<Block> = []
+    let plain = be.mind.Place { name: "", levels: [], rooms: [], walls: s.place.walls.clone(), doors: s.place.doors.clone(), windows: s.place.windows.clone(), links: [], items: [] }
+    for k in 0..plain.walls.len() {
+        let w = plain.walls[k]
+        let from = faced.len()
+        build_wall(plain, w, facing(s.looks[k]) ?? .Plaster, mut faced)
+        // Which sides are rooms: they get plaster over the facing, a skirting, and a rail where beds and trolleys go by.
+        for side in [-1.0f32, 1.0] {
+            let n = across(w).scale(side)
+            let r = s.place.room_at((w.x1 + w.x2) * 0.5 + n.x * 0.4, (w.y1 + w.y2) * 0.5 + n.z * 0.4, 0)
+            if r == be.mind.NO_ROOM || w.height < 2.0 { continue }
+            let kind = s.place.rooms[r.to_u64()].kind.clone()
+            if in_the_open(kind) { continue }
+            for i in from..faced.len() {
+                let b = faced[i]
+                if b.stuff != (facing(s.looks[k]) ?? .Plaster) || b.size.x < 0.02 { continue }
+                if facing(s.looks[k]) is .Some(_) { faced.push(skin(b, n, w.thick, 0.0, b.size.y, 0.012, .Plaster)) }
+                if b.at.y > 0.0 || b.size.y < 0.5 { continue }
+                faced.push(skin(b, n, w.thick, 0.03, 0.12, 0.022, .Trim))
+                if kind == "corridor" || kind == "ambulance_hall" { faced.push(skin(b, n, w.thick, 0.82, 0.14, 0.045, .Wood)) }
+                if kind == "patient" || kind == "icu" || kind == "treatment" || kind == "trauma" { faced.push(skin(b, n, w.thick, 0.15, be.core.min(1.0, b.size.y - 0.15), 0.018, .Wood)) }
+            }
+        }
+    }
+    for b in faced { out.blocks.push(b.moved(0.0, y, 0.0, 0.0)) }
+    for b in flat.things { out.blocks.push(b.moved(0.0, y, 0.0, 0.0)) }
+    for r in s.place.rooms {
+        let b = bounds(r)
+        let open_air = in_the_open(r.kind)
+        let shaft = r.kind == "lift" || r.kind == "shaft"
+        let from_below = i > 0 && r.kind == "stairs" && has(all[i - 1], "stairs", b)
+        if from_below { out.floors.push(slab(Box2 { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y0 + LANDING }, y, 0.03, .Stone)) }
+        else if r.kind != "void" && !(shaft && i > 0) { out.floors.push(slab(b, y, 0.03, floor_of(r.kind))) }
+        if open_air { continue }
+        let above = i + 1 < all.len()
+        let goes_on = above && (r.kind == "stairs" && has(all[i + 1], "stairs", b) || shaft && has(all[i + 1], r.kind, b) || has(all[i + 1], "void", b))
+        if !goes_on {
+            out.ceilings.push(slab(b, y + s.height - 0.3, 0.28, .Trim))
+            fit_ceiling(r.kind, b, y + s.height - 0.3, mut out.ceilings)
+        }
+        if goes_on && r.kind == "stairs" { for f in flights(b, y, s.height) { out.blocks.push(f) } }
+    }
+    for l in flat.leaves {
+        out.leaves.push(Leaf { name: l.name.clone(), hinge: be.core.Vec3.new(l.hinge.x, y, l.hinge.z), heading: l.heading, blocks: l.blocks.clone() })
+    }
+    out
+}
+
+test "stairs climb by steps a person can take, from one floor to exactly the next" {
+    let b = Box2 { x0: 4.0, y0: 43.2, x1: 10.0, y1: 50.8 }
+    let tops: Vec<f32> = []
+    for f in flights(b, 9.6, 4.8) { if f.size.z < 0.5 && f.size.x > 1.0 { tops.push(f.at.y + f.size.y) } }
+    assert tops.len() == 28
+    let best: f32 = 0.0
+    for t in tops {
+        best = be.core.max(best, t)
+        // Every step but the lowest has one at most 18 cm under it.
+        let under = false
+        for u in tops { if t - u > 0.1 && t - u < 0.18 { under = true } }
+        assert under || t < 9.6 + 0.18
+    }
+    assert be.core.abs(best - 14.4) < 0.001
+}
+
+test "a hall two storeys high has nothing between its floor and its roof" {
+    let all = storeys("""
+place Two
+level a floor=0 h=4
+room a.hall 0,0 9,0 9,9 0,9 kind=lobby
+room a.side 9,0 12,0 12,9 9,9 kind=office
+wall 0,0 12,0 h=3.7 t=0.3 look=brick
+level b floor=4 h=4
+room b.hall 0,0 9,0 9,9 0,9 kind=void
+room b.side 9,0 12,0 12,9 9,9 kind=office
+""")?
+    assert all.len() == 2 && all[1].floor == 4.0
+    let low = build_storey(all, 0)
+    let high = build_storey(all, 1)
+    let p = be.core.Vec3.new(4.0, 3.9, 4.0)
+    for b in low.ceilings { assert !b.holds(p) }
+    for b in high.floors { assert !b.holds(be.core.Vec3.new(4.0, 4.01, 4.0)) }
+    let slabs: [u64; 2] = [0, 0]
+    for b in low.ceilings { if b.size.y > 0.2 { slabs[0] += 1 } }
+    for b in high.ceilings { if b.size.y > 0.2 { slabs[1] += 1 } }
+    assert slabs[0] == 1 && high.floors.len() == 1 && slabs[1] == 2
+    assert low.blocks[0].stuff == .Brick
+}

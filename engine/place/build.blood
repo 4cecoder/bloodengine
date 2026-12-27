@@ -1,0 +1,183 @@
+/// Walls with their openings, floors, doors and furniture.
+namespace be.place
+
+pub const DOOR_HEIGHT: f32 = 2.1
+priv const LEAF: f32 = 0.045
+
+/// A door's leaf as it is when shut, and the hinge that it turns about.
+pub struct Leaf { pub name: str, pub hinge: be.core.Vec3, pub heading: f32, pub blocks: Vec<Block> }
+
+pub struct Building {
+    /// What stays put and stops people: walls and furniture.
+    pub blocks: Vec<Block>
+    /// Floors and ground, which don't.
+    pub floors: Vec<Block>
+    pub ceilings: Vec<Block>
+    pub leaves: Vec<Leaf>
+    /// The furniture alone, which is in `blocks` too.
+    pub things: Vec<Block>
+}
+
+/// An opening in a wall: from and to along it, and its bottom and top.
+@derive(Copy)
+priv struct Gap { from: f32, to: f32, low: f32, high: f32, window: bool }
+
+priv fn radians(degrees: f32) -> f32 { degrees * be.core.PI / 180.0 }
+
+/// If a stretch of `width` from (x, y) along `heading` lies in the wall, where along the wall it goes from and to.
+priv fn within(w: be.mind.Wall, x: f32, y: f32, width: f32, heading: f32) -> Option<(f32, f32)> {
+    let dx = w.x2 - w.x1
+    let dy = w.y2 - w.y1
+    let long = std.f32.sqrt(dx * dx + dy * dy)
+    if long <= 0.0 { return .None }
+    let ux = dx / long
+    let uy = dy / long
+    let ends: [(f32, f32); 2] = [(x, y), (x + width * be.core.cos(radians(heading)), y + width * be.core.sin(radians(heading)))]
+    let at: [f32; 2] = [0.0, 0.0]
+    for i in 0..2u64 {
+        let ex = ends[i].0 - w.x1
+        let ey = ends[i].1 - w.y1
+        at[i] = ex * ux + ey * uy
+        if be.core.abs(ey * ux - ex * uy) > w.thick * 0.5 + 0.02 || at[i] < -0.02 || at[i] > long + 0.02 { return .None }
+    }
+    .Some((be.core.min(at[0], at[1]), be.core.max(at[0], at[1])))
+}
+
+/// A stretch of the wall, from and to along it, low and high.
+priv fn stretch(w: be.mind.Wall, from: f32, to: f32, low: f32, high: f32, thick: f32, stuff: Stuff) -> Block {
+    let dx = w.x2 - w.x1
+    let dy = w.y2 - w.y1
+    let m = (from + to) * 0.5 / std.f32.sqrt(dx * dx + dy * dy)
+    block(w.x1 + dx * m, low, w.y1 + dy * m, to - from, high - low, thick, be.core.atan2(dy, dx), stuff)
+}
+
+pub fn build_wall(p: be.mind.Place, w: be.mind.Wall, stuff: Stuff, mut out: Vec<Block>) {
+    let gaps: Vec<Gap> = []
+    for d in p.doors {
+        if within(w, d.hinge_x, d.hinge_y, d.width, d.heading) is .Some(at) { gaps.push(Gap { from: at.0, to: at.1, low: 0.0, high: DOOR_HEIGHT, window: false }) }
+    }
+    for v in p.windows {
+        let x = v.x - 0.5 * v.width * be.core.cos(radians(v.heading))
+        let y = v.y - 0.5 * v.width * be.core.sin(radians(v.heading))
+        if within(w, x, y, v.width, v.heading) is .Some(at) { gaps.push(Gap { from: at.0, to: at.1, low: v.sill, high: v.sill + v.height, window: true }) }
+    }
+    for i in 1..gaps.len() {
+        let k = i
+        while k > 0 && gaps[k].from < gaps[k - 1].from {
+            let g = gaps[k]
+            gaps[k] = gaps[k - 1]
+            gaps[k - 1] = g
+            k -= 1
+        }
+    }
+    let dx = w.x2 - w.x1
+    let dy = w.y2 - w.y1
+    let long = std.f32.sqrt(dx * dx + dy * dy)
+    // The ends reach into the corners.
+    let done = -w.thick * 0.5
+    for g in gaps {
+        if g.from > done { out.push(stretch(w, done, g.from, 0.0, w.height, w.thick, stuff)) }
+        if g.low > 0.0 { out.push(stretch(w, g.from, g.to, 0.0, g.low, w.thick, stuff)) }
+        if g.high < w.height { out.push(stretch(w, g.from, g.to, g.high, w.height, w.thick, stuff)) }
+        // A frame, a little proud of the wall.
+        let deep = w.thick + 0.03
+        let post: Stuff = if g.window { .Trim } else { .Wood }
+        out.push(stretch(w, g.from - 0.05, g.from + 0.01, g.low, g.high, deep, post))
+        out.push(stretch(w, g.to - 0.01, g.to + 0.05, g.low, g.high, deep, post))
+        out.push(stretch(w, g.from - 0.05, g.to + 0.05, g.high - 0.01, g.high + 0.05, deep, post))
+        if g.window {
+            out.push(stretch(w, g.from - 0.08, g.to + 0.08, g.low - 0.04, g.low + 0.01, w.thick + 0.12, post))
+            let m = (g.from + g.to) * 0.5
+            out.push(stretch(w, m - 0.02, m + 0.02, g.low, g.high, 0.05, post))
+        }
+        done = be.core.max(done, g.to)
+    }
+    out.push(stretch(w, done, long + w.thick * 0.5, 0.0, w.height, w.thick, stuff))
+}
+
+/// A door's leaf. One of 1.6 m or more is drawn as a pair would be, with handles in the middle.
+priv fn leaf_of(d: be.mind.Door, stuff: Stuff) -> Leaf {
+    let w = d.width - 0.02
+    let leaf: Vec<Block> = [block(w * 0.5 + 0.01, 0.035, 0.0, w, DOOR_HEIGHT - 0.045, LEAF, 0.0, stuff)]
+    let grip = if w > 1.55 { w * 0.5 + 0.1 } else { w - 0.07 }
+    for s in [-1.0f32, 1.0] {
+        leaf.push(block(grip, 1.0, s * 0.045, 0.02, 0.02, 0.05, 0.0, .Metal))
+        leaf.push(block(grip - 0.05, 1.0, s * 0.065, 0.12, 0.02, 0.015, 0.0, .Metal))
+        if w > 1.55 { leaf.push(block(w * 0.5, 0.035, s * 0.02, 0.02, DOOR_HEIGHT - 0.045, 0.012, 0.0, .Screen)) }
+    }
+    Leaf { name: d.name.clone(), hinge: be.core.Vec3.new(d.hinge_x, 0.0, d.hinge_y), heading: radians(d.heading), blocks: leaf }
+}
+
+/// Everything in the place. Rooms whose corners don't make a rectangle along the axes get the floor of the smallest that holds them.
+pub fn build(p: be.mind.Place) -> Building {
+    let out = Building { blocks: [], floors: [], ceilings: [], leaves: [], things: [] }
+    for w in p.walls {
+        // A wall with the open air on either side is painted for it.
+        let mx = (w.x1 + w.x2) * 0.5
+        let my = (w.y1 + w.y2) * 0.5
+        let outer = false
+        for s in [-1.0f32, 1.0] {
+            let long = be.core.max(std.f32.sqrt((w.x2 - w.x1) * (w.x2 - w.x1) + (w.y2 - w.y1) * (w.y2 - w.y1)), 0.001)
+            let r = p.room_at(mx - (w.y2 - w.y1) / long * 0.4 * s, my + (w.x2 - w.x1) / long * 0.4 * s, 0)
+            if r == be.mind.NO_ROOM || p.rooms[r.to_u64()].kind == "outside" { outer = true }
+        }
+        build_wall(p, w, if outer { .Outside } else { .Plaster }, mut out.blocks)
+    }
+    for r in p.rooms {
+        let x0 = r.xs[0]
+        let x1 = r.xs[0]
+        let y0 = r.ys[0]
+        let y1 = r.ys[0]
+        for x in r.xs { x0 = be.core.min(x0, x); x1 = be.core.max(x1, x) }
+        for y in r.ys { y0 = be.core.min(y0, y); y1 = be.core.max(y1, y) }
+        let outside = r.kind == "outside" || r.kind == "road" || r.kind == "grass"
+        let stuff: Stuff = if r.kind == "road" { .Road } else if r.kind == "grass" { .Grass } else if outside { .Paving } else if r.kind == "home" || r.kind == "staff" { .Wood } else { .Tile }
+        let thick: f32 = if r.kind == "road" { 0.01 } else if r.kind == "grass" { 0.02 } else { 0.03 }
+        out.floors.push(block((x0 + x1) * 0.5, 0.0, (y0 + y1) * 0.5, x1 - x0, thick, y1 - y0, 0.0, stuff))
+        if !outside { out.ceilings.push(block((x0 + x1) * 0.5, 3.0, (y0 + y1) * 0.5, x1 - x0 + 0.2, 0.15, y1 - y0 + 0.2, 0.0, .Trim)) }
+    }
+    for d in p.doors { out.leaves.push(leaf_of(d, .Wood)) }
+    for i in p.items {
+        let turn = radians(i.heading)
+        for b in furniture(i.kind) {
+            out.things.push(b.moved(i.x, 0.0, i.y, turn))
+            out.blocks.push(b.moved(i.x, 0.0, i.y, turn))
+        }
+    }
+    out
+}
+
+priv fn solid_at(b: Building, x: f32, y: f32) -> bool {
+    for k in b.blocks { if k.holds(be.core.Vec3.new(x, y, 4.0)) { return true } }
+    false
+}
+
+test "a wall has a hole where its door is, and wall above it and beside it" {
+    let p = be.mind.Place.parse("""
+place Two rooms
+room a 0,0 5,0 5,4 0,4
+room b 0,4 5,4 5,8 0,8
+wall 0,4 5,4 h=3 t=0.2
+door d rooms=a,b hinge=2,4 width=1 heading=0
+window 4,4 width=0.8 heading=0 sill=1 h=1
+""")?
+    let b = build(p)
+    assert !solid_at(b, 2.5, 1.0) && !solid_at(b, 2.1, 2.0) && solid_at(b, 2.5, 2.5) && solid_at(b, 1.5, 1.0) && solid_at(b, 3.2, 1.0)
+    // The window has wall under and over it. Its bar is in the middle.
+    assert !solid_at(b, 3.8, 1.5) && solid_at(b, 3.8, 0.5) && solid_at(b, 3.8, 2.5) && solid_at(b, 4.0, 1.5)
+    assert b.leaves.len() == 1 && b.floors.len() == 2 && b.ceilings.len() == 2
+}
+
+test "every face of a box looks out of it" {
+    let s = solid([block(1.0, 0.5, 2.0, 1.0, 2.0, 0.4, 0.7, .Wood), block(-3.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, .Tile)])
+    assert s.points.len() == 44 && s.indices.len() == 66 && s.runs.len() == 2
+    for t in 0..s.indices.len() / 3 {
+        let a = s.points[s.indices[t * 3].to_u64()]
+        let b = s.points[s.indices[t * 3 + 1].to_u64()]
+        let c = s.points[s.indices[t * 3 + 2].to_u64()]
+        let n = b.sub(a).cross(c.sub(a)).normalize()
+        assert n.dot(s.normals[s.indices[t * 3].to_u64()]) > 0.999
+        let middle = if a.x > -1.0 { be.core.Vec3.new(1.0, 1.5, 2.0) } else { be.core.Vec3.new(-3.0, 0.5, 0.0) }
+        assert a.sub(middle).dot(n) > 0.0
+    }
+}
