@@ -145,6 +145,14 @@ This map is permanent: every game has the same one, and detail is added to it ov
 people and players can go everywhere in it; it gets close detail from the start. The land around it is made from height maps, with
 varied ground textures, and filled in later.
 
+## Buildings that look real up close
+
+- **Glass:** see-through, tinted, with reflections that grow at a slant; mirrors; frosted and wired glass; rain and fingers on it.
+- **Lights:** ceiling panels, lamps and signs that light the room they're in, with their own colour, and can be switched off.
+- **Surfaces:** wood boards with grain and gaps, tiles with grout, brick, stone, terracotta panels, carpet, brushed metal, painted
+  plaster. Made from patterns in the shader, varied from place to place, so nothing repeats and little is stored.
+- **Small things:** bevelled edges that catch the light, joints, screws, hinges, sockets, switches, vents, scuffs, dust, stains.
+
 ## Bodies that act and get hurt
 
 - **Nothing passes through anything.** Each body part has a solid shape. An animation is only a wish: before it's drawn, hands,
