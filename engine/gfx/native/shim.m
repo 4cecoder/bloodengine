@@ -71,12 +71,24 @@ static NSWindow *win;
 static BgView *view;
 static CAMetalLayer *layer;
 static BgDelegate *delegate;
-static int closed, buttons;
+static int closed, buttons, held;
+static float sharpness = 8;
 static float mouse_dx, mouse_dy, scroll_acc;
 static unsigned char down[256], pressed[256];
 @implementation BgDelegate
 - (BOOL)windowShouldClose:(id)s { closed = 1; return NO; }
 @end
+
+static void hold(int on) {
+    if (on == held) return;
+    held = on;
+    CGAssociateMouseAndMouseCursorPosition(!on);
+    if (on) [NSCursor hide]; else [NSCursor unhide];
+}
+// Hides the pointer and keeps it still, so that looking round never runs out of desk.
+void bg_hold_mouse(int on) { hold(on && win && win.isKeyWindow); }
+// The most pixels a point gets, on screens that have several.
+void bg_sharpness(float most) { if (most > 0) sharpness = most; }
 
 // flags: 1 take focus, 2 no vsync
 int bg_window(int w, int h, const unsigned char *title, int flags) {
@@ -131,7 +143,8 @@ void bg_poll(float *st, unsigned char *keys) {
             [NSApp sendEvent:e];
         }
     }
-    float s = (float)win.backingScaleFactor;
+    if (held && !win.isKeyWindow) hold(0);
+    float s = MIN((float)win.backingScaleFactor, sharpness);
     NSSize b = view.bounds.size;
     layer.contentsScale = s;
     layer.drawableSize = CGSizeMake(b.width * s, b.height * s);
@@ -139,10 +152,11 @@ void bg_poll(float *st, unsigned char *keys) {
     st[0] = b.width * s; st[1] = b.height * s; st[2] = s; st[3] = closed;
     st[4] = p.x * s; st[5] = (b.height - p.y) * s; st[6] = mouse_dx; st[7] = mouse_dy; st[8] = scroll_acc;
     st[9] = buttons; st[10] = win.isKeyWindow; st[11] = (NSEvent.modifierFlags & NSEventModifierFlagShift) != 0;
+    st[12] = held;
     for (int i = 0; i < 256; i++) keys[i] = down[i] | (pressed[i] << 1);
 }
 
-void bg_close(void) { if (win) { [win orderOut:nil]; win = nil; } }
+void bg_close(void) { hold(0); if (win) { [win orderOut:nil]; win = nil; } }
 
 // ---- resources ----
 int bg_buffer(int size, int dynamic) {

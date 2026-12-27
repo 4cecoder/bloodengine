@@ -15,6 +15,8 @@ int bg_init(void) { return 0; }
 int bg_window(int w, int h, const unsigned char *title, int flags) { (void)w; (void)h; (void)title; (void)flags; return 0; }
 void bg_poll(float *st, unsigned char *keys) { (void)st; (void)keys; }
 void bg_close(void) { }
+void bg_hold_mouse(int on) { (void)on; }
+void bg_sharpness(float most) { (void)most; }
 int bg_buffer(int size, int dynamic) { (void)size; (void)dynamic; return 0; }
 int bg_buffer_write(int ix, int offset, const void *data, int n) { (void)ix; (void)offset; (void)data; (void)n; return 0; }
 int bg_texture(int w, int h, int fmt, int usage, int samples) { (void)w; (void)h; (void)fmt; (void)usage; (void)samples; return 0; }
