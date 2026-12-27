@@ -25,7 +25,7 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `engine/human` | People of any shape, face and pose: see [docs/HUMAN.md](docs/HUMAN.md) |
 | `engine/anim` | Animation clips, blended and layered: see [docs/ANIMATION.md](docs/ANIMATION.md) |
 | `engine/ik` | Feet on any ground, eyes and head that follow, hands that reach: see [docs/ANIMATION.md](docs/ANIMATION.md) |
-| `engine/physics` | Rigid bodies, exactly as Box3D moves them; joints to come: see [docs/PHYSICS.md](docs/PHYSICS.md) |
+| `engine/physics` | Rigid bodies, exactly as Box3D moves them, with joints, sleep and ray casts: see [docs/PHYSICS.md](docs/PHYSICS.md) |
 | `engine/life` | What makes people seem alive: moods, blinks, breathing, small eye movements, walk to sprint |
 | `engine/trees` | 406 kinds of tree, grown from a seed exactly as TreeGen grows them: see [docs/TREES.md](docs/TREES.md) |
 | `engine/gfx` | A window and the graphics card, on Metal so far: see [docs/RENDERING.md](docs/RENDERING.md) |
@@ -45,5 +45,6 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 |---|---|---|
 | PurrNet Cheetah | Netcode, game state, deterministic math | [MIT](licenses/PurrNet-Cheetah-MIT.txt) |
 | Google GNM | The human models and their code | [Apache 2.0](licenses/Google-GNM-Apache-2.0.txt) |
+| MakeHuman | The toes, from its body mesh | [CC0](licenses/MakeHuman-assets-CC0-1.0.txt) |
 | NeuralShaders | Skin, sweat and water on it | [Apache 2.0](licenses/NeuralShaders-Apache-2.0.txt) |
 | Box3D | Physics | [MIT](licenses/Box3D-MIT.txt) |

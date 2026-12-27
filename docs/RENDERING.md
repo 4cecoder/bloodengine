@@ -46,8 +46,8 @@ Posing the body on the CPU is 2.5 to 3.5 ms (`Model.pose` plus normals), upload 
 
 ## Known flaws and what's next
 
-- The head has no hair yet, only brows and lashes. Skin, lips and fingernails work; the feet have
-  no toes, because the model has none.
+- The head has no hair yet, only brows and lashes. Skin, lips and fingernails work; toenails
+  have their shape but are still drawn as skin.
 - Shadows cover a 3.5 m radius around the figure: one map, no cascades. Long shadows are cut off past it.
 - Materials have no textures or normal maps yet. Only skin has one, for its pores.
 - Next: skinning on the card (upload bone matrices, not vertices); cascades; a real sky model (`reference/sky`);

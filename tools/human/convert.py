@@ -1,6 +1,8 @@
 """Turns Google's GNM weights (.npz) into the file engine/human loads.
 
-usage: convert.py gnm_body.npz out.behuman [head_sparse_68.txt]
+usage: convert.py gnm_body.npz out.behuman [head_sparse_68.txt | base.obj]
+
+With MakeHuman's base.obj the body gets its feet, which have toes (see feet.py).
 
 Little-endian. Blendshapes are nearly all of the model, and most move only part of the mesh: each keeps
 the runs of vertices it moves, as 16-bit fractions of its largest move (off by under 4 micrometres).
@@ -9,6 +11,8 @@ the runs of vertices it moves, as 16-bit fractions of its largest move (off by u
 import sys
 
 import numpy as np
+
+from feet import give_feet
 
 MAGIC = b"BEHUMAN2"
 
@@ -122,8 +126,10 @@ if __name__ == "__main__":
     if len(sys.argv) not in (3, 4):
         raise SystemExit(__doc__)
     with np.load(sys.argv[1], allow_pickle=False) as npz:
-        points = np.loadtxt(sys.argv[3]) if len(sys.argv) == 4 else np.zeros((0, 6))
-        result = convert({key: npz[key] for key in npz.files}, points)
+        extra = sys.argv[3] if len(sys.argv) == 4 else ""
+        points = np.loadtxt(extra) if extra.endswith(".txt") else np.zeros((0, 6))
+        data = {key: npz[key] for key in npz.files}
+        result = convert(give_feet(data, extra) if extra.endswith(".obj") else data, points)
     with open(sys.argv[2], "wb") as out:
         out.write(result)
     print(f"{sys.argv[2]}: {len(result) / 1e6:.1f} MB")

@@ -4,6 +4,10 @@
 `69a73d4e70c0daacdb2af9e71cc8e52260868781`: a body (37,105 vertices, 64 joints) and a more detailed set of
 identities for a head alone (17,821 vertices, 4 joints).
 
+GNM's feet end like mittens. `tools/human/feet.py` cuts them just behind the toes and sews on the toes of MakeHuman's body (CC0),
+in more detail. How GNM's feet differ between people carries over to them. The other 35,884 vertices are GNM's, unmoved; the body
+the engine loads has 62,042. Toes bend together, at GNM's one toe joint: they have no joints of their own yet.
+
 ```blood
 let shape = body.shape(body.random_identity(mut random, 0.8))      // Once a person
 body.express(mut shape, faces.sample(mut random, [Amount { of: "happy", is: 1.0 }])?)

@@ -62,7 +62,7 @@ decide for themselves. In order:
 | Make-up, nails, beards, freckles, moles, veins | Next: layers in the skin, and more strands | `neural-shaders` |
 | Clothes: each piece a thing of its own, worn in layers and slots (shirt, jacket, coat, trousers, socks, shoes, hat, gloves, bag), put on, taken off, dropped, traded, on any body shape. Underwear always stays on. Skin under them isn't drawn | After the cloth | `open-cloth-sim`, `human-gen` |
 | Cloth that hangs, folds and swings | In progress | `nedo`, `tiny-nedo` |
-| Feet with five toes and their nails: Google's body has none, and carving them out of its mesh looked bad, so a properly sculpted foot is joined on, with bones for the toes | Next | `human-gen` |
+| Feet with five toes | Works: `tools/human/feet.py`. Bones for each toe and drawn toenails are next | MakeHuman's body mesh (CC0) |
 | A muscle and fat layer over Google's body: calves, thighs, seat, back, chest, arms, collarbones and knuckles closer to real anatomy, by build, and moving as muscles tighten | After the nails | Ours |
 | Beards and stubble that grow by the day; fine hair on arms and legs | With the strands | Ours |
 | Freckles, moles, scars and tan lines | After the nails | Ours |
@@ -202,6 +202,10 @@ and pasts, who owns which shop, what lies where, the weather to come, and what i
   street clinic at night, a surgeon and a nurse, someone brought in with a severed forearm on ice." The NPCs then act it out
   with what they know and have; nobody animates it by hand. The same scene and seed always play the same way, so it can be
   watched again, paused, slowed, seen from anywhere, and used as a test.
+- **Cutscenes are the same thing with marks and a camera.** The file can also say who must be where by when, what has to be said or
+  done, and how it's filmed: "close on the nurse as she sees him", "follow the stretcher". Between the marks people still act for
+  themselves, with their own faces, hands and habits, so a scene of ten lines looks acted. The camera knows the usual rules of
+  film: who to look at, when to cut, which side to stay on. In the game itself such scenes are seen through your own eyes.
 - **Save and see it.** Change a scene, a person, a material or a shader, and the running world changes within a second.
 - **One command each**: `new`, `run`, `watch`, `test`, `shot`. One small runnable example for every feature.
 - **Artists use their own tools**: Blender in, with glTF and images picked up as they're saved. Problems are said in plain words
