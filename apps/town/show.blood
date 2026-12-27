@@ -1,0 +1,169 @@
+/// The town as things to draw.
+namespace town
+
+/// The lawn lies a little lower than roads, or they'd flicker into each other from afar.
+priv const LAWN: f32 = -0.05
+
+struct Shown {
+    scene: be.render.Scene
+    /// Where each storey's objects start, and which of all cast shadows.
+    from: Vec<u64>
+    casts: Vec<bool>
+    first_door: u64
+    first_car: u64
+}
+
+/// The materials file's, in the order of `be.place.STUFFS`. One it doesn't name is bright pink, to be seen.
+fn kit_of(text: str) -> Result<Vec<be.render.Material>, str> {
+    let m = match be.render.read_materials(text) { .Ok(m) => m, .Err(why) => return .Err(why) }
+    let out: Vec<be.render.Material> = []
+    for n in be.place.STUFF_NAMES { out.push(m.get(n) ?? be.render.Material.srgb(1.0, 0.0, 0.8, 0.6, 0.0)) }
+    .Ok(out)
+}
+
+priv fn number_of(s: be.place.Stuff) -> u64 {
+    for i in 0..be.place.STUFFS.len() { if be.place.STUFFS[i] == s { return i } }
+    0
+}
+
+priv fn object(blocks: [be.place.Block], casts: bool, kit: [be.render.Material]) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    mesh_of(be.place.solid(blocks), casts, kit)?
+}
+
+/// The boxes in tiles, an object each, so that only those in view are drawn.
+priv fn tiled(blocks: [be.place.Block], casts: bool, tile: f32, kit: [be.render.Material], mut out: Vec<be.render.Object>) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let where_: Map<u64, u64> = Map.new()
+    let tiles: Vec<Vec<be.place.Block>> = []
+    for b in blocks {
+        let key = ((b.at.x / tile).floor() + 5000.0).to_u64() * 10000 + ((b.at.z / tile).floor() + 5000.0).to_u64()
+        let k = where_.get(key) ?? tiles.len()
+        if k == tiles.len() { tiles.push([]); where_.insert(key, k) }
+        tiles[k].push(b)
+    }
+    for t in tiles { out.push(object(t, casts, kit)?) }
+}
+
+priv fn mesh_of(s: be.place.Solid, casts: bool, kit: [be.render.Material]) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let parts: Vec<be.render.Part> = []
+    for (stuff, first, count) in s.runs { parts.push(be.render.Part { first, count, material: kit[number_of(stuff)] }) }
+    be.render.Object { mesh: be.render.Mesh.new(s.points, s.normals, s.indices, parts, false)?, model: be.core.Float4x4.IDENTITY, casts_shadow: casts, floor: false }
+}
+
+priv fn placed(at: be.core.Vec3, turn: f32) -> be.core.Float4x4 {
+    be.core.Float4x4.trs_quat(at, be.core.Quat.axis_angle(be.core.Vec3.new(0.0, 1.0, 0.0), -turn), be.core.Vec3.new(1.0, 1.0, 1.0))
+}
+
+/// `open` leaves the highest ceilings off.
+fn show(t: Town, kit: [be.render.Material], open: bool) -> Shown needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let scene = be.render.Scene.new()
+    scene.haze = 0.0008
+    let (gp, gn, gi) = be.render.plane(900.0, 900.0)
+    scene.objects.push(be.render.Object { mesh: be.render.Mesh.new(gp, gn, gi, [be.render.Part { first: 0, count: gi.len().to_u32(), material: kit[number_of(.Grass)] }], false)?, model: placed(be.core.Vec3.new(0.0, LAWN, 0.0), 0.0), casts_shadow: false, floor: true })
+    let bare = be.place.Bare.new(-300.0, -230.0, 340.0, 270.0, 0.2)
+    let from: Vec<u64> = []
+    for i in 0..t.built.len() {
+        if i == 0 { bare.clear_blocks(t.built[i].floors) }
+        from.push(scene.objects.len())
+        tiled(t.built[i].floors, false, 40.0, kit, mut scene.objects)?
+        tiled(t.built[i].blocks, true, 24.0, kit, mut scene.objects)?
+        if !(open && i + 1 == t.built.len()) { tiled(t.built[i].ceilings, true, 40.0, kit, mut scene.objects)? }
+    }
+    from.push(scene.objects.len())
+    let g = t.grounds
+    if g.flats.len() > 0 { scene.objects.push(mesh_of(g.floor(), false, kit)?) }
+    tiled(g.blocks, true, 48.0, kit, mut scene.objects)?
+    // Cars by the place they stand in, as with boxes.
+    let where_: Map<u64, u64> = Map.new()
+    let lots: Vec<Vec<be.place.Car>> = []
+    for c in g.cars {
+        let key = ((c.at.x / 30.0).floor() + 5000.0).to_u64() * 10000 + ((c.at.z / 30.0).floor() + 5000.0).to_u64()
+        let k = where_.get(key) ?? lots.len()
+        if k == lots.len() { lots.push([]); where_.insert(key, k) }
+        lots[k].push(c)
+    }
+    for l in lots { scene.objects.push(mesh_of(be.place.cars(l), true, kit)?) }
+    bare.clear_flats(g)
+    bare.clear_blocks(g.blocks)
+    bare.clear_blocks(g.covers)
+    scene.lawn = .Some(be.render.Lawn.new(bare.x0, bare.z0, bare.cell, bare.nx, bare.nz, LAWN, 0.075, bare.bits)?)
+
+    // The indoors as boxes: storeys of one outline together.
+    if !open {
+        for i in 0..t.built.len() {
+            let b = be.place.Box2 { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9 }
+            for r in t.all[i].place.rooms {
+                if be.place.in_the_open(r.kind) { continue }
+                let q = be.place.bounds(r)
+                b = be.place.Box2 { x0: be.core.min(b.x0, q.x0), y0: be.core.min(b.y0, q.y0), x1: be.core.max(b.x1, q.x1), y1: be.core.max(b.y1, q.y1) }
+            }
+            if b.x1 < b.x0 { continue }
+            let low = be.core.Vec3.new(b.x0 + 0.1, t.all[i].floor - 0.1, b.y0 + 0.1)
+            let high = be.core.Vec3.new(b.x1 - 0.1, t.all[i].floor + t.all[i].height - 0.1, b.y1 - 0.1)
+            let n = scene.indoors.len()
+            if n > 0 && scene.indoors[n - 1].low.sub(low).length() < t.all[i].floor + 1.0 && be.core.abs(scene.indoors[n - 1].low.x - low.x) + be.core.abs(scene.indoors[n - 1].high.x - high.x) + be.core.abs(scene.indoors[n - 1].low.z - low.z) + be.core.abs(scene.indoors[n - 1].high.z - high.z) < 1.0 { scene.indoors[n - 1].high.y = high.y } else { scene.indoors.push(be.render.Indoors { low, high }) }
+        }
+    }
+    for c in g.covers { scene.indoors.push(be.render.Indoors { low: c.at.add(be.core.Vec3.new(c.size.x * -0.5, 0.0, c.size.z * -0.5)), high: c.at.add(be.core.Vec3.new(c.size.x * 0.5, c.size.y, c.size.z * 0.5)), turn: c.turn, soft: 7.0, light: 0.62 }) }
+
+    let first_door = scene.objects.len()
+    for d in t.doors { scene.objects.push(object(d.leaf.blocks, true, kit)?) }
+    let first_car = scene.objects.len()
+    for c in t.cars { scene.objects.push(object(car_blocks(c.shaft), false, kit)?) }
+    let casts: Vec<bool> = []
+    for k in scene.objects { casts.push(k.casts_shadow) }
+    Shown { scene, from, casts, first_door, first_car }
+}
+
+fn Shown.free(mut s: Shown) needs { be.gfx.Gpu } {
+    for i in 0..s.scene.objects.len() { s.scene.objects[i].mesh.free() }
+    if s.scene.lawn is .Some(l) { l.free() }
+}
+
+/// Puts doors and lifts where they are now, and leaves out what someone at `at` can't see.
+fn Shown.follow(mut s: Shown, t: Town, at: be.core.Vec3, everything: bool) {
+    for i in 0..t.cars.len() {
+        let c = t.cars[i]
+        s.scene.objects[s.first_car + i].model = placed(be.core.Vec3.new((c.shaft.x0 + c.shaft.x1) * 0.5, c.y, (c.shaft.y0 + c.shaft.y1) * 0.5), 0.0)
+    }
+    for i in 0..t.doors.len() {
+        let m = t.doors[i].leaf.middle()
+        let seen = everything || m.sub(at).length() < 60.0 && be.core.abs(m.y - at.y) < 8.0
+        let k = s.first_door + i
+        s.scene.objects[k].visible = seen
+        s.scene.objects[k].casts_shadow = seen
+        if seen { let (hinge, turn) = t.doors[i].leaf.place(t.doors[i].now); s.scene.objects[k].model = placed(hinge, turn) }
+    }
+    // From inside, only the storeys that could be seen are drawn.
+    let mine = t.storey(at.y)
+    let r = t.room(at)
+    let inside = !everything && !r.is_empty() && !is_open(t, at)
+    for i in 0..t.built.len() {
+        for k in s.from[i]..s.from[i + 1] {
+            let seen = !inside || i + 1 >= mine && i <= mine + 1
+            s.scene.objects[k].visible = seen
+            s.scene.objects[k].casts_shadow = s.casts[k] && (seen || i <= mine + 3 && i >= mine)
+        }
+    }
+}
+
+priv fn is_open(t: Town, at: be.core.Vec3) -> bool {
+    let p = t.all[t.storey(at.y)].place
+    let r = p.room_at(at.x, at.z, 0)
+    r == be.mind.NO_ROOM || be.place.in_the_open(p.rooms[r.to_u64()].kind)
+}
+
+/// The camera at a player's eyes, and the sun's shadows ahead of them.
+fn Shown.see(mut s: Shown, p: Player, closer: f32) -> be.render.Camera {
+    let camera = be.render.Camera.orbiting(be.core.Vec3.ZERO, 0.5)
+    camera.near = 0.05
+    camera.yaw = p.yaw
+    camera.pitch = p.pitch
+    camera.fov_y = 1.05 + 0.05 * be.core.clamp(p.speed.length() / RUN - 0.4, 0.0, 0.6) - 0.62 * closer
+    let ahead = be.core.Vec3.new(-be.core.sin(p.yaw), 0.0, -be.core.cos(p.yaw))
+    camera.target = p.eye().sub(camera.position())
+    s.scene.treads = p.prints.clone()
+    s.scene.treads.push((p.body.at, 0.3))
+    s.scene.shadow_radius = 34.0
+    s.scene.focus = p.body.at.add(ahead.scale(12.0))
+    camera
+}

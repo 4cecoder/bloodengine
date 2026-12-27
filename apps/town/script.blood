@@ -1,0 +1,122 @@
+/// Plays the town from a text file, for tests and for programs that can't hold a mouse. The same steps as the window's, a sixtieth
+/// of a second each, so the same script always ends the same way. docs/HARNESS.md lists the commands.
+namespace town
+
+struct Script { town: Town, player: Player, kit: Vec<be.render.Material>, width: u32, height: u32 }
+
+priv const DT: f32 = 1.0 / 60.0
+priv const DEGREES: f32 = be.core.TAU / 360.0
+
+priv fn number(ws: [str], i: u64, or: f32) -> f32 {
+    if i >= ws.len() { return or }
+    (std.num.parse_f64(ws[i]) ?? return or).to_f32()
+}
+
+priv fn round(v: f32) -> f32 { (v * 100.0).round() / 100.0 }
+
+/// Where the player is, in one line.
+fn Script.state(s: Script) -> str {
+    let p = s.player
+    let at = p.body.at
+    let room = s.town.room(at)
+    let open = ""
+    for d in s.town.doors { if d.now.open.abs() > 0.05 && d.leaf.middle().sub(at).length() < 6.0 && !open.contains(d.leaf.name) { open = "$open,${d.leaf.name}" } }
+    "at ${round(at.x)} ${round(at.y)} ${round(at.z)} facing ${round(p.yaw / DEGREES)} ${round(p.pitch / DEGREES)} speed ${round(p.speed.length())} storey ${s.town.all[s.town.storey(at.y)].name} room ${if room.is_empty() { "-" } else { room }} open ${if open.is_empty() { "-" } else { open[1..].clone() }}"
+}
+
+priv fn Script.steps(mut s: Script, held: Controls, seconds: f32) {
+    let c = held
+    for _ in 0..(be.core.max(seconds, DT) / DT + 0.5).to_u64() {
+        s.town.step(mut s.player, c, DT)
+        c.use_ = false
+        c.up = false
+        c.down = false
+        c.turn = 0.0
+    }
+}
+
+/// Walks straight at a point. False when something is in the way.
+priv fn Script.go(mut s: Script, x: f32, z: f32, run: bool) -> bool {
+    let best: f32 = 1.0e9
+    let stuck: u64 = 0
+    while stuck < 90 {
+        let way = be.core.Vec3.new(x - s.player.body.at.x, 0.0, z - s.player.body.at.z)
+        let far = way.length()
+        if far < 0.25 { s.steps(Controls {}, 0.3); return true }
+        if far < best - 0.005 { best = far; stuck = 0 } else { stuck += 1 }
+        s.player.yaw = be.core.atan2(-way.x, -way.z)
+        s.town.step(mut s.player, Controls { ahead: be.core.min(far * 1.5 + 0.2, 1.0), run: run && far > 1.5 }, DT)
+    }
+    false
+}
+
+/// One command. An error says what was wrong or didn't hold.
+fn Script.act(mut s: Script, ws: [str]) -> Result<str, str> {
+    let n = number(ws, 1, 0.0)
+    match ws[0] {
+        "at" => { s.player = Player.at(be.core.Vec3.new(n, number(ws, 2, 0.0), number(ws, 3, 0.0)), s.player.yaw, s.player.pitch) }
+        "look" => { s.player.yaw = n * DEGREES; s.player.pitch = number(ws, 2, 0.0) * DEGREES }
+        "turn" => { s.player.yaw += n * DEGREES }
+        "walk" => { s.steps(Controls { ahead: number(ws, 2, 1.0), side: number(ws, 3, 0.0) }, n) }
+        "run" => { s.steps(Controls { ahead: 1.0, run: true }, n) }
+        "creep" => { s.steps(Controls { ahead: 1.0, crouch: true }, n) }
+        "jump" => { s.steps(Controls { jump: true, ahead: n }, DT); s.steps(Controls { ahead: n }, 0.8) }
+        "wait" => { s.steps(Controls {}, n) }
+        "use" => { s.steps(Controls { use_: true }, DT) }
+        "up" => { s.steps(Controls { up: true }, DT) }
+        "down" => { s.steps(Controls { down: true }, DT) }
+        "go" => { if !s.go(n, number(ws, 2, 0.0), ws.len() > 3) { return .Err("something is in the way: ${s.state()}") } }
+        "expect" => {
+            if ws.len() < 3 { return .Err("expect what?") }
+            let at = s.player.body.at
+            let holds_ = match ws[1] {
+                "room" => s.town.room(at) == ws[2],
+                "storey" => s.town.all[s.town.storey(at.y)].name == ws[2],
+                "near" => be.core.Vec3.new(number(ws, 2, 0.0) - at.x, 0.0, number(ws, 3, 0.0) - at.z).length() <= number(ws, 4, 0.5),
+                "height" => be.core.abs(at.y - number(ws, 2, 0.0)) <= number(ws, 3, 0.1),
+                _ => return .Err("expect room, storey, near or height"),
+            }
+            if !holds_ { return .Err("not so: ${s.state()}") }
+        }
+        "state" => { return .Ok(s.state()) }
+        _ => return .Err("no such command: ${ws[0]}"),
+    }
+    .Ok("")
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln(line) }
+}
+
+/// Every line in turn, until one fails: 0 when all held, 1 if not.
+fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio } fails { be.gfx.GpuError } {
+    // Made for the first picture: a script without any needs no graphics card.
+    let eyes: Vec<be.render.Renderer> = []
+    let shown: Vec<Shown> = []
+    let line: u64 = 0
+    for raw in text.lines() {
+        line += 1
+        let l = raw.trim()
+        if l.is_empty() || l.starts_with("#") { continue }
+        let ws: Vec<str> = []
+        for w in l.split(" ") { if !w.is_empty() { ws.push(w.clone()) } }
+        if ws[0] == "shot" || ws[0] == "time" {
+            if ws.len() < 2 { say("$line: FAILED $l: needs a file, or a number of frames"); return 1 }
+            if eyes.len() == 0 { eyes.push(be.render.Renderer.new(s.width, s.height, true)?); shown.push(show(s.town, s.kit, false)?) }
+            shown[0].follow(s.town, s.player.body.at, s.player.fly)
+            let camera = shown[0].see(s.player, 0.0)
+            if ws[0] == "shot" { eyes[0].frame(shown[0].scene, camera)?; eyes[0].save_png(ws[1])?; say("$line: $l: ${s.state()}"); continue }
+            let frames = be.core.max(number(ws, 1, 1.0), 1.0).to_u64()
+            let card: f64 = 0.0
+            for _ in 0..frames { eyes[0].frame(shown[0].scene, camera)?; be.gfx.Gpu.finish(); card += be.gfx.Gpu.stats().gpu_ms }
+            say("$line: ${round((card / frames.to_f64()).to_f32())} ms of the card for a frame of ${s.width} x ${s.height}")
+            continue
+        }
+        match s.act(ws) {
+            .Ok(said) => { if !said.is_empty() { say("$line: $said") } }
+            .Err(why) => { say("$line: FAILED $l: $why"); return 1 }
+        }
+    }
+    say("ok: ${s.state()}")
+    0
+}
