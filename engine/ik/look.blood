@@ -1,0 +1,125 @@
+/// Look-at: a turn towards a target spread over the spine, neck and head, with the eyes finishing it.
+namespace be.ik
+
+/// How far a joint is turned from the clip's, as where it looks: to the side, and up.
+@derive(Copy)
+pub struct Aim {
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+}
+
+/// What `look_at` carries from frame to frame, for one person: where each joint has got to. Make it with `new`.
+pub struct LookState {
+    /// `spine_1`, `spine_2`, `spine_3`, `neck`, `head`, then the left and right eye.
+    pub aims: Vec<Aim>
+    /// Which way round the person last looked, -1 or 1, so a target straight behind doesn't flip them from side to side.
+    pub side: f32 = 0.0
+}
+
+pub fn LookState.new() -> LookState { LookState { aims: Vec.filled(7, Aim {}) } }
+
+/// Starts again, looking as the clip does.
+pub fn LookState.reset(mut s: LookState) { s = LookState.new() }
+
+/// `now` a step on its way to `goal`, no faster than `speed` a second.
+priv fn follow(now: f32, goal: f32, ease: f32, speed: f32, dt: f32) -> f32 {
+    let t = std.f32.max(dt, 0.0)
+    let k = ease * t
+    let cap = speed * t
+    let next = now + std.f32.clamp((goal - now) * (k / (1.0 + k)), -cap, cap)
+    // Close enough to be there, so that a look that has finished easing out leaves the clip's pose as it is.
+    if std.f32.abs(goal - next) < 1.0e-5 { goal } else { next }
+}
+
+/// The turn that tips a gaze `yaw` to the side and `pitch` up, about the up and right axes of a frame.
+priv fn aim_turn(up: be.core.Vec3, right: be.core.Vec3, yaw: f32, pitch: f32) -> be.anim.Quat { mul(about(up, yaw), about(right, -pitch)) }
+
+/// Where a direction points, as how far to the side of straight ahead and how far up.
+priv fn gaze(v: be.core.Vec3) -> Aim {
+    Aim { yaw: be.core.atan2(v.x, v.z), pitch: be.core.atan2(v.y, std.f32.sqrt(v.x * v.x + v.z * v.z)) }
+}
+
+/// The pose looking at `target`, or as the clip does without one. The spine, neck and head take their `share` of the turn
+/// within their limits, the eyes make up the rest, and each eases towards where it should be at its own speed: the
+/// eyes first. A target out of range, or behind, takes everything as far as it goes and no further. `dt` is the seconds
+/// since the last call. At weight 0 it's the clip's pose, and `state` isn't touched.
+pub fn look_at(body: Body, limits: Limits, pose: be.anim.Pose, mut state: LookState, target: Option<be.core.Vec3>, dt: f32, weight: f32) -> be.anim.Pose {
+    let out = copy(pose)
+    if !(weight > 0.0) { return out }
+    let w = std.f32.min(weight, 1.0)
+    let fk = body.forward(pose)
+    let frame = fk.turns[body.hips]
+    let up = rotate(frame, UP)
+    let right = rotate(frame, RIGHT)
+    let eyes = fk.at[body.left_eye].add(fk.at[body.right_eye]).scale(0.5)
+    let chain = [body.spine_1, body.spine_2, body.spine_3, body.neck, body.head]
+    let rows = [limits.spine_1, limits.spine_2, limits.spine_3, limits.neck, limits.head]
+
+    let goals: Vec<Aim> = Vec.filled(5, Aim {})
+    let aim_at = be.core.Vec3.ZERO
+    let aiming = false
+    if target is .Some(t) {
+        aim_at = t
+        aiming = t.sub(eyes).length() > 0.05
+    }
+    if aiming {
+        let now = gaze(rotate(inverse(frame), rotate(fk.turns[body.head], FORWARD)))
+        let want = gaze(rotate(inverse(frame), unit(aim_at.sub(eyes), FORWARD)))
+        let yaw = wrap(want.yaw - now.yaw)
+        // Nearly behind: keep to the side already turned to.
+        if std.f32.abs(yaw) > PI - 0.5 && yaw * state.side < 0.0 { yaw -= (if yaw > 0.0 { 2.0 * PI } else { -2.0 * PI }) }
+        if std.f32.abs(yaw) > 0.3 { state.side = if yaw > 0.0 { 1.0 } else { -1.0 } }
+        let (most_yaw, most_up, most_down) = (limits.eye.yaw, limits.eye.up, limits.eye.down)
+        for r in rows {
+            most_yaw += r.yaw
+            most_up += r.up
+            most_down += r.down
+        }
+        yaw = std.f32.clamp(yaw, -most_yaw, most_yaw)
+        let pitch = std.f32.clamp(want.pitch - now.pitch, -most_down, most_up)
+        for i in 0..5u64 {
+            goals[i] = Aim {
+                yaw: std.f32.clamp(yaw * rows[i].share, -rows[i].yaw, rows[i].yaw)
+                pitch: std.f32.clamp(pitch * rows[i].share, -rows[i].down, rows[i].up)
+            }
+        }
+    }
+    for i in 0..5u64 {
+        let a = state.aims[i]
+        state.aims[i] = Aim {
+            yaw: follow(a.yaw, goals[i].yaw, rows[i].ease, rows[i].speed, dt)
+            pitch: follow(a.pitch, goals[i].pitch, rows[i].ease, rows[i].speed, dt)
+        }
+        if state.aims[i].yaw != 0.0 || state.aims[i].pitch != 0.0 {
+            let q = aim_turn(up, right, state.aims[i].yaw * w, state.aims[i].pitch * w)
+            body.turn_to(mut out, mut fk, chain[i], mul(q, fk.turns[chain[i]]))
+        }
+    }
+
+    // The eyes close what the head hasn't, each on the target from where it is.
+    let head = fk.turns[body.head]
+    let eye_up = rotate(head, UP)
+    let eye_right = rotate(head, RIGHT)
+    let both = [body.left_eye, body.right_eye]
+    for e in 0..2u64 {
+        let goal = Aim {}
+        if aiming {
+            let now = gaze(rotate(inverse(head), rotate(fk.turns[both[e]], FORWARD)))
+            let want = gaze(rotate(inverse(head), unit(aim_at.sub(fk.at[both[e]]), FORWARD)))
+            goal = Aim {
+                yaw: std.f32.clamp(wrap(want.yaw - now.yaw), -limits.eye.yaw, limits.eye.yaw)
+                pitch: std.f32.clamp(want.pitch - now.pitch, -limits.eye.down, limits.eye.up)
+            }
+        }
+        let a = state.aims[5 + e]
+        state.aims[5 + e] = Aim {
+            yaw: follow(a.yaw, goal.yaw, limits.eye.ease, limits.eye.speed, dt)
+            pitch: follow(a.pitch, goal.pitch, limits.eye.ease, limits.eye.speed, dt)
+        }
+        if state.aims[5 + e].yaw != 0.0 || state.aims[5 + e].pitch != 0.0 {
+            let q = aim_turn(eye_up, eye_right, state.aims[5 + e].yaw * w, state.aims[5 + e].pitch * w)
+            body.turn_to(mut out, mut fk, both[e], mul(q, fk.turns[both[e]]))
+        }
+    }
+    out
+}

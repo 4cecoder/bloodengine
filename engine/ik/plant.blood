@@ -1,0 +1,255 @@
+/// Foot planting: feet on the ground at any height and slope, locked while the clip has them down, hips lowered to match.
+namespace be.ik
+
+/// The ground under a foot, for `plant`.
+@derive(Copy)
+pub struct GroundHit {
+    /// How high the ground is, in the world. The clips are made to walk on 0.
+    pub height: f32 = 0.0
+    /// Which way it faces. It needn't be a unit vector, and 0 means flat.
+    pub normal: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// How much the ground under the toes is above this slope, so a foot in the air rises before it's over a step.
+    pub step: f32 = 0.0
+}
+
+/// What one foot carries from frame to frame.
+@derive(Copy)
+pub struct FootState {
+    /// The foot is locked in place, because the clip has it down.
+    pub planted: bool = false
+    /// 1 while locked, then falling to 0 as it lets go.
+    pub hold: f32 = 0.0
+    /// Where the ankle is locked.
+    pub at: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// The ground's normal where it was locked.
+    pub normal: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// The ground's height, eased, so a step up isn't taken in one frame.
+    pub lift: f32 = 0.0
+    /// The ground's normal, eased.
+    pub up: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// Where the clip had the ankle last time.
+    pub seen: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub known: bool = false
+    /// How much the foot lies along the ground, eased.
+    pub flat: f32 = 0.0
+}
+
+/// What `plant` carries from frame to frame. Make one for each person with `new`; it's theirs to keep.
+pub struct PlantState {
+    pub left: FootState
+    pub right: FootState
+    /// How far the hips have been moved up or down, in metres.
+    pub hips: f32 = 0.0
+    pub started: bool = false
+}
+
+pub fn PlantState.new() -> PlantState { PlantState { left: FootState {}, right: FootState {} } }
+
+/// Back to the start, as when the weight has been 0.
+pub fn PlantState.reset(mut s: PlantState) { s = PlantState.new() }
+
+/// A foot lets go over this many seconds.
+priv const LET_GO: f32 = 0.15
+/// A foot counts as down when the clip has it this close to the floor: all the way below LOW, not at all above HIGH.
+priv const LOW: f32 = 0.03
+priv const HIGH: f32 = 0.06
+/// And when it moves no faster than this, in metres a second.
+priv const SLOW: f32 = 0.4
+priv const QUICK: f32 = 0.9
+/// How much of a weight a foot in the air has in where the hips go, against one that carries the weight.
+priv const AHEAD: f32 = 0.35
+/// How far a foot in the air may be from its hip, as a part of the leg's length.
+priv const EASY: f32 = 0.985
+/// How fast the ground under a foot may seem to rise and fall to it, metres a second.
+priv const RISING: f32 = 1.8
+priv const FALLING: f32 = 1.2
+/// How far ahead a foot in the air looks for a step, in seconds.
+priv const CLEAR: f32 = 0.085
+
+@derive(Copy)
+priv struct Plan {
+    /// The clip's ankle.
+    ankle: be.core.Vec3
+    /// Where the ankle goes in the world when the foot is on the ground, with the ground's height here and now.
+    plane: f32
+    /// Where it's locked, and how much it's held there, 0 to 1.
+    lock: be.core.Vec3
+    held: f32
+    /// How far down the clip has the foot, 0 to 1.
+    down: f32
+    /// The lowest the ankle may be, with the ground under it.
+    least: f32
+    /// How high the ground under it is, eased.
+    ground: f32
+    /// The foot's turn from how the clip has it, to sit flat on the ground, and how far it has got.
+    tilt: be.anim.Quat
+    flat: f32
+}
+
+/// How much a foot takes the weight, 0 to 1.
+priv fn Plan.stance(p: Plan) -> f32 { std.f32.max(p.down, p.held) }
+
+/// Where the ankle is on the ground, for the hips.
+priv fn Plan.contact(p: Plan) -> f32 { p.plane + (p.lock.y - p.plane) * p.held }
+
+/// Where the ankle goes once the hips have moved by `dy`: what the clip has, moved with the hips so that a foot in the
+/// air keeps its place in the body, but not below the ground, and what the ground and a lock say.
+priv fn Plan.target(p: Plan, dy: f32) -> be.core.Vec3 {
+    let free = std.f32.max(p.ankle.y + dy, p.least)
+    let y = free + (p.plane - free) * p.down
+    let at = be.core.Vec3.new(p.ankle.x, y, p.ankle.z)
+    at.add(p.lock.sub(at).scale(p.held))
+}
+
+/// How far `toe` is below the ground's slope under a foot whose ankle is at `at`, if it may come down to `rest` above it.
+priv fn Plan.sunk(p: Plan, at: be.core.Vec3, toe: be.core.Vec3, rest: f32) -> f32 {
+    let n = rotate(p.tilt, UP)
+    let locked = p.lock.y - (p.least - p.ground) / n.y
+    let ground = p.ground + (locked - p.ground) * p.held
+    ground - (n.x * (toe.x - at.x) + n.z * (toe.z - at.z)) / n.y + rest - toe.y
+}
+
+/// How far the hips may go, in metres up from where the clip has them, for the leg to reach its foot, if the hips are to
+/// go up by `dy` and the leg may be drawn out to `of` of its length.
+priv fn Plan.room(p: Plan, hip: be.core.Vec3, leg: Limb, dy: f32, of: f32) -> f32 {
+    let t = p.target(dy)
+    let reach = leg.reach() * of
+    let across_x = t.x - hip.x
+    let across_z = t.z - hip.z
+    t.y + std.f32.sqrt(std.f32.max(reach * reach - across_x * across_x - across_z * across_z, 0.0)) - hip.y
+}
+
+/// Moves `now` towards `goal`: the part left falls by 1/(1 + rate dt), and it goes no faster than `speed`.
+priv fn ease(now: f32, goal: f32, rate: f32, speed: f32, dt: f32) -> f32 {
+    let k = rate * std.f32.max(dt, 0.0)
+    let cap = speed * std.f32.max(dt, 0.0)
+    now + std.f32.clamp((goal - now) * (k / (1.0 + k)), -cap, cap)
+}
+
+priv fn Body.plan_foot(b: Body, limits: Limits, fk: Fk, leg: Limb, toe: u64, hit: GroundHit, mut s: FootState, dt: f32, first: bool) -> Plan {
+    let ankle = fk.at[leg.end]
+    let ankle_rest = b.rest[leg.end].y
+    let toe_rest = b.rest[toe].y
+    // How high the clip has the foot off the floor, and how fast it moves.
+    let height = std.f32.max(ankle.y - ankle_rest, fk.at[toe].y - toe_rest)
+    let speed = if s.known && dt > 0.0 { ankle.sub(s.seen).length() / dt } else { 0.0 }
+    s.seen = ankle
+    s.known = true
+    let down = (1.0 - smooth(height, LOW, HIGH)) * (1.0 - smooth(speed, SLOW, QUICK))
+
+    // The ground's slope, no steeper than a foot can sit on.
+    let n = unit(hit.normal, UP)
+    let tip = swing(UP, if n.y < 0.0 { UP } else { n })
+    let tipped = angle(tip)
+    let level = rotate(if tipped > limits.foot.roll { part(tip, limits.foot.roll / tipped) } else { tip }, UP)
+    let plane = hit.height + ankle_rest / level.y
+
+    let clear = hit.height + std.f32.max(hit.step, 0.0)
+    s.lift = if first { hit.height } else { ease(s.lift, clear, 40.0, if clear > s.lift { RISING } else { FALLING }, dt) }
+    s.up = if first { level } else { unit(s.up.add(level.sub(s.up).scale(ease(0.0, 1.0, 15.0, 1.0e9, dt))), UP) }
+
+    if s.planted {
+        if height > HIGH * 0.9 || speed > QUICK { s.planted = false }
+    } else if down > 0.95 {
+        s.planted = true
+        s.hold = 1.0
+        s.at = be.core.Vec3.new(ankle.x, plane, ankle.z)
+        s.normal = level
+    }
+    if !s.planted { s.hold = std.f32.max(s.hold - dt / LET_GO, 0.0) }
+
+    let held = smooth(s.hold, 0.0, 1.0)
+    let normal = unit(s.up.scale(1.0 - held).add(s.normal.scale(held)), UP)
+    let touching = std.f32.max(down, held)
+    s.flat = if first { touching } else { ease(s.flat, touching, 15.0, 8.0, dt) }
+    Plan { ankle, plane, lock: s.at, held, down, least: s.lift + ankle_rest, ground: s.lift, tilt: swing(UP, normal), flat: s.flat }
+}
+
+/// The pose with the feet on the ground: `left` and `right` say what is under each, as the caller finds out, from the
+/// clip's feet (`Body.ankles`). A foot the clip has down stays where it first landed until the clip lifts it, and
+/// the hips go up or down to take the weight. `dt` is the seconds since the last call. At weight 0 it's the clip's pose,
+/// and `state` starts again.
+pub fn plant(body: Body, limits: Limits, pose: be.anim.Pose, mut state: PlantState, left: GroundHit, right: GroundHit, dt: f32, weight: f32) -> be.anim.Pose {
+    if !(weight > 0.0) {
+        state.reset()
+        return copy(pose)
+    }
+    let first = !state.started
+    let fk = body.forward(pose)
+    let plans = [
+        body.plan_foot(limits, fk, body.left_leg, body.left_toe, left, mut state.left, dt, first)
+        body.plan_foot(limits, fk, body.right_leg, body.right_toe, right, mut state.right, dt, first)
+    ]
+    let legs = [body.left_leg, body.right_leg]
+    let toes = [body.left_toe, body.right_toe]
+
+    // The hips follow the feet that carry the weight.
+    let weighed: f32 = 0.0
+    let moved: f32 = 0.0
+    for i in 0..2u64 {
+        weighed += plans[i].stance()
+        moved += plans[i].stance() * (plans[i].contact() - plans[i].ankle.y)
+        // A foot in the air counts for a little, so the hips start on their way to where it will land.
+        weighed += AHEAD * (1.0 - plans[i].stance())
+        moved += AHEAD * (1.0 - plans[i].stance()) * plans[i].ground
+    }
+    let want = (moved + 0.05 * state.hips) / (weighed + 0.05)
+    let dy = if first { want } else { ease(state.hips, want, 14.0, 1.2, dt) }
+    // Every foot has to be within reach: one in the air with its leg still bent a little, and one that's locked all of
+    // the way. The hips come down if they're too high, so that no knee is straightened in a hurry.
+    for i in 0..2u64 {
+        dy = std.f32.min(dy, plans[i].room(fk.at[legs[i].root], legs[i], dy, EASY + (0.9995 - EASY) * plans[i].held))
+    }
+    state.hips = dy
+    state.started = true
+
+    let out = copy(pose)
+    out.root = be.core.Vec3.new(pose.root.x, pose.root.y + dy, pose.root.z)
+    let moved_fk = body.forward(out)
+    for i in 0..2u64 {
+        let at = plans[i].target(dy)
+        body.solve(limits, mut out, mut moved_fk, legs[i], Goal { at })
+        // The foot turns with the shin, as in the clip, until it's on the ground, and then it lies as the clip has it there,
+        // along the ground.
+        let flat = mul(plans[i].tilt, fk.turns[legs[i].end])
+        let end = legs[i].end
+        let turn = moved_fk.turns[end].slerp(flat, plans[i].flat)
+        body.turn_to(mut out, mut moved_fk, end, turn)
+        // As the heel lifts, the foot rolls over its toes: the ankle rises for them to stay on the ground.
+        let sunk = plans[i].sunk(at, moved_fk.at[toes[i]], body.rest[toes[i]].y)
+        if sunk > 0.0 {
+            body.solve(limits, mut out, mut moved_fk, legs[i], Goal { at: at.add(UP.scale(sunk)) })
+            body.turn_to(mut out, mut moved_fk, end, turn)
+        }
+    }
+    let result = fade(pose, out, [body.left_leg.root, body.left_leg.mid, body.left_leg.end, body.right_leg.root, body.right_leg.mid, body.right_leg.end], weight)
+    result.root = be.core.Vec3.new(pose.root.x, pose.root.y + dy * std.f32.min(weight, 1.0), pose.root.z)
+    result
+}
+
+/// The clip's ankles, left then right, where the caller asks what ground is under them.
+pub fn Body.ankles(b: Body, pose: be.anim.Pose) -> (be.core.Vec3, be.core.Vec3) {
+    let fk = b.forward(pose)
+    (fk.at[b.left_leg.end], fk.at[b.right_leg.end])
+}
+
+/// `plant`, asking `ground` for what's under each foot, from its x and z.
+pub fn plant_on(body: Body, limits: Limits, pose: be.anim.Pose, mut state: PlantState, ground: (f32, f32) -> GroundHit, dt: f32, weight: f32) -> be.anim.Pose {
+    let fk = body.forward(pose)
+    let hits: Vec<GroundHit> = []
+    for (ankle, toe, was) in [(body.left_leg.end, body.left_toe, state.left), (body.right_leg.end, body.right_toe, state.right)] {
+        let at = fk.at[ankle]
+        // As far past the ball of the foot as the toes go.
+        let tip = at.add(fk.at[toe].sub(at).scale(1.6))
+        let hit = ground(at.x, at.z)
+        let n = unit(hit.normal, UP)
+        // And as far as it goes in the time a step takes to clear.
+        let soon = if was.known && dt > 0.0 { at.sub(was.seen).scale(CLEAR / dt) } else { be.core.Vec3.ZERO }
+        for p in [tip, tip.add(soon)] {
+            let slope = if n.y > 0.1 { (n.x * (p.x - at.x) + n.z * (p.z - at.z)) / n.y } else { 0.0 }
+            hit.step = std.f32.max(hit.step, ground(p.x, p.z).height - hit.height + slope)
+        }
+        hits.push(hit)
+    }
+    plant(body, limits, pose, mut state, hits[0], hits[1], dt, weight)
+}

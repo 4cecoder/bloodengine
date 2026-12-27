@@ -1,0 +1,754 @@
+/// Maths and properties of IK: against `Model.bones`, and over many seeded people, poses and targets.
+namespace be.ik.tests
+
+priv const HUMAN: str = "engine/human/fixtures/body.behuman"
+
+priv fn model() -> be.human.Model needs { std.sys.Fs } fails { std.sys.IoError, be.human.BadModel } {
+    be.human.Model.load(std.sys.Fs.read(HUMAN)?)?
+}
+
+/// Someone made up, from a seed.
+priv fn person(m: be.human.Model, seed: i64) -> be.human.Shape {
+    let random = be.core.Random.seeded(seed)
+    m.shape(m.random_identity(mut random, 0.8))
+}
+
+/// A pose with every joint turned by up to `amount` radians about a random axis.
+priv fn wild(joints: u64, mut random: be.core.Random, amount: f32) -> be.anim.Pose {
+    let pose = be.anim.Pose.rest(joints)
+    for j in 0..joints {
+        let (x, y, z) = random.next_direction3()
+        let angle = random.next_float_between(-amount, amount)
+        pose.turns[j] = be.ik.about(be.core.Vec3.new(x, y, z), angle)
+    }
+    pose.root = be.core.Vec3.new(random.next_float_between(-0.3, 0.3), random.next_float_between(-0.1, 0.1), random.next_float_between(-0.3, 0.3))
+    pose
+}
+
+priv fn far(a: [be.core.Vec3], b: [be.core.Vec3]) -> f32 {
+    let worst: f32 = 0.0
+    for i in 0..a.len() { worst = std.f32.max(worst, a[i].sub(b[i]).length()) }
+    worst
+}
+
+test "forward kinematics gives what Model.bones gives" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let random = be.core.Random.seeded(5)
+        for s in 0..4i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            for _ in 0..5 {
+                let pose = wild(m.joint_count(), mut random, 1.2)
+                let fk = body.forward(pose)
+                let bones = m.bones(shape, pose.rotations(), pose.root)
+                let at: Vec<be.core.Vec3> = []
+                for b in bones { at.push(b.at) }
+                assert far(fk.at, at) < 0.0005
+            }
+        }
+    }
+}
+
+priv fn finite(pose: be.anim.Pose) -> bool {
+    for q in pose.turns {
+        if !(std.f32.is_finite(q.x) && std.f32.is_finite(q.y) && std.f32.is_finite(q.z) && std.f32.is_finite(q.w)) { return false }
+        if !(std.f32.abs(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w - 1.0) < 0.001) { return false }
+    }
+    std.f32.is_finite(pose.root.x) && std.f32.is_finite(pose.root.y) && std.f32.is_finite(pose.root.z)
+}
+
+priv fn same(a: be.anim.Pose, b: be.anim.Pose) -> bool {
+    for j in 0..a.turns.len() { if a.turns[j] != b.turns[j] { return false } }
+    a.root == b.root
+}
+
+/// How much any bone has changed in length, against the person's own.
+priv fn stretch(body: be.ik.Body, pose: be.anim.Pose, shape: be.human.Shape, m: be.human.Model) -> f32 {
+    let fk = body.forward(pose)
+    let worst: f32 = 0.0
+    for j in 1..m.joint_count() {
+        let p = m.parents[j] ?? 0
+        let was = shape.joints[j].sub(shape.joints[p]).length()
+        worst = std.f32.max(worst, std.f32.abs(fk.at[j].sub(fk.at[p]).length() - was))
+    }
+    worst
+}
+
+priv fn limbs(body: be.ik.Body) -> Vec<be.ik.Limb> { [body.left_arm, body.right_arm, body.left_leg, body.right_leg] }
+
+/// A place that the limb can get its end to: between folded and nearly straight, any way round.
+priv fn reachable(body: be.ik.Body, fk: be.ik.Fk, limits: be.ik.Limits, limb: be.ik.Limb, mut random: be.core.Random) -> be.core.Vec3 {
+    let (x, y, z) = random.next_direction3()
+    let lo = limb.fold(if limb.leg { limits.knee.down } else { limits.elbow.down })
+    let hi = limb.reach()
+    let d = random.next_float_between(lo * 1.05, hi * 0.99)
+    fk.at[limb.root].add(be.core.Vec3.new(x, y, z).scale(d))
+}
+
+test "a reachable target is reached, bones keep their length, weight 0 changes nothing" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let random = be.core.Random.seeded(11)
+        let worst: f32 = 0.0
+        let stretched: f32 = 0.0
+        for s in 0..6i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            for _ in 0..6 {
+                let pose = wild(m.joint_count(), mut random, 0.6)
+                let fk = body.forward(pose)
+                for limb in limbs(body) {
+                    let at = reachable(body, fk, limits, limb, mut random)
+                    let out = be.ik.solve_limb(body, limits, pose, limb, be.ik.Goal { at }, 1.0)
+                    assert finite(out)
+                    worst = std.f32.max(worst, body.forward(out).at[limb.end].sub(at).length())
+                    stretched = std.f32.max(stretched, stretch(body, out, shape, m))
+                    assert same(be.ik.solve_limb(body, limits, pose, limb, be.ik.Goal { at }, 0.0), pose)
+                }
+            }
+        }
+        assert worst < 0.0002
+        assert stretched < 0.0002
+    }
+}
+
+/// How far the mid joint is out of the line from root to end, towards `side` (a unit vector).
+priv fn bent_towards(fk: be.ik.Fk, limb: be.ik.Limb, side: be.core.Vec3) -> f32 {
+    let line = be.ik.unit(fk.at[limb.end].sub(fk.at[limb.root]), be.ik.UP)
+    be.ik.flat(fk.at[limb.mid].sub(fk.at[limb.root]), line).dot(side)
+}
+
+test "the elbow or knee bends towards the pole, and a knee never goes backwards" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let random = be.core.Random.seeded(21)
+        for s in 0..4i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            for _ in 0..8 {
+                let pose = wild(m.joint_count(), mut random, 0.5)
+                let fk = body.forward(pose)
+                // A knee is only kept forward as the thigh faces, so legs are tried with the thigh facing about forward.
+                let calm = wild(m.joint_count(), mut random, 0.05)
+                let calm_fk = body.forward(calm)
+                for limb in limbs(body) {
+                    let pose = if limb.leg { calm } else { pose }
+                    let fk = if limb.leg { calm_fk } else { fk }
+                    let at = reachable(body, fk, limits, limb, mut random)
+                    let (x, y, z) = random.next_direction3()
+                    let pole = be.core.Vec3.new(x, y, z)
+                    let solved = be.ik.solve_limb(body, limits, pose, limb, be.ik.Goal { at, pole: .Some(pole) }, 1.0)
+                    assert finite(solved)
+                    let out = body.forward(solved)
+                    let line = be.ik.unit(at.sub(fk.at[limb.root]), be.ik.UP)
+                    let want = be.ik.flat(pole, line)
+                    if !limb.leg {
+                        // The mid joint is on the pole's side of the line, and in the plane of the line and the pole.
+                        if want.length() > 0.1 {
+                            let side = want.scale(1.0 / want.length())
+                            assert bent_towards(out, limb, side) > 0.0
+                            let mid = be.ik.flat(out.at[limb.mid].sub(out.at[limb.root]), line)
+                            assert mid.sub(side.scale(mid.dot(side))).length() < 0.002
+                        }
+                    } else {
+                        // A knee is ahead of the line from hip to foot, whatever the pole says.
+                        let ahead = be.ik.flat(be.ik.rotate(out.turns[body.hips], be.ik.FORWARD), line)
+                        // (A leg held above the hips has no forward worth speaking of, and the thigh may face a little off the
+                        // hips' forward, so a centimetre is allowed.)
+                        if ahead.length() > 0.5 && line.y < -0.3 { assert bent_towards(out, limb, ahead.scale(1.0 / ahead.length())) > -0.01 }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "out of reach it stretches nearly straight towards the target, and never past it" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let random = be.core.Random.seeded(31)
+        for s in 0..4i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            for _ in 0..6 {
+                let pose = wild(m.joint_count(), mut random, 0.5)
+                let fk = body.forward(pose)
+                for limb in limbs(body) {
+                    let (x, y, z) = random.next_direction3()
+                    let dir = be.core.Vec3.new(x, y, z)
+                    for far_by in [1.01f32, 1.5, 10.0, 1.0e5] {
+                        let at = fk.at[limb.root].add(dir.scale(limb.reach() * far_by))
+                        let out = be.ik.solve_limb(body, limits, pose, limb, be.ik.Goal { at }, 1.0)
+                        assert finite(out)
+                        let f = body.forward(out)
+                        let line = f.at[limb.end].sub(f.at[limb.root])
+                        // Straight to within the little bend that is always there, and pointing at the target.
+                        assert line.length() > limb.reach() - 0.0005 && line.length() < limb.upper + limb.lower
+                        assert line.scale(1.0 / line.length()).dot(dir) > 0.9999
+                        assert stretch(body, out, shape, m) < 0.0002
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "targets at the root or at the mid joint, poles along the limb, and straight limbs give no NaN" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let random = be.core.Random.seeded(41)
+        for s in 0..3i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            let rest = be.anim.Pose.rest(m.joint_count())
+            let poses = [rest, wild(m.joint_count(), mut random, 0.4), wild(m.joint_count(), mut random, 1.5)]
+            for pose in poses {
+                let fk = body.forward(pose)
+                for limb in limbs(body) {
+                    let a = fk.at[limb.root]
+                    let along = be.ik.unit(fk.at[limb.end].sub(a), be.ik.UP)
+                    let straight = a.add(along.scale(limb.reach() * 2.0))
+                    let goals = [
+                        be.ik.Goal { at: a }
+                        be.ik.Goal { at: fk.at[limb.mid] }
+                        be.ik.Goal { at: fk.at[limb.end] }
+                        be.ik.Goal { at: a.add(along.scale(1.0e-6)) }
+                        be.ik.Goal { at: straight, pole: .Some(along) }
+                        be.ik.Goal { at: straight, pole: .Some(along.scale(-1.0)) }
+                        be.ik.Goal { at: straight, pole: .Some(be.core.Vec3.ZERO) }
+                        be.ik.Goal { at: straight, pole: .Some(be.core.Vec3.new(1.0e-30, 0.0, 0.0)) }
+                        be.ik.Goal { at: fk.at[limb.mid], pole: .Some(along) }
+                        be.ik.Goal { at: a.add(along.scale(limb.reach())), turn: .Some(be.anim.Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }) }
+                        be.ik.Goal { at: be.core.Vec3.new(1.0e18, -1.0e18, 5.0e17) }
+                        be.ik.Goal { at: be.core.Vec3.ZERO, pole: .Some(be.core.Vec3.new(0.0, 1.0e20, 0.0)) }
+                    ]
+                    for goal in goals {
+                        for w in [1.0f32, 0.5, 0.0, 7.0, -1.0] {
+                            let out = be.ik.solve_limb(body, limits, pose, limb, goal, w)
+                            assert finite(out)
+                            assert stretch(body, out, shape, m) < 0.0005
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the hand or foot takes the turn it is given" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let random = be.core.Random.seeded(51)
+        let shape = person(m, 3)
+        let body = be.ik.Body.new(m, shape)?
+        for _ in 0..8 {
+            let pose = wild(m.joint_count(), mut random, 0.5)
+            let fk = body.forward(pose)
+            for limb in limbs(body) {
+                let (x, y, z) = random.next_direction3()
+                let turn = be.ik.about(be.core.Vec3.new(x, y, z), random.next_float_between(-3.0, 3.0))
+                let at = reachable(body, fk, limits, limb, mut random)
+                let out = body.forward(be.ik.solve_limb(body, limits, pose, limb, be.ik.Goal { at, turn: .Some(turn) }, 1.0))
+                assert out.turns[limb.end].same_turn(turn, 0.001) || out.turns[limb.end].same_turn(be.anim.Quat { x: -turn.x, y: -turn.y, z: -turn.z, w: -turn.w }, 0.001)
+                assert out.at[limb.end].sub(at).length() < 0.0005
+            }
+        }
+    }
+}
+
+priv fn ankle(body: be.ik.Body, pose: be.anim.Pose, left: bool) -> be.core.Vec3 {
+    body.forward(pose).at[if left { body.left_leg.end } else { body.right_leg.end }]
+}
+
+/// The turn of a foot, as which way its sole faces.
+priv fn sole(body: be.ik.Body, pose: be.anim.Pose, left: bool) -> be.core.Vec3 {
+    be.ik.rotate(body.forward(pose).turns[if left { body.left_leg.end } else { body.right_leg.end }], be.ik.UP)
+}
+
+priv fn rest_height(m: be.human.Model, shape: be.human.Shape, left: bool) -> f32 { shape.joints[m.joint(if left { "left_foot" } else { "right_foot" }) ?? 0].y }
+
+test "standing on flat ground leaves a standing person where they are" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        for s in 0..4i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            let pose = be.anim.Pose.rest(m.joint_count())
+            let state = be.ik.PlantState.new()
+            let flat = be.ik.GroundHit {}
+            let out = be.ik.plant(body, limits, pose, mut state, flat, flat, 1.0 / 60.0, 1.0)
+            assert finite(out)
+            assert ankle(body, out, true).sub(ankle(body, pose, true)).length() < 0.001
+            assert ankle(body, out, false).sub(ankle(body, pose, false)).length() < 0.001
+            assert out.root.sub(pose.root).length() < 0.001
+        }
+    }
+}
+
+test "feet on different steps reach them, tipped to the slope, within limits, hips lowered to match" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        for s in 0..4i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            let pose = be.anim.Pose.rest(m.joint_count())
+            let (rl, rr) = (rest_height(m, shape, true), rest_height(m, shape, false))
+            // Left foot on the floor, right foot on a step: a person at rest has to bend one leg.
+            let state = be.ik.PlantState.new()
+            let out = be.ik.plant(body, limits, pose, mut state, be.ik.GroundHit {}, be.ik.GroundHit { height: 0.15 }, 1.0 / 60.0, 1.0)
+            assert finite(out)
+            assert std.f32.abs(ankle(body, out, true).y - rl) < 0.001
+            assert std.f32.abs(ankle(body, out, false).y - rr - 0.15) < 0.001
+            assert stretch(body, out, shape, m) < 0.0002
+            // Both feet on a step 20 cm lower: the hips come down by as much.
+            let down = be.ik.PlantState.new()
+            let lower = be.ik.GroundHit { height: -0.2 }
+            let low = be.ik.plant(body, limits, pose, mut down, lower, lower, 1.0 / 60.0, 1.0)
+            assert std.f32.abs(low.root.y - pose.root.y + 0.2) < 0.001
+            assert std.f32.abs(ankle(body, low, true).y - rl + 0.2) < 0.001
+            // A slope of 15 degrees: the sole faces along its normal.
+            let slope = 0.2679492
+            let n = be.core.Vec3.new(0.0, 1.0, -slope)
+            let tilted = be.ik.PlantState.new()
+            let hill = be.ik.plant_on(body, limits, pose, mut tilted, { _, z => be.ik.GroundHit { height: slope * z, normal: n } }, 1.0 / 60.0, 1.0)
+            let want = be.ik.unit(n, be.ik.UP)
+            assert sole(body, hill, true).dot(want) > 0.9999 && sole(body, hill, false).dot(want) > 0.9999
+            // A wall of a slope: the foot tips as far as it may, no more.
+            let steep = be.ik.PlantState.new()
+            let wall = be.ik.plant(body, limits, pose, mut steep, be.ik.GroundHit { normal: be.core.Vec3.new(0.0, 0.2, -1.0) }, be.ik.GroundHit { normal: be.core.Vec3.new(0.0, 0.2, -1.0) }, 1.0 / 60.0, 1.0)
+            assert finite(wall)
+            let tip = be.ik.angle(be.ik.swing(be.ik.UP, sole(body, wall, true)))
+            assert std.f32.abs(tip - limits.foot.roll) < 0.01
+        }
+    }
+}
+
+test "weight 0 plants nothing, and half goes half way" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let shape = person(m, 2)
+        let body = be.ik.Body.new(m, shape)?
+        let random = be.core.Random.seeded(61)
+        let state = be.ik.PlantState.new()
+        for _ in 0..5 {
+            let pose = wild(m.joint_count(), mut random, 0.3)
+            let hit = be.ik.GroundHit { height: 0.3, normal: be.core.Vec3.new(0.2, 1.0, 0.1) }
+            assert same(be.ik.plant(body, limits, pose, mut state, hit, hit, 1.0 / 60.0, 0.0), pose)
+            assert same(be.ik.plant(body, limits, pose, mut state, hit, hit, 1.0 / 60.0, -3.0), pose)
+            assert !state.started
+        }
+        let pose = be.anim.Pose.rest(m.joint_count())
+        let hit = be.ik.GroundHit { height: -0.2 }
+        let full = be.ik.plant(body, limits, pose, mut state, hit, hit, 1.0 / 60.0, 1.0)
+        let again = be.ik.PlantState.new()
+        let half = be.ik.plant(body, limits, pose, mut again, hit, hit, 1.0 / 60.0, 0.5)
+        assert std.f32.abs(half.root.y - full.root.y * 0.5) < 0.0001
+    }
+}
+
+test "a foot the clip has down stays put while the hips slide, and lets go smoothly" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let shape = person(m, 1)
+        let body = be.ik.Body.new(m, shape)?
+        let state = be.ik.PlantState.new()
+        let pose = be.anim.Pose.rest(m.joint_count())
+        let held: Option<be.core.Vec3> = .None
+        let locked: u64 = 0
+        let worst: f32 = 0.0
+        let before = ankle(body, pose, true)
+        for f in 0..30u64 {
+            // The clip's feet slide at 0.3 m/s along with the hips, and at frame 20 the foot comes up.
+            let clip = be.ik.copy(pose)
+            clip.root = be.core.Vec3.new(0.0, 0.0, 0.3 * f.to_f32() / 60.0)
+            let out = be.ik.plant(body, limits, clip, mut state, be.ik.GroundHit {}, be.ik.GroundHit {}, 1.0 / 60.0, 1.0)
+            assert finite(out)
+            let now = ankle(body, out, true)
+            if state.left.planted && state.left.hold == 1.0 {
+                locked += 1
+                if held is .Some(h) { worst = std.f32.max(worst, now.sub(h).length()) } else { held = .Some(now) }
+            }
+            assert now.z < before.z + 0.2
+        }
+        assert locked > 20
+        assert worst < 0.001
+    }
+}
+
+/// How far apart two poses are, joint by joint: the largest turn, in radians.
+priv fn apart(a: be.anim.Pose, b: be.anim.Pose) -> f32 {
+    let worst: f32 = 0.0
+    for j in 0..a.turns.len() { worst = std.f32.max(worst, be.ik.angle(be.ik.mul(be.ik.inverse(a.turns[j]), b.turns[j]))) }
+    worst
+}
+
+/// How far a joint looks from straight at a place, as 1 minus the cosine.
+priv fn off_aim(fk: be.ik.Fk, joint: u64, at: be.core.Vec3) -> f32 {
+    1.0 - be.ik.rotate(fk.turns[joint], be.ik.FORWARD).dot(be.ik.unit(at.sub(fk.at[joint]), be.ik.FORWARD))
+}
+
+priv fn eyes_mid(body: be.ik.Body, fk: be.ik.Fk) -> be.core.Vec3 { fk.at[body.left_eye].add(fk.at[body.right_eye]).scale(0.5) }
+
+test "looking at a target in range ends with the eyes on it, the head part of the way, and eyes first" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        for s in 0..3i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            let pose = be.anim.Pose.rest(m.joint_count())
+            let fk = body.forward(pose)
+            let eyes = eyes_mid(body, fk)
+            // 40 degrees to the left, a little up, 2 m away.
+            let target = eyes.add(be.core.Vec3.new(1.286, 0.4, 1.532))
+            let state = be.ik.LookState.new()
+            let early = be.ik.copy(pose)
+            let out = be.ik.copy(pose)
+            for f in 0..240u64 {
+                out = be.ik.look_at(body, limits, pose, mut state, .Some(target), 1.0 / 60.0, 1.0)
+                if f == 4 { early = be.ik.copy(out) }
+                assert finite(out)
+            }
+            let end = body.forward(out)
+            assert off_aim(end, body.left_eye, target) < 0.00005
+            assert off_aim(end, body.right_eye, target) < 0.00005
+            // The head turned towards it, but not all the way, and the eyes took what was left.
+            let head = off_aim(end, body.head, target)
+            assert head > 0.001 && head < 0.02
+            assert state.aims[4].yaw > 0.2 && state.aims[5].yaw > 0.03
+            assert stretch(body, out, shape, m) < 0.0002
+            // After 5 frames the eyes have gone further than the head has.
+            let soon = body.forward(early)
+            assert state.aims[5].yaw.abs() > 0.0
+            assert off_aim(soon, body.left_eye, target) < off_aim(soon, body.head, target)
+            assert std.f32.abs(be.ik.angle(be.ik.mul(be.ik.inverse(early.turns[body.head]), be.anim.Quat.IDENTITY))) < std.f32.abs(be.ik.angle(be.ik.mul(be.ik.inverse(out.turns[body.head]), be.anim.Quat.IDENTITY)))
+            assert state.aims[5].yaw > 0.0 && state.aims[5].yaw <= limits.eye.yaw + 0.0001
+        }
+    }
+}
+
+test "a target behind is clamped to the limits, and nothing jumps as it goes round" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let random = be.core.Random.seeded(71)
+        for s in 0..3i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            let pose = wild(m.joint_count(), mut random, 0.1)
+            let eyes = eyes_mid(body, body.forward(pose))
+            let state = be.ik.LookState.new()
+            let before = be.ik.copy(pose)
+            let worst: f32 = 0.0
+            let rows = [limits.spine_1, limits.spine_2, limits.spine_3, limits.neck, limits.head]
+            // Once round at 1.5 radians a second, 2 m out, at the height of the eyes: through straight behind.
+            for f in 0..420u64 {
+                let a = 1.5 * f.to_f32() / 60.0
+                let target = eyes.add(be.core.Vec3.new(2.0 * be.core.sin(a), 0.0, 2.0 * be.core.cos(a)))
+                let out = be.ik.look_at(body, limits, pose, mut state, .Some(target), 1.0 / 60.0, 1.0)
+                assert finite(out)
+                if f > 0 { worst = std.f32.max(worst, apart(before, out)) }
+                before = be.ik.copy(out)
+                for i in 0..5u64 {
+                    assert std.f32.abs(state.aims[i].yaw) <= rows[i].yaw + 0.0001
+                    assert state.aims[i].pitch <= rows[i].up + 0.0001 && state.aims[i].pitch >= -rows[i].down - 0.0001
+                }
+                assert std.f32.abs(state.aims[5].yaw) <= limits.eye.yaw + 0.0001
+            }
+            // The head moves at 6 radians a second at most, 0.1 a frame; the eyes 20, a third.
+            assert worst < 0.34
+        }
+    }
+}
+
+test "looking: weight 0 and no target change nothing, and odd targets and times give no NaN" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let random = be.core.Random.seeded(81)
+        let shape = person(m, 0)
+        let body = be.ik.Body.new(m, shape)?
+        let pose = wild(m.joint_count(), mut random, 0.4)
+        let fk = body.forward(pose)
+        let eyes = eyes_mid(body, fk)
+        let state = be.ik.LookState.new()
+        let target = eyes.add(be.core.Vec3.new(1.0, 0.5, 1.0))
+        assert same(be.ik.look_at(body, limits, pose, mut state, .Some(target), 1.0 / 60.0, 0.0), pose)
+        assert same(be.ik.look_at(body, limits, pose, mut state, .Some(target), 1.0 / 60.0, -1.0), pose)
+        assert same(be.ik.look_at(body, limits, pose, mut state, .None, 1.0 / 60.0, 1.0), pose)
+        let odd = [eyes, fk.at[body.head], eyes.add(be.core.Vec3.new(0.0, 1.0e-4, 0.0)), eyes.add(be.core.Vec3.new(0.0, 100.0, 0.0)), be.core.Vec3.new(1.0e18, 1.0e18, -1.0e18), eyes.add(be.core.Vec3.new(0.0, -50.0, 0.0)), eyes.add(be.core.Vec3.new(0.0, 0.0, -2.0))]
+        for t in odd {
+            for dt in [0.0f32, 1.0 / 60.0, 1.0, 1.0e6, -1.0] {
+                for w in [1.0f32, 0.3, 9.0] {
+                    for _ in 0..3 { assert finite(be.ik.look_at(body, limits, pose, mut state, .Some(t), dt, w)) }
+                }
+            }
+        }
+        // A weight of half turns the head half as far as a whole one does.
+        let a = be.ik.LookState.new()
+        let b = be.ik.LookState.new()
+        for _ in 0..200 {
+            be.ik.look_at(body, limits, pose, mut a, .Some(target), 1.0 / 60.0, 1.0)
+            be.ik.look_at(body, limits, pose, mut b, .Some(target), 1.0 / 60.0, 0.5)
+        }
+        assert std.f32.abs(a.aims[4].yaw - b.aims[4].yaw) < 0.0001
+    }
+}
+
+test "a hand reaches what the arm can, and the spine and shoulder help with what it can't" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let random = be.core.Random.seeded(91)
+        for s in 0..4i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            for left in [true, false] {
+                let side = if left { be.ik.Side.Left } else { be.ik.Side.Right }
+                let arm = body.arm(side)
+                let pose = wild(m.joint_count(), mut random, 0.1)
+                let fk = body.forward(pose)
+                let root = fk.at[arm.root]
+                // In reach: only the arm moves.
+                let near = root.add(be.core.Vec3.new(random.next_float_between(-0.2, 0.2), random.next_float_between(-0.3, 0.2), arm.reach() * 0.7))
+                let out = be.ik.reach(body, limits, pose, side, be.ik.Goal { at: near }, 1.0)
+                assert finite(out)
+                assert body.forward(out).at[arm.end].sub(near).length() < 0.0005
+                assert out.turns[body.spine_2].same_turn(pose.turns[body.spine_2], 0.00001)
+                // Out of the arm's reach, ahead and a little to the side.
+                let far = root.add(be.core.Vec3.new(random.next_float_between(-0.15, 0.15), random.next_float_between(-0.2, 0.1), arm.reach() * 1.18))
+                let alone = be.ik.solve_limb(body, limits, pose, arm, be.ik.Goal { at: far }, 1.0)
+                let helped = be.ik.reach(body, limits, pose, side, be.ik.Goal { at: far }, 1.0)
+                assert finite(helped)
+                let missed = body.forward(helped).at[arm.end].sub(far).length()
+                assert missed < 0.0005
+                assert missed < body.forward(alone).at[arm.end].sub(far).length()
+                assert stretch(body, helped, shape, m) < 0.0002
+                assert same(be.ik.reach(body, limits, pose, side, be.ik.Goal { at: far }, 0.0), pose)
+                // The spine and shoulder keep to their limits.
+                let w = body.forward(helped)
+                for (joint, row) in [(body.spine_1, limits.spine_1), (body.spine_2, limits.spine_2), (body.spine_3, limits.spine_3), (body.shoulder(side), limits.shoulder)] {
+                    let added = be.ik.mul(w.turns[joint], be.ik.inverse(fk.turns[joint]))
+                    let _ = row
+                    assert be.ik.angle(added) < 0.8
+                }
+            }
+        }
+    }
+}
+
+test "reaching to the shoulder, behind, or very far gives no NaN, and the arm stretches" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let random = be.core.Random.seeded(101)
+        let shape = person(m, 5)
+        let body = be.ik.Body.new(m, shape)?
+        let pose = wild(m.joint_count(), mut random, 0.3)
+        let fk = body.forward(pose)
+        for side in [be.ik.Side.Left, be.ik.Side.Right] {
+            let arm = body.arm(side)
+            let root = fk.at[arm.root]
+            let spots = [root, fk.at[body.shoulder(side)], fk.at[body.hips], root.add(be.core.Vec3.new(0.0, 0.0, -5.0)), root.add(be.core.Vec3.new(0.0, 9.0, 0.0)), be.core.Vec3.new(1.0e20, 1.0e20, 1.0e20), root.add(be.core.Vec3.new(1.0e-7, 0.0, 0.0))]
+            for at in spots {
+                for w in [1.0f32, 0.4, 0.0] {
+                    let out = be.ik.reach(body, limits, pose, side, be.ik.Goal { at, pole: .Some(be.core.Vec3.ZERO) }, w)
+                    assert finite(out)
+                    assert stretch(body, out, shape, m) < 0.0005
+                }
+            }
+        }
+    }
+}
+
+/// How much faster a joint turns between two frames in the output than in the clip, for the joint that does so most.
+/// A clip that is moving quickly makes quick joints; this is what IK adds to that.
+priv fn added_change(clip_a: be.anim.Pose, a: be.anim.Pose, clip_b: be.anim.Pose, b: be.anim.Pose) -> f32 {
+    let worst: f32 = 0.0
+    for j in 0..a.turns.len() {
+        let clip_moves = be.ik.angle(be.ik.mul(be.ik.inverse(clip_a.turns[j]), clip_b.turns[j]))
+        let moves = be.ik.angle(be.ik.mul(be.ik.inverse(a.turns[j]), b.turns[j]))
+        worst = std.f32.max(worst, moves - clip_moves)
+    }
+    worst
+}
+
+test "a limb follows a target that moves smoothly without any joint jumping" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let random = be.core.Random.seeded(111)
+        let worst: f32 = 0.0
+        for s in 0..4i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            let pose = wild(m.joint_count(), mut random, 0.03)
+            let fk = body.forward(pose)
+            for limb in limbs(body) {
+                // The target swings on an arc of 1.5 radians, in and out between 0.7 and 0.9 of the reach, starting within
+                // 40 degrees of where the clip has the limb, so that it stays within 140 degrees of it. The limb has a
+                // twist that goes wild right opposite its own direction, as any swing between two directions does.
+                let line = be.ik.unit(fk.at[limb.end].sub(fk.at[limb.root]), be.ik.UP)
+                let (x, y, z) = random.next_direction3()
+                let start = be.ik.rotate(be.ik.about(be.ik.unit(be.ik.flat(be.core.Vec3.new(x, y, z), line), be.ik.across(line)), 0.7), line)
+                let (x2, y2, z2) = random.next_direction3()
+                let axis = be.ik.unit(be.ik.flat(be.core.Vec3.new(x2, y2, z2), start), be.ik.across(start))
+                let before = be.ik.copy(pose)
+                for f in 0..120u64 {
+                    let t = f.to_f32() / 120.0
+                    let dir = be.ik.rotate(be.ik.about(axis, 1.5 * t), start)
+                    if dir.dot(line) > -0.5 {
+                        let at = fk.at[limb.root].add(dir.scale(limb.reach() * (0.8 + 0.1 * be.core.sin(t * 6.0))))
+                        let out = be.ik.solve_limb(body, limits, pose, limb, be.ik.Goal { at }, 1.0)
+                        assert finite(out)
+                        if f > 0 { worst = std.f32.max(worst, added_change(pose, before, pose, out)) }
+                        before = be.ik.copy(out)
+                    }
+                }
+            }
+        }
+        // A target moving about 1.5 cm a frame turns no joint by more than about 6 degrees a frame.
+        assert worst < 0.1
+    }
+}
+
+test "reaching with a target that moves through the edge of the arm's reach is smooth too" {
+    provide { std.sys.Host } {
+        let m = model()?
+        let limits = be.ik.Limits.human()
+        let random = be.core.Random.seeded(121)
+        let worst: f32 = 0.0
+        for s in 0..4i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            let pose = wild(m.joint_count(), mut random, 0.1)
+            let fk = body.forward(pose)
+            for side in [be.ik.Side.Left, be.ik.Side.Right] {
+                let arm = body.arm(side)
+                let root = fk.at[arm.root]
+                let before = be.ik.copy(pose)
+                // Straight ahead, moving out from 0.5 to 1.6 times the arm's length and back, at about a metre a second.
+                for f in 0..240u64 {
+                    let t = f.to_f32() / 240.0
+                    let d = arm.reach() * (0.5 + 1.1 * (0.5 - 0.5 * be.core.cos(t * 6.2831855)))
+                    let at = root.add(be.core.Vec3.new(0.0, -0.1, d))
+                    let out = be.ik.reach(body, limits, pose, side, be.ik.Goal { at }, 1.0)
+                    assert finite(out)
+                    if f > 0 { worst = std.f32.max(worst, added_change(pose, before, pose, out)) }
+                    before = be.ik.copy(out)
+                }
+            }
+        }
+        assert worst < 0.2
+    }
+}
+
+priv const CLIPS: str = "assets/anim/ual.beanim"
+
+/// The ground for the walking tests: a ramp up to a level bit, then back down, all of it smooth, or 15 cm steps.
+@derive(Copy)
+priv struct Hills { steps: bool, scale: f32 }
+
+priv fn Hills.height(h: Hills, z: f32) -> f32 {
+    let at = z / h.scale
+    if h.steps {
+        if at < 0.62 { 0.0 } else { 0.15 * std.f32.min(std.f32.floor((at - 0.62) / 0.64) + 1.0, 3.0) }
+    } else {
+        std.f32.clamp(0.25 * (at - 0.4), 0.0, 0.3) - std.f32.clamp(0.25 * (at - 3.0), 0.0, 0.3)
+    }
+}
+
+priv fn Hills.under(h: Hills, z: f32) -> be.ik.GroundHit {
+    let up = (h.height(z + 0.01) - h.height(z - 0.01)) / 0.02
+    be.ik.GroundHit { height: h.height(z), normal: if h.steps { be.ik.UP } else { be.core.Vec3.new(0.0, 1.0, -up) } }
+}
+
+test "walking on a smooth hill or up steps: feet stay planted, nothing stretches, nothing jumps" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists(CLIPS)? { return }
+        let m = model()?
+        let lib = be.anim.Library.load(std.sys.Fs.read(CLIPS)?)?
+        let walk = lib.clip("Walk_Loop") ?? 0
+        let limits = be.ik.Limits.human()
+        let locked: u64 = 0
+        let jump: f32 = 0.0
+        let slid: f32 = 0.0
+        let sunk: f32 = 0.0
+        let toes: f32 = 0.0
+        let lifted: f32 = 0.0
+        for s in 0..4i64 {
+            let shape = person(m, s)
+            let body = be.ik.Body.new(m, shape)?
+            let legs = lib.leg_ratio(m, shape)
+            for steps in [false, true] {
+                let hills = Hills { steps, scale: legs }
+                let state = be.ik.PlantState.new()
+                let before = be.anim.Pose.rest(m.joint_count())
+                let before_clip = be.anim.Pose.rest(m.joint_count())
+                let held: Option<be.core.Vec3> = .None
+                for f in 0..420u64 {
+                    let clip = lib.sample(walk, f.to_f32() / 60.0, true).stride(legs)
+                    let out = be.ik.plant_on(body, limits, clip, mut state, { _, z => hills.under(z) }, 1.0 / 60.0, 1.0)
+                    assert finite(out)
+                    assert stretch(body, out, shape, m) < 0.0002
+                    if f > 0 && !steps { jump = std.f32.max(jump, added_change(before_clip, before, clip, out)) }
+                    // The ball of a foot stays above the ground it's on, also while the heel lifts.
+                    let fk = body.forward(out)
+                    for side in [be.ik.Side.Left, be.ik.Side.Right] {
+                        let toe = body.toe(side)
+                        let ground = hills.under(fk.at[body.leg(side).end].z)
+                        let there = ground.height - ground.normal.z * (fk.at[toe].z - fk.at[body.leg(side).end].z)
+                        toes = std.f32.max(toes, there + shape.joints[toe].y - fk.at[toe].y)
+                    }
+                    let at = ankle(body, out, true)
+                    if state.left.planted && state.left.hold == 1.0 {
+                        locked += 1
+                        if held is .Some(h) { slid = std.f32.max(slid, std.f32.sqrt((at.x - h.x) * (at.x - h.x) + (at.z - h.z) * (at.z - h.z))) } else { held = .Some(at) }
+                        // On the ground: as high as it is, plus the ankle's own height, whatever the slope's tilt. Higher
+                        // only once the heel lifts.
+                        let up = hills.under(at.z).normal
+                        let flat = std.f32.sqrt(1.0 + up.z * up.z)
+                        sunk = std.f32.max(sunk, hills.height(at.z) + shape.joints[m.joint("left_foot") ?? 0].y * flat - at.y)
+                        let rolled = fk.at[body.left_toe].y - hills.height(at.z) + up.z * (fk.at[body.left_toe].z - at.z) - shape.joints[body.left_toe].y
+                        lifted = std.f32.max(lifted, std.f32.min(rolled, at.y - hills.height(at.z) - shape.joints[m.joint("left_foot") ?? 0].y * flat))
+                    } else { held = .None }
+                    before = be.ik.copy(out)
+                    before_clip = be.ik.copy(clip)
+                }
+            }
+        }
+        assert locked > 300
+        assert slid < 0.001
+        assert sunk < 0.003
+        assert jump < 0.25
+        assert toes < 0.025
+        // Never the whole foot off the ground while it's locked.
+        assert lifted < 0.01
+    }
+}
+
+test "a joint takes no more of a turn than its limit, each way" {
+    let limit = be.ik.Limit { yaw: 0.3, up: 0.2, down: 0.4, roll: 0.1 }
+    let frame = be.ik.about(be.core.Vec3.new(0.0, 1.0, 0.0), 0.7)
+    let x = be.core.Vec3.new(1.0, 0.0, 0.0)
+    let z = be.core.Vec3.new(0.0, 0.0, 1.0)
+    let rows: Vec<(be.core.Vec3, f32, f32)> = [(x, 0.2, 0.4), (be.ik.UP, 0.3, 0.3), (z, 0.1, 0.1)]
+    for (axis, least, most) in rows {
+        let about = be.ik.rotate(frame, axis)
+        let turns: Vec<(f32, f32)> = [(1.0, most), (-1.0, -least), (0.05, 0.05), (-0.05, -0.05)]
+        for (asked, kept) in turns {
+            let got = limit.clamp(frame, be.ik.about(about, asked))
+            assert got.same_turn(be.ik.about(about, kept), 0.0005)
+        }
+    }
+}

@@ -1,0 +1,158 @@
+/// Run tools/human/build.sh and tools/anim/build.sh once, then `blood run --release ik_demo.main`.
+/// Writes out/ik_N.obj (the person), out/ik_world.obj (the ground) and out/ik_scene.txt (what each frame aims at).
+namespace ik_demo
+
+priv const MODEL: str = "assets/human/body.behuman"
+priv const CLIPS: str = "assets/anim/ual.beanim"
+/// The simulation runs at 60 frames a second, and every 14th is saved.
+priv const STEP: f32 = 0.016666668
+priv const FRAMES: u64 = 24
+priv const EVERY: u64 = 14
+
+/// The ground: three steps one stride deep and 15 cm high, a level bit, then a slope of 12 degrees down to the floor.
+/// Sizes go with `scale`, how much longer this person's stride is than the clips'.
+priv const RISE: f32 = 0.15
+priv const SLOPE: f32 = 0.21255656
+
+@derive(Copy)
+priv struct Ground { scale: f32 }
+
+priv fn Ground.edge(g: Ground) -> f32 { 0.62 * g.scale }
+priv fn Ground.tread(g: Ground) -> f32 { 0.64 * g.scale }
+priv fn Ground.slope_from(g: Ground) -> f32 { g.edge() + 4.0 * g.tread() }
+priv fn Ground.slope_to(g: Ground) -> f32 { g.slope_from() + 3.0 * RISE / SLOPE }
+
+priv fn Ground.height(g: Ground, z: f32) -> f32 {
+    if z < g.edge() { 0.0 }
+    else if z < g.slope_from() { RISE * (1.0 + std.f32.min(std.f32.floor((z - g.edge()) / g.tread()), 2.0)) }
+    else if z < g.slope_to() { 3.0 * RISE - SLOPE * (z - g.slope_from()) }
+    else { 0.0 }
+}
+
+/// What a foot at (x, z) stands on. The foot is a little longer than the ankle, so the ground it finds is the higher
+/// of that under the ankle and under the toes: it lifts for a step before the toes meet it.
+priv fn Ground.under(g: Ground, x: f32, z: f32) -> be.ik.GroundHit {
+    let h = std.f32.max(g.height(z), g.height(z + 0.14))
+    let n = if z > g.slope_from() && z < g.slope_to() { be.core.Vec3.new(0.0, 1.0, SLOPE) } else { be.ik.UP }
+    be.ik.GroundHit { height: h, normal: if g.height(z) >= h { n } else { be.ik.UP } }
+}
+
+/// The ground as OBJ: the profile along z, a metre either side.
+priv fn world(g: Ground) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let r = g.slope_from()
+    let top = 3.0 * RISE
+    let end = g.slope_to()
+    let e = g.edge()
+    let t = g.tread()
+    let line: [(f32, f32)] = [(-1.5, 0.0), (e, 0.0), (e, RISE), (e + t, RISE), (e + t, 2.0 * RISE), (e + 2.0 * t, 2.0 * RISE), (e + 2.0 * t, top), (r, top), (end, 0.0), (end + 3.0, 0.0)]
+    for p in line {
+        out.push_str("v -1.0 ${p.1} ${p.0}\n")
+        out.push_str("v 1.0 ${p.1} ${p.0}\n")
+        out.push_str("v -1.0 0.0 ${p.0}\n")
+        out.push_str("v 1.0 0.0 ${p.0}\n")
+    }
+    // For each stretch of the profile: its top, and the front face down to the floor.
+    for i in 0..line.len() - 1 {
+        let a = i * 4 + 1
+        let b = a + 4
+        out.push_str("f $a ${a + 1} ${b + 1} ${b}\n")
+        out.push_str("f $b ${b + 1} ${b + 3} ${b + 2}\n")
+    }
+    out
+}
+
+priv fn obj(m: be.human.Model, vertices: [be.core.Vec3]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for v in vertices { out.push_str("v ${v.x} ${v.y} ${v.z}\n") }
+    for part in m.parts {
+        for i in 0..part.count / 3 {
+            let a = m.corners[m.indices[part.first + i * 3].to_u64()].vertex.to_u64() + 1
+            let b = m.corners[m.indices[part.first + i * 3 + 1].to_u64()].vertex.to_u64() + 1
+            let c = m.corners[m.indices[part.first + i * 3 + 2].to_u64()].vertex.to_u64() + 1
+            out.push_str("f $a $b $c\n")
+        }
+    }
+    out
+}
+
+priv fn flag(on: bool) -> str { if on { "1" } else { "0" } }
+
+priv fn point(v: be.core.Vec3) -> str { "${v.x} ${v.y} ${v.z}" }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(MODEL)? {
+        std.sys.Stdio.eprintln("$MODEL isn't there: run tools/human/build.sh first")
+        return 1
+    }
+    let m = be.human.Model.load(std.sys.Fs.read(MODEL)?) catch {
+        be.human.BadModel { why } => {
+            std.sys.Stdio.eprintln("$MODEL: $why")
+            return 1
+        }
+        _ => ?
+    }
+    if !std.sys.Fs.exists(CLIPS)? {
+        std.sys.Stdio.eprintln("$CLIPS isn't there: run tools/anim/build.sh first")
+        return 1
+    }
+    let lib = be.anim.Library.load(std.sys.Fs.read(CLIPS)?) catch {
+        be.anim.BadAnim { why } => {
+            std.sys.Stdio.eprintln("$CLIPS: $why")
+            return 1
+        }
+        _ => ?
+    }
+    let walk = lib.clip("Walk_Loop") ?? lib.clip_names.len()
+    if !lib.fits(m) || walk >= lib.clip_names.len() {
+        std.sys.Stdio.eprintln("$CLIPS isn't Walk_Loop for this body")
+        return 1
+    }
+
+    let random = be.core.Random.seeded(2026)
+    let shape = m.shape(m.random_identity(mut random, 0.8))
+    let body = be.ik.Body.new(m, shape) catch { be.ik.NoJoint { name } => {
+        std.sys.Stdio.eprintln("the body has no $name")
+        return 1
+    } }
+    let limits = be.ik.Limits.human()
+    let legs = lib.leg_ratio(m, shape)
+    let ground = Ground { scale: legs }
+    // The hand's target: a point ahead on the level bit and to the right, chest high, passed on the way.
+    let fruit = be.core.Vec3.new(-0.32, 3.0 * RISE + 1.28, ground.slope_from() - 0.1)
+
+    std.sys.Fs.make_dir_all("out")?
+    std.sys.Fs.write("out/ik_world.obj", world(ground).into_vec())?
+    let scene = std.bytes.Bytes.new()
+    let feet = be.ik.PlantState.new()
+    let gaze = be.ik.LookState.new()
+    let steps = (FRAMES - 1) * EVERY + 1
+    for i in 0..steps {
+        let t = i.to_f32() * STEP
+        let clip = lib.sample(walk, t, true).stride(legs)
+        let planted = be.ik.plant_on(body, limits, clip, mut feet, { x, z => ground.under(x, z) }, STEP, 1.0)
+
+        // The right hand reaches for the point while it's ahead, fading in on the way and out as it comes close.
+        let fk = body.forward(planted)
+        let shoulder = fk.at[body.right_arm.root]
+        let ahead = fruit.z - shoulder.z
+        let about = be.ik.smooth(ahead, 1.7, 1.2) * be.ik.smooth(ahead, 0.35, 0.65)
+        let reached = be.ik.reach(body, limits, planted, be.ik.Side.Right, be.ik.Goal { at: fruit }, about)
+
+        // The eyes follow something that swings round the person, behind them at the ends, and then the hand's target.
+        let head = fk.at[body.head]
+        let a = 2.2 * be.core.sin(0.9 * t)
+        let swing = head.add(be.core.Vec3.new(3.0 * be.core.sin(a), 0.15 + 0.3 * be.core.sin(1.7 * t), 3.0 * be.core.cos(a)))
+        let seen = swing.add(fruit.sub(swing).scale(about))
+        let pose = be.ik.look_at(body, limits, reached, mut gaze, .Some(seen), STEP, 1.0)
+
+        if i % EVERY == 0 {
+            let n = i / EVERY
+            std.sys.Fs.write("out/ik_$n.obj", obj(m, m.pose(shape, pose.rotations(), pose.root)).into_vec())?
+            scene.push_str("$n ${point(seen)} ${point(fruit)} $about ${flag(feet.left.planted)} ${point(feet.left.at)} ${flag(feet.right.planted)} ${point(feet.right.at)} ${gaze.aims[4].yaw}\n")
+        }
+    }
+    std.sys.Fs.write("out/ik_scene.txt", scene.into_vec())?
+    std.sys.Stdio.write_out("legs ${legs}; saved $FRAMES frames as out/ik_N.obj, with out/ik_world.obj and out/ik_scene.txt\n")?
+    0
+}

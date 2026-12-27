@@ -15,7 +15,23 @@ let vertices = body.pose(shape, pose.rotations(), pose.root)
 `tools/anim/build.sh` downloads and rebuilds it. `blood run --release anim_demo.main` writes a walk, and a walk with
 punches, to `out/`.
 
+## IK
+
+`engine/ik` changes a clip's pose to fit the world. Each step takes a weight, so it can fade in and out.
+
+```blood
+let ik = be.ik.Body.new(body, shape)?                           // This person's own bone lengths
+let limits = be.ik.Limits.human()
+pose = be.ik.plant_on(ik, limits, pose, mut feet, { x, z => ground(x, z) }, dt, 1.0)
+pose = be.ik.look_at(ik, limits, pose, mut gaze, .Some(target), dt, 1.0)
+pose = be.ik.reach(ik, limits, pose, .Right, be.ik.Goal { at: handle }, 1.0)
+```
+
+`feet` and `gaze` are a `PlantState` and a `LookState`: keep one of each for every person. All three take about 0.04 ms.
+`blood run --release ik_demo.main` writes someone climbing steps, reaching and looking to `out/`.
+
 ## Limits
 
 - Clips are fitted to the average body. Someone lying down can sink a few centimetres into the floor.
-- No planted feet or hands (IK), ragdolls or eight-way walks yet.
+- No ragdolls or eight-way walks yet.
+- On stairs, toes can cut up to 2 cm into the edge of a step. Hips go up and down with the feet, but don't tilt.

@@ -1,0 +1,202 @@
+/// A person's bones for IK: where the joints are at rest, which way each one's own axes point, and which joints are the limbs.
+namespace be.ik
+
+/// A joint the body doesn't have.
+pub struct NoJoint { pub name: str }
+
+@derive(Copy, Eq)
+pub enum Side { Left, Right }
+
+/// An arm or a leg: three joints and the two bones between them.
+@derive(Copy)
+pub struct Limb {
+    pub root: u64
+    pub mid: u64
+    pub end: u64
+    /// Root to mid, and mid to end, in metres, on this person.
+    pub upper: f32
+    pub lower: f32
+    pub leg: bool
+    /// Which way the mid joint bends when nothing else says, in the hips' frame.
+    pub bend: be.core.Vec3
+}
+
+/// Everything IK needs to know about one person, made once. It doesn't keep the model.
+pub struct Body {
+    pub hips: u64
+    pub spine_1: u64
+    pub spine_2: u64
+    pub spine_3: u64
+    pub neck: u64
+    pub head: u64
+    pub left_eye: u64
+    pub right_eye: u64
+    pub left_shoulder: u64
+    pub right_shoulder: u64
+    pub left_arm: Limb
+    pub right_arm: Limb
+    pub left_leg: Limb
+    pub right_leg: Limb
+    pub left_toe: u64
+    pub right_toe: u64
+    priv parent: Vec<u64>
+    /// Each joint's place from its parent's, at rest.
+    priv offset: Vec<be.core.Vec3>
+    priv rest: Vec<be.core.Vec3>
+    /// The turn from the world's axes to each joint's own, at rest.
+    priv axes: Vec<be.anim.Quat>
+}
+
+/// Joints' places in the world, for a pose: `turns` are from rest, `at` where each joint is.
+pub struct Fk {
+    pub turns: Vec<be.anim.Quat>
+    pub at: Vec<be.core.Vec3>
+}
+
+priv fn find(m: be.human.Model, name: str) -> u64 fails { NoJoint } {
+    if m.joint(name) is .Some(j) { j } else { fail NoJoint { name: name.clone() } }
+}
+
+/// A limb of one side, from the names of its three joints with the side left off.
+priv fn limb(m: be.human.Model, shape: be.human.Shape, side: str, names: [str], leg: bool, bend: be.core.Vec3) -> Limb fails { NoJoint } {
+    let r = find(m, "${side}_${names[0]}")?
+    let k = find(m, "${side}_${names[1]}")?
+    let e = find(m, "${side}_${names[2]}")?
+    Limb {
+        root: r, mid: k, end: e, leg, bend
+        upper: shape.joints[k].sub(shape.joints[r]).length()
+        lower: shape.joints[e].sub(shape.joints[k]).length()
+    }
+}
+
+/// The axis that a test turn of a quarter about joint j's own `axis` goes about, in the world.
+priv fn axis_of(m: be.human.Model, shape: be.human.Shape, j: u64, axis: be.core.Vec3) -> be.core.Vec3 {
+    let turns: Vec<be.core.Vec3> = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+    turns[j] = axis.scale(HALF_PI)
+    let t = m.bones(shape, turns, be.core.Vec3.ZERO)[j].turn
+    be.core.Vec3.new((t.z.y - t.y.z) * 0.5, (t.x.z - t.z.x) * 0.5, (t.y.x - t.x.y) * 0.5)
+}
+
+/// The turn whose columns are the unit vectors x, y and z at right angles.
+priv fn from_columns(x: be.core.Vec3, y: be.core.Vec3, z: be.core.Vec3) -> be.anim.Quat {
+    let (m00, m01, m02) = (x.x, y.x, z.x)
+    let (m10, m11, m12) = (x.y, y.y, z.y)
+    let (m20, m21, m22) = (x.z, y.z, z.z)
+    let tr = m00 + m11 + m22
+    let q = if tr > 0.0 {
+        let s = std.f32.sqrt(tr + 1.0) * 2.0
+        be.anim.Quat { x: (m21 - m12) / s, y: (m02 - m20) / s, z: (m10 - m01) / s, w: s * 0.25 }
+    } else if m00 > m11 && m00 > m22 {
+        let s = std.f32.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        be.anim.Quat { x: s * 0.25, y: (m01 + m10) / s, z: (m02 + m20) / s, w: (m21 - m12) / s }
+    } else if m11 > m22 {
+        let s = std.f32.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        be.anim.Quat { x: (m01 + m10) / s, y: s * 0.25, z: (m12 + m21) / s, w: (m02 - m20) / s }
+    } else {
+        let s = std.f32.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        be.anim.Quat { x: (m02 + m20) / s, y: (m12 + m21) / s, z: s * 0.25, w: (m10 - m01) / s }
+    }
+    normal(q)
+}
+
+/// Someone from their model and shape. Their bone lengths are the shape's own.
+pub fn Body.new(m: be.human.Model, shape: be.human.Shape) -> Body fails { NoJoint } {
+    let axes: Vec<be.anim.Quat> = Vec.with_capacity(m.joint_count())
+    let parent: Vec<u64> = Vec.with_capacity(m.joint_count())
+    let offset: Vec<be.core.Vec3> = Vec.with_capacity(m.joint_count())
+    for j in 0..m.joint_count() {
+        // The model doesn't give these away, so find them by turning the joint about each of its own axes.
+        let x = unit(axis_of(m, shape, j, RIGHT), RIGHT)
+        let y = unit(flat(axis_of(m, shape, j, UP), x), UP)
+        axes.push(from_columns(x, y, x.cross(y)))
+        let p = m.parents[j] ?? j
+        parent.push(p)
+        offset.push(if j == 0 { shape.joints[0] } else { shape.joints[j].sub(shape.joints[p]) })
+    }
+    let back = be.core.Vec3.new(0.0, -0.4, -1.0)
+    let forward = be.core.Vec3.new(0.0, 0.0, 1.0)
+    Body {
+        hips: find(m, "hips")?
+        spine_1: find(m, "spine_1")?
+        spine_2: find(m, "spine_2")?
+        spine_3: find(m, "spine_3")?
+        neck: find(m, "neck")?
+        head: find(m, "head")?
+        left_eye: find(m, "left_eye")?
+        right_eye: find(m, "right_eye")?
+        left_shoulder: find(m, "left_shoulder")?
+        right_shoulder: find(m, "right_shoulder")?
+        left_arm: limb(m, shape, "left", ["arm", "elbow", "hand"], false, unit(back.add(be.core.Vec3.new(0.3, 0.0, 0.0)), back))?
+        right_arm: limb(m, shape, "right", ["arm", "elbow", "hand"], false, unit(back.add(be.core.Vec3.new(-0.3, 0.0, 0.0)), back))?
+        left_leg: limb(m, shape, "left", ["leg", "knee", "foot"], true, forward)?
+        right_leg: limb(m, shape, "right", ["leg", "knee", "foot"], true, forward)?
+        left_toe: find(m, "left_toe_base")?
+        right_toe: find(m, "right_toe_base")?
+        parent, offset, axes
+        rest: shape.joints.clone()
+    }
+}
+
+pub fn Body.joint_count(b: Body) -> u64 { b.parent.len() }
+
+pub fn Body.arm(b: Body, side: Side) -> Limb { if side is .Left { b.left_arm } else { b.right_arm } }
+pub fn Body.leg(b: Body, side: Side) -> Limb { if side is .Left { b.left_leg } else { b.right_leg } }
+pub fn Body.shoulder(b: Body, side: Side) -> u64 { if side is .Left { b.left_shoulder } else { b.right_shoulder } }
+pub fn Body.toe(b: Body, side: Side) -> u64 { if side is .Left { b.left_toe } else { b.right_toe } }
+
+/// How far a limb reaches at most, with its mid joint bent a little as it always is, from its root to its end.
+pub fn Limb.reach(l: Limb) -> f32 {
+    let c = be.core.cos(MIN_BEND)
+    std.f32.sqrt(l.upper * l.upper + l.lower * l.lower + 2.0 * l.upper * l.lower * c)
+}
+
+/// The closest its end comes to its root, when the mid joint is bent as far as `flex` radians.
+pub fn Limb.fold(l: Limb, flex: f32) -> f32 {
+    let c = be.core.cos(flex)
+    std.f32.sqrt(std.f32.max(l.upper * l.upper + l.lower * l.lower + 2.0 * l.upper * l.lower * c, 0.0))
+}
+
+/// Never quite straight: an elbow or knee always has this much bend, so there's a side for it to bend towards.
+pub const MIN_BEND: f32 = 0.05
+
+@inline
+priv fn Body.local(b: Body, q: be.anim.Quat, j: u64) -> be.anim.Quat { mul(mul(b.axes[j], q), inverse(b.axes[j])) }
+
+priv fn Body.place(b: Body, pose: be.anim.Pose, mut fk: Fk, j: u64) {
+    let t = b.local(pose.turns[j], j)
+    if j == 0 {
+        fk.turns[0] = normal(t)
+        fk.at[0] = b.rest[0].add(pose.root)
+    } else {
+        let p = b.parent[j]
+        fk.turns[j] = normal(mul(fk.turns[p], t))
+        fk.at[j] = fk.at[p].add(rotate(fk.turns[p], b.offset[j]))
+    }
+}
+
+/// Where every joint is and which way it's turned, for a pose of this person: what `Model.bones` gives.
+pub fn Body.forward(b: Body, pose: be.anim.Pose) -> Fk {
+    let n = b.joint_count()
+    let fk = Fk { turns: Vec.filled(n, be.anim.Quat.IDENTITY), at: Vec.filled(n, be.core.Vec3.ZERO) }
+    for j in 0..n { b.place(pose, mut fk, j) }
+    fk
+}
+
+/// Turns joint j to `world`, and everything below it with it, in the pose and in `fk`.
+pub fn Body.turn_to(b: Body, mut pose: be.anim.Pose, mut fk: Fk, j: u64, world: be.anim.Quat) {
+    let from_parent = if j == 0 { world } else { mul(inverse(fk.turns[b.parent[j]]), world) }
+    pose.turns[j] = normal(mul(mul(inverse(b.axes[j]), from_parent), b.axes[j]))
+    for k in j..b.joint_count() { b.place(pose, mut fk, k) }
+}
+
+/// A copy of a pose.
+pub fn copy(p: be.anim.Pose) -> be.anim.Pose { be.anim.Pose { turns: p.turns.clone(), root: p.root } }
+
+/// `pose`, with each of `joints` taking `weight` of the way to what `solved` has. 0 is `pose` exactly.
+pub fn fade(pose: be.anim.Pose, solved: be.anim.Pose, joints: [u64], weight: f32) -> be.anim.Pose {
+    let out = copy(pose)
+    if !(weight > 0.0) { return out }
+    let w = std.f32.min(weight, 1.0)
+    for j in joints { out.turns[j] = pose.turns[j].slerp(solved.turns[j], w) }
+    out
+}

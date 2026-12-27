@@ -1,0 +1,87 @@
+/// Two-bone limb solve: the law of cosines for the bend, a swing for each bone.
+namespace be.ik
+
+/// Where a limb's end should go.
+@derive(Copy)
+pub struct Goal {
+    /// The place, in the world.
+    pub at: be.core.Vec3
+    /// Which way the elbow or knee points, as a direction in the world. Without one it keeps the bend the clip has.
+    pub pole: Option<be.core.Vec3> = .None
+    /// Which way the hand or foot ends up facing, as its turn in the world. Without one it turns with the limb.
+    pub turn: Option<be.anim.Quat> = .None
+}
+
+/// How the bend is chosen: the pole if there is one, else the bend the clip has, carried round with the limb as it swings
+/// to point at the goal. A limb the clip holds almost straight has no bend to carry, and goes the usual way for that
+/// limb, which is also carried round with its upper bone (a knee points the way the thigh faces), with the two mixed in
+/// between. A knee never points backwards.
+priv fn bend_towards(limb: Limb, fk: Fk, goal: Goal, dir: be.core.Vec3) -> be.core.Vec3 {
+    let a = fk.at[limb.root]
+    let line = unit(fk.at[limb.end].sub(a), dir)
+    let carry = swing(line, dir)
+    let usual = unit(flat(rotate(mul(carry, fk.turns[limb.root]), limb.bend), dir), across(dir))
+    let side = be.core.Vec3.ZERO
+    if goal.pole is .Some(p) {
+        let q = flat(unit(p, be.core.Vec3.ZERO), dir)
+        if q.length() > 1.0e-3 { side = q.scale(1.0 / q.length()) }
+    }
+    if side.length() < 0.5 {
+        let carried = flat(rotate(carry, flat(fk.at[limb.mid].sub(a), line)), dir)
+        let length = limb.upper + limb.lower
+        let usual_part = length * 0.03 * (1.0 - smooth(carried.length() / length, 0.02, 0.08))
+        side = unit(carried.add(usual.scale(usual_part)), usual)
+    }
+    if limb.leg && side.dot(usual) < KNEE_LEAST {
+        let sideways = unit(flat(side, usual), unit(dir.cross(usual), across(dir)))
+        side = usual.scale(KNEE_LEAST).add(sideways.scale(std.f32.sqrt(1.0 - KNEE_LEAST * KNEE_LEAST)))
+    }
+    side
+}
+
+/// The least a knee points forwards, as a cosine: about 78 degrees from straight ahead is as far as it goes.
+priv const KNEE_LEAST: f32 = 0.2
+
+/// The solve, at full strength, in place: it changes `pose` and `fk` together, for code that goes on to move more.
+pub fn Body.solve(b: Body, limits: Limits, mut pose: be.anim.Pose, mut fk: Fk, limb: Limb, goal: Goal) {
+    let a = fk.at[limb.root]
+    let current = fk.at[limb.end].sub(a)
+    let flex = if limb.leg { limits.knee.down } else { limits.elbow.down }
+    let to = goal.at.sub(a)
+    let dir = unit(to, unit(current, UP))
+    let reach = std.f32.clamp(to.length(), limb.fold(flex), limb.reach())
+    // Where the mid joint goes: along the way to the goal, and out to the side by the law of cosines.
+    let cos_a = std.f32.clamp((limb.upper * limb.upper + reach * reach - limb.lower * limb.lower) / (2.0 * limb.upper * reach), -1.0, 1.0)
+    let sin_a = std.f32.sqrt(std.f32.max(1.0 - cos_a * cos_a, 0.0))
+    let side = bend_towards(limb, fk, goal, dir)
+    let mid_to = a.add(dir.scale(limb.upper * cos_a)).add(side.scale(limb.upper * sin_a))
+    let end_to = a.add(dir.scale(reach))
+
+    // The upper bone swings to point at the new mid joint.
+    let u = unit(mid_to.sub(a), dir)
+    b.turn_to(mut pose, mut fk, limb.root, mul(swing(unit(fk.at[limb.mid].sub(a), u), u), fk.turns[limb.root]))
+    // Then it twists about itself, so the lower bone swings in the plane of the bend: a hinge, as an elbow and knee are.
+    let p1 = flat(fk.at[limb.end].sub(fk.at[limb.mid]), u)
+    let p2 = flat(end_to.sub(mid_to), u)
+    if p1.length() > 1.0e-6 && p2.length() > 1.0e-6 {
+        let twist = be.core.atan2(u.dot(p1.cross(p2)), p1.dot(p2))
+        // A lower bone almost in line with the upper has no clear plane yet.
+        let sure = smooth(p1.length() / limb.lower, 0.02, 0.2)
+        b.turn_to(mut pose, mut fk, limb.root, mul(about(u, twist * sure), fk.turns[limb.root]))
+    }
+    // The lower bone swings to put the end on the goal.
+    let lower_now = fk.at[limb.end].sub(fk.at[limb.mid])
+    let lower_to = end_to.sub(fk.at[limb.mid])
+    b.turn_to(mut pose, mut fk, limb.mid, mul(swing(unit(lower_now, lower_to), unit(lower_to, lower_now)), fk.turns[limb.mid]))
+    if goal.turn is .Some(t) { b.turn_to(mut pose, mut fk, limb.end, normal(t)) }
+}
+
+/// The pose with a limb's end moved to the goal, with its bend pointing the way the goal says. At weight 0 it's the
+/// clip's pose. Out of reach, the limb stretches nearly straight towards the goal, and never hyperextends.
+pub fn solve_limb(body: Body, limits: Limits, pose: be.anim.Pose, limb: Limb, goal: Goal, weight: f32) -> be.anim.Pose {
+    if !(weight > 0.0) { return copy(pose) }
+    let out = copy(pose)
+    let fk = body.forward(out)
+    body.solve(limits, mut out, mut fk, limb, goal)
+    fade(pose, out, [limb.root, limb.mid, limb.end], weight)
+}
