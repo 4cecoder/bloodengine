@@ -82,7 +82,24 @@ priv fn Block.away(b: Block, p: be.core.Vec3) -> (f32, be.core.Vec3) {
 }
 
 @derive(Copy)
-pub struct Body { pub at: be.core.Vec3, pub falling: f32 }
+pub struct Body {
+    pub at: be.core.Vec3
+    /// Metres a second downwards: less than nothing on the way up from a jump, and 0 on the ground.
+    pub falling: f32
+    pub tall: f32 = TALL
+}
+
+pub const JUMP: f32 = 3.0
+
+/// Is there room above the body to be `tall`?
+pub fn Ground.clear_above(g: Ground, body: Body, tall: f32) -> bool {
+    for k in g.around(body.at) {
+        let b = g.blocks[k.to_u64()]
+        let low = b.top(body.at) - b.size.y
+        if low < body.at.y + tall && low >= body.at.y + body.tall - 0.05 && b.away(body.at).0 < GIRTH { return false }
+    }
+    true
+}
 
 /// Moves the body by `step` (level), out of anything solid, and up or down on to what it stands on. `more` are boxes that move,
 /// such as doors and lift cars.
@@ -94,17 +111,24 @@ pub fn Ground.walk(g: Ground, body: Body, step: be.core.Vec3, more: [Block], dt:
     for _ in 0..n {
         out.at = out.at.add(be.core.Vec3.new(step.x / n.to_f32(), 0.0, step.z / n.to_f32()))
         for _ in 0..3u64 {
-            for k in g.around(out.at) { out.at = pushed(g.blocks[k.to_u64()], out.at) }
-            for b in more { out.at = pushed(b, out.at) }
+            for k in g.around(out.at) { out.at = pushed(g.blocks[k.to_u64()], out.at, body.tall) }
+            for b in more { out.at = pushed(b, out.at, body.tall) }
         }
+    }
+    if out.falling < 0.0 {
+        // Going up, until the ground's pull or something overhead ends it.
+        let up = -out.falling * dt
+        if g.clear_above(out, out.tall + up) { out.at.y += up; out.falling = be.core.min(out.falling + 9.81 * dt, 0.0) } else { out.falling = 0.0 }
+        if out.falling == 0.0 { out.falling = 0.001 }
+        return out
     }
     let floor: f32 = -1.0e9
     let feet = out.at
     for k in g.around(out.at) {
         let b = g.blocks[k.to_u64()]
-        if carries(b, feet) { floor = be.core.max(floor, b.at.y + b.size.y) }
+        if carries(b, feet) { floor = be.core.max(floor, b.top(feet)) }
     }
-    for b in more { if carries(b, feet) { floor = be.core.max(floor, b.at.y + b.size.y) } }
+    for b in more { if carries(b, feet) { floor = be.core.max(floor, b.top(feet)) } }
     floor = be.core.max(floor, 0.0)
     if out.at.y <= floor + 0.02 {
         // Up a step in a few frames rather than at once.
@@ -133,10 +157,11 @@ priv fn Ground.around(g: Ground, p: be.core.Vec3) -> Vec<u32> {
 }
 
 /// Is the box under feet at `p`, or low enough to step on to?
-priv fn carries(b: Block, p: be.core.Vec3) -> bool { b.at.y + b.size.y <= p.y + STEP && b.away(p).0 < GIRTH * 0.5 }
+priv fn carries(b: Block, p: be.core.Vec3) -> bool { b.top(p) <= p.y + STEP && b.away(p).0 < GIRTH * 0.5 }
 
-priv fn pushed(b: Block, p: be.core.Vec3) -> be.core.Vec3 {
-    if b.at.y + b.size.y <= p.y + STEP || b.at.y >= p.y + TALL { return p }
+priv fn pushed(b: Block, p: be.core.Vec3, tall: f32) -> be.core.Vec3 {
+    let top = b.top(p)
+    if top <= p.y + STEP || top - b.size.y >= p.y + tall { return p }
     let (far, way) = b.away(p)
     if far >= GIRTH { p } else { p.add(way.scale(GIRTH - far)) }
 }
@@ -180,8 +205,21 @@ test "off an edge you fall to the ground and stop there" {
     assert at.x > 1.5 && at.y == 0.0
 }
 
+test "a jump clears a low wall, ends under a ceiling without moving you aside, and comes down again" {
+    let g = Ground.new([block(0.0, 0.0, 1.0, 4.0, 0.4, 0.2, 0.0, .Brick), block(10.0, 2.0, 0.0, 6.0, 0.3, 6.0, 0.0, .Concrete)])
+    let dt: f32 = 1.0 / 60.0
+    let b = Body { at: be.core.Vec3.new(0.0, 0.0, 0.0), falling: -JUMP }
+    for _ in 0..90u64 { b = g.walk(b, be.core.Vec3.new(0.0, 0.0, 3.0 * dt), [], dt) }
+    assert b.at.z > 1.5 && b.at.y == 0.0
+    let c = Body { at: be.core.Vec3.new(10.0, 0.0, 0.0), falling: -JUMP }
+    let best: f32 = 0.0
+    for _ in 0..60u64 { c = g.walk(c, be.core.Vec3.ZERO, [], dt); best = be.core.max(best, c.at.y) }
+    assert best > 0.1 && best <= 0.26 && c.at.y == 0.0 && c.at.x == 10.0
+    assert !g.clear_above(Body { at: c.at, falling: 0.0 }, 2.1) && g.clear_above(Body { at: c.at, falling: 0.0 }, 1.9)
+}
+
 /// Walks to each point in turn, and gives up on one after 40 seconds.
-priv fn follow(g: Ground, from: be.core.Vec3, points: [(f32, f32)]) -> be.core.Vec3 {
+fn follow(g: Ground, from: be.core.Vec3, points: [(f32, f32)]) -> be.core.Vec3 {
     let b = Body { at: from, falling: 0.0 }
     let dt: f32 = 1.0 / 60.0
     for (x, z) in points {

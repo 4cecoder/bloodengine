@@ -1,0 +1,203 @@
+/// Cars to stand in streets and garages: a body, a cabin of glass, wheels and lights, drawn as one mesh a paint. Shapes only;
+/// driving is the physics engine's.
+namespace be.place
+
+@derive(Copy)
+pub struct Car { pub at: be.core.Vec3, pub turn: f32, pub seed: u64 }
+
+/// A slice across the car: how far along, half its width, its lowest and highest, and how much narrower it is at the top.
+@derive(Copy)
+priv struct Slice { x: f32, half: f32, low: f32, high: f32, lean: f32 }
+
+priv const ROUND: u64 = 16
+
+/// A slice's outline: a box with rounded corners, from the middle of the floor round to the start.
+priv fn outline(s: Slice) -> Vec<be.core.Vec3> {
+    let out: Vec<be.core.Vec3> = []
+    let up = (s.high - s.low) * 0.5
+    let r = be.core.min(0.16, up * 0.8)
+    for i in 0..ROUND {
+        let a = be.core.TAU * (i.to_f32() + 0.5) / ROUND.to_f32()
+        let c = be.core.cos(a)
+        let d = be.core.sin(a)
+        // Four corners' arcs, so that the sides between stay straight.
+        let z = (if c > 0.0 { s.half - r } else { r - s.half }) + r * c
+        let y = (if d > 0.0 { up - r } else { r - up }) + r * d
+        let t = (y + up) / (2.0 * up)
+        out.push(be.core.Vec3.new(s.x, s.low + up + y, z * (1.0 - s.lean * t)))
+    }
+    out
+}
+
+/// A skin over slices, closed at both ends, with soft normals.
+priv fn loft(slices: [Slice]) -> (Vec<be.core.Vec3>, Vec<be.core.Vec3>, Vec<u32>) {
+    let points: Vec<be.core.Vec3> = []
+    for s in slices { for p in outline(s) { points.push(p) } }
+    let index: Vec<u32> = []
+    let n = ROUND.to_u32()
+    for i in 0..slices.len().to_u32() - 1 {
+        for j in 0..n {
+            let a = i * n + j
+            let b = i * n + (j + 1) % n
+            for k in [a, a + n, b, b, a + n, b + n] { index.push(k) }
+        }
+    }
+    let end = (slices.len().to_u32() - 1) * n
+    for j in 1..n - 1 { for k in [0u32, j, j + 1, end, end + j + 1, end + j] { index.push(k) } }
+    let normals: Vec<be.core.Vec3> = Vec.filled(points.len(), be.core.Vec3.new(0.0, 0.0, 0.0))
+    for t in 0..index.len() / 3 {
+        let a = index[t * 3].to_u64()
+        let b = index[t * 3 + 1].to_u64()
+        let c = index[t * 3 + 2].to_u64()
+        let f = points[b].sub(points[a]).cross(points[c].sub(points[a]))
+        for k in [a, b, c] { normals[k] = normals[k].add(f) }
+    }
+    for i in 0..normals.len() { normals[i] = normals[i].normalize() }
+    (points, normals, index)
+}
+
+/// Half a wheel's width, and its radius.
+priv const TYRE: f32 = 0.11
+priv const WHEEL: f32 = 0.33
+
+priv fn wheel(x: f32, y: f32, z: f32, radius: f32, half: f32) -> (Vec<be.core.Vec3>, Vec<be.core.Vec3>, Vec<u32>) {
+    let points: Vec<be.core.Vec3> = []
+    let normals: Vec<be.core.Vec3> = []
+    let index: Vec<u32> = []
+    let n: u32 = 20
+    for side in [-1.0f32, 1.0] {
+        let first = points.len().to_u32()
+        for i in 0..n {
+            let a = be.core.TAU * i.to_f32() / n.to_f32()
+            points.push(be.core.Vec3.new(x + radius * be.core.cos(a), y + radius * be.core.sin(a), z + side * half))
+            normals.push(be.core.Vec3.new(0.0, 0.0, side))
+        }
+        for i in 1..n - 1 { index.push(first)
+            index.push(first + (if side > 0.0 { i } else { i + 1 }))
+            index.push(first + (if side > 0.0 { i + 1 } else { i }))
+        }
+    }
+    let first = points.len().to_u32()
+    for i in 0..n {
+        let a = be.core.TAU * i.to_f32() / n.to_f32()
+        let out = be.core.Vec3.new(be.core.cos(a), be.core.sin(a), 0.0)
+        for side in [-1.0f32, 1.0] {
+            points.push(be.core.Vec3.new(x + radius * out.x, y + radius * out.y, z + side * half))
+            normals.push(out)
+        }
+    }
+    for i in 0..n {
+        let a = first + 2 * i
+        let b = first + 2 * ((i + 1) % n)
+        for k in [a, b, a + 1, a + 1, b, b + 1] { index.push(k) }
+    }
+    (points, normals, index)
+}
+
+priv struct Piece { stuff: Stuff, points: Vec<be.core.Vec3>, normals: Vec<be.core.Vec3>, index: Vec<u32> }
+
+/// One car's pieces, its nose along +x. The seed picks the kind, the size and the paint.
+priv fn pieces(seed: u64) -> Vec<Piece> {
+    let pick = seed * 2654435761 % 4294967296
+    let tall = pick / 7 % 3 == 0
+    let paint: Stuff = match pick / 64 % 10 { 0 | 1 | 2 => .PaintWhite, 3 | 4 => .PaintBlack, 5 | 6 | 7 => .PaintSilver, 8 => .PaintBlue, _ => .PaintRed }
+    let up: f32 = if tall { 0.13 } else { 0.0 }
+    let w: f32 = if tall { 0.93 } else { 0.89 }
+    let hatch = tall || pick / 1024 % 3 == 0
+    let out: Vec<Piece> = []
+    let body: [Slice; 9] = [
+        Slice { x: -2.20, half: w * 0.82, low: 0.38 + up, high: 0.78 + up, lean: 0.03 }, Slice { x: -2.12, half: w * 0.92, low: 0.28 + up, high: 0.92 + up, lean: 0.05 }
+        Slice { x: -1.75, half: w * 0.99, low: 0.22 + up, high: 0.98 + up, lean: 0.07 }, Slice { x: -0.90, half: w, low: 0.20 + up, high: 0.96 + up, lean: 0.07 }
+        Slice { x: 0.40, half: w, low: 0.20 + up, high: 0.94 + up, lean: 0.07 }, Slice { x: 1.10, half: w * 0.99, low: 0.20 + up, high: 0.90 + up, lean: 0.08 }
+        Slice { x: 1.80, half: w * 0.96, low: 0.21 + up, high: 0.80 + up, lean: 0.10 }, Slice { x: 2.12, half: w * 0.86, low: 0.26 + up, high: 0.69 + up, lean: 0.08 }
+        Slice { x: 2.25, half: w * 0.72, low: 0.34 + up, high: 0.60 + up, lean: 0.05 }
+    ]
+    let back: f32 = if hatch { -2.02 } else { -1.62 }
+    let roof: f32 = 1.42 + up * 2.2
+    let line: f32 = 0.90 + up
+    let cabin: [Slice; 5] = [
+        Slice { x: back, half: w * 0.86, low: line - 0.05, high: line + 0.05, lean: 0.02 }, Slice { x: back + (if hatch { 0.28 } else { 0.62 }), half: w * 0.90, low: line - 0.05, high: roof - 0.05, lean: 0.20 }
+        Slice { x: -0.45, half: w * 0.92, low: line - 0.05, high: roof, lean: 0.21 }, Slice { x: 0.22, half: w * 0.91, low: line - 0.05, high: roof - 0.05, lean: 0.21 }
+        Slice { x: 1.12, half: w * 0.86, low: line - 0.08, high: line + 0.02, lean: 0.02 }
+    ]
+    // The painted roof lies over the glass from behind the windscreen to the back window.
+    let a = back + (if hatch { 0.24 } else { 0.58 })
+    let cap: [Slice; 4] = [
+        Slice { x: a, half: w * 0.735, low: roof - 0.13, high: roof - 0.03, lean: 0.10 }, Slice { x: a + 0.25, half: w * 0.75, low: roof - 0.08, high: roof + 0.012, lean: 0.10 }
+        Slice { x: -0.1, half: w * 0.75, low: roof - 0.08, high: roof + 0.012, lean: 0.10 }, Slice { x: 0.26, half: w * 0.73, low: roof - 0.14, high: roof - 0.035, lean: 0.10 }
+    ]
+    for (slices, stuff) in [(body.to_vec(), paint), (cabin.to_vec(), .Screen), (cap.to_vec(), paint)] {
+        let (points, normals, index) = loft(slices)
+        out.push(Piece { stuff, points, normals, index })
+    }
+    for x in [-1.32f32, 1.36] {
+        for z in [-1.0f32, 1.0] {
+            // The arch's shadow, the tyre and the rim.
+            for (r, half, at, stuff) in [(WHEEL + 0.055, 0.02f32, w * 0.985, Stuff.Rubber), (WHEEL, TYRE, w - 0.085, Stuff.Rubber), (0.215, TYRE, w - 0.075, Stuff.Metal), (0.07, TYRE, w - 0.068, Stuff.Rubber)] {
+                let (points, normals, index) = wheel(x, be.core.max(r, WHEEL), z * at, r, half)
+                out.push(Piece { stuff, points, normals, index })
+            }
+        }
+    }
+    let small: Vec<Block> = [block(2.20, 0.36 + up, 0.0, 0.10, 0.10, 0.9, 0.0, .Rubber), block(2.245, 0.42 + up, 0.0, 0.03, 0.11, 0.50, 0.0, .Sheet), block(-2.20, 0.55 + up, 0.0, 0.05, 0.11, 0.50, 0.0, .Sheet)]
+    for z in [-1.0f32, 1.0] {
+        small.push(block(2.07, 0.56 + up, z * w * 0.68, 0.17, 0.10, 0.32, z * 0.42, .Lamp))
+        small.push(block(-2.11, 0.68 + up, z * w * 0.72, 0.12, 0.13, 0.30, z * -0.25, .Red))
+        small.push(block(0.80, 0.93 + up, z * (w + 0.06), 0.12, 0.13, 0.18, 0.0, paint))
+        for x in [-0.75f32, 0.25] { small.push(block(x, 0.76 + up, z * (w * 0.972), 0.17, 0.025, 0.03, 0.0, .Metal)) }
+        small.push(block(-0.30, 0.42 + up, z * w * 1.0, 1.9, 0.025, 0.012, 0.0, .Rubber))
+    }
+    let s = solid(small)
+    for (stuff, first, count) in s.runs {
+        let index: Vec<u32> = []
+        for i in first..first + count { index.push(s.indices[i.to_u64()]) }
+        out.push(Piece { stuff, points: s.points.clone(), normals: s.normals.clone(), index })
+    }
+    out
+}
+
+/// All the cars as one set of triangles, those of one stuff together.
+pub fn cars(all: [Car]) -> Solid {
+    let out = Solid { points: [], normals: [], indices: [], runs: [] }
+    let made: Vec<Vec<Piece>> = []
+    for c in all { made.push(pieces(c.seed)) }
+    for stuff in STUFFS {
+        let first = out.indices.len().to_u32()
+        for i in 0..all.len() {
+            let c = be.core.cos(all[i].turn)
+            let s = be.core.sin(all[i].turn)
+            for p in made[i] {
+                if p.stuff != stuff { continue }
+                let at = out.points.len().to_u32()
+                for v in p.points { out.points.push(all[i].at.add(be.core.Vec3.new(v.x * c - v.z * s, v.y, v.x * s + v.z * c))) }
+                for v in p.normals { out.normals.push(be.core.Vec3.new(v.x * c - v.z * s, v.y, v.x * s + v.z * c)) }
+                for k in p.index { out.indices.push(at + k) }
+            }
+        }
+        let count = out.indices.len().to_u32() - first
+        if count > 0 { out.runs.push((stuff, first, count)) }
+    }
+    out
+}
+
+/// What of a car stops a body.
+pub fn Car.body(c: Car) -> Block { block(c.at.x, c.at.y, c.at.z, 4.4, 1.3, 1.8, c.turn, .Screen) }
+
+test "every car's skin faces outwards, and it stands on its wheels" {
+    for seed in 0..24u64 {
+        let s = cars([Car { at: be.core.Vec3.new(0.0, 0.0, 0.0), turn: 0.0, seed }])
+        let low: f32 = 9.0
+        for p in s.points { low = be.core.min(low, p.y) }
+        assert be.core.abs(low) < 0.001
+        // Corners go round the way the renderer takes for the outside: along the normals.
+        let wrong: u64 = 0
+        for t in 0..s.indices.len() / 3 {
+            let a = s.indices[t * 3].to_u64()
+            let b = s.indices[t * 3 + 1].to_u64()
+            let c = s.indices[t * 3 + 2].to_u64()
+            let f = s.points[b].sub(s.points[a]).cross(s.points[c].sub(s.points[a]))
+            if f.dot(s.normals[a].add(s.normals[b]).add(s.normals[c])) < -0.0001 { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}
