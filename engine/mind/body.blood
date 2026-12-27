@@ -1,0 +1,77 @@
+/// A body as numbers: blood, a wound, pulse, pain, how awake, and the leg. Acts change them; people learn them only by looking
+/// or measuring.
+namespace be.mind
+
+/// Millilitres a second the worst wound loses, with nothing done and a full blood pressure.
+priv const BLEED_MAX: f32 = 3.0
+/// Blood volume as a fraction: below this you are not awake, and below the next you die.
+priv const FAINT: f32 = 0.6
+priv const DEATH: f32 = 0.4
+
+/// The wound's bleeding in ml/s now: pressing slows it a good deal, a tourniquet nearly stops it, and less pressure in
+/// the vessels bleeds less.
+pub fn Body.bleed_rate(b: Body) -> f32 {
+    if !b.hurt || b.dead || b.wound <= 0.0 { return 0.0 }
+    let press = if b.presser != NONE { 0.85 } else { 0.0 }
+    let tourn = if b.tourniquet { 0.03 } else { 1.0 }
+    let bp = 0.4 + 0.6 * be.core.saturate((b.blood / BLOOD_FULL - 0.4) / 0.6)
+    b.wound * BLEED_MAX * (1.0 - press) * tourn * bp
+}
+
+pub fn Body.fraction(b: Body) -> f32 { b.blood / BLOOD_FULL }
+
+/// One second or less of a body's life: bleeding, the heart answering it, waking and fainting, pain, and the leg's clock.
+priv fn Body.second(b: Body, dt: f32, transfuse_ml: f32) -> Body {
+    let out = b
+    if out.dead { return out }
+    out.blood = be.core.max(out.blood - out.bleed_rate() * dt + transfuse_ml, 0.0)
+    let f = out.fraction()
+    out.pulse = be.core.clamp(70.0 + (1.0 - f) * 260.0 + out.pain * 15.0 + out.ailment * 20.0, 40.0, 170.0)
+    if out.hurt || out.ailment > 0.0 {
+        out.consc = be.core.saturate((f - FAINT) * 5.0 + 0.2) * (if out.pain > 0.95 { 0.8 } else { 1.0 })
+        out.pain = be.core.max(out.pain, out.wound * 0.8 + out.ailment * 0.6)
+    }
+    if out.hurt && !out.repaired && !out.leg_lost {
+        let rate = 1.0 / out.window * (if f < 0.7 { 2.0 } else { 1.0 })
+        out.leg = be.core.max(out.leg - rate * dt, 0.0)
+    }
+    if f < DEATH { out.dead = true
+        out.consc = 0.0 }
+    out
+}
+
+/// Advance a body by `dt` seconds in steps of at most a second, so how long a step is doesn't change the result.
+/// `transfuse_ml` is spread evenly over it.
+pub fn Body.advance(b: Body, dt: f32, transfuse_ml: f32) -> Body {
+    let out = b
+    let left = dt
+    while left > 0.0 {
+        let s = be.core.min(left, 1.0)
+        out = out.second(s, transfuse_ml * s / dt)
+        left -= s
+    }
+    out
+}
+
+/// Injure someone: a wound of the given badness, and how many seconds the leg has before it dies without repair.
+pub fn World.injure(mut w: World, i: u64, wound: f32, window: f32) {
+    let b = w.body[i]
+    b.hurt = true
+    b.wound = wound
+    b.pain = be.core.max(b.pain, 0.85)
+    b.window = window
+    w.body[i] = b
+    let _ = w.learn(i, Fact { kind: F_HURT, source: S_OWN, subj: i.to_u32(), from: NONE, x: w.x[i], y: w.y[i], val: be.core.saturate(wound), when: w.tick, cert: 1.0 })
+    w.cancel_act(i)
+    w.say(i.to_u32(), "${w.name[i]} falls, badly hurt")
+    w.witness(w.x[i], w.y[i], 45.0, Fact { kind: F_FELL, source: S_SAW, subj: i.to_u32(), from: NONE, x: w.x[i], y: w.y[i], val: be.core.saturate(wound), when: w.tick, cert: 1.0 })
+    w.sounds.push(Sound { x: w.x[i], y: w.y[i], reach: 30.0, who: i.to_u32(), kind: F_FELL, subj: i.to_u32(), val: be.core.saturate(wound) })
+}
+
+/// The body's own state through a person: a small error for those with little skill, the same every time for the same
+/// second.
+pub fn World.measured(w: World, by: u64, of: u64, truth: f32, spread: f32) -> f32 {
+    let rng = be.core.Random.place(w.seed, w.tick / 10, be.core.Entity { birth: by, lineage: of }, 4)
+    let skill = w.skills[by * 5 + AID]
+    truth + (rng.next_float() - 0.5) * 2.0 * spread * (1.0 - 0.8 * skill)
+}

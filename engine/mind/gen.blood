@@ -1,0 +1,105 @@
+/// Making a person from the world's seed and their number, and nothing else: no other person, no count of people, no order
+/// of making. A game makes them once and keeps them in its save; this is never run again for someone already made.
+namespace be.mind
+
+/// The things about a person that are given at birth or earlier.
+pub struct Made {
+    pub traits: Vec<f32>
+    pub values: Vec<f32>
+    pub skills: Vec<f32>
+    /// Which job, among `jobs` kinds, or `NONE` for none.
+    pub job: u32
+    /// The others of their household, as numbers, whether or not they are in this world yet.
+    pub kin: Vec<u32>
+    /// Habits: how early they wake relative to the rest, how much they eat, in -1 to 1.
+    pub early: f32
+    pub appetite: f32
+    /// What has happened to them, as codes with how many years ago.
+    pub past: Vec<(u8, u8)>
+}
+
+priv fn draw(seed: u32, number: u32, field: u32) -> be.core.Random {
+    be.core.Random.place(seed, 0, be.core.Entity { birth: number.to_u64(), lineage: 0 }, field)
+}
+
+/// A number from 0 to 1 that clusters round the middle: the mean of three.
+priv fn bell(mut r: be.core.Random) -> f32 { (r.next_float() + r.next_float() + r.next_float()) / 3.0 }
+
+pub const PAST_NAMES: str = "was_robbed grew_up_abroad lost_a_parent had_a_long_illness won_a_prize was_in_a_crash"
+
+/// A pure function of (seed, number, how many job kinds there are).
+pub fn make_person(seed: u32, number: u32, jobs: u32) -> Made {
+    let t = draw(seed, number, 1)
+    let traits: Vec<f32> = []
+    for _ in 0..5 { traits.push(bell(mut t)) }
+    let v = draw(seed, number, 2)
+    let values: Vec<f32> = []
+    for _ in 0..5 { values.push(bell(mut v)) }
+    let s = draw(seed, number, 3)
+    let skills: Vec<f32> = []
+    for _ in 0..5 { skills.push(0.05 * s.next_float()) }
+    let j = draw(seed, number, 4)
+    let job = if jobs == 0 || j.next_float() < 0.55 { NONE } else { j.next_int_between(0, jobs.to_i32()).to_u32() }
+    let kin: Vec<u32> = []
+    let first = number / 4 * 4
+    for k in 0..4 {
+        if first + k.to_u32() != number { kin.push(first + k.to_u32()) }
+    }
+    let h = draw(seed, number, 5)
+    let early = h.next_float() * 2.0 - 1.0
+    let appetite = h.next_float() * 2.0 - 1.0
+    let p = draw(seed, number, 6)
+    let past: Vec<(u8, u8)> = []
+    for _ in 0..2 {
+        if p.next_float() < 0.35 { past.push((p.next_int_between(0, 6).to_u8(), p.next_int_between(1, 30).to_u8())) }
+    }
+    // A hard past leaves its mark on the traits: a robbery makes people warier, a prize steadier.
+    for (code, _) in past.clone() {
+        if code == 0 || code == 5 { traits[NEURO] = be.core.min(traits[NEURO] + 0.12, 1.0) }
+        if code == 1 { traits[OPEN] = be.core.min(traits[OPEN] + 0.12, 1.0) }
+        if code == 4 { traits[NEURO] = be.core.max(traits[NEURO] - 0.1, 0.0) }
+        if code == 2 || code == 3 { values[CARE] = be.core.min(values[CARE] + 0.1, 1.0) }
+    }
+    Made { traits, values, skills, job, kin, early, appetite, past }
+}
+
+priv const GIVEN: str = "Ana Rui Mei Kofi Lena Sam Ida Tomas Noor Pia Leo Yuki Omar Sofia Jin Abel Rosa Dev Nina Hugo Ayo Elif Ivo Zara Matteo Lila Karim Bea Otto Salma"
+
+/// A name from the number: given names repeat, so a number follows.
+pub fn name_for(number: u32) -> str {
+    let names = GIVEN.split(" ")
+    "${names[(number % 30).to_u64()]}${number}"
+}
+
+/// Fill a world with `n` made people, numbered from `first`, spread over its rooms: for tests and the benchmark. Each is
+/// the same person whatever `n` is.
+pub fn World.populate(mut w: World, n: u32, first: u32) {
+    let homes: Vec<u32> = []
+    let hub = NO_ROOM
+    let shop = NO_ROOM
+    for r in 0..w.place.rooms.len() {
+        if w.place.rooms[r].kind == "home" { homes.push(r.to_u32()) }
+        if w.place.rooms[r].name == "corridor" { hub = r.to_u32() }
+        if w.place.rooms[r].name == "shop" { shop = r.to_u32() }
+    }
+    let nj = w.cat.jobs.len().to_u32()
+    for k in 0..n {
+        let num = first + k
+        let m = make_person(w.seed, num, nj)
+        let pick = draw(w.seed, num, 7)
+        let room = pick.next_int_between(0, w.place.rooms.len().to_i32()).to_u64()
+        let (cx, cy) = w.place.rooms[room].centre()
+        let skills = m.skills.clone()
+        let work = NO_ROOM
+        if m.job != NONE {
+            let jd = w.cat.jobs[m.job.to_u64()].clone()
+            for s in 0..5 { skills[s] = be.core.max(skills[s], jd.skills[s]) }
+            work = if jd.name == "seller" { shop } else { hub }
+        }
+        let home = if homes.is_empty() { NO_ROOM } else { homes[(num % homes.len().to_u32()).to_u64()] }
+        let i = w.add_person(Spec { name: name_for(num), job: m.job, home, work, x: cx, y: cy, traits: m.traits.clone(), values: m.values.clone(), skills, speed: 1.2 + 0.4 * pick.next_float(), phone: true }).to_u64()
+        w.rates[i * NEEDS + REST] = w.rates[i * NEEDS + REST] * (1.0 + 0.15 * m.early)
+        w.rates[i * NEEDS + FOOD] = w.rates[i * NEEDS + FOOD] * (1.0 + 0.15 * m.appetite)
+        w.know_places(i, ["all"])
+    }
+}

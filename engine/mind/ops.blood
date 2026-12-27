@@ -1,0 +1,100 @@
+/// The effects acts have on the world beyond a person's own numbers: the reception board, carrying, vehicles.
+namespace be.mind
+
+/// 0 check in, 1 triage, 2 read the board, 3 close a patient's entry.
+pub fn World.board_op(mut w: World, i: u64, op: u32, target: u32) {
+    if op == 0 {
+        for q in w.board {
+            if q.patient == target { return }
+        }
+        w.board.push(Queued { patient: target, prio: 0.0, since: w.tick, triaged: false })
+        w.say_minor(i.to_u32(), "${w.name[target.to_u64()]} is booked in")
+    } else if op == 1 && target != NONE {
+        // The triage nurse's number comes from what they have seen and measured of this patient, and nothing else.
+        let t = target.to_u64()
+        let sev: f32 = 0.0
+        for k in 0..w.nfacts[i].to_u64() {
+            let f = w.facts[i * FACTS + k]
+            if f.subj != target || f.eff(w.tick) < 0.3 { continue }
+            if f.kind == F_HURT { sev = be.core.max(sev, f.val) }
+            if f.kind == F_PULSE { sev = be.core.max(sev, (f.val - 85.0) / 60.0) }
+            if f.kind == F_BLOOD { sev = be.core.max(sev, (1.0 - f.val) * 2.5) }
+            if f.kind == F_CONSCIOUS && f.val < 0.5 { sev = 1.0 }
+        }
+        let prio = if sev > 0.7 { 3.0 } else if sev > 0.35 { 2.0 } else { 1.0 }
+        for q in 0..w.board.len() {
+            if w.board[q].patient == target { 
+                w.board[q].prio = prio
+                w.board[q].triaged = true
+            }
+        }
+        let _ = w.learn(i, Fact { kind: F_TRIAGE, source: S_OWN, subj: target, from: NONE, x: w.x[t], y: w.y[t], val: prio, when: w.tick, cert: 1.0 })
+        w.say(i.to_u32(), "${w.name[i]} triages ${w.name[t]}: urgency ${prio.to_i32()} of 3")
+    } else if op == 2 {
+        for q in w.board {
+            let p = q.patient.to_u64()
+            let _ = w.learn(i, Fact { kind: F_QUEUED, source: S_READ, subj: q.patient, from: NONE, x: w.x[p], y: w.y[p], val: q.prio, when: w.tick, cert: 0.9, aux: if q.triaged { 1 } else { 0 }, room: w.room[p] })
+        }
+    } else if op == 3 && target != NONE {
+        let keep: Vec<Queued> = []
+        for q in w.board {
+            if q.patient != target { keep.push(q) }
+        }
+        w.board = keep
+    }
+}
+
+/// 1 load into the nearest vehicle, 2 unload where the carrier stands, 3 put on the nearest bed.
+pub fn World.carry_op(mut w: World, i: u64, op: u32, target: u32) {
+    // Getting out leaves the vehicle they are in, whatever the act's target was.
+    let tt = if op == 0 && w.ride[i] != NONE { w.ride[i] } else { target }
+    if tt == NONE || tt.to_u64() >= w.things.len() { return }
+    let t = tt.to_u64()
+    if op == 1 {
+        for th in 0..w.things.len() {
+            if w.things[th].driver != NONE || w.cat.kinds[w.things[th].kind.to_u64()].name == "ambulance" {
+                if dist(w.x[i], w.y[i], w.things[th].x, w.things[th].y) < 60.0 {
+                    w.ride[t] = th.to_u32()
+                    w.x[t] = w.things[th].x
+                    w.y[t] = w.things[th].y
+                    w.room[t] = NO_ROOM
+                    w.say(i.to_u32(), "${w.name[i]} loads ${w.name[t]} into the ambulance")
+                    return
+                }
+            }
+        }
+    } else if op == 2 {
+        w.ride[t] = NONE
+        w.x[t] = w.x[i] + 1.0
+        w.y[t] = w.y[i]
+        w.room[t] = w.place.room_at(w.x[t], w.y[t], w.place.level_of(w.room[i]))
+        w.say(i.to_u32(), "${w.name[i]} brings ${w.name[t]} out of the ambulance")
+    } else if op == 3 {
+        let bk = w.cat.kind_index("bed")
+        if bk == NONE { return }
+        let th = w.nearest_thing(bk, w.x[i], w.y[i])
+        if th != NONE {
+            w.x[t] = w.things[th.to_u64()].x
+            w.y[t] = w.things[th.to_u64()].y
+            w.room[t] = w.things[th.to_u64()].room
+            w.say(i.to_u32(), "${w.name[i]} puts ${w.name[t]} on a bed")
+        }
+    }
+}
+
+/// 1 get into a vehicle, 0 get out.
+pub fn World.ride_op(mut w: World, i: u64, op: u32, target: u32) {
+    // Getting out leaves the vehicle they are in, whatever the act's target was.
+    let tt = if op == 0 && w.ride[i] != NONE { w.ride[i] } else { target }
+    if tt == NONE || tt.to_u64() >= w.things.len() { return }
+    let t = tt.to_u64()
+    if op == 1 {
+        w.ride[i] = target
+        if w.things[t].driver == NONE { w.things[t].driver = i.to_u32() }
+    } else {
+        w.ride[i] = NONE
+        if w.things[t].driver == i.to_u32() { w.things[t].driver = NONE }
+        w.x[i] = w.things[t].x + 2.0
+        w.room[i] = w.place.room_at(w.x[i], w.y[i], w.place.level_of(w.room[i]))
+    }
+}

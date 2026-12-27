@@ -1,0 +1,466 @@
+/// A place as a text file: rooms, walls, doors, windows and things, in metres, +Y up. Nothing here knows about minds, so a
+/// builder of the 3D place can read the same file.
+///
+/// One record a line, words split by spaces, `key=value` words and `x,y` points. `#` starts a comment.
+///
+/// ```
+/// place Name
+/// room NAME x,y x,y x,y ...      a polygon, any winding; kind=word and group=word can follow
+/// wall x,y x,y h=3 t=0.2         a straight segment, height and thickness
+/// door NAME rooms=A,B hinge=x,y width=1 heading=90   a gap; the leaf lies along heading (degrees, 0 = +X) when shut
+/// window x,y width=1.2 heading=0 sill=0.9 h=1.2      lets light and sight through, not people
+/// link rooms=A,B at=x,y          an open way between two rooms on one level
+/// link rooms=A,B at=x,y kind=stairs   joins rooms on different levels; kind=lift is a lift
+/// thing NAME kind=word at=x,y heading=0
+/// level NAME floor=0 h=3         everything after this line is on this level, until the next level line
+/// ```
+///
+/// A file with no `level` line has one level at floor 0. Room names are unique in the file. Two rooms on different levels may
+/// overlap in plan.
+namespace be.mind
+
+/// A line of a file that can't be read, and what to do about it.
+pub struct PlaceError {
+    pub line: u64
+    pub why: str
+}
+
+pub struct Room {
+    pub name: str
+    pub kind: str
+    /// Rooms of one group, such as a building, count as one place for 'where someone works'.
+    pub group: str
+    pub xs: Vec<f32>
+    pub ys: Vec<f32>
+    pub level: u32
+}
+
+/// One storey: its name, the height of its floor above the ground in metres, and the storey height.
+pub struct Level {
+    pub name: str
+    pub floor: f32
+    pub height: f32
+}
+
+@derive(Copy)
+pub struct Wall {
+    pub level: u32
+    pub x1: f32
+    pub y1: f32
+    pub x2: f32
+    pub y2: f32
+    pub height: f32
+    pub thick: f32
+}
+
+pub struct Door {
+    pub level: u32
+    pub name: str
+    pub a: u32
+    pub b: u32
+    pub hinge_x: f32
+    pub hinge_y: f32
+    pub width: f32
+    pub heading: f32
+}
+
+@derive(Copy)
+pub struct Window {
+    pub level: u32
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub heading: f32
+    pub sill: f32
+    pub height: f32
+}
+
+/// An open way between two rooms, or a door's middle: where a walk from one room to the other passes.
+@derive(Copy)
+pub struct Link {
+    /// 0 an open way or door, 1 stairs, 2 lift.
+    pub kind: u8
+    /// Seconds to cross it beyond the walk to it: climbing stairs, waiting for and riding a lift.
+    pub secs: f32
+    pub a: u32
+    pub b: u32
+    pub x: f32
+    pub y: f32
+}
+
+pub struct Item {
+    pub level: u32
+    pub name: str
+    pub kind: str
+    pub x: f32
+    pub y: f32
+    pub heading: f32
+    pub room: u32
+}
+
+/// `u32::MAX` for outside every room.
+pub const NO_ROOM: u32 = 4294967295
+
+pub struct Place {
+    pub name: str
+    pub levels: Vec<Level>
+    pub rooms: Vec<Room>
+    pub walls: Vec<Wall>
+    pub doors: Vec<Door>
+    pub windows: Vec<Window>
+    pub links: Vec<Link>
+    pub items: Vec<Item>
+}
+
+/// Words of a line.
+pub fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.split(" ") {
+        let t = w.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+/// What follows `key=` among the words, if any word starts so.
+pub fn value_of(ws: Vec<str>, key: str) -> Option<str> {
+    let start = "$key="
+    for w in ws {
+        if w.starts_with(start) { return .Some(w[start.len()..].clone()) }
+    }
+    .None
+}
+
+pub fn number(s: str, line: u64) -> f32 fails { PlaceError } {
+    let v = try std.num.parse_f64(s)
+    if v is .Ok(x) { return x.to_f32() }
+    fail PlaceError { line, why: "$s is not a number: write one such as 3 or 0.5" }
+}
+
+pub fn point(s: str, line: u64) -> (f32, f32) fails { PlaceError } {
+    let parts = s.split(",")
+    if parts.len() != 2 { fail PlaceError { line, why: "$s is not a point: write x,y with a comma and no space" } }
+    (number(parts[0], line)?, number(parts[1], line)?)
+}
+
+/// The number after `key=`, or `fallback` when the word isn't there.
+pub fn number_or(ws: Vec<str>, key: str, fallback: f32, line: u64) -> f32 fails { PlaceError } {
+    if value_of(ws, key) is .Some(v) { return number(v, line)? }
+    fallback
+}
+
+priv fn room_named(rooms: Vec<Room>, name: str) -> u32 {
+    for i in 0..rooms.len() {
+        if rooms[i].name == name { return i.to_u32() }
+    }
+    NO_ROOM
+}
+
+priv fn room_pair(rooms: Vec<Room>, ws: Vec<str>, line: u64) -> (u32, u32) fails { PlaceError } {
+    let v = value_of(ws, "rooms") ?? ""
+    let parts = v.split(",")
+    if parts.len() != 2 { fail PlaceError { line, why: "write rooms=A,B naming two rooms" } }
+    let a = room_named(rooms, parts[0])
+    let b = room_named(rooms, parts[1])
+    if a == NO_ROOM { fail PlaceError { line, why: "no room called ${parts[0]}: put its room line above this one" } }
+    if b == NO_ROOM { fail PlaceError { line, why: "no room called ${parts[1]}: put its room line above this one" } }
+    (a, b)
+}
+
+/// Whether a point is inside a polygon, by counting crossings; points on an edge may go either way.
+pub fn Room.contains(r: Room, x: f32, y: f32) -> bool {
+    let inside = false
+    let n = r.xs.len()
+    let j = n - 1
+    for i in 0..n {
+        let yi = r.ys[i]
+        let yj = r.ys[j]
+        if (yi > y) != (yj > y) {
+            let cx = (r.xs[j] - r.xs[i]) * (y - yi) / (yj - yi) + r.xs[i]
+            if x < cx { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+/// The room at a point on a level.
+pub fn Place.room_at(p: Place, x: f32, y: f32, level: u32) -> u32 {
+    for i in 0..p.rooms.len() {
+        if p.rooms[i].level == level && p.rooms[i].contains(x, y) { return i.to_u32() }
+    }
+    NO_ROOM
+}
+
+/// The level a room is on (0 for no room).
+pub fn Place.level_of(p: Place, room: u32) -> u32 {
+    if room == NO_ROOM { 0 } else { p.rooms[room.to_u64()].level }
+}
+
+/// Walking speed seconds for stairs: a person climbs about 0.3 m of height a second.
+pub const CLIMB_SPEED: f32 = 0.3
+pub const LIFT_WAIT: f32 = 20.0
+pub const LIFT_PER_STOREY: f32 = 2.0
+
+/// The middle of a room's corners, where a walk through it is taken to start from when it has nothing better.
+pub fn Room.centre(r: Room) -> (f32, f32) {
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    for i in 0..r.xs.len() {
+        sx += r.xs[i]
+        sy += r.ys[i]
+    }
+    let n = r.xs.len().to_f32()
+    (sx / n, sy / n)
+}
+
+pub fn Place.parse(text: str) -> Place fails { PlaceError } {
+    let p = Place { name: "", levels: [], rooms: [], walls: [], doors: [], windows: [], links: [], items: [] }
+    // Two passes, so a door or link may name a room that comes later in the file: rooms and levels first, then the rest.
+    for pass in 0..2 {
+    let at: u64 = 0
+    let lv: u32 = 0
+    for raw in text.lines() {
+        at += 1
+        let line = raw.trim()
+        let cut = line.find("#") ?? line.len()
+        let ws = words(line[0..cut])
+        if ws.is_empty() { continue }
+        let head = ws[0].clone()
+        if pass == 0 && head != "level" && head != "room" && head != "place" { continue }
+        if pass == 1 && (head == "room" || head == "place") { continue }
+        if pass == 1 && head == "level" {
+            for k in 0..p.levels.len() {
+                if p.levels[k].name == ws[1] { lv = k.to_u32() }
+            }
+            continue
+        }
+        if head == "place" {
+            p.name = std.text.join(ws[1..].to_vec(), " ")
+        } else if head == "level" {
+            if ws.len() < 2 { fail PlaceError { line: at, why: "a level needs a name: level NAME floor=0 h=3" } }
+            for l in p.levels {
+                if l.name == ws[1] { fail PlaceError { line: at, why: "two levels are called ${ws[1]}: rename one" } }
+            }
+            p.levels.push(Level { name: ws[1].clone(), floor: number_or(ws, "floor", 0.0, at)?, height: number_or(ws, "h", 3.0, at)? })
+            lv = (p.levels.len() - 1).to_u32()
+        } else if head == "room" {
+            if p.levels.is_empty() { p.levels.push(Level { name: "ground", floor: 0.0, height: 3.0 }) }
+            if ws.len() < 5 { fail PlaceError { line: at, why: "a room needs a name and at least three corners: room NAME x,y x,y x,y" } }
+            let r = Room { name: ws[1].clone(), kind: value_of(ws, "kind") ?? "", group: value_of(ws, "group") ?? "", xs: [], ys: [], level: lv }
+            for k in 2..ws.len() {
+                if ws[k].contains("=") { continue }
+                let (x, y) = point(ws[k], at)?
+                r.xs.push(x)
+                r.ys.push(y)
+            }
+            if r.xs.len() < 3 { fail PlaceError { line: at, why: "a room needs at least three corners" } }
+            if room_named(p.rooms, r.name) != NO_ROOM { fail PlaceError { line: at, why: "two rooms are called ${r.name}: rename one" } }
+            p.rooms.push(r)
+        } else if head == "wall" {
+            if ws.len() < 3 { fail PlaceError { line: at, why: "a wall needs two points: wall x,y x,y h=3 t=0.2" } }
+            let (x1, y1) = point(ws[1], at)?
+            let (x2, y2) = point(ws[2], at)?
+            p.walls.push(Wall { level: lv, x1, y1, x2, y2, height: number_or(ws, "h", 3.0, at)?, thick: number_or(ws, "t", 0.2, at)? })
+        } else if head == "door" {
+            let (a, b) = room_pair(p.rooms, ws, at)?
+            let (hx, hy) = point(value_of(ws, "hinge") ?? "0,0", at)?
+            let width = number_or(ws, "width", 1.0, at)?
+            if width <= 0.0 { fail PlaceError { line: at, why: "a door's width must be above 0" } }
+            p.doors.push(Door { level: lv, name: ws[1].clone(), a, b, hinge_x: hx, hinge_y: hy, width, heading: number_or(ws, "heading", 0.0, at)? })
+        } else if head == "window" {
+            let (x, y) = point(ws[1], at)?
+            p.windows.push(Window { level: lv, x, y, width: number_or(ws, "width", 1.0, at)?, heading: number_or(ws, "heading", 0.0, at)?, sill: number_or(ws, "sill", 0.9, at)?, height: number_or(ws, "h", 1.2, at)? })
+        } else if head == "link" {
+            let (a, b) = room_pair(p.rooms, ws, at)?
+            let (x, y) = point(value_of(ws, "at") ?? "0,0", at)?
+            let kind = value_of(ws, "kind") ?? ""
+            let la = p.rooms[a.to_u64()].level
+            let lb = p.rooms[b.to_u64()].level
+            if kind != "" && kind != "stairs" && kind != "lift" { fail PlaceError { line: at, why: "a link's kind is stairs or lift, not $kind" } }
+            if la != lb && kind == "" { fail PlaceError { line: at, why: "these rooms are on different levels: add kind=stairs or kind=lift" } }
+            if la == lb && kind != "" { fail PlaceError { line: at, why: "$kind joins different levels, but these rooms are on one level" } }
+            let dh = be.core.abs(p.levels[la.to_u64()].floor - p.levels[lb.to_u64()].floor)
+            let storeys = be.core.max(dh / be.core.max(p.levels[la.to_u64()].height, 0.5), 1.0)
+            let secs = if kind == "stairs" { dh / CLIMB_SPEED } else if kind == "lift" { LIFT_WAIT + LIFT_PER_STOREY * storeys } else { 0.0 }
+            p.links.push(Link { kind: if kind == "stairs" { 1 } else if kind == "lift" { 2 } else { 0 }, secs, a, b, x, y })
+        } else if head == "thing" {
+            if ws.len() < 2 { fail PlaceError { line: at, why: "a thing needs a name: thing NAME kind=word at=x,y" } }
+            let kind = value_of(ws, "kind") ?? ""
+            if kind.is_empty() { fail PlaceError { line: at, why: "thing ${ws[1]} has no kind: add kind=word" } }
+            let (x, y) = point(value_of(ws, "at") ?? "0,0", at)?
+            p.items.push(Item { level: lv, name: ws[1].clone(), kind, x, y, heading: number_or(ws, "heading", 0.0, at)?, room: NO_ROOM })
+        } else {
+            fail PlaceError { line: at, why: "I don't know the word $head: start a line with place, room, wall, door, window, link or thing" }
+        }
+    }
+    }
+    if p.levels.is_empty() { p.levels.push(Level { name: "ground", floor: 0.0, height: 3.0 }) }
+    for i in 0..p.items.len() { p.items[i].room = p.room_at(p.items[i].x, p.items[i].y, p.items[i].level) }
+    p
+}
+
+/// A door's middle, as a walk passes it.
+pub fn Door.middle(d: Door) -> (f32, f32) {
+    let h = be.core.radians(d.heading)
+    (d.hinge_x + be.core.cos(h) * d.width * 0.5, d.hinge_y + be.core.sin(h) * d.width * 0.5)
+}
+
+/// Every way between rooms: doors and links, as one list.
+pub fn Place.ways(p: Place) -> Vec<Link> {
+    let out: Vec<Link> = []
+    for d in p.doors {
+        let (x, y) = d.middle()
+        out.push(Link { kind: 0, secs: 0.0, a: d.a, b: d.b, x, y })
+    }
+    for l in p.links { out.push(l) }
+    out
+}
+
+/// Shortest ways between every two rooms, worked out once: for each pair, which way to take first. Built by one search from
+/// each room over the rooms and ways, so it stays cheap for a place of a thousand rooms and many levels. `walk` is for
+/// someone on their feet (stairs allowed); `chair` is for anyone in a bed or wheelchair, who can use lifts only.
+pub struct Routes {
+    pub n: u64
+    pub ways: Vec<Link>
+    /// `first[a * n + b]`: index into `ways` of the first way from a to b; `NO_ROOM` when a is b or none leads there.
+    pub first: Vec<u32>
+    pub cost: Vec<f32>
+    pub chair_first: Vec<u32>
+    pub chair_cost: Vec<f32>
+}
+
+priv const FAR: f32 = 1000000.0
+/// Metres of walking that one second of waiting or climbing is worth in a route's cost.
+priv const PACE: f32 = 1.4
+
+priv fn way_cost(p: Place, wy: Link) -> f32 {
+    let (ax, ay) = p.rooms[wy.a.to_u64()].centre()
+    let (bx, by) = p.rooms[wy.b.to_u64()].centre()
+    std.f32.sqrt((ax - wy.x) * (ax - wy.x) + (ay - wy.y) * (ay - wy.y)) + std.f32.sqrt((bx - wy.x) * (bx - wy.x) + (by - wy.y) * (by - wy.y)) + wy.secs * PACE
+}
+
+/// A binary min-heap of (cost, room) kept in two vectors; ties go to the lower room so the result is the same every time.
+priv struct Heap {
+    pub c: Vec<f32>
+    pub r: Vec<u32>
+}
+
+priv fn Heap.less(h: Heap, a: u64, b: u64) -> bool {
+    h.c[a] < h.c[b] || (h.c[a] == h.c[b] && h.r[a] < h.r[b])
+}
+
+priv fn Heap.swap(mut h: Heap, a: u64, b: u64) {
+    let c = h.c[a]
+    let r = h.r[a]
+    h.c[a] = h.c[b]
+    h.r[a] = h.r[b]
+    h.c[b] = c
+    h.r[b] = r
+}
+
+priv fn Heap.push(mut h: Heap, c: f32, r: u32) {
+    h.c.push(c)
+    h.r.push(r)
+    let k = h.c.len() - 1
+    while k > 0 {
+        let up = (k - 1) / 2
+        if h.less(k, up) { h.swap(k, up)
+            k = up } else { break }
+    }
+}
+
+priv fn Heap.pop(mut h: Heap) -> (f32, u32) {
+    let top = (h.c[0], h.r[0])
+    let last = h.c.len() - 1
+    h.swap(0, last)
+    let _ = h.c.pop() ?? 0.0
+    let _ = h.r.pop() ?? 0
+    let n = h.c.len()
+    let k: u64 = 0
+    while true {
+        let l = k * 2 + 1
+        let r = l + 1
+        let m = k
+        if l < n && h.less(l, m) { m = l }
+        if r < n && h.less(r, m) { m = r }
+        if m == k { break }
+        h.swap(k, m)
+        k = m
+    }
+    top
+}
+
+/// One search from every room. `edges[room]` lists the ways at it.
+priv fn search(p: Place, ways: Vec<Link>, edges: Vec<Vec<u32>>, allow_stairs: bool, mut cost: Vec<f32>, mut first: Vec<u32>) {
+    let n = p.rooms.len()
+    for s in 0..n {
+        let row = s * n
+        cost[row + s] = 0.0
+        let h = Heap { c: [], r: [] }
+        h.push(0.0, s.to_u32())
+        let done: Vec<bool> = Vec.filled(n, false)
+        while !h.c.is_empty() {
+            let (c, u) = h.pop()
+            let ui = u.to_u64()
+            if done[ui] { continue }
+            done[ui] = true
+            for wi in edges[ui] {
+                let wy = ways[wi.to_u64()]
+                if wy.kind == 1 && !allow_stairs { continue }
+                let v = if wy.a == u { wy.b } else { wy.a }
+                let vi = v.to_u64()
+                let nc = c + way_cost(p, wy)
+                if nc < cost[row + vi] {
+                    cost[row + vi] = nc
+                    first[row + vi] = if ui == s { wi } else { first[row + ui] }
+                    h.push(nc, v)
+                }
+            }
+        }
+    }
+}
+
+pub fn Place.routes(p: Place) -> Routes {
+    let n = p.rooms.len()
+    let ways = p.ways()
+    let edges: Vec<Vec<u32>> = []
+    for _ in 0..n { edges.push([]) }
+    for w in 0..ways.len() {
+        edges[ways[w].a.to_u64()].push(w.to_u32())
+        edges[ways[w].b.to_u64()].push(w.to_u32())
+    }
+    let cost: Vec<f32> = Vec.filled(n * n, FAR)
+    let first: Vec<u32> = Vec.filled(n * n, NO_ROOM)
+    search(p, ways, edges, true, mut cost, mut first)
+    let chair_cost: Vec<f32> = Vec.filled(n * n, FAR)
+    let chair_first: Vec<u32> = Vec.filled(n * n, NO_ROOM)
+    search(p, ways, edges, false, mut chair_cost, mut chair_first)
+    Routes { n: n, ways, first, cost, chair_first, chair_cost }
+}
+
+/// The point to walk to first to get from room `a` to room `b`, and the room that way leads into; `None` when they're the
+/// same room or not joined.
+pub fn Routes.step(r: Routes, a: u32, b: u32) -> Option<(f32, f32, u32)> {
+    if a == NO_ROOM || b == NO_ROOM || a == b { return .None }
+    let f = r.first[a.to_u64() * r.n + b.to_u64()]
+    if f == NO_ROOM { return .None }
+    let w = r.ways[f.to_u64()]
+    .Some((w.x, w.y, if w.a == a { w.b } else { w.a }))
+}
+
+/// As `step`, for someone in a bed or wheelchair: no stairs. Also gives the seconds the way takes beyond the walk.
+pub fn Routes.step_chair(r: Routes, a: u32, b: u32) -> Option<(f32, f32, u32)> {
+    if a == NO_ROOM || b == NO_ROOM || a == b { return .None }
+    let f = r.chair_first[a.to_u64() * r.n + b.to_u64()]
+    if f == NO_ROOM { return .None }
+    let w = r.ways[f.to_u64()]
+    .Some((w.x, w.y, if w.a == a { w.b } else { w.a }))
+}
+
+/// Seconds to cross from room `a` into the next room by the way `step` gives: stairs or lift time, else nothing.
+pub fn Routes.extra_secs(r: Routes, a: u32, b: u32, chair: bool) -> f32 {
+    if a == NO_ROOM || b == NO_ROOM || a == b { return 0.0 }
+    let f = if chair { r.chair_first[a.to_u64() * r.n + b.to_u64()] } else { r.first[a.to_u64() * r.n + b.to_u64()] }
+    if f == NO_ROOM { 0.0 } else { r.ways[f.to_u64()].secs }
+}

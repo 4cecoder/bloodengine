@@ -1,0 +1,410 @@
+/// Saving a world as bytes and loading it back, and nothing else: no files here, the caller reads and writes them.
+///
+/// The format is little-endian: the word `MIND`, a version number, then the world's seed, clock, place text, catalogue text,
+/// things, tasks, queue, events and every person's state, and last a check number over everything before it. Everything
+/// gained by living is in it (memories, relations, mood, skills, traits, wounds, what each is doing). A loaded world never
+/// makes anyone again: people come only from the file.
+namespace be.mind
+
+pub const SAVE_VERSION: u32 = 1
+
+pub struct SaveError {
+    pub why: str
+}
+
+priv struct Out {
+    pub data: std.bytes.Bytes
+}
+
+priv fn Out.u8(mut o: Out, v: u8) { o.data.push_byte(v) }
+priv fn Out.u32(mut o: Out, v: u32) { o.data.push_u32_le(v) }
+priv fn Out.f32(mut o: Out, v: f32) { o.data.push_u32_le(v.to_bits()) }
+priv fn Out.bool(mut o: Out, v: bool) { o.data.push_byte(if v { 1 } else { 0 }) }
+priv fn Out.str(mut o: Out, v: str) {
+    let b = std.bytes.of_str(v)
+    o.u32(b.len().to_u32())
+    for k in 0..b.len() { o.data.push_byte(b[k]) }
+}
+priv fn Out.cand(mut o: Out, c: Cand) {
+    o.u8(c.kind)
+    o.u32(c.act)
+    o.u32(c.target)
+    o.f32(c.tx)
+    o.f32(c.ty)
+    o.f32(c.score)
+    o.f32(c.need)
+    o.f32(c.traits)
+    o.f32(c.values)
+    o.f32(c.mood)
+    o.f32(c.rel)
+    o.f32(c.dist)
+    o.f32(c.job)
+    o.f32(c.goal)
+    o.f32(c.commit)
+    o.f32(c.noise)
+}
+priv fn Out.fact(mut o: Out, f: Fact) {
+    o.u8(f.kind)
+    o.u8(f.source)
+    o.u32(f.subj)
+    o.u32(f.from)
+    o.f32(f.x)
+    o.f32(f.y)
+    o.f32(f.val)
+    o.u32(f.when)
+    o.f32(f.cert)
+    o.u32(f.aux)
+    o.u32(f.room)
+}
+priv fn Out.body(mut o: Out, b: Body) {
+    o.f32(b.blood)
+    o.f32(b.wound)
+    o.f32(b.pain)
+    o.f32(b.consc)
+    o.f32(b.pulse)
+    o.f32(b.leg)
+    o.f32(b.window)
+    o.f32(b.ailment)
+    o.u32(b.presser)
+    o.bool(b.tourniquet)
+    o.bool(b.repaired)
+    o.bool(b.leg_lost)
+    o.bool(b.dead)
+    o.bool(b.hurt)
+}
+
+/// A number over the bytes so a damaged file is noticed.
+priv fn check_of(data: [u8], upto: u64) -> u32 {
+    let h: u64 = 2166136261
+    for k in 0..upto { h = ((h ^ data[k].to_u64()) * 16777619) & 0xffffffff }
+    h.to_u32()
+}
+
+pub fn World.save(w: World) -> Vec<u8> {
+    let o = Out { data: std.bytes.Bytes.new() }
+    o.u8(77)
+    o.u8(73)
+    o.u8(78)
+    o.u8(68)
+    o.u32(SAVE_VERSION)
+    o.u32(w.seed)
+    o.u32(w.tick)
+    o.str(w.place_text)
+    o.str(w.cat_text)
+    o.u32(w.things.len().to_u32())
+    for k in 0..w.things.len() {
+        let t = w.things[k]
+        o.str(w.thing_names[k])
+        o.u32(t.kind)
+        o.f32(t.x)
+        o.f32(t.y)
+        o.f32(t.heading)
+        o.u32(t.room)
+        o.f32(t.stock)
+        o.u32(t.driver)
+        o.f32(t.goto_x)
+        o.f32(t.goto_y)
+    }
+    o.u32(w.tasks.len().to_u32())
+    for t in w.tasks {
+        o.u32(t.def)
+        o.f32(t.x)
+        o.f32(t.y)
+        o.u32(t.target)
+        o.u32(t.posted)
+        o.bool(t.done)
+        o.bool(t.open)
+        o.u32(t.holders.len().to_u32())
+        for s in 0..t.holders.len() {
+            o.u32(t.holders[s])
+            o.bool(t.finished[s])
+            o.u32(t.role_of[s])
+        }
+    }
+    o.u32(w.board.len().to_u32())
+    for q in w.board {
+        o.u32(q.patient)
+        o.f32(q.prio)
+        o.u32(q.since)
+        o.bool(q.triaged)
+    }
+    o.u32(w.events.len().to_u32())
+    for e in w.events {
+        o.u32(e.tick)
+        o.u8(e.kind)
+        o.u32(e.who)
+        o.f32(e.a)
+        o.f32(e.b)
+    }
+    o.u32(w.next_event.to_u32())
+    o.u32(w.watchers.len().to_u32())
+    for (x, y) in w.watchers.clone() {
+        o.f32(x)
+        o.f32(y)
+    }
+    let (b0, b1, b2) = w.budget
+    o.u32(b0)
+    o.u32(b1)
+    o.u32(b2)
+    o.u32(w.track)
+    o.u32(w.n.to_u32())
+    for i in 0..w.n {
+        o.str(w.name[i])
+        o.u32(w.job[i])
+        o.u32(w.home[i])
+        o.u32(w.work[i])
+        o.f32(w.x[i])
+        o.f32(w.y[i])
+        o.u32(w.room[i])
+        o.f32(w.speed[i])
+        o.bool(w.phone[i])
+        o.f32(w.importance[i])
+        o.bool(w.chair[i])
+        o.f32(w.wait[i])
+        o.f32(w.dest_x[i])
+        o.f32(w.dest_y[i])
+        o.u32(w.dest_room[i])
+        o.u8(w.phase[i])
+        o.u32(w.act[i])
+        o.u32(w.act_target[i])
+        o.f32(w.act_left[i])
+        o.cand(w.act_cand[i])
+        for k in 0..NEEDS {
+            o.f32(w.needs[i * NEEDS + k])
+            o.f32(w.rates[i * NEEDS + k])
+        }
+        for k in 0..5 {
+            o.f32(w.traits[i * 5 + k])
+            o.f32(w.values[i * 5 + k])
+            o.f32(w.skills[i * 5 + k])
+        }
+        o.f32(w.mood[i])
+        for k in 0..REASONS {
+            let r = w.reasons[i * REASONS + k]
+            o.u8(r.code)
+            o.u32(r.who)
+            o.f32(r.amount)
+            o.u32(r.when)
+        }
+        o.u32(w.style[i])
+        o.u8(w.detail[i])
+        o.u32(w.next_think[i])
+        o.u32(w.last_think[i])
+        o.u32(w.last_decide[i])
+        o.bool(w.dirty[i])
+        o.u32(w.nfacts[i])
+        for k in 0..FACTS { o.fact(w.facts[i * FACTS + k]) }
+        o.u32(w.nrels[i])
+        for k in 0..RELS {
+            let r = w.rels[i * RELS + k]
+            o.u32(r.other)
+            o.f32(r.like)
+            o.f32(r.trust)
+            o.f32(r.fam)
+        }
+        for k in 0..GOALS {
+            let g = w.goals[i * GOALS + k]
+            o.u32(g.act)
+            o.u32(g.target)
+            o.f32(g.weight)
+            o.u32(g.until)
+        }
+        o.body(w.body[i])
+        o.u32(w.ride[i])
+        o.f32(w.carrying[i])
+        o.u32(w.bid[i])
+        o.u32(w.done[i])
+        o.u32(w.heard_from[i])
+        for k in 0..24 { o.u32(w.told[i * 24 + k]) }
+        o.u32(w.handed[i])
+        o.u32(w.last_said[i])
+        o.f32(w.fx[i])
+        o.f32(w.fy[i])
+    }
+    let bytes = o.data.view_of().to_vec()
+    let sum = check_of(bytes, bytes.len())
+    let out: Vec<u8> = bytes.clone()
+    for k in 0..4 { out.push(((sum >> (8 * k.to_u32())) & 255).to_u8()) }
+    out
+}
+
+priv struct In {
+    pub data: Vec<u8>
+    pub at: u64
+    pub end: u64
+    pub bad: bool
+}
+
+priv fn In.num(mut r: In, size: u64) -> u64 {
+    if r.bad || r.end - r.at < size {
+        r.bad = true
+        return 0
+    }
+    let v: u64 = 0
+    for k in 0..size { v = v | (r.data[r.at + k].to_u64() << (8 * k)) }
+    r.at += size
+    v
+}
+priv fn In.u8(mut r: In) -> u8 { r.num(1).to_u8() }
+priv fn In.u32(mut r: In) -> u32 { r.num(4).to_u32() }
+priv fn In.f32(mut r: In) -> f32 {
+    let v = std.f32.from_bits(r.u32())
+    if std.f32.is_finite(v) { v } else {
+        r.bad = true
+        0.0
+    }
+}
+priv fn In.bool(mut r: In) -> bool { r.u8() != 0 }
+/// A count that cannot be larger than the bytes left allow, at `each` bytes an item at least.
+priv fn In.count(mut r: In, each: u64) -> u64 {
+    let c = r.u32().to_u64()
+    if c * each > r.end - r.at {
+        r.bad = true
+        return 0
+    }
+    c
+}
+priv fn In.str(mut r: In) -> str {
+    let c = r.count(1)
+    if r.bad { return "" }
+    let b: Vec<u8> = []
+    for k in 0..c { b.push(r.data[r.at + k]) }
+    r.at += c
+    std.text.from_utf8(b) ?? ""
+}
+priv fn In.cand(mut r: In) -> Cand {
+    Cand { kind: r.u8(), act: r.u32(), target: r.u32(), tx: r.f32(), ty: r.f32(), score: r.f32(), need: r.f32(), traits: r.f32(), values: r.f32(), mood: r.f32(), rel: r.f32(), dist: r.f32(), job: r.f32(), goal: r.f32(), commit: r.f32(), noise: r.f32() }
+}
+priv fn In.fact(mut r: In) -> Fact {
+    Fact { kind: r.u8(), source: r.u8(), subj: r.u32(), from: r.u32(), x: r.f32(), y: r.f32(), val: r.f32(), when: r.u32(), cert: r.f32(), aux: r.u32(), room: r.u32() }
+}
+
+/// Make a world from saved bytes. A file that is too short, from another version, damaged or not a save is refused with a
+/// reason; this never traps and never makes a person.
+pub fn World.load(file: Vec<u8>) -> World fails { SaveError } {
+    if file.len() < 12 { fail SaveError { why: "this is too short to be a saved game" } }
+    if file[0] != 77 || file[1] != 73 || file[2] != 78 || file[3] != 68 { fail SaveError { why: "this is not a saved mind world: it should start with MIND" } }
+    let body_end = file.len() - 4
+    let want = std.bytes.load_u32_le(file, body_end)
+    if check_of(file, body_end) != want { fail SaveError { why: "the file is damaged: its check number does not match" } }
+    let r = In { data: file.clone(), at: 4, end: body_end, bad: false }
+    let version = r.u32()
+    if version != SAVE_VERSION { fail SaveError { why: "this save is version $version and this program reads version ${SAVE_VERSION}" } }
+    let seed = r.u32()
+    let tick = r.u32()
+    let place_text = r.str()
+    let cat_text = r.str()
+    if r.bad { fail SaveError { why: "the file ends too soon" } }
+    let w = World.new(seed, place_text, cat_text) catch {
+        PlaceError { line, why } => fail SaveError { why: "the saved place no longer reads (line $line: $why)" }
+        CatalogueError { line, why } => fail SaveError { why: "the saved catalogue no longer reads (line $line: $why)" }
+    }
+    w.tick = tick
+    let nt = r.count(36)
+    for _ in 0..nt {
+        let name = r.str()
+        w.thing_names.push(name)
+        w.things.push(Thing { kind: r.u32(), x: r.f32(), y: r.f32(), heading: r.f32(), room: r.u32(), stock: r.f32(), driver: r.u32(), goto_x: r.f32(), goto_y: r.f32() })
+    }
+    let nk = r.count(23)
+    for _ in 0..nk {
+        let def = r.u32()
+        let x = r.f32()
+        let y = r.f32()
+        let target = r.u32()
+        let posted = r.u32()
+        let done = r.bool()
+        let open = r.bool()
+        let ns = r.count(9)
+        let holders: Vec<u32> = []
+        let finished: Vec<bool> = []
+        let role_of: Vec<u32> = []
+        for _ in 0..ns {
+            holders.push(r.u32())
+            finished.push(r.bool())
+            role_of.push(r.u32())
+        }
+        w.tasks.push(Task { def, x, y, target, posted, done, open, holders, finished, role_of })
+    }
+    let nb = r.count(13)
+    for _ in 0..nb { w.board.push(Queued { patient: r.u32(), prio: r.f32(), since: r.u32(), triaged: r.bool() }) }
+    let ne = r.count(17)
+    for _ in 0..ne { w.events.push(Event { tick: r.u32(), kind: r.u8(), who: r.u32(), a: r.f32(), b: r.f32() }) }
+    w.next_event = r.u32().to_u64()
+    let nw = r.count(8)
+    for _ in 0..nw {
+        let x = r.f32()
+        let y = r.f32()
+        w.watchers.push((x, y))
+    }
+    w.budget = (r.u32(), r.u32(), r.u32())
+    w.track = r.u32()
+    let n = r.count(100)
+    if r.bad { fail SaveError { why: "the file ends too soon" } }
+    for _ in 0..n {
+        let name = r.str()
+        let i = w.add_person(Spec { name: name.clone(), job: NONE, home: NO_ROOM, work: NO_ROOM, x: 0.0, y: 0.0, traits: [0.5, 0.5, 0.5, 0.5, 0.5], values: [0.5, 0.5, 0.5, 0.5, 0.5], skills: [0.0, 0.0, 0.0, 0.0, 0.0], speed: 1.4, phone: true }).to_u64()
+        w.job[i] = r.u32()
+        w.home[i] = r.u32()
+        w.work[i] = r.u32()
+        w.x[i] = r.f32()
+        w.y[i] = r.f32()
+        w.room[i] = r.u32()
+        w.speed[i] = r.f32()
+        w.phone[i] = r.bool()
+        w.importance[i] = r.f32()
+        w.chair[i] = r.bool()
+        w.wait[i] = r.f32()
+        w.dest_x[i] = r.f32()
+        w.dest_y[i] = r.f32()
+        w.dest_room[i] = r.u32()
+        w.phase[i] = r.u8()
+        w.act[i] = r.u32()
+        w.act_target[i] = r.u32()
+        w.act_left[i] = r.f32()
+        w.act_cand[i] = r.cand()
+        for k in 0..NEEDS {
+            w.needs[i * NEEDS + k] = r.f32()
+            w.rates[i * NEEDS + k] = r.f32()
+        }
+        for k in 0..5 {
+            w.traits[i * 5 + k] = r.f32()
+            w.values[i * 5 + k] = r.f32()
+            w.skills[i * 5 + k] = r.f32()
+        }
+        w.mood[i] = r.f32()
+        for k in 0..REASONS { w.reasons[i * REASONS + k] = Reason { code: r.u8(), who: r.u32(), amount: r.f32(), when: r.u32() } }
+        w.style[i] = r.u32()
+        w.detail[i] = r.u8()
+        w.next_think[i] = r.u32()
+        w.last_think[i] = r.u32()
+        w.last_decide[i] = r.u32()
+        w.dirty[i] = r.bool()
+        w.nfacts[i] = r.u32()
+        for k in 0..FACTS { w.facts[i * FACTS + k] = r.fact() }
+        w.nrels[i] = r.u32()
+        for k in 0..RELS { w.rels[i * RELS + k] = Rel { other: r.u32(), like: r.f32(), trust: r.f32(), fam: r.f32() } }
+        for k in 0..GOALS { w.goals[i * GOALS + k] = Goal { act: r.u32(), target: r.u32(), weight: r.f32(), until: r.u32() } }
+        w.body[i] = Body { blood: r.f32(), wound: r.f32(), pain: r.f32(), consc: r.f32(), pulse: r.f32(), leg: r.f32(), window: r.f32(), ailment: r.f32(), presser: r.u32(), tourniquet: r.bool(), repaired: r.bool(), leg_lost: r.bool(), dead: r.bool(), hurt: r.bool() }
+        w.ride[i] = r.u32()
+        w.carrying[i] = r.f32()
+        w.bid[i] = r.u32()
+        w.done[i] = r.u32()
+        w.heard_from[i] = r.u32()
+        for k in 0..24 { w.told[i * 24 + k] = r.u32() }
+        w.handed[i] = r.u32()
+        w.last_said[i] = r.u32()
+        w.fx[i] = r.f32()
+        w.fy[i] = r.f32()
+        if r.bad { fail SaveError { why: "the file ends too soon" } }
+    }
+    if r.bad { fail SaveError { why: "the file ends too soon" } }
+    if r.at != r.end { fail SaveError { why: "the file has bytes left over after the last person" } }
+    // Anything pointing outside the world is a damaged file that happened to pass its check.
+    for i in 0..w.n {
+        if w.nfacts[i].to_u64() > FACTS || w.nrels[i].to_u64() > RELS || w.style[i].to_u64() >= w.cat.styles.len() || w.detail[i] > D_OUT || w.phase[i] > P_GONE {
+            fail SaveError { why: "person ${w.name[i]} has numbers that make no sense: the file is damaged" }
+        }
+    }
+    w
+}

@@ -1,0 +1,149 @@
+/// A person: needs that build up, a mood that has reasons, skills, and a job with hours.
+namespace be.mind
+
+/// Why someone's mood is what it is.
+pub const R_SAW_HURT: u8 = 0
+pub const R_HELPED: u8 = 1
+pub const R_THANKED: u8 = 2
+pub const R_SNUBBED: u8 = 3
+pub const R_SCARED: u8 = 4
+pub const R_PROUD: u8 = 5
+pub const R_GRIEF: u8 = 6
+pub const R_ARGUED: u8 = 7
+pub const R_CHATTED: u8 = 8
+pub const R_NONE: u8 = 255
+
+/// A mood reason fades to nothing over this many ticks: six hours.
+priv const REASON_LIFE: f32 = 216000.0
+
+pub fn reason_text(code: u8) -> str {
+    match code {
+        0 => "saw someone hurt"
+        1 => "helped"
+        2 => "was thanked"
+        3 => "was snubbed"
+        4 => "was scared"
+        5 => "got work done"
+        6 => "is grieving"
+        7 => "argued"
+        8 => "had a chat"
+        _ => ""
+    }
+}
+
+/// Needs build with time, by the person's own rates, an hour being 3600 s. Safety eases back by itself.
+pub fn World.needs_step(mut w: World, i: u64, dt: f32) {
+    for k in 0..NEEDS {
+        let at = i * NEEDS + k
+        let v = w.needs[at]
+        if k == SAFETY {
+            w.needs[at] = be.core.max(v - dt / 1800.0, 0.0)
+        } else {
+            w.needs[at] = be.core.min(v + w.rates[at] * dt / 3600.0, 1.0)
+        }
+    }
+}
+
+pub fn World.need(w: World, i: u64, k: u64) -> f32 { w.needs[i * NEEDS + k] }
+
+/// How the mood sits with nothing having happened: steadier and brighter for the calm and outgoing.
+pub fn World.mood_base(w: World, i: u64) -> f32 {
+    0.55 + 0.15 * (w.traits[i * 5 + EXTRA] - w.traits[i * 5 + NEURO])
+}
+
+/// Remember a reason for how someone feels, taking the slot of the weakest one when full.
+pub fn World.add_reason(mut w: World, i: u64, code: u8, who: u32, amount: f32) {
+    let base = i * REASONS
+    let weakest = base
+    let low: f32 = 1000.0
+    for k in 0..REASONS {
+        let r = w.reasons[base + k]
+        let v = if r.code == R_NONE { -1.0 } else { be.core.abs(r.amount) * (1.0 - be.core.min(be.core.max(0.0, (w.tick - r.when).to_f32() / REASON_LIFE), 1.0)) }
+        if v < low {
+            low = v
+            weakest = base + k
+        }
+    }
+    w.reasons[weakest] = Reason { code, who, amount, when: w.tick }
+}
+
+priv fn Reason.now(r: Reason, tick: u32) -> f32 {
+    if r.code == R_NONE { return 0.0 }
+    r.amount * (1.0 - be.core.min(be.core.max(0.0, (tick - r.when).to_f32() / REASON_LIFE), 1.0))
+}
+
+/// What the unmet needs take off the mood: only the pressing ones count.
+priv fn World.need_cost(w: World, i: u64) -> f32 {
+    let hunger = be.core.max(w.need(i, FOOD) - 0.6, 0.0) * 0.5
+    let tired = be.core.max(w.need(i, REST) - 0.6, 0.0) * 0.4
+    let lonely = be.core.max(w.need(i, COMPANY) - 0.6, 0.0) * 0.3 * (0.5 + w.traits[i * 5 + EXTRA])
+    let afraid = w.need(i, SAFETY) * 0.6
+    hunger + tired + lonely + afraid
+}
+
+/// How someone feels, 0 low to 1 high.
+pub fn World.mood_now(w: World, i: u64) -> f32 {
+    let m = w.mood_base(i) - w.need_cost(i)
+    for k in 0..REASONS { m += w.reasons[i * REASONS + k].now(w.tick) }
+    be.core.clamp(m, 0.0, 1.0)
+}
+
+/// The list behind the mood, biggest first: each reason with how much it adds now.
+pub fn World.mood_reasons(w: World, i: u64) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    for k in 0..REASONS {
+        let r = w.reasons[i * REASONS + k]
+        let v = r.now(w.tick)
+        if r.code != R_NONE && be.core.abs(v) > 0.01 {
+            let who = if r.who == NONE { "" } else { " (${w.name[r.who.to_u64()]})" }
+            out.push(("${reason_text(r.code)}$who", v))
+        }
+    }
+    let hunger = be.core.max(w.need(i, FOOD) - 0.6, 0.0) * 0.5
+    if hunger > 0.01 { out.push(("hungry", -hunger)) }
+    let tired = be.core.max(w.need(i, REST) - 0.6, 0.0) * 0.4
+    if tired > 0.01 { out.push(("tired", -tired)) }
+    let lonely = be.core.max(w.need(i, COMPANY) - 0.6, 0.0) * 0.3 * (0.5 + w.traits[i * 5 + EXTRA])
+    if lonely > 0.01 { out.push(("lonely", -lonely)) }
+    let afraid = w.need(i, SAFETY) * 0.6
+    if afraid > 0.01 { out.push(("afraid", -afraid)) }
+    out.sort_by({ a, b => if be.core.abs(a.1) > be.core.abs(b.1) { .Less } else if be.core.abs(a.1) < be.core.abs(b.1) { .Greater } else { .Equal } })
+    out
+}
+
+/// Whether the person's job has them on duty now, and not on a break.
+pub fn World.on_shift(w: World, i: u64) -> bool {
+    let j = w.job[i]
+    if j == NONE { return false }
+    let jd = w.cat.jobs[j.to_u64()]
+    let h = w.hour()
+    in_hours(h, jd.from, jd.to) && !(jd.break_to > jd.break_from && in_hours(h, jd.break_from, jd.break_to))
+}
+
+pub fn World.on_break(w: World, i: u64) -> bool {
+    let j = w.job[i]
+    if j == NONE { return false }
+    let jd = w.cat.jobs[j.to_u64()]
+    let h = w.hour()
+    in_hours(h, jd.from, jd.to) && jd.break_to > jd.break_from && in_hours(h, jd.break_from, jd.break_to)
+}
+
+pub fn World.skill_gain(mut w: World, i: u64, k: u64, amount: f32) {
+    w.skills[i * 5 + k] = be.core.min(w.skills[i * 5 + k] + amount, 1.0)
+}
+
+/// Who outranks whom at work: the higher job rank, when both have jobs. Equal rank is nobody.
+pub fn World.outranks(w: World, a: u64, b: u64) -> bool {
+    if w.job[a] == NONE || w.job[b] == NONE { return false }
+    w.cat.jobs[w.job[a].to_u64()].rank > w.cat.jobs[w.job[b].to_u64()].rank
+}
+
+/// Whether the person is somewhere that counts as their workplace: their work room, or any room of its group.
+pub fn World.in_work(w: World, i: u64) -> bool {
+    let wk = w.work[i]
+    let r = w.room[i]
+    if wk == NO_ROOM || r == NO_ROOM { return false }
+    if r == wk { return true }
+    let g = w.place.rooms[wk.to_u64()].group.clone()
+    !g.is_empty() && w.place.rooms[r.to_u64()].group == g
+}

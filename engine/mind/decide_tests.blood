@@ -1,0 +1,165 @@
+namespace be.mind.tests
+
+priv const KIT: str = """
+act eat secs=60 fx=need:food:-0.8 pre=stock:1 uses=1
+act nap secs=300 fx=need:rest:-0.7,need:comfort:-0.2 tw=N:-0.2
+act chat secs=40 target=person say=tell fx=need:company:-0.4 tw=E:0.8,A:0.3 vw=care:0.2 rw=1.0 goal=social pre=notself,well
+act work_desk secs=120 goal=work job=clerk fx=job:1
+act help secs=30 target=person goal=help urgent=1 pre=hurt,notself tw=A:0.8,C:0.4,N:-0.5 vw=care:1.0 rw=0.4 fx=need:purpose:-0.3
+kind stall acts=eat stock=5
+kind bed acts=nap
+kind desk acts=work_desk
+job clerk rank=1 hours=8-17
+"""
+
+priv const OPEN_ROOM: str = "room a 0,0 60,0 60,60 0,60\nroom b 60,0 120,0 120,60 60,60\nlink rooms=a,b at=60,30\n"
+
+priv fn kit_world() -> be.mind.World fails { be.mind.PlaceError, be.mind.CatalogueError } {
+    be.mind.World.new(3, OPEN_ROOM, KIT)?
+}
+
+priv fn learn_thing(mut w: be.mind.World, who: u64, t: u32) {
+    let th = w.things[t.to_u64()]
+    let _ = w.learn(who, be.mind.Fact { kind: be.mind.F_THING, source: be.mind.S_OWN, subj: t, from: be.mind.NONE, x: th.x, y: th.y, val: -1.0, when: w.tick, cert: 1.0, aux: th.kind, room: th.room })
+}
+
+priv fn learn_person(mut w: be.mind.World, who: u64, p: u64) {
+    let _ = w.learn(who, be.mind.Fact { kind: be.mind.F_PERSON, source: be.mind.S_SAW, subj: p.to_u32(), from: be.mind.NONE, x: w.x[p], y: w.y[p], val: 0.0, when: w.tick, cert: 1.0, aux: 0, room: w.room[p] })
+}
+
+priv fn name_of_choice(w: be.mind.World, c: be.mind.Cand) -> str {
+    if c.kind == be.mind.K_ACT { w.cat.acts[c.act.to_u64()].name.clone() } else if c.kind == be.mind.K_WANDER { "wander" } else if c.kind == be.mind.K_GOTO { "goto" } else { "?" }
+}
+
+test "someone hungry goes to the food they know of, and not to what they have not seen" {
+    let w = kit_world()?
+    let stall = w.add_thing("stall", "stall", 10.0, 10.0, 0.0)?
+    let hidden = w.add_thing("stall2", "stall", 12.0, 10.0, 0.0)?
+    let a = person_at(mut w, "Ana", 5.0, 5.0)
+    w.needs[a * 6 + be.mind.FOOD] = 0.9
+    learn_thing(mut w, a, stall)
+    let c = w.decide(a)
+    assert name_of_choice(w, c.top) == "eat"
+    assert c.top.target == stall
+    assert c.top.target != hidden
+}
+
+test "a person decides the same whatever the world holds that they have not perceived" {
+    let w1 = kit_world()?
+    let w2 = kit_world()?
+    let s1 = w1.add_thing("stall", "stall", 10.0, 10.0, 0.0)?
+    let s2 = w2.add_thing("stall", "stall", 10.0, 10.0, 0.0)?
+    // Only the second world has a nearer stall, a hurt man and a sound; nobody has perceived them.
+    let near = w2.add_thing("near", "stall", 6.0, 5.0, 0.0)?
+    let a1 = person_at(mut w1, "Ana", 5.0, 5.0)
+    let a2 = person_at(mut w2, "Ana", 5.0, 5.0)
+    person_at(mut w2, "Rui", 100.0, 50.0)
+    w2.body[1].hurt = true
+    w2.body[1].wound = 1.0
+    w1.needs[a1 * 6 + be.mind.FOOD] = 0.9
+    w2.needs[a2 * 6 + be.mind.FOOD] = 0.9
+    learn_thing(mut w1, a1, s1)
+    learn_thing(mut w2, a2, s2)
+    let c1 = w1.decide(a1)
+    let c2 = w2.decide(a2)
+    assert c1.top.act == c2.top.act && c1.top.target == c2.top.target
+    assert c1.top.score == c2.top.score && c1.second.score == c2.second.score && c1.third.score == c2.third.score
+    assert near == 1
+}
+
+test "the same person with a different need picks a different act" {
+    let w = kit_world()?
+    let stall = w.add_thing("stall", "stall", 10.0, 10.0, 0.0)?
+    let bed = w.add_thing("bed", "bed", 10.0, 12.0, 0.0)?
+    let a = person_at(mut w, "Ana", 5.0, 5.0)
+    learn_thing(mut w, a, stall)
+    learn_thing(mut w, a, bed)
+    w.needs[a * 6 + be.mind.FOOD] = 0.9
+    w.needs[a * 6 + be.mind.REST] = 0.1
+    assert name_of_choice(w, w.decide(a).top) == "eat"
+    w.needs[a * 6 + be.mind.FOOD] = 0.1
+    w.needs[a * 6 + be.mind.REST] = 0.95
+    assert name_of_choice(w, w.decide(a).top) == "nap"
+}
+
+test "the outgoing choose company and the reserved do not, from the same facts" {
+    let w = kit_world()?
+    let outgoing = person_at(mut w, "Out", 5.0, 5.0)
+    w.traits[outgoing * 5 + be.mind.EXTRA] = 1.0
+    let shy = person_at(mut w, "Shy", 5.0, 5.0)
+    w.traits[shy * 5 + be.mind.EXTRA] = 0.0
+    let other = person_at(mut w, "Other", 8.0, 5.0)
+    w.needs[outgoing * 6 + be.mind.COMPANY] = 0.6
+    w.needs[shy * 6 + be.mind.COMPANY] = 0.6
+    learn_person(mut w, outgoing, other)
+    learn_person(mut w, shy, other)
+    let a = w.decide(outgoing)
+    let b = w.decide(shy)
+    assert name_of_choice(w, a.top) == "chat"
+    assert name_of_choice(w, b.top) != "chat"
+}
+
+test "a person keeps at what they are doing against a slightly better choice, and drops it for an urgent one" {
+    let w = kit_world()?
+    let stall = w.add_thing("stall", "stall", 10.0, 10.0, 0.0)?
+    let bed = w.add_thing("bed", "bed", 10.0, 12.0, 0.0)?
+    let a = person_at(mut w, "Ana", 5.0, 5.0)
+    learn_thing(mut w, a, stall)
+    learn_thing(mut w, a, bed)
+    w.needs[a * 6 + be.mind.FOOD] = 0.8
+    w.needs[a * 6 + be.mind.REST] = 0.74
+    let first = w.decide(a)
+    let chosen = first.top
+    // Start the other one, then make the first slightly more pressing.
+    let other = if name_of_choice(w, chosen) == "eat" { first.second } else { chosen }
+    w.act_cand[a] = other
+    w.act_left[a] = 100.0
+    w.phase[a] = be.mind.P_DO
+    w.needs[a * 6 + be.mind.FOOD] = 0.82
+    let again = w.decide(a)
+    assert again.top.act == other.act
+    assert again.top.commit > 0.0
+    // Now a man is hurt in front of her.
+    let rui = person_at(mut w, "Rui", 6.0, 5.0)
+    w.learn(a, be.mind.Fact { kind: be.mind.F_HURT, source: be.mind.S_SAW, subj: rui.to_u32(), from: be.mind.NONE, x: 6.0, y: 5.0, val: 0.9, when: w.tick, cert: 1.0 })
+    learn_person(mut w, a, rui)
+    w.traits[a * 5 + be.mind.AGREE] = 0.9
+    w.traits[a * 5 + be.mind.NEURO] = 0.2
+    w.values[a * 5 + be.mind.CARE] = 0.9
+    let urgent = w.decide(a)
+    assert name_of_choice(w, urgent.top) == "help"
+    assert urgent.top.target == rui.to_u32()
+}
+
+test "the why of a choice has the parts of its score, which add up" {
+    let w = kit_world()?
+    let stall = w.add_thing("stall", "stall", 10.0, 10.0, 0.0)?
+    let a = person_at(mut w, "Ana", 5.0, 5.0)
+    learn_thing(mut w, a, stall)
+    w.needs[a * 6 + be.mind.FOOD] = 0.7
+    let c = w.decide(a)
+    for k in [c.top, c.second, c.third] {
+        if k.score > -1000.0 {
+            let sum = k.need + k.traits + k.values + k.mood + k.rel + k.dist + k.job + k.goal + k.commit + k.noise
+            assert (sum - k.score).abs() < 0.0001
+        }
+    }
+    assert c.top.need > 0.5
+    assert c.top.dist < 0.0
+    assert c.count >= 2
+}
+
+test "someone on shift goes to their desk and works, someone off shift does not" {
+    let w = kit_world()?
+    let desk = w.add_thing("desk", "desk", 90.0, 30.0, 0.0)?
+    let s = spec("Clerk", 5.0, 5.0, [0.6, 0.8, 0.5, 0.5, 0.3])
+    s.work = 1
+    let a = w.add_person(s).to_u64()
+    learn_thing(mut w, a, desk)
+    w.tick = 10 * 36000
+    let on = w.decide(a)
+    assert name_of_choice(w, on.top) == "work_desk"
+    w.tick = 20 * 36000
+    let off = w.decide(a)
+    assert name_of_choice(w, off.top) != "work_desk"
+}

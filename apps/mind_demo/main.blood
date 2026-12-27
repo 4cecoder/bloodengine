@@ -1,0 +1,247 @@
+/// Runs a scene and prints a readable timeline: `blood run --release mind_demo.main -- SCENE [--why NAME] [--seed N] [--hours H]
+/// [--all]`, or `-- --people N --bench`. The demo owns all file work; the engine only turns text and bytes into a world and back.
+namespace mind_demo
+
+priv struct Options {
+    scene: str
+    why: str
+    seed: u64
+    hours: f32
+    people: u64
+    bench: bool
+    big: bool
+    place: str
+    all: bool
+    save: str
+    load: str
+}
+
+@derive(Copy)
+priv struct Failed {}
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn complain(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn number(s: str) -> u64 {
+    let v: Option<u64> = try std.num.parse_u64(s)
+    v ?? 0
+}
+
+priv fn decimal(s: str) -> f32 {
+    let v: Option<f64> = try std.num.parse_f64(s)
+    if v is .Some(x) { x.to_f32() } else { 0.0 }
+}
+
+priv fn parse_args(a: Vec<str>) -> Options needs { std.sys.Stdio } fails { Failed } {
+    let o = Options { scene: "apps/mind_demo/scenes/accident.txt", why: "", seed: 0, hours: 0.0, people: 0, bench: false, big: false, place: "", all: false, save: "", load: "" }
+    let k: u64 = 0
+    while k < a.len() {
+        let w = a[k].clone()
+        let more = k + 1 < a.len()
+        if w == "--why" && more {
+            o.why = a[k + 1].clone()
+            k += 1
+        } else if w == "--seed" && more {
+            o.seed = number(a[k + 1])
+            k += 1
+        } else if w == "--hours" && more {
+            o.hours = decimal(a[k + 1])
+            k += 1
+        } else if w == "--people" && more {
+            o.people = number(a[k + 1])
+            k += 1
+        } else if w == "--save" && more {
+            o.save = a[k + 1].clone()
+            k += 1
+        } else if w == "--load" && more {
+            o.load = a[k + 1].clone()
+            k += 1
+        } else if w == "--bench" {
+            o.bench = true
+        } else if w == "--place" && more {
+            o.place = a[k + 1].clone()
+            k += 1
+        } else if w == "--bigplace" {
+            o.big = true
+        } else if w == "--all" {
+            o.all = true
+        } else if w.starts_with("--") {
+            complain("I don't know the option $w: use --why NAME, --seed N, --hours H, --people N, --bench, --all, --save FILE or --load FILE")
+            fail Failed {}
+        } else {
+            o.scene = w
+        }
+        k += 1
+    }
+    o
+}
+
+priv fn dir_of(path: str) -> str {
+    if !path.contains("/") { return "." }
+    let last: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { last = i } }
+    path[0..last]
+}
+
+priv fn catch_world(e: be.mind.SceneError) -> str { "scene line ${e.line}: ${e.why}" }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let o = parse_args(args) catch { Failed {} => return 2 }
+    if o.big { return big_place_time()? }
+    if !o.place.is_empty() { return check_place(o.place)? }
+    if o.bench { return bench(o)? }
+    run_scene(o)?
+}
+
+priv fn read_place(scene_path: str, name: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let dir = dir_of(scene_path)
+    let a = "$dir/$name"
+    if std.sys.Fs.exists(a)? { return std.sys.Fs.read_text(a)? }
+    let b = "$dir/../places/$name"
+    if std.sys.Fs.exists(b)? { return std.sys.Fs.read_text(b)? }
+    complain("I can't find the place file $name next to the scene or in ../places: check the place line of the scene")
+    ""
+}
+
+priv fn run_scene(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let title = "saved game"
+    let w = if !o.load.is_empty() {
+        let bytes = std.sys.Fs.read(o.load)?
+        be.mind.World.load(bytes) catch { be.mind.SaveError { why } => {
+            complain("${o.load}: $why")
+            return 1
+        } }
+    } else {
+        let text = std.sys.Fs.read_text(o.scene)?
+        let sc = be.mind.Scene.parse(text) catch { be.mind.SceneError { line, why } => {
+            complain("${o.scene}:$line: $why")
+            return 1
+        } }
+        if o.seed != 0 { sc.seed = o.seed.to_u32() }
+        title = sc.name.clone()
+        let place = read_place(o.scene, sc.place)?
+        if place.is_empty() { return 1 }
+        sc.build(place, be.mind.DEFAULT_CATALOGUE) catch {
+            be.mind.SceneError { line, why } => {
+                complain("${o.scene}:$line: $why")
+                return 1
+            }
+            be.mind.PlaceError { line, why } => {
+                complain("place file line $line: $why")
+                return 1
+            }
+            be.mind.CatalogueError { line, why } => {
+                complain("catalogue line $line: $why")
+                return 1
+            }
+            be.mind.WorldError { why } => {
+                complain(why)
+                return 1
+            }
+        }
+    }
+    if !o.why.is_empty() {
+        for i in 0..w.n { if w.name[i] == o.why { w.track = i.to_u32() } }
+        if w.track == be.mind.NONE { complain("no one called ${o.why} in the scene") 
+            return 1 }
+    }
+    let hours = if o.hours > 0.0 { o.hours } else { 2.0 }
+    say("$title: ${w.n} people, seed ${w.seed}, from ${be.mind.clock_text(w.tick)} for $hours hours")?
+    let ticks = (hours * 36000.0).to_u32()
+    for _ in 0..ticks { w.step() }
+    for l in w.log {
+        if l.minor && !o.all && l.who != w.track { continue }
+        say("${be.mind.clock_text(l.tick)} ${l.text}")?
+    }
+    if !o.save.is_empty() {
+        std.sys.Fs.write_atomic(o.save, w.save())?
+        say("saved to ${o.save}")?
+    }
+    if o.all {
+        for i in 0..w.n {
+            say("${w.name[i]}: at ${w.x[i].round().to_i32()},${w.y[i].round().to_i32()} in ${if w.room[i] == be.mind.NO_ROOM { "nowhere" } else { w.place.rooms[w.room[i].to_u64()].name.clone() }}, ${w.done[i]} jobs done, mood ${(w.mood_now(i) * 100.0).round().to_i32()}")?
+        }
+    }
+    0
+}
+
+priv fn bench(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let place = std.sys.Fs.read_text("apps/mind_demo/places/hospital.txt")?
+    let seed = if o.seed == 0 { 1 } else { o.seed.to_u32() }
+    let w = be.mind.World.new(seed, place, be.mind.DEFAULT_CATALOGUE) catch { _ => return 1 }
+    w.logging = false
+    for it in w.place.items { let _ = w.add_thing_on(it.name, it.kind, it.x, it.y, it.heading, it.level) catch { _ => return 1 } }
+    let n = if o.people == 0 { 1000 } else { o.people.to_u32() }
+    w.populate(n, 0)
+    w.tick = 9 * 36000
+    w.watchers.push((100.0, 22.0))
+    w.watchers.push((20.0, 11.0))
+    let nn = n
+    w.budget = (nn / 20, nn / 6, nn * 2 / 5)
+    for _ in 0..300 { w.step() }
+    let best: u64 = 1000000000000
+    let total: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.perf.now_ns()
+        for _ in 0..200 { w.step() }
+        let dt = std.perf.now_ns() - t0
+        total += dt
+        if dt < best { best = dt }
+    }
+    let near: u64 = 0
+    let mid: u64 = 0
+    let far: u64 = 0
+    let out: u64 = 0
+    for i in 0..w.n {
+        if w.detail[i] == be.mind.D_NEAR { near += 1 } else if w.detail[i] == be.mind.D_MID { mid += 1 } else if w.detail[i] == be.mind.D_FAR { far += 1 } else { out += 1 }
+    }
+    say("people $n: near $near, mid $mid, far $far, out of sight $out")?
+    say("per tick: best of 5 runs of 200 ticks ${best / 200 / 1000} us, mean ${total / 1000 / 1000} us")?
+    0
+}
+
+/// Twelve storeys of 125 rooms, joined by stairs and lifts: how long the place takes to read and to route, and how big the
+/// route tables are (four bytes a room pair for each of the walking and bed tables, twice, for cost and way).
+priv fn big_place_time() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = "place Big\n"
+    for l in 0..12 {
+        text.push("level L${l} floor=${l * 4} h=4\n")
+        for r in 0..125 {
+            let x = r * 10
+            text.push("room r${l}_${r} ${x},0 ${x + 10},0 ${x + 10},10 ${x},10\n")
+            if r > 0 { text.push("link rooms=r${l}_${r - 1},r${l}_${r} at=${x},5\n") }
+        }
+        if l > 0 {
+            text.push("link rooms=r${l - 1}_0,r${l}_0 at=5,5 kind=stairs\n")
+            text.push("link rooms=r${l - 1}_0,r${l}_0 at=8,8 kind=lift\n")
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let p = be.mind.Place.parse(text) catch { _ => return 1 }
+    let t1 = std.perf.now_ns()
+    let r = p.routes()
+    let t2 = std.perf.now_ns()
+    say("rooms ${p.rooms.len()}, parse ${(t1 - t0) / 1000000} ms, routes ${(t2 - t1) / 1000000} ms, tables ${r.n * r.n * 16 / 1000000} MB")?
+    0
+}
+
+/// Read a place file, report the first error with its line, or the size and the time and memory the routes take.
+priv fn check_place(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let t0 = std.perf.now_ns()
+    let p = be.mind.Place.parse(text) catch { be.mind.PlaceError { line, why } => {
+        complain("$path:$line: $why")
+        return 1
+    } }
+    let t1 = std.perf.now_ns()
+    let r = p.routes()
+    let t2 = std.perf.now_ns()
+    say("${p.name}: ${p.levels.len()} levels, ${p.rooms.len()} rooms, ${p.walls.len()} walls, ${p.doors.len()} doors, ${p.items.len()} things; parse ${(t1 - t0) / 1000000} ms, routes ${(t2 - t1) / 1000000} ms, tables ${r.n * r.n * 16 / 1000000} MB")?
+    0
+}

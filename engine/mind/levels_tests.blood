@@ -1,0 +1,148 @@
+namespace be.mind.tests
+
+/// Two storeys that overlap in plan, joined by stairs in the middle and a lift at the corner.
+pub const TOWER: str = """
+place Tower
+level ground floor=0 h=4
+room hall 0,0 10,0 10,10 0,10
+room yard 10,0 30,0 30,10 10,10
+door gate rooms=hall,yard hinge=10,4 width=1 heading=90
+level upper floor=4 h=4
+room ward 0,0 10,0 10,10 0,10
+room annex 10,0 30,0 30,10 10,10
+door arch rooms=ward,annex hinge=10,4 width=1 heading=90
+thing bed1 kind=bed at=5,5
+link rooms=hall,ward at=5,5 kind=stairs
+link rooms=hall,ward at=9,9 kind=lift
+"""
+
+priv fn tower_world() -> be.mind.World fails { be.mind.PlaceError, be.mind.CatalogueError } {
+    be.mind.World.new(1, TOWER, "act sit secs=5\nkind bed acts=sit\njob nurse rank=2 hours=7-15 break=11-12\njob doctor rank=3 hours=22-6\n")?
+}
+
+priv fn go(mut w: be.mind.World, a: u64, room: u32) {
+    let (cx, cy) = w.place.rooms[room.to_u64()].centre()
+    let c = be.mind.Cand { kind: be.mind.K_GOTO, target: room, tx: cx, ty: cy, ..be.mind.NO_CAND }
+    w.start(a, c)
+}
+
+test "levels are read with their heights, and a room belongs to the level above its line" {
+    let p = be.mind.Place.parse(TOWER)?
+    assert p.levels.len() == 2
+    assert p.levels[1].name == "upper"
+    assert (p.levels[1].floor - 4.0).abs() < 0.001
+    assert p.rooms[2].level == 1
+    assert p.items[0].level == 1
+}
+
+test "two rooms on different levels may overlap in plan and a point finds the room on its own level" {
+    let p = be.mind.Place.parse(TOWER)?
+    assert p.room_at(5.0, 5.0, 0) == 0
+    assert p.room_at(5.0, 5.0, 1) == 2
+    assert p.room_at(20.0, 5.0, 1) == 3
+}
+
+test "stairs take the height climbed at about 0.3 metres a second and a lift takes a wait plus two seconds a storey" {
+    let p = be.mind.Place.parse(TOWER)?
+    assert (p.links[0].secs - 4.0 / 0.3).abs() < 0.01
+    assert p.links[0].kind == 1
+    assert (p.links[1].secs - 22.0).abs() < 0.01
+    assert p.links[1].kind == 2
+}
+
+test "someone on foot is sent up the stairs and someone in a bed is sent to the lift" {
+    let p = be.mind.Place.parse(TOWER)?
+    let r = p.routes()
+    let .Some((x, y, into)) = r.step(0, 2) else { assert false; return }
+    assert into == 2
+    assert (x - 5.0).abs() < 0.01 && (y - 5.0).abs() < 0.01
+    let .Some((x2, y2, into2)) = r.step_chair(0, 2) else { assert false; return }
+    assert into2 == 2
+    assert (x2 - 9.0).abs() < 0.01 && (y2 - 9.0).abs() < 0.01
+}
+
+test "a bed can reach the annex only if a lift joins the levels, and it cannot where only stairs exist" {
+    let stairs_only = "level g floor=0 h=3\nroom a 0,0 5,0 5,5 0,5\nlevel u floor=3 h=3\nroom b 0,0 5,0 5,5 0,5\nlink rooms=a,b at=2,2 kind=stairs\n"
+    let p = be.mind.Place.parse(stairs_only)?
+    let r = p.routes()
+    assert r.step(0, 1) is .Some(_)
+    assert r.step_chair(0, 1) is .None
+}
+
+test "a link between levels without a kind, or a kind within one level, is refused with the line" {
+    let bad = "level g floor=0 h=3\nroom a 0,0 5,0 5,5 0,5\nlevel u floor=3 h=3\nroom b 0,0 5,0 5,5 0,5\nlink rooms=a,b at=2,2\n"
+    let _ = be.mind.Place.parse(bad) catch { be.mind.PlaceError { line, why } => {
+        assert line == 5
+        assert why.contains("kind=stairs")
+        return
+    } }
+    assert false
+}
+
+test "a file with no level line is one level at floor zero and reads as it always did" {
+    let p = be.mind.Place.parse(TINY)?
+    assert p.levels.len() == 1
+    assert p.levels[0].floor == 0.0
+    assert p.rooms[3].level == 0
+    assert p.links[0].kind == 0 && p.links[0].secs == 0.0
+}
+
+test "a person on foot spends the climb on the stairs before walking on, and a person in a bed waits for the lift" {
+    let w = tower_world()?
+    let a = person_at(mut w, "Ana", 5.0, 5.0)
+    let b = person_at(mut w, "Bea", 5.0, 5.0)
+    w.chair[b] = true
+    w.speed[a] = 1.4
+    w.speed[b] = 1.4
+    go(mut w, a, 2)
+    go(mut w, b, 2)
+    w.advance(a, 5.0)
+    w.advance(b, 5.0)
+    // After five seconds neither has finished: the climb is about 13 s and the lift about 22 s.
+    assert w.room[a] == 2 && w.wait[a] > 5.0
+    assert w.room[b] == 2 && w.wait[b] > 15.0
+    // At 17 s the lift, which began at 4 s, still has about 9 s to run.
+    w.advance(b, 12.0)
+    assert w.wait[b] > 7.0 && w.wait[b] < 11.0
+}
+
+test "people on another level cannot see or be seen even when directly above" {
+    let w = tower_world()?
+    let a = person_at(mut w, "Ana", 5.0, 5.0)
+    let b = person_at(mut w, "Bea", 5.5, 5.0)
+    w.room[b] = 2
+    w.step()
+    assert w.find_fact(a, be.mind.F_PERSON, b.to_u32()) is .None
+    assert w.find_fact(b, be.mind.F_PERSON, a.to_u32()) is .None
+}
+
+/// A made-up place: `levels` storeys of `per` rooms in a row, each joined to the next by an open way, with stairs and a lift
+/// between the first rooms of neighbouring storeys.
+pub fn big_place(levels: u32, per: u32) -> str {
+    let out = "place Big\n"
+    for l in 0..levels {
+        out.push("level L${l} floor=${l * 4} h=4\n")
+        for r in 0..per {
+            let x = r * 10
+            out.push("room r${l}_${r} ${x},0 ${x + 10},0 ${x + 10},10 ${x},10\n")
+            if r > 0 { out.push("link rooms=r${l}_${r - 1},r${l}_${r} at=${x},5\n") }
+        }
+        if l > 0 {
+            out.push("link rooms=r${l - 1}_0,r${l}_0 at=5,5 kind=stairs\n")
+            out.push("link rooms=r${l - 1}_0,r${l}_0 at=8,8 kind=lift\n")
+        }
+    }
+    out
+}
+
+test "a place of 1,500 rooms on 12 levels routes from the far end of the bottom to the far end of the top" {
+    let p = be.mind.Place.parse(big_place(12, 125))?
+    assert p.rooms.len() == 1500
+    let r = p.routes()
+    // First move from the bottom's far room toward the top's far room is back along the bottom level.
+    let .Some((_, _, into)) = r.step(124, 1499) else { assert false; return }
+    assert into == 123
+    // Someone in a bed starting in the top level's first room reaches the bottom's by lifts only.
+    let .Some(_) = r.step_chair(1375, 0) else { assert false; return }
+    assert r.cost[1499 * 1500 + 0] < 1000000.0
+}

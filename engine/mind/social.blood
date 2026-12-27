@@ -1,0 +1,314 @@
+/// Relations, and talk: speech acts that carry a meaning, a few rules for answering, and a small templating step that turns a
+/// meaning into a plain English line in the speaker's style.
+namespace be.mind
+
+/// What one person feels about another: liking and trust from -1 to 1, how well they know them from 0 to 1.
+pub fn World.rel(w: World, i: u64, j: u64) -> Rel {
+    let base = i * RELS
+    for k in 0..w.nrels[i].to_u64() {
+        if w.rels[base + k].other == j.to_u32() { return w.rels[base + k] }
+    }
+    Rel { other: j.to_u32(), like: 0.0, trust: 0.0, fam: 0.0 }
+}
+
+pub fn World.rel_change(mut w: World, i: u64, j: u64, like: f32, trust: f32, fam: f32) {
+    let base = i * RELS
+    let n = w.nrels[i].to_u64()
+    for k in 0..n {
+        if w.rels[base + k].other == j.to_u32() {
+            let r = w.rels[base + k]
+            w.rels[base + k] = Rel { other: r.other, like: be.core.clamp(r.like + like, -1.0, 1.0), trust: be.core.clamp(r.trust + trust, -1.0, 1.0), fam: be.core.min(r.fam + fam, 1.0) }
+            return
+        }
+    }
+    let r = Rel { other: j.to_u32(), like: be.core.clamp(like, -1.0, 1.0), trust: be.core.clamp(trust, -1.0, 1.0), fam: be.core.min(fam, 1.0) }
+    if n < RELS {
+        w.rels[base + n] = r
+        w.nrels[i] = (n + 1).to_u32()
+        return
+    }
+    let weakest = base
+    let low: f32 = 1000.0
+    for k in 0..RELS {
+        let v = w.rels[base + k].fam + be.core.abs(w.rels[base + k].like)
+        if v < low {
+            low = v
+            weakest = base + k
+        }
+    }
+    w.rels[weakest] = r
+}
+
+/// What a kind of fact is worth passing on.
+priv fn news_value(kind: u8) -> f32 {
+    match kind {
+        2 => 1.0
+        3 => 0.9
+        11 => 0.7
+        14 => 0.5
+        16 => 1.0
+        _ => 0.0
+    }
+}
+
+/// The fact worth telling, to someone not yet told it: the newest and surest of the newsworthy ones, or none.
+pub fn World.pick_news(w: World, i: u64, j: u64) -> Option<Fact> {
+    let best: Option<Fact> = .None
+    let top: f32 = 0.0
+    for k in 0..w.nfacts[i].to_u64() {
+        let f = w.facts[i * FACTS + k]
+        let v = news_value(f.kind) * f.eff(w.tick)
+        if v <= top || f.subj == j.to_u32() && f.kind != F_EMPTY { continue }
+        if (f.kind == F_HURT && f.val < 0.3) || (f.kind == F_FELL && f.eff(w.tick) < 0.4) { continue }
+        if f.from == j.to_u32() && f.source == S_TOLD { continue }
+        let key = fact_key(f, j.to_u32())
+        let told = false
+        for t in 0..TOLD {
+            if w.told[i * TOLD + t] == key { told = true }
+        }
+        if !told {
+            top = v
+            best = .Some(f)
+        }
+    }
+    best
+}
+
+priv const TOLD: u64 = 24
+
+fn fact_key(f: Fact, to: u32) -> u32 { (f.kind.to_u32() * 1000003 + f.subj * 7919 + to * 104729 + 1) }
+
+/// Give a fact to someone, as told. It is surer when the teller is trusted, and less sure than the teller was; where it
+/// happened may be mis-remembered, by more the less sure the teller was.
+pub fn World.pass_on(mut w: World, i: u64, j: u64, f: Fact) {
+    let trust = w.rel(j, i).trust
+    let own = f.eff(w.tick)
+    let cert = own * (0.7 + 0.25 * trust)
+    let rng = be.core.Random.place(w.seed, w.tick, be.core.Entity { birth: i, lineage: j * 64 + f.kind.to_u64() }, 6)
+    let wrong = rng.next_float() < (1.0 - own) * 0.6
+    let x = f.x
+    let y = f.y
+    if wrong {
+        x += (rng.next_float() - 0.5) * 50.0
+        y += (rng.next_float() - 0.5) * 50.0
+    }
+    let _ = w.learn(j, Fact { source: S_TOLD, from: i.to_u32(), cert, x, y, ..f })
+    let key = fact_key(f, j.to_u32())
+    let at = i * TOLD + (w.tick.to_u64() % TOLD)
+    w.told[at] = key
+}
+
+/// Whether someone's top worry is a person: the most recent hurt or fallen person they know of.
+pub fn World.patient_of(w: World, i: u64) -> u32 {
+    let best = NONE
+    let when: u32 = 0
+    for k in 0..w.nfacts[i].to_u64() {
+        let f = w.facts[i * FACTS + k]
+        if (f.kind == F_HURT || f.kind == F_FELL) && f.eff(w.tick) > 0.3 && f.when >= when {
+            when = f.when
+            best = f.subj
+        }
+    }
+    best
+}
+
+
+/// The meaning of a line of speech, before any words.
+pub struct Meaning {
+    pub kind: u8
+    pub from: u32
+    pub to: u32
+    pub subj: u32
+    /// For a telling, the kind of fact, and what it said.
+    pub fact: u8
+    pub val: f32
+    pub x: f32
+    pub y: f32
+    pub act: u32
+    pub agreed: bool
+}
+
+/// Say it: carry out the meaning on the listener and put the line in the timeline.
+pub fn World.speak(mut w: World, i: u64, j: u64, kind: u8, act: u32) {
+    let m = Meaning { kind, from: i.to_u32(), to: j.to_u32(), subj: NONE, fact: 255, val: 0.0, x: 0.0, y: 0.0, act: NONE, agreed: false }
+    w.rel_change(i, j, 0.0, 0.0, 0.03)
+    w.rel_change(j, i, 0.0, 0.0, 0.03)
+    if kind == SP_GREET {
+        w.rel_change(j, i, 0.03, 0.0, 0.0)
+        w.heard(m)
+    } else if kind == SP_TELL {
+        if w.pick_news(i, j) is .Some(f) {
+            m.fact = f.kind
+            m.subj = f.subj
+            m.val = f.val
+            m.x = f.x
+            m.y = f.y
+            w.pass_on(i, j, f)
+            w.rel_change(j, i, 0.04, 0.0, 0.0)
+        } else {
+            // Nothing to report: small talk.
+            m.kind = SP_GREET
+            w.rel_change(j, i, 0.04, 0.01, 0.0)
+        }
+        w.add_reason(i, R_CHATTED, j.to_u32(), 0.05)
+        w.add_reason(j, R_CHATTED, i.to_u32(), 0.05)
+        w.heard(m)
+    } else if kind == SP_ASK {
+        let s = w.patient_of(i)
+        m.subj = s
+        w.heard(m)
+        w.reply_about(j, i, s)
+    } else if kind == SP_HAND {
+        let s = w.patient_of(i)
+        m.subj = s
+        w.heard(m)
+        w.hand_over(i, j, s)
+        w.handed[i] = s
+    } else if kind == SP_REQUEST {
+        let s = w.patient_of(i)
+        m.subj = s
+        m.act = w.cat.acts[act.to_u64()].asks_id
+        w.heard(m)
+        let yes = w.will_help(j, i, m.act)
+        let r = Meaning { kind: if yes { SP_AGREE } else { SP_REFUSE }, from: j.to_u32(), to: i.to_u32(), subj: s, fact: 255, val: 0.0, x: 0.0, y: 0.0, act: m.act, agreed: yes }
+        if yes {
+            let g = Goal { act: m.act, target: s, weight: 2.5, until: w.tick + 6000 }
+            w.give_goal(j, g)
+            w.rel_change(i, j, 0.1, 0.1, 0.0)
+        } else {
+            w.rel_change(i, j, -0.08, -0.05, 0.0)
+        }
+        w.heard(r)
+    } else if kind == SP_ARGUE {
+        w.rel_change(i, j, -0.12, -0.05, 0.0)
+        w.rel_change(j, i, -0.12, -0.05, 0.0)
+        w.add_reason(i, R_ARGUED, j.to_u32(), -0.1)
+        w.add_reason(j, R_ARGUED, i.to_u32(), -0.1)
+        w.heard(m)
+    }
+}
+
+pub fn World.give_goal(mut w: World, i: u64, g: Goal) {
+    let base = i * GOALS
+    let slot = base
+    let low: f32 = 1000.0
+    for k in 0..GOALS {
+        let c = w.goals[base + k]
+        let v = if c.act == NONE || c.until <= w.tick { -1.0 } else { c.weight }
+        if v < low {
+            low = v
+            slot = base + k
+        }
+    }
+    w.goals[slot] = g
+    w.dirty[i] = true
+}
+
+/// Whether a person agrees to be asked to do an act: agreeable, caring, fond of the speaker or outranked by them say yes;
+/// the anxious and the unwilling say no. Needs the means: a phone for a call.
+pub fn World.will_help(w: World, j: u64, asker: u64, act: u32) -> bool {
+    if act == NONE { return false }
+    for c in w.cat.acts[act.to_u64()].pre {
+        if c.kind == C_HAS_PHONE && !w.phone[j] { return false }
+    }
+    let r = w.rel(j, asker)
+    let rng = be.core.Random.place(w.seed, w.tick / 10, be.core.Entity { birth: j, lineage: asker }, 7)
+    let s = 0.5 * w.traits[j * 5 + AGREE] + 0.25 * w.values[j * 5 + CARE] + 0.2 * r.like + (if w.outranks(asker, j) { 0.25 } else { 0.0 }) - 0.1 * w.traits[j * 5 + NEURO] + 0.1 * w.traits[j * 5 + CONSC] + (rng.next_float() - 0.5) * 0.1
+    s > 0.38
+}
+
+/// Someone answers a question about a person with what they know of them.
+fn World.reply_about(mut w: World, j: u64, asker: u64, s: u32) {
+    if s == NONE { return }
+    let said = false
+    for k in 0..w.nfacts[j].to_u64() {
+        let f = w.facts[j * FACTS + k]
+        if f.subj == s && f.eff(w.tick) > 0.3 && (f.kind == F_FELL || f.kind == F_HURT || f.kind == F_CONSCIOUS || f.kind == F_TREATED || f.kind == F_PULSE) {
+            w.pass_on(j, asker, f)
+            if !said {
+                said = true
+                let m = Meaning { kind: SP_TELL, from: j.to_u32(), to: asker.to_u32(), subj: s, fact: f.kind, val: f.val, x: f.x, y: f.y, act: NONE, agreed: false }
+                w.heard(m)
+            }
+        }
+    }
+}
+
+/// The ordered report of a handover: how they were found, what they look like, the numbers, what was done.
+pub fn World.hand_over(mut w: World, i: u64, j: u64, s: u32) {
+    if s == NONE { return }
+    let order = [F_FELL, F_HURT, F_CONSCIOUS, F_PULSE, F_BLEED, F_BLOOD, F_TREATED]
+    for kind in order {
+        for k in 0..w.nfacts[i].to_u64() {
+            let f = w.facts[i * FACTS + k]
+            if f.subj == s && f.kind == kind && f.eff(w.tick) > 0.2 { w.pass_on(i, j, f) }
+        }
+    }
+    w.rel_change(j, i, 0.05, 0.08, 0.0)
+}
+
+/// Hear a meaning: log it as a line.
+fn World.heard(mut w: World, m: Meaning) {
+    if !w.logging { return }
+    let about_people = m.fact == F_FELL || m.fact == F_HURT || m.fact == F_CONSCIOUS || m.fact == F_PULSE || m.fact == F_BLEED || m.fact == F_BLOOD || m.fact == F_TREATED || m.fact == F_DEAD
+    let routine = m.kind == SP_GREET || (m.kind == SP_TELL && !about_people)
+    if routine { w.say_minor(m.from, w.render(m)) } else { w.say(m.from, w.render(m)) }
+}
+
+
+fn World.place_name(w: World, x: f32, y: f32, level: u32) -> str {
+    let r = w.place.room_at(x, y, level)
+    if r == NO_ROOM { "outside" } else { w.place.rooms[r.to_u64()].name.clone() }
+}
+
+/// The templating step: a meaning to a line, in the speaker's style. Blunt speakers drop the softeners, those with jargon use
+/// the trade's words, and stress shortens sentences and brings a hurry.
+pub fn World.render(w: World, m: Meaning) -> str {
+    let from = m.from.to_u64()
+    let to = m.to.to_u64()
+    let s = w.cat.styles[w.style[from].to_u64()].s
+    let strain = be.core.saturate(w.need(from, SAFETY) * 1.4 + (if w.body[from].hurt { 0.2 } else { 0.0 }))
+    let hurried = strain * s.stress > 0.35
+    let direct = s.direct > 0.6
+    let tech = s.jargon > 0.6
+    let name = w.name[to].clone()
+    let subj = if m.subj == NONE || m.subj.to_u64() >= w.n { "someone" } else { w.name[m.subj.to_u64()].clone() }
+    let line = if m.kind == SP_GREET {
+        if direct { "Morning, $name." } else { "Hello, $name. How are you getting on?" }
+    } else if m.kind == SP_ASK {
+        if tech && m.subj != NONE { "Mechanism and time of injury for $subj?" } else if direct { "What happened to $subj?" } else { "Sorry, could you tell me what happened to $subj?" }
+    } else if m.kind == SP_REQUEST {
+        let what = if m.act == NONE { "help" } else { w.cat.acts[m.act.to_u64()].name.replace("_", " ") }
+        if hurried { "$name, $what, now!" } else if direct { "$name, please $what." } else { "Would you mind if I asked you to $what, $name?" }
+    } else if m.kind == SP_AGREE {
+        if direct { "Yes." } else { "Of course, I'll do it." }
+    } else if m.kind == SP_REFUSE {
+        if direct { "No, I can't." } else { "I'm sorry, I'd rather not." }
+    } else if m.kind == SP_HAND {
+        if tech { "Handover on $subj: mechanism, vitals, interventions as follows." } else { "I'm handing $subj over to you, here is what I know." }
+    } else if m.kind == SP_ARGUE {
+        if tech { "I don't accept that. The numbers say otherwise." } else { "No, I don't agree with you at all." }
+    } else if m.kind == SP_TELL {
+        w.tell_line(m, tech, hurried)
+    } else { "..." }
+    "${w.name[from]} to $name: \"$line\""
+}
+
+priv fn World.tell_line(w: World, m: Meaning, tech: bool, hurried: bool) -> str {
+    let subj = if m.subj == NONE || m.subj.to_u64() >= w.n { "someone" } else { w.name[m.subj.to_u64()].clone() }
+    let at = w.place_name(m.x, m.y, w.place.level_of(w.room[m.from.to_u64()]))
+    let k = m.fact
+    if k == F_FELL { if hurried { "$subj is down by the $at, hurt!" } else { "$subj fell by the $at and looks hurt." } }
+    else if k == F_HURT {
+        if tech { if m.val > 0.6 { "$subj has a major haemorrhage." } else { "$subj has a minor bleed." } }
+        else if m.val > 0.6 { "$subj is bleeding badly." } else if m.val > 0.2 { "$subj is bleeding a little." } else { "$subj doesn't seem to be bleeding." }
+    }
+    else if k == F_CONSCIOUS { if m.val > 0.5 { "$subj is awake." } else { "$subj is not responding." } }
+    else if k == F_PULSE { if tech { "Pulse ${m.val.to_i32()}." } else { "$subj's heart is racing, about ${m.val.to_i32()}." } }
+    else if k == F_BLEED { if tech { "Estimated loss ${m.val.to_i32()} mil a minute." } else { "$subj is losing a lot of blood." } }
+    else if k == F_BLOOD { if tech { "Volume status ${(m.val * 100.0).to_i32()} percent." } else { "$subj has lost a lot of blood." } }
+    else if k == F_TREATED { if m.val < 1.5 { "Pressure is on the wound." } else if m.val < 2.5 { "There is a tourniquet on." } else if m.val < 3.5 { "Fluids are running." } else { "That's been treated." } }
+    else if k == F_EMPTY { "The ${w.thing_names[m.subj.to_u64()]} is empty." }
+    else if k == F_DEAD { "$subj is dead." }
+    else { "Something happened by the $at." }
+}

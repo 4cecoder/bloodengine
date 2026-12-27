@@ -1,0 +1,395 @@
+/// Deciding: a utility choice over what the person knows. Nothing here can see the world: a decision is made from `Me`,
+/// the person's own arrays, the map's routes and the catalogue, so what they haven't seen can't change what they choose.
+namespace be.mind
+
+/// What a mind is given to decide with, besides arrays: where it is, what time it is, how it feels, and its job.
+pub struct Me {
+    pub id: u32
+    pub x: f32
+    pub y: f32
+    pub room: u32
+    pub hour: f32
+    pub tick: u32
+    pub seed: u32
+    pub mood: f32
+    pub job: u32
+    pub work: u32
+    pub home: u32
+    pub in_work: bool
+    pub on_shift: bool
+    pub on_break: bool
+    pub phone: bool
+    pub carrying: f32
+    /// The choice now under way, how far through it, and whether anything is.
+    pub cur: Cand
+    pub progress: f32
+    pub busy: bool
+    pub riding: bool
+    pub handed: u32
+    pub work_x: f32
+    pub work_y: f32
+    pub home_x: f32
+    pub home_y: f32
+}
+
+/// The best choices, best first.
+pub struct Choice {
+    pub top: Cand
+    pub second: Cand
+    pub third: Cand
+    pub count: u32
+}
+
+priv const W_NEED: f32 = 3.0
+priv const W_TRAIT: f32 = 0.6
+priv const W_VALUE: f32 = 0.6
+priv const W_MOOD: f32 = 0.5
+priv const W_REL: f32 = 0.8
+priv const W_DIST: f32 = 0.09
+priv const W_COMMIT: f32 = 0.7
+/// Choices this strong wave commitments aside.
+priv const URGENT: f32 = 2.5
+
+priv fn pull(level: f32) -> f32 { W_NEED * level * level }
+
+/// How far to walk to a point, by rooms: straight when in the same room, by doors when not, and very far when no way.
+pub fn walk_cost(r: Routes, from_room: u32, fx: f32, fy: f32, to_room: u32, tx: f32, ty: f32) -> f32 {
+    let d = dist(fx, fy, tx, ty)
+    if from_room == to_room || from_room == NO_ROOM || to_room == NO_ROOM { return d }
+    let c = r.cost[from_room.to_u64() * r.n + to_room.to_u64()]
+    be.core.max(c, d)
+}
+
+priv fn Me.noise(me: Me, key: u32) -> f32 {
+    let rng = be.core.Random.place(me.seed, me.tick / 3000, be.core.Entity { birth: me.id.to_u64(), lineage: key.to_u64() }, 3)
+    (rng.next_float() - 0.5) * 0.1
+}
+
+/// Keep the three best.
+priv fn Choice.keep(mut c: Choice, cand: Cand) {
+    c.count += 1
+    if cand.score > c.top.score {
+        c.third = c.second
+        c.second = c.top
+        c.top = cand
+    } else if cand.score > c.second.score {
+        c.third = c.second
+        c.second = cand
+    } else if cand.score > c.third.score {
+        c.third = cand
+    }
+}
+
+fn rel_like(rels: [Rel], who: u32) -> f32 {
+    for r in rels {
+        if r.other == who { return r.like * 0.7 + r.trust * 0.3 }
+    }
+    0.0
+}
+
+/// Whether the person did this act to this target not long ago.
+fn on_cooldown(facts: [Fact], tick: u32, ai: u32, target: u32) -> bool {
+    let key = ai * 65536 + (target & 65535)
+    for f in facts {
+        if f.kind == F_COOLDOWN && f.subj == key && f.when > tick { return true }
+    }
+    false
+}
+
+fn fact_of(facts: [Fact], tick: u32, kind: u8, subj: u32) -> Option<Fact> {
+    for f in facts {
+        if f.kind == kind && f.subj == subj && f.eff(tick) > 0.25 { return .Some(f) }
+    }
+    .None
+}
+
+/// Whether an act's conditions hold, as far as the person knows. `target` is a thing or a person's number, or `NONE`.
+fn cond_ok(me: Me, a: ActDef, facts: [Fact], skills: [f32], target: u32, believed_stock: f32) -> bool {
+    for c in a.pre {
+        if c.kind == C_HOURS {
+            if !in_hours(me.hour, c.a, c.b) { return false }
+        } else if c.kind == C_SKILL {
+            if skills[c.a.to_u64()] < c.b { return false }
+        } else if c.kind == C_STOCK {
+            if believed_stock >= 0.0 && believed_stock < c.a { return false }
+        } else if c.kind == C_FACT {
+            let kind = c.a.to_u8()
+            let got = false
+            for f in facts {
+                if f.kind == kind && f.subj == target && f.eff(me.tick) > 0.3 && (if c.b >= 0.0 { f.val >= c.b } else { f.val <= -c.b }) { got = true }
+            }
+            if !got { return false }
+        } else if c.kind == C_NOFACT {
+            let kind = c.a.to_u8()
+            for f in facts {
+                if f.kind == kind && f.subj == target && f.eff(me.tick) > 0.3 { return false }
+            }
+        } else if c.kind == C_PATIENT {
+            // I know a hurt person near them, whom I haven't handed over yet.
+            let at = target
+            let tx: f32 = 0.0
+            let ty: f32 = 0.0
+            let have = false
+            for f in facts {
+                if f.kind == F_PERSON && f.subj == at && f.eff(me.tick) > 0.25 { tx = f.x
+                    ty = f.y
+                    have = true }
+            }
+            if !have { return false }
+            let ok = false
+            for f in facts {
+                if f.kind == F_HURT && f.subj != at && f.subj != me.id && f.subj != me.handed && f.eff(me.tick) > 0.3 {
+                    for g in facts {
+                        if g.kind == F_PERSON && g.subj == f.subj && dist(g.x, g.y, tx, ty) < 8.0 { ok = true }
+                    }
+                }
+            }
+            if !ok { return false }
+        } else if c.kind == C_STALE {
+            let kind = c.a.to_u8()
+            for f in facts {
+                if f.kind == kind && f.subj == target && f.eff(me.tick) > 0.3 && (me.tick - std.num.min(f.when, me.tick)).to_f32() * DT < c.b { return false }
+            }
+        } else if c.kind == C_HURT {
+            let seen = false
+            for f in facts {
+                if (f.kind == F_HURT || f.kind == F_FELL) && f.subj == target && f.eff(me.tick) > 0.3 { seen = true }
+            }
+            if !seen { return false }
+        } else if c.kind == C_WELL {
+            for f in facts {
+                if (f.kind == F_HURT || f.kind == F_FELL) && f.subj == target && f.eff(me.tick) > 0.3 { return false }
+            }
+        } else if c.kind == C_NOTSELF {
+            if target == me.id { return false }
+        } else if c.kind == C_CARRYING {
+            if (if c.a >= 0.0 { me.carrying < c.a } else { me.carrying > -c.a }) { return false }
+        } else if c.kind == C_HAS_PHONE {
+            if !me.phone { return false }
+        }
+    }
+    true
+}
+
+/// Score an act aimed at something at a place; the parts go in the candidate.
+fn score_act(me: Me, a: ActDef, ai: u32, target: u32, tx: f32, ty: f32, troom: u32, rt: Routes, needs: [f32], tr: [f32], vl: [f32], rels: [Rel], goals: [Goal], facts: [Fact], who_known: bool) -> Cand {
+    let c = NO_CAND
+    c.kind = K_ACT
+    c.act = ai
+    c.target = target
+    c.tx = tx
+    c.ty = ty
+    for e in a.fx {
+        if e.kind == E_NEED { c.need += -e.b * pull(needs[e.a.to_u64()]) }
+    }
+    for k in 0..5 {
+        c.traits += W_TRAIT * a.tw[k] * (tr[k] * 2.0 - 1.0)
+        c.values += W_VALUE * a.vw[k] * (vl[k] * 2.0 - 1.0)
+    }
+    if a.urgent && a.target == T_PERSON {
+        // Someone else's need: how bad they look, and that they have gone quiet.
+        let sev: f32 = 0.0
+        for f in facts {
+            if f.subj == target && f.eff(me.tick) > 0.3 {
+                if f.kind == F_HURT { sev = be.core.max(sev, 0.3 + 0.7 * f.val) }
+                if f.kind == F_CONSCIOUS && f.val < 0.5 { sev += 0.4 }
+                if f.kind == F_BLEED || f.kind == F_BLOOD { sev = be.core.max(sev, 0.6) }
+            }
+        }
+        c.need += 3.0 * sev
+    }
+    for f in facts {
+        if f.kind == F_QUEUED && f.subj == target && f.eff(me.tick) > 0.25 { c.goal += 0.7 * f.val }
+    }
+    c.mood = W_MOOD * a.lift * (0.5 - me.mood) * 2.0
+    if who_known && a.rw != 0.0 { c.rel = W_REL * a.rw * rel_like(rels, target) }
+    let walk = walk_cost(rt, me.room, me.x, me.y, troom, tx, ty)
+    c.dist = -W_DIST * std.f32.sqrt(walk) * (1.4 - 0.5 * tr[CONSC])
+    if a.goal == G_WORK {
+        let on = a.job_id == NONE || a.job_id == me.job
+        c.job = if on && me.on_shift { 0.5 + 0.7 * tr[CONSC] + 0.4 * vl[DUTY] } else if on && me.on_break { -1.5 } else { -1.0 }
+    }
+    for g in goals {
+        if g.act == ai && g.until > me.tick && (g.target == NONE || g.target == target) { c.goal += g.weight }
+    }
+    c.noise = me.noise(ai * 7 + target)
+    c.score = c.need + c.traits + c.values + c.mood + c.rel + c.dist + c.job + c.goal + c.noise
+    c
+}
+
+/// Choose what to do. `cur` and `progress` in `me` say what is under way, which gets a bonus for keeping at it, unless
+/// something urgent has come up.
+pub fn choose(me: Me, cat: Catalogue, rt: Routes, needs: [f32], tr: [f32], vl: [f32], sk: [f32], facts: [Fact], rels: [Rel], goals: [Goal]) -> Choice {
+    let out = Choice { top: NO_CAND, second: NO_CAND, third: NO_CAND, count: 0 }
+    // Things known, and what they offer.
+    for f in facts {
+        if f.kind != F_THING || f.eff(me.tick) < 0.25 { continue }
+        if fact_of(facts, me.tick, F_FAILED, f.subj) is .Some(_) { continue }
+        if f.aux == NONE { continue }
+        let kd = cat.kinds[f.aux.to_u64()]
+        for ai in kd.acts {
+            let a = cat.acts[ai.to_u64()]
+            if !cond_ok(me, a, facts, sk, f.subj, f.val) || on_cooldown(facts, me.tick, ai, f.subj) { continue }
+            let c = score_act(me, a, ai, f.subj, f.x, f.y, f.room, rt, needs, tr, vl, rels, goals, facts, false)
+            if c.dist > -50.0 { out.keep(c) }
+        }
+    }
+    // People known, and what can be done with or for them.
+    for f in facts {
+        if f.kind != F_PERSON || f.subj == me.id || f.eff(me.tick) < 0.3 { continue }
+        for ai in 0..cat.acts.len() {
+            let a = cat.acts[ai]
+            if a.target != T_PERSON { continue }
+            if !(a.job_id == NONE || a.job_id == me.job) { continue }
+            if !cond_ok(me, a, facts, sk, f.subj, -1.0) || on_cooldown(facts, me.tick, ai.to_u32(), f.subj) { continue }
+            let c = score_act(me, a, ai.to_u32(), f.subj, f.x, f.y, f.room, rt, needs, tr, vl, rels, goals, facts, true)
+            if c.dist > -50.0 { out.keep(c) }
+        }
+    }
+    // Things to do alone.
+    for ai in 0..cat.acts.len() {
+        let a = cat.acts[ai]
+        if a.target != T_SELF { continue }
+        if !(a.job_id == NONE || a.job_id == me.job) || !cond_ok(me, a, facts, sk, me.id, -1.0) || on_cooldown(facts, me.tick, ai.to_u32(), me.id) { continue }
+        let c = score_act(me, a, ai.to_u32(), me.id, me.x, me.y, me.room, rt, needs, tr, vl, rels, goals, facts, false)
+        out.keep(c)
+    }
+    // Teamwork posted and known.
+    for f in facts {
+        if f.kind != F_TASK || f.eff(me.tick) < 0.3 { continue }
+        let td = cat.tasks[f.aux.to_u64()]
+        for r in td.roles {
+            if !(r.job_id == NONE || r.job_id == me.job) || sk[r.skill.to_u64()] < r.min { continue }
+            let c = NO_CAND
+            c.kind = K_TASK
+            c.act = r.act
+            c.target = f.val.to_u32()
+            c.tx = f.x
+            c.ty = f.y
+            let walk = walk_cost(rt, me.room, me.x, me.y, NO_ROOM, f.x, f.y)
+            c.dist = -W_DIST * std.f32.sqrt(walk) * (1.4 - 0.5 * tr[CONSC])
+            c.values = W_VALUE * (vl[DUTY] + vl[CARE]) * 1.0
+            c.traits = W_TRAIT * (tr[AGREE] + tr[CONSC] - 1.0) * 2.0
+            c.job = if r.job_id != NONE && me.on_shift { 1.5 } else { 0.5 }
+            c.goal = f.eff(me.tick) * 2.0
+            c.noise = me.noise(f.subj + 900)
+            c.score = c.dist + c.values + c.traits + c.job + c.goal + c.noise
+            out.keep(c)
+            break
+        }
+    }
+    // Their job: be at the workplace on shift, home otherwise.
+    if me.job != NONE && me.on_shift && !me.in_work && me.work != NO_ROOM {
+        let c = NO_CAND
+        c.kind = K_GOTO
+        c.target = me.work
+        c.tx = me.work_x
+        c.ty = me.work_y
+        c.job = 0.45 + 0.7 * tr[CONSC] + 0.4 * vl[DUTY]
+        c.dist = -W_DIST * std.f32.sqrt(walk_cost(rt, me.room, me.x, me.y, me.work, me.work_x, me.work_y)) * (1.4 - 0.5 * tr[CONSC])
+        c.score = c.job + c.dist
+        out.keep(c)
+    }
+    if (me.job == NONE || !me.on_shift) && me.home != NO_ROOM && me.room != me.home {
+        let tired = needs[REST]
+        let c = NO_CAND
+        c.kind = K_GOTO
+        c.target = me.home
+        c.need = 1.2 * tired + 0.4 * (if me.hour > 20.0 || me.hour < 6.0 { 1.0 } else { 0.0 })
+        c.dist = -W_DIST * std.f32.sqrt(walk_cost(rt, me.room, me.x, me.y, me.home, me.home_x, me.home_y))
+        c.tx = me.home_x
+        c.ty = me.home_y
+        c.score = c.need + c.dist
+        out.keep(c)
+    }
+    // Wander, a little, for those who like to.
+    let w = NO_CAND
+    w.kind = K_WANDER
+    w.target = me.room
+    w.tx = me.x
+    w.ty = me.y
+    w.traits = 0.0 + 0.25 * tr[EXTRA] + 0.2 * tr[OPEN]
+    w.noise = me.noise(5)
+    w.dist = -0.2
+    w.score = w.traits + w.dist + w.noise
+    out.keep(w)
+    // Keep at what's under way, unless something urgent is on.
+    if me.busy && me.cur.kind != K_NONE {
+        let urgent_now = out.top.kind == K_ACT && out.top.act != NONE && cat.acts[out.top.act.to_u64()].urgent && out.top.score >= URGENT
+        let bonus = W_COMMIT * (0.6 + 0.8 * tr[CONSC]) * (1.0 + 0.6 * me.progress)
+        if !urgent_now {
+            let found = false
+            let list = [out.top, out.second, out.third]
+            for k in 0..3 {
+                let c = list[k]
+                if c.kind == me.cur.kind && c.act == me.cur.act && c.target == me.cur.target {
+                    c.commit = bonus
+                    c.score += bonus
+                    list[k] = c
+                    found = true
+                }
+            }
+            if found {
+                out.top = list[0]
+                out.second = list[1]
+                out.third = list[2]
+                out.sort3()
+            } else if me.cur.score + bonus > out.top.score {
+                // The current choice scored below the top three before, but is kept.
+                let kept = me.cur
+                kept.commit = bonus
+                kept.score = kept.score + bonus
+                out.third = out.second
+                out.second = out.top
+                out.top = kept
+                out.sort3()
+            }
+        }
+    }
+    out
+}
+
+priv fn Choice.sort3(mut c: Choice) {
+    if c.second.score > c.top.score {
+        let t = c.top
+        c.top = c.second
+        c.second = t
+    }
+    if c.third.score > c.second.score {
+        let t = c.second
+        c.second = c.third
+        c.third = t
+    }
+    if c.second.score > c.top.score {
+        let t = c.top
+        c.top = c.second
+        c.second = t
+    }
+}
+
+
+/// What a mind sees of itself when it is about to decide: copied out of the arrays, so `choose` is handed no world.
+pub fn World.me(w: World, i: u64) -> Me {
+    let j = w.job[i]
+    let wk = w.work[i]
+    let hm = w.home[i]
+    let (wx, wy): (f32, f32) = if wk == NO_ROOM { (0.0, 0.0) } else { w.place.rooms[wk.to_u64()].centre() }
+    let (hx, hy): (f32, f32) = if hm == NO_ROOM { (0.0, 0.0) } else { w.place.rooms[hm.to_u64()].centre() }
+    let secs = w.act_cand[i]
+    let total = if secs.kind == K_ACT && secs.act != NONE { w.cat.acts[secs.act.to_u64()].secs } else { 0.0 }
+    let progress = if total > 0.0 { be.core.saturate(1.0 - w.act_left[i] / total) } else { 0.0 }
+    Me {
+        id: i.to_u32(), x: w.x[i], y: w.y[i], room: w.room[i], hour: w.hour(), tick: w.tick, seed: w.seed, mood: w.mood_now(i), job: j, work: wk, home: hm,
+        in_work: w.in_work(i), on_shift: w.on_shift(i), on_break: w.on_break(i), phone: w.phone[i], carrying: w.carrying[i],
+        cur: w.act_cand[i], progress, busy: w.phase[i] == P_WALK || w.phase[i] == P_DO, riding: w.ride[i] != NONE, handed: w.handed[i],
+        work_x: wx, work_y: wy, home_x: hx, home_y: hy
+    }
+}
+
+/// `choose` for person `i`: the only place a world is turned into a decision, and it hands over slices of their own memory.
+pub fn World.decide(w: World, i: u64) -> Choice {
+    let me = w.me(i)
+    let nf = w.nfacts[i].to_u64()
+    choose(me, w.cat, w.routes, w.needs.view_of()[i * NEEDS..i * NEEDS + NEEDS], w.traits.view_of()[i * 5..i * 5 + 5], w.values.view_of()[i * 5..i * 5 + 5],
+        w.skills.view_of()[i * 5..i * 5 + 5], w.facts.view_of()[i * FACTS..i * FACTS + nf], w.rels.view_of()[i * RELS..i * RELS + w.nrels[i].to_u64()], w.goals.view_of()[i * GOALS..i * GOALS + GOALS])
+}

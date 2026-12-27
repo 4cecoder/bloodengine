@@ -1,0 +1,149 @@
+namespace be.mind.tests
+
+priv const WALLED: str = """
+room a 0,0 20,0 20,20 0,20
+wall 10,0 10,8 h=3 t=0.2
+wall 10,12 10,20 h=3 t=0.2
+wall 0,10 4,10 h=3 t=0.2
+window 2,10 width=2 heading=0
+"""
+
+priv fn walled() -> be.mind.World fails { be.mind.PlaceError, be.mind.CatalogueError } {
+    let w = be.mind.World.new(1, WALLED, "act sit secs=5\nkind chair acts=sit stock=3\njob nurse rank=2 hours=7-15\n")?
+    w
+}
+
+priv fn person_at(mut w: be.mind.World, name: str, x: f32, y: f32) -> u64 {
+    w.add_person(spec(name, x, y, [0.5, 0.5, 0.5, 0.5, 0.5])).to_u64()
+}
+
+test "someone sees another in front of them in range and in the open" {
+    let w = walled()?
+    let a = person_at(mut w, "Ana", 2.0, 2.0)
+    let b = person_at(mut w, "Rui", 8.0, 2.0)
+    w.grid_build()
+    w.sense(a)
+    assert w.find_fact(a, be.mind.F_PERSON, b.to_u32()) is .Some(f) && f.x == 8.0 && f.source == be.mind.S_SAW
+}
+
+test "a wall stops sight, and a gap in it or a window does not" {
+    let w = walled()?
+    let a = person_at(mut w, "Ana", 6.0, 2.0)
+    let behind = person_at(mut w, "Rui", 14.0, 2.0)
+    let gap = person_at(mut w, "Gap", 14.0, 10.0)
+    w.grid_build()
+    w.sense(a)
+    assert w.find_fact(a, be.mind.F_PERSON, behind.to_u32()) is .None
+    let c = person_at(mut w, "Cy", 6.0, 10.0)
+    w.grid_build()
+    w.sense(c)
+    assert w.find_fact(c, be.mind.F_PERSON, gap.to_u32()) is .Some(_)
+    let d = person_at(mut w, "Dee", 2.0, 8.0)
+    let e = person_at(mut w, "Eve", 2.0, 12.0)
+    w.grid_build()
+    w.sense(d)
+    assert w.find_fact(d, be.mind.F_PERSON, e.to_u32()) is .Some(_)
+}
+
+test "sight does not go behind a person, except close by, or past its range" {
+    let w = walled()?
+    let a = person_at(mut w, "Ana", 5.0, 15.0)
+    let behind = person_at(mut w, "Rui", 1.0, 15.0)
+    let close = person_at(mut w, "Cy", 4.0, 15.5)
+    let far = person_at(mut w, "Far", 5.0 + 40.0, 15.0)
+    w.grid_build()
+    w.sense(a)
+    assert w.find_fact(a, be.mind.F_PERSON, behind.to_u32()) is .None
+    assert w.find_fact(a, be.mind.F_PERSON, close.to_u32()) is .Some(_)
+    assert w.find_fact(a, be.mind.F_PERSON, far.to_u32()) is .None
+}
+
+test "someone who is hurt looks hurt, and bleeding shows less once pressed" {
+    let w = walled()?
+    let a = person_at(mut w, "Ana", 2.0, 2.0)
+    let b = person_at(mut w, "Rui", 6.0, 2.0)
+    w.body[b].hurt = true
+    w.body[b].wound = 0.8
+    w.grid_build()
+    w.sense(a)
+    let .Some(f) = w.find_fact(a, be.mind.F_HURT, b.to_u32()) else { assert false; return }
+    assert f.val > 0.7
+    w.body[b].presser = 0
+    w.sense(a)
+    let .Some(g) = w.find_fact(a, be.mind.F_HURT, b.to_u32()) else { assert false; return }
+    assert g.val < 0.2
+}
+
+test "things seen are learned where they are, and what is left in them only close up" {
+    let w = walled()?
+    let t = w.add_thing("c1", "chair", 3.0, 2.0, 0.0)?
+    let far = w.add_thing("c2", "chair", 25.0 - 1.0, 2.0, 0.0)?
+    let a = person_at(mut w, "Ana", 2.0, 2.0)
+    w.grid_build()
+    w.sense(a)
+    let .Some(f) = w.find_fact(a, be.mind.F_THING, t) else { assert false; return }
+    assert f.val == 3.0
+    w.things[t.to_u64()].stock = 0.0
+    w.sense(a)
+    assert w.find_fact(a, be.mind.F_EMPTY, t) is .Some(_)
+    assert w.find_fact(a, be.mind.F_THING, far) is .None
+}
+
+test "facts fade at the rate of their kind, and a fresher account replaces an older one" {
+    let w = walled()?
+    let a = person_at(mut w, "Ana", 2.0, 2.0)
+    w.learn(a, be.mind.Fact { kind: be.mind.F_PERSON, source: be.mind.S_SAW, subj: 5, from: be.mind.NONE, x: 1.0, y: 1.0, val: 0.0, when: 0, cert: 1.0 })
+    w.learn(a, be.mind.Fact { kind: be.mind.F_THING, source: be.mind.S_SAW, subj: 5, from: be.mind.NONE, x: 1.0, y: 1.0, val: 0.0, when: 0, cert: 1.0 })
+    w.tick = 36000
+    let p = w.sure_of(a, be.mind.F_PERSON, 5)
+    let t = w.sure_of(a, be.mind.F_THING, 5)
+    assert p < 0.0 + 0.0001 + 0.0 || p < t
+    assert t > 0.97
+    w.learn(a, be.mind.Fact { kind: be.mind.F_PERSON, source: be.mind.S_SAW, subj: 5, from: be.mind.NONE, x: 9.0, y: 9.0, val: 0.0, when: 36000, cert: 1.0 })
+    assert w.sure_of(a, be.mind.F_PERSON, 5) == 1.0
+    let .Some(f) = w.find_fact(a, be.mind.F_PERSON, 5) else { assert false; return }
+    assert f.x == 9.0
+    // An older, less sure account does not replace it.
+    w.learn(a, be.mind.Fact { kind: be.mind.F_PERSON, source: be.mind.S_TOLD, subj: 5, from: 3, x: 1.0, y: 1.0, val: 0.0, when: 100, cert: 0.5 })
+    let .Some(g) = w.find_fact(a, be.mind.F_PERSON, 5) else { assert false; return }
+    assert g.x == 9.0
+}
+
+test "a full memory drops the weakest fact for a surer one, and keeps a strong one against a weak" {
+    let w = walled()?
+    let a = person_at(mut w, "Ana", 2.0, 2.0)
+    for k in 0..be.mind.FACTS {
+        w.learn(a, be.mind.Fact { kind: be.mind.F_THING, source: be.mind.S_SAW, subj: k.to_u32(), from: be.mind.NONE, x: 0.0, y: 0.0, val: 0.0, when: 0, cert: 0.5 + k.to_f32() * 0.01 })
+    }
+    assert w.nfacts[a] == be.mind.FACTS.to_u32()
+    assert w.learn(a, be.mind.Fact { kind: be.mind.F_THING, source: be.mind.S_SAW, subj: 100, from: be.mind.NONE, x: 0.0, y: 0.0, val: 0.0, when: 0, cert: 0.1 }) == false
+    assert w.find_fact(a, be.mind.F_THING, 100) is .None
+    assert w.learn(a, be.mind.Fact { kind: be.mind.F_THING, source: be.mind.S_SAW, subj: 100, from: be.mind.NONE, x: 0.0, y: 0.0, val: 0.0, when: 0, cert: 0.9 })
+    assert w.find_fact(a, be.mind.F_THING, 100) is .Some(_)
+    assert w.find_fact(a, be.mind.F_THING, 0) is .None
+}
+
+test "a sound is heard near, less through a wall, and not far, and what is heard is less sure and a little off" {
+    let w = walled()?
+    let near = person_at(mut w, "Near", 6.0, 2.0)
+    let beyond = person_at(mut w, "Beyond", 13.0, 2.0)
+    let far = person_at(mut w, "Far", 19.0, 19.0)
+    let src = person_at(mut w, "Src", 2.0, 2.0)
+    w.hear(be.mind.Sound { x: 2.0, y: 2.0, reach: 20.0, who: src.to_u32(), kind: be.mind.F_FELL, subj: src.to_u32(), val: 1.0 })
+    let .Some(f) = w.find_fact(near, be.mind.F_FELL, src.to_u32()) else { assert false; return }
+    assert f.source == be.mind.S_HEARD && f.cert < 0.7 && f.cert > 0.3
+    assert (f.x - 2.0).abs() < 0.5
+    let .Some(g) = w.find_fact(beyond, be.mind.F_FELL, src.to_u32()) else { assert false; return }
+    assert g.cert < f.cert
+    assert w.find_fact(far, be.mind.F_FELL, src.to_u32()) is .None
+    assert w.find_fact(src, be.mind.F_FELL, src.to_u32()) is .None
+}
+
+test "a witnessed event is learned by everyone who can see where it happens, and by nobody else" {
+    let w = walled()?
+    let a = person_at(mut w, "Ana", 4.0, 4.0)
+    let b = person_at(mut w, "Behind", 16.0, 4.0)
+    w.witness(8.0, 4.0, 40.0, be.mind.Fact { kind: be.mind.F_FELL, source: be.mind.S_SAW, subj: 9, from: be.mind.NONE, x: 8.0, y: 4.0, val: 1.0, when: 0, cert: 1.0 })
+    assert w.find_fact(a, be.mind.F_FELL, 9) is .Some(_)
+    assert w.find_fact(b, be.mind.F_FELL, 9) is .None
+}

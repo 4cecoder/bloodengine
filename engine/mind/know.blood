@@ -1,0 +1,333 @@
+/// What a person knows: facts they saw, heard, read or were told, which fade; and the senses that make them.
+namespace be.mind
+
+/// How far a person sees, in metres, and how much of a circle in front: dot product with the facing, from -1 to 1.
+pub const SIGHT_RANGE: f32 = 30.0
+pub const SIGHT_CONE: f32 = -0.2
+pub const SIGHT_NEAR: f32 = 2.5
+
+/// How fast each kind of fact loses certainty, per hour: where people are goes stale quickly, where a bed is hardly at all.
+pub fn fade_per_hour(kind: u8) -> f32 {
+    match kind {
+        0 => 0.02
+        1 => 1.5
+        2 => 0.4
+        3 => 1.2
+        4 => 2.0
+        5 => 3.0
+        6 => 3.0
+        7 => 3.0
+        8 => 1.0
+        9 => 0.2
+        10 => 0.5
+        11 => 0.1
+        12 => 1.5
+        13 => 1.0
+        14 => 0.6
+        15 => 2.0
+        16 => 0.0
+        18 => 0.0
+        _ => 1.0
+    }
+}
+
+/// How sure the person is of a fact now: what it was, less the fading since.
+pub fn Fact.eff(f: Fact, tick: u32) -> f32 {
+    if f.kind == 255 { return 0.0 }
+    let age = (tick - std.num.min(f.when, tick)).to_f32() / 36000.0
+    be.core.max(f.cert - age * fade_per_hour(f.kind), 0.0)
+}
+
+priv fn alerting(kind: u8) -> bool { kind != F_THING && kind != F_PERSON }
+
+/// Take in a fact. A newer account of the same thing replaces the old, unless it is less sure and no newer. Says
+/// whether the person's picture changed.
+pub fn World.learn(mut w: World, i: u64, f: Fact) -> bool {
+    let base = i * FACTS
+    let n = w.nfacts[i].to_u64()
+    for k in 0..n {
+        let old = w.facts[base + k]
+        if old.kind == f.kind && old.subj == f.subj {
+            if f.when >= old.when || f.cert > old.eff(w.tick) {
+                w.facts[base + k] = f
+                let changed = be.core.abs(old.val - f.val) > 0.05 || old.eff(w.tick) < 0.2
+                if changed && alerting(f.kind) {
+                    w.dirty[i] = true
+                    if old.eff(w.tick) < 0.2 {
+                        w.wake_goals(i, f.kind)
+                        if (f.kind == F_FELL || f.kind == F_HURT) && f.subj != i.to_u32() { w.shocked(i, f) }
+                    }
+                }
+                return changed
+            }
+            return false
+        }
+    }
+    if n < FACTS {
+        w.facts[base + n] = f
+        w.nfacts[i] = (n + 1).to_u32()
+    } else {
+        let weakest = base
+        let low: f32 = 1000.0
+        for k in 0..FACTS {
+            let e = w.facts[base + k].eff(w.tick)
+            if e < low {
+                low = e
+                weakest = base + k
+            }
+        }
+        if low > f.cert { return false }
+        w.facts[weakest] = f
+    }
+    if alerting(f.kind) {
+        w.dirty[i] = true
+        w.wake_goals(i, f.kind)
+        if (f.kind == F_FELL || f.kind == F_HURT) && f.subj != i.to_u32() { w.shocked(i, f) }
+    }
+    true
+}
+
+/// Seeing someone hurt shakes people, the anxious most.
+fn World.shocked(mut w: World, i: u64, f: Fact) {
+    let who = f.subj
+    if who.to_u64() >= w.n { return }
+    let n = w.traits[i * 5 + NEURO]
+    w.needs[i * NEEDS + SAFETY] = be.core.min(w.needs[i * NEEDS + SAFETY] + 0.2 + 0.5 * n, 1.0)
+    w.add_reason(i, R_SAW_HURT, who, -0.1 - 0.15 * n)
+    // Knowing someone is hurt somewhere means knowing of them there.
+    let _ = w.learn(i, Fact { kind: F_PERSON, source: f.source, subj: who, from: f.from, x: f.x, y: f.y, val: 0.0, when: f.when, cert: f.cert * 0.9, aux: 0, room: w.place.room_at(f.x, f.y, w.place.level_of(w.room[i])) })
+    if !w.logging || f.kind != F_FELL { return }
+    let name = w.name[i].clone()
+    let other = w.name[who.to_u64()].clone()
+    let how = if f.source == S_SAW { "$name sees $other fall" } else if f.source == S_HEARD { "$name hears someone fall nearby" } else { "$name is told by ${w.name[f.from.to_u64()]} that $other fell" }
+    w.say(i.to_u32(), how)
+    let r = w.rel(i, who.to_u64())
+    let level = if n < 0.35 { "concerned" } else if n < 0.65 { "worried" } else { "alarmed" }
+    let why = if r.like > 0.2 { "likes $other" } else if r.fam < 0.1 { "a stranger" } else { "knows $other" }
+    w.say(i.to_u32(), "$name is $level ($why)")
+}
+
+/// Acts that say they are for a kind of fact give those who may do them a goal, once they learn of one.
+fn World.wake_goals(mut w: World, i: u64, kind: u8) {
+    for ai in 0..w.cat.acts.len() {
+        let a = w.cat.acts[ai].clone()
+        if a.on == kind && (a.job_id == NONE || a.job_id == w.job[i]) {
+            w.give_goal(i, Goal { act: ai.to_u32(), target: NONE, weight: 2.5, until: w.tick + 18000 })
+        }
+    }
+}
+
+pub fn World.find_fact(w: World, i: u64, kind: u8, subj: u32) -> Option<Fact> {
+    let base = i * FACTS
+    for k in 0..w.nfacts[i].to_u64() {
+        let f = w.facts[base + k]
+        if f.kind == kind && f.subj == subj { return .Some(f) }
+    }
+    .None
+}
+
+/// How sure the person is of a kind of fact about someone, or 0.
+pub fn World.sure_of(w: World, i: u64, kind: u8, subj: u32) -> f32 {
+    if w.find_fact(i, kind, subj) is .Some(f) { return f.eff(w.tick) }
+    0.0
+}
+
+fn cross(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 { (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) }
+
+/// Whether two segments cross, and where along the first (0 to 1).
+fn crossing(x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, x4: f32, y4: f32) -> f32 {
+    let d1 = cross(x3, y3, x4, y4, x1, y1)
+    let d2 = cross(x3, y3, x4, y4, x2, y2)
+    let d3 = cross(x1, y1, x2, y2, x3, y3)
+    let d4 = cross(x1, y1, x2, y2, x4, y4)
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
+        return d1 / (d1 - d2)
+    }
+    -1.0
+}
+
+/// Whether a window lets a line through at this point of a wall.
+fn World.in_window(w: World, px: f32, py: f32) -> bool {
+    for win in w.place.windows {
+        let h = be.core.radians(win.heading)
+        let dx = be.core.cos(h)
+        let dy = be.core.sin(h)
+        let ox = px - win.x
+        let oy = py - win.y
+        let along = ox * dx + oy * dy
+        let across = ox * -dy + oy * dx
+        if be.core.abs(along) <= win.width * 0.5 && be.core.abs(across) <= 0.4 { return true }
+    }
+    false
+}
+
+/// How many walls stand between two points; windows are not walls to the eye.
+pub fn World.walls_between(w: World, x1: f32, y1: f32, x2: f32, y2: f32, level: u32) -> u32 {
+    let n: u32 = 0
+    let lox = be.core.min(x1, x2)
+    let hix = be.core.max(x1, x2)
+    let loy = be.core.min(y1, y2)
+    let hiy = be.core.max(y1, y2)
+    for wl in w.place.walls {
+        if level != NONE && wl.level != level { continue }
+        if be.core.max(wl.x1, wl.x2) < lox || be.core.min(wl.x1, wl.x2) > hix || be.core.max(wl.y1, wl.y2) < loy || be.core.min(wl.y1, wl.y2) > hiy { continue }
+        let t = crossing(x1, y1, x2, y2, wl.x1, wl.y1, wl.x2, wl.y2)
+        if t >= 0.0 {
+            if !w.in_window(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t) { n += 1 }
+        }
+    }
+    n
+}
+
+/// Whether someone at (x, y) facing (fx, fy) can see a point: in range, in front or very near, and no wall between.
+pub fn World.can_see(w: World, x: f32, y: f32, fx: f32, fy: f32, tx: f32, ty: f32, range: f32, level: u32) -> bool {
+    let dx = tx - x
+    let dy = ty - y
+    let d2 = dx * dx + dy * dy
+    if d2 > range * range { return false }
+    if d2 > SIGHT_NEAR * SIGHT_NEAR {
+        let d = std.f32.sqrt(d2)
+        if (dx * fx + dy * fy) / d < SIGHT_CONE { return false }
+    }
+    w.walls_between(x, y, tx, ty, level) == 0
+}
+
+pub fn World.cell_of(w: World, x: f32, y: f32) -> u32 {
+    let cx = be.core.clamp((x - w.grid_min_x) / w.grid_cell, 0.0, (w.grid_w - 1).to_f32()).to_u64()
+    let cy = be.core.clamp((y - w.grid_min_y) / w.grid_cell, 0.0, (w.grid_h - 1).to_f32()).to_u64()
+    (cy * w.grid_w + cx).to_u32()
+}
+
+/// Sort the people into the grid's cells, by counting: no allocation after the first tick.
+pub fn World.grid_build(mut w: World) {
+    let cells = w.grid_w * w.grid_h
+    for c in 0..cells + 1 { w.cell_start[c] = 0 }
+    for i in 0..w.n {
+        let c = w.cell_of(w.x[i], w.y[i])
+        w.pcell[i] = c
+        w.cell_start[c.to_u64() + 1] += 1
+    }
+    for c in 0..cells { w.cell_start[c + 1] += w.cell_start[c] }
+    if w.cell_fill.len() != cells { w.cell_fill = Vec.filled(cells, 0) }
+    if w.cell_items.len() != w.n { w.cell_items = Vec.filled(w.n, 0) }
+    for c in 0..cells { w.cell_fill[c] = w.cell_start[c] }
+    for i in 0..w.n {
+        let c = w.pcell[i].to_u64()
+        w.cell_items[w.cell_fill[c].to_u64()] = i.to_u32()
+        w.cell_fill[c] += 1
+    }
+}
+
+fn World.things_grid(mut w: World) {
+    if w.tgrid_for == w.things.len() { return }
+    let cells = w.grid_w * w.grid_h
+    w.tcell_start = Vec.filled(cells + 1, 0)
+    for t in 0..w.things.len() {
+        let c = w.cell_of(w.things[t].x, w.things[t].y)
+        w.tcell_start[c.to_u64() + 1] += 1
+    }
+    for c in 0..cells { w.tcell_start[c + 1] += w.tcell_start[c] }
+    let fill: Vec<u32> = []
+    for c in 0..cells { fill.push(w.tcell_start[c]) }
+    w.tcell_items = Vec.filled(w.things.len(), 0)
+    for t in 0..w.things.len() {
+        let c = w.cell_of(w.things[t].x, w.things[t].y).to_u64()
+        w.tcell_items[fill[c].to_u64()] = t.to_u32()
+        fill[c] += 1
+    }
+    w.tgrid_for = w.things.len()
+}
+
+/// How much of someone's bleeding shows from outside, 0 to 1.
+pub fn Body.visible_bleed(b: Body) -> f32 {
+    if !b.hurt || b.dead { return 0.0 }
+    let eff = b.wound * (1.0 - 0.8 * (if b.presser != NONE { 1.0 } else { 0.0 })) * (if b.tourniquet { 0.1 } else { 1.0 })
+    be.core.saturate(eff)
+}
+
+/// Look about. Everything seen is learned with certainty 1: people where they are, what they seem to be (down, bleeding),
+/// things where they are and, close to, what is left in them.
+pub fn World.sense(mut w: World, i: u64) {
+    w.things_grid()
+    let x = w.x[i]
+    let y = w.y[i]
+    let fx = w.fx[i]
+    let fy = w.fy[i]
+    let lvl = w.place.level_of(w.room[i])
+    let cr = be.core.ceil(SIGHT_RANGE / w.grid_cell).to_u64()
+    let cx = ((x - w.grid_min_x) / w.grid_cell).to_u64()
+    let cy = ((y - w.grid_min_y) / w.grid_cell).to_u64()
+    let x0 = if cx > cr { cx - cr } else { 0 }
+    let y0 = if cy > cr { cy - cr } else { 0 }
+    let x1 = std.num.min(cx + cr, w.grid_w - 1)
+    let y1 = std.num.min(cy + cr, w.grid_h - 1)
+    for gy in y0..=y1 {
+        for gx in x0..=x1 {
+            let c = gy * w.grid_w + gx
+            for s in w.cell_start[c].to_u64()..w.cell_start[c + 1].to_u64() {
+                let j = w.cell_items[s].to_u64()
+                if j == i || w.phase[j] == P_GONE { continue }
+                if w.place.level_of(w.room[j]) != lvl || !w.can_see(x, y, fx, fy, w.x[j], w.y[j], SIGHT_RANGE, lvl) { continue }
+                w.learn(i, Fact { kind: F_PERSON, source: S_SAW, subj: j.to_u32(), from: NONE, x: w.x[j], y: w.y[j], val: 0.0, when: w.tick, cert: 1.0, aux: 0, room: w.room[j] })
+                let b = w.body[j]
+                if b.dead {
+                    w.learn(i, Fact { kind: F_DEAD, source: S_SAW, subj: j.to_u32(), from: NONE, x: w.x[j], y: w.y[j], val: 1.0, when: w.tick, cert: 0.95 })
+                } else if b.hurt || w.phase[j] == P_DOWN {
+                    let d = dist(x, y, w.x[j], w.y[j])
+                    w.learn(i, Fact { kind: F_HURT, source: S_SAW, subj: j.to_u32(), from: NONE, x: w.x[j], y: w.y[j], val: b.visible_bleed(), when: w.tick, cert: 1.0 })
+                    w.learn(i, Fact { kind: F_CONSCIOUS, source: S_SAW, subj: j.to_u32(), from: NONE, x: w.x[j], y: w.y[j], val: if b.consc > 0.3 { 1.0 } else { 0.0 }, when: w.tick, cert: if d < 8.0 { 0.95 } else { 0.7 } })
+                }
+            }
+        }
+    }
+    for gy in y0..=y1 {
+        for gx in x0..=x1 {
+            let c = gy * w.grid_w + gx
+            for s in w.tcell_start[c].to_u64()..w.tcell_start[c + 1].to_u64() {
+                let t = w.tcell_items[s].to_u64()
+                let th = w.things[t]
+                if w.place.level_of(th.room) != lvl || !w.can_see(x, y, fx, fy, th.x, th.y, SIGHT_RANGE, lvl) { continue }
+                let near = dist(x, y, th.x, th.y) < 6.0
+                w.learn(i, Fact { kind: F_THING, source: S_SAW, subj: t.to_u32(), from: NONE, x: th.x, y: th.y, val: if near { th.stock } else { -1.0 }, when: w.tick, cert: 1.0, aux: th.kind, room: th.room })
+                if near && th.stock <= 0.0 && w.cat.kinds[th.kind.to_u64()].stock > 0.0 {
+                    w.learn(i, Fact { kind: F_EMPTY, source: S_SAW, subj: t.to_u32(), from: NONE, x: th.x, y: th.y, val: 1.0, when: w.tick, cert: 1.0 })
+                }
+            }
+        }
+    }
+}
+
+/// Everyone who could see a point learns a fact there at once, as at an event.
+pub fn World.witness(mut w: World, x: f32, y: f32, range: f32, f: Fact) {
+    // On the level of the one it happened to, when that is a person; a point with no one is taken as on the watcher's level.
+    let on = if f.subj != NONE && f.subj.to_u64() < w.n && f.kind != F_TASK { w.place.level_of(w.room[f.subj.to_u64()]) } else { NONE }
+    for j in 0..w.n {
+        if w.phase[j] == P_GONE || w.phase[j] == P_DOWN { continue }
+        let lj = w.place.level_of(w.room[j])
+        if on != NONE && lj != on { continue }
+        if w.can_see(w.x[j], w.y[j], w.fx[j], w.fy[j], x, y, range, lj) && j.to_u32() != f.subj {
+            w.learn(j, Fact { source: S_SAW, from: NONE, ..f })
+        }
+    }
+}
+
+/// A noise at a point: whoever is close enough hears it, less far through walls. Heard facts are less sure and a little
+/// off in where.
+pub fn World.hear(mut w: World, s: Sound) {
+    for j in 0..w.n {
+        if w.phase[j] == P_GONE || j.to_u32() == s.who { continue }
+        let d = dist(w.x[j], w.y[j], s.x, s.y)
+        if d > s.reach { continue }
+        let lj = w.place.level_of(w.room[j])
+        let ls = if s.who != NONE && s.who.to_u64() < w.n { w.place.level_of(w.room[s.who.to_u64()]) } else { lj }
+        // A floor between counts as three walls.
+        let walls = w.walls_between(w.x[j], w.y[j], s.x, s.y, ls) + (if lj != ls { 3 } else { 0 })
+        let eff = s.reach * (if walls == 0 { 1.0 } else if walls == 1 { 0.6 } else { 0.3 })
+        if d > eff { continue }
+        let rng = be.core.Random.place(w.seed, w.tick, be.core.Entity { birth: j, lineage: s.who.to_u64() }, 2)
+        let off = d * 0.1
+        let ox = (rng.next_float() - 0.5) * 2.0 * off
+        let oy = (rng.next_float() - 0.5) * 2.0 * off
+        w.learn(j, Fact { kind: s.kind, source: S_HEARD, subj: s.subj, from: NONE, x: s.x + ox, y: s.y + oy, val: s.val, when: w.tick, cert: 0.6 * (1.0 - d / eff * 0.4) })
+    }
+}

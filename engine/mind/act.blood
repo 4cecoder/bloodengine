@@ -1,0 +1,486 @@
+/// Doing: walking to where an act is, starting it when the truth allows, carrying it out, and what it changes. A mind only
+/// chooses; this runs the choice, so a person and a player's body can be driven the same way.
+namespace be.mind
+
+/// Metres a second in a vehicle.
+pub const VEHICLE_SPEED: f32 = 12.0
+/// How many ticks a mind goes before it looks again at what it's doing, if nothing has changed.
+priv const RECONSIDER: u32 = 20
+
+/// Whether a thing's or person's true state lets the person do the act now. A failure teaches them.
+fn World.can_begin(mut w: World, i: u64, ai: u32, target: u32) -> bool {
+    let a = w.cat.acts[ai.to_u64()]
+    let h = w.hour()
+    let me = i.to_u32()
+    for c in a.pre {
+        if c.kind == C_HOURS && !in_hours(h, c.a, c.b) { return false }
+        if c.kind == C_SKILL && w.skills[i * 5 + c.a.to_u64()] < c.b { return false }
+        if c.kind == C_CARRYING && (if c.a >= 0.0 { w.carrying[i] < c.a } else { w.carrying[i] > -c.a }) { return false }
+        if c.kind == C_HAS_PHONE && !w.phone[i] { return false }
+        if c.kind == C_NOTSELF && target == me { return false }
+        if a.target == T_PERSON && target != NONE {
+            let b = w.body[target.to_u64()]
+            let down = b.hurt || w.phase[target.to_u64()] == P_DOWN
+            if c.kind == C_HURT && !down { return false }
+            if c.kind == C_WELL && down { return false }
+        }
+        if c.kind == C_STOCK && a.target == T_THING && w.things[target.to_u64()].stock < c.a {
+            let th = w.things[target.to_u64()]
+            let _ = w.learn(i, Fact { kind: F_EMPTY, source: S_SAW, subj: target, from: NONE, x: th.x, y: th.y, val: 1.0, when: w.tick, cert: 1.0 })
+            return false
+        }
+    }
+    if a.uses > 0.0 && a.target == T_THING && w.things[target.to_u64()].stock < a.uses { return false }
+    true
+}
+
+fn World.target_pos(w: World, c: Cand) -> (f32, f32) {
+    if c.kind == K_ACT && c.act != NONE {
+        let a = w.cat.acts[c.act.to_u64()]
+        if a.target == T_THING && c.target != NONE { return (w.things[c.target.to_u64()].x, w.things[c.target.to_u64()].y) }
+        if a.target == T_PERSON && c.target != NONE { return (w.x[c.target.to_u64()], w.y[c.target.to_u64()]) }
+    }
+    (c.tx, c.ty)
+}
+
+/// Stop doing what's under way. Anything held, like a hand on a wound, is let go.
+pub fn World.cancel_act(mut w: World, i: u64) {
+    let c = w.act_cand[i]
+    if w.phase[i] == P_DO && c.kind == K_ACT && c.act != NONE {
+        let a = w.cat.acts[c.act.to_u64()]
+        for e in a.fx {
+            if e.kind == E_BODY && e.a.to_u8() == BO_PRESS && w.act_target[i] != NONE {
+                let t = w.act_target[i].to_u64()
+                if w.body[t].presser == i.to_u32() { w.body[t].presser = NONE }
+            }
+        }
+    }
+    w.act[i] = NONE
+    w.act_cand[i] = NO_CAND
+    if w.phase[i] != P_DOWN && w.phase[i] != P_GONE { w.phase[i] = P_IDLE }
+}
+
+/// Start the chosen thing.
+fn World.start(mut w: World, i: u64, c: Cand) {
+    w.act_cand[i] = c
+    w.act[i] = c.act
+    w.act_target[i] = c.target
+    w.last_decide[i] = w.tick
+    w.dirty[i] = false
+    if c.kind == K_WANDER {
+        let r = if w.room[i] == NO_ROOM { 0 } else { w.room[i].to_u64() }
+        let rm = w.place.rooms[r].clone()
+        let rng = be.core.Random.place(w.seed, w.tick / 600, be.core.Entity { birth: i, lineage: 9 }, 5)
+        let px = w.x[i]
+        let py = w.y[i]
+        for _ in 0..8 {
+            let (dx, dy) = rng.next_direction2()
+            let r = 4.0 + 16.0 * rng.next_float()
+            if rm.contains(w.x[i] + dx * r, w.y[i] + dy * r) {
+                px = w.x[i] + dx * r
+                py = w.y[i] + dy * r
+                break
+            }
+        }
+        w.act_cand[i].tx = px
+        w.act_cand[i].ty = py
+    }
+    if c.kind == K_TASK { w.bid[i] = w.task_for(c.target, c.act) }
+    w.dest_room[i] = w.place.room_at(w.act_cand[i].tx, w.act_cand[i].ty, w.place.level_of(w.room[i]))
+    if c.kind == K_GOTO && c.target != NONE { w.dest_room[i] = c.target }
+    if c.target != NONE && (c.kind == K_ACT || c.kind == K_TASK) {
+        let a = w.cat.acts[c.act.to_u64()]
+        if a.target == T_THING { w.dest_room[i] = w.things[c.target.to_u64()].room }
+        if a.target == T_PERSON && w.room[c.target.to_u64()] != NO_ROOM { w.dest_room[i] = w.room[c.target.to_u64()] }
+    }
+    w.phase[i] = P_WALK
+}
+
+/// How far the person stops from what they're walking to.
+fn World.stop_distance(w: World, c: Cand) -> f32 {
+    if c.kind == K_ACT || c.kind == K_TASK {
+        let a = w.cat.acts[c.act.to_u64()]
+        return a.reach * 0.8
+    }
+    0.3
+}
+
+/// Walk toward the choice for up to `left` seconds, by doors where it is in another room. Returns the seconds used and
+/// whether the person is there.
+fn World.walk(mut w: World, i: u64, left: f32) -> (f32, bool) {
+    let c = w.act_cand[i]
+    // A person walks to the one they act on; a task's place is where a team gathers, until they are near it.
+    let on_foot_for_person = c.kind == K_TASK && w.ride[i] == NONE && c.act != NONE && w.cat.acts[c.act.to_u64()].target == T_PERSON && c.target != NONE
+        && dist(w.x[i], w.y[i], c.tx, c.ty) < 30.0
+    let (tx, ty) = if c.kind == K_ACT { w.target_pos(c) } else if on_foot_for_person { (w.x[c.target.to_u64()], w.y[c.target.to_u64()]) } else { (c.tx, c.ty) }
+    let stop = w.stop_distance(c)
+    let used: f32 = 0.0
+    // A task that goes by vehicle starts at the nearest one, and the person gets in when they reach it.
+    if c.kind == K_TASK && w.ride[i] == NONE && w.bid[i] != NONE {
+        let vk = w.cat.tasks[w.tasks[w.bid[i].to_u64()].def.to_u64()].vehicle_kind
+        if vk != NONE {
+            let v = w.nearest_thing(vk, w.x[i], w.y[i])
+            if v != NONE {
+                let th = w.things[v.to_u64()]
+                let d = dist(w.x[i], w.y[i], th.x, th.y)
+                if d <= 2.5 {
+                    w.ride_op(i, 1, v)
+                } else {
+                    let need = (d - 2.0) / w.speed[i]
+                    let k = if need <= left { (d - 2.0) / d } else { left * w.speed[i] / d }
+                    w.fx[i] = (th.x - w.x[i]) / d
+                    w.fy[i] = (th.y - w.y[i]) / d
+                    w.x[i] += (th.x - w.x[i]) * k
+                    w.y[i] += (th.y - w.y[i]) * k
+                    w.room[i] = w.place.room_at(w.x[i], w.y[i], w.place.level_of(w.room[i]))
+                    if need <= left { w.ride_op(i, 1, v) }
+                    return (be.core.min(need, left), false)
+                }
+            }
+        }
+    }
+    let riding = w.ride[i] != NONE
+    let sp = if riding { VEHICLE_SPEED } else { w.speed[i] }
+    for _ in 0..8 {
+        if used >= left { break }
+        let px = tx
+        let py = ty
+        let into = NO_ROOM
+        if !riding && w.room[i] != w.dest_room[i] {
+            let stepped = if w.chair[i] { w.routes.step_chair(w.room[i], w.dest_room[i]) } else { w.routes.step(w.room[i], w.dest_room[i]) }
+            if stepped is .Some((wx, wy, r)) {
+                px = wx
+                py = wy
+                into = r
+            }
+        }
+        let d = dist(w.x[i], w.y[i], px, py)
+        let d_eff = if into == NO_ROOM { be.core.max(d - stop, 0.0) } else { d }
+        let need = d_eff / sp
+        let avail = left - used
+        if d > 0.0001 {
+            w.fx[i] = (px - w.x[i]) / d
+            w.fy[i] = (py - w.y[i]) / d
+        }
+        if need <= avail {
+            let k = if d > 0.0001 { d_eff / d } else { 0.0 }
+            w.x[i] += (px - w.x[i]) * k
+            w.y[i] += (py - w.y[i]) * k
+            used += need
+            if into == NO_ROOM { w.room[i] = w.place.room_at(w.x[i], w.y[i], w.place.level_of(w.room[i]))
+                break }
+            // Stairs and lifts take time that a walk does not: climbing at about 0.3 m a second, or waiting for the lift.
+            let extra = w.routes.extra_secs(w.room[i], w.dest_room[i], w.chair[i])
+            if extra > 0.0 { w.wait[i] += extra * (if w.body[i].hurt { 1.5 } else { 1.0 }) }
+            w.room[i] = into
+        } else {
+            let k = avail * sp / d
+            w.x[i] += (px - w.x[i]) * k
+            w.y[i] += (py - w.y[i]) * k
+            used = left
+            break
+        }
+    }
+    if riding {
+        let v = w.ride[i].to_u64()
+        if w.things[v].driver == i.to_u32() {
+            w.things[v].x = w.x[i]
+            w.things[v].y = w.y[i]
+        }
+        w.room[i] = NO_ROOM
+    }
+    let arrived = dist(w.x[i], w.y[i], tx, ty) <= stop + 0.01
+    (used, arrived)
+}
+
+/// The two ends of a thing being used: the act begins when someone is there, if the world lets it.
+fn World.begin(mut w: World, i: u64) {
+    let c = w.act_cand[i]
+    if c.kind != K_ACT && c.kind != K_TASK {
+        w.act[i] = NONE
+        w.phase[i] = P_IDLE
+        w.act_cand[i] = NO_CAND
+        w.dirty[i] = true
+        return
+    }
+    let a = w.cat.acts[c.act.to_u64()]
+    let ok = w.can_begin(i, c.act, c.target)
+    if ok && a.target == T_PERSON && c.target != NONE {
+        let t = c.target.to_u64()
+        // They must still be close, and not gone.
+        if w.phase[t] == P_GONE || (c.kind == K_ACT && dist(w.x[i], w.y[i], w.x[t], w.y[t]) > a.reach + 1.5) { ok = false }
+    }
+    let far = false
+    if ok && c.kind == K_TASK && a.target == T_PERSON && c.target != NONE {
+        let t = c.target.to_u64()
+        far = dist(w.x[i], w.y[i], w.x[t], w.y[t]) > a.reach + 1.5
+    }
+    if ok && c.kind == K_TASK && (far || !w.holds_slot(i, w.bid[i])) {
+        // Waiting for the work to be given out: look again soon.
+        w.phase[i] = P_DO
+        w.act_left[i] = 2.0
+        w.act[i] = NONE
+        return
+    }
+    if !ok {
+        if a.target == T_THING { let _ = w.learn(i, Fact { kind: F_FAILED, source: S_SAW, subj: c.target, from: NONE, x: w.x[i], y: w.y[i], val: 1.0, when: w.tick, cert: 1.0 }) }
+        w.act[i] = NONE
+        w.phase[i] = P_IDLE
+        w.act_cand[i] = NO_CAND
+        w.dirty[i] = true
+        return
+    }
+    w.phase[i] = P_DO
+    w.act_left[i] = a.secs
+    for e in a.fx {
+        if e.kind == E_BODY && e.a.to_u8() == BO_PRESS && c.target != NONE { w.body[c.target.to_u64()].presser = i.to_u32() }
+    }
+    let key = c.act * 65536 + (c.target & 65535)
+    if w.logging && a.talk == SP_NONE && w.last_said[i] != key {
+        w.last_said[i] = key
+        if a.story { w.say(i.to_u32(), w.describe_act(i, c.act, c.target)) } else { w.say_minor(i.to_u32(), w.describe_act(i, c.act, c.target)) }
+    }
+    if a.talk != SP_NONE && a.target == T_PERSON && c.target != NONE { w.speak(i, c.target.to_u64(), a.talk, c.act) }
+}
+
+/// What the act does as time passes: needs ease, a drip runs.
+fn World.progress(mut w: World, i: u64, a: ActDef, target: u32, frac: f32, secs: f32) {
+    for e in a.fx {
+        if e.kind == E_NEED {
+            let at = i * NEEDS + e.a.to_u64()
+            w.needs[at] = be.core.saturate(w.needs[at] + e.b * frac)
+        } else if e.kind == E_BODY && e.a.to_u8() == BO_TRANSFUSE && target != NONE {
+            let t = target.to_u64()
+            w.body[t] = w.body[t].advance(0.0001, e.b * frac)
+        }
+    }
+}
+
+/// An act has run its course: what it does at the end.
+fn World.finish(mut w: World, i: u64) {
+    let c = w.act_cand[i]
+    let target = w.act_target[i]
+    if c.kind != K_ACT && c.kind != K_TASK || c.act == NONE {
+        w.cancel_act(i)
+        w.dirty[i] = true
+        return
+    }
+    let a = w.cat.acts[c.act.to_u64()]
+    w.apply(i, a, c.act, target)
+    w.act[i] = NONE
+    w.act_cand[i] = NO_CAND
+    w.phase[i] = P_IDLE
+    w.dirty[i] = true
+}
+
+/// Look at someone for what shows: bleeding, whether they're awake.
+fn World.look_at(mut w: World, i: u64, t: u64) {
+    let b = w.body[t]
+    let x = w.x[t]
+    let y = w.y[t]
+    let _ = w.learn(i, Fact { kind: F_HURT, source: S_SAW, subj: t.to_u32(), from: NONE, x, y, val: b.visible_bleed(), when: w.tick, cert: 1.0 })
+    let _ = w.learn(i, Fact { kind: F_CONSCIOUS, source: S_SAW, subj: t.to_u32(), from: NONE, x, y, val: if b.consc > 0.3 { 1.0 } else { 0.0 }, when: w.tick, cert: 1.0 })
+    if b.dead { let _ = w.learn(i, Fact { kind: F_DEAD, source: S_SAW, subj: t.to_u32(), from: NONE, x, y, val: 1.0, when: w.tick, cert: 1.0 }) }
+}
+
+fn World.apply(mut w: World, i: u64, a: ActDef, ai: u32, target: u32) {
+    let t = target.to_u64()
+    if a.cooldown > 0.0 {
+        let key = ai * 65536 + (target & 65535)
+        let _ = w.learn(i, Fact { kind: F_COOLDOWN, source: S_OWN, subj: key, from: NONE, x: 0.0, y: 0.0, val: 0.0, when: w.tick + (a.cooldown / DT).to_u32(), cert: 1.0 })
+    }
+    if a.uses > 0.0 && a.target == T_THING && target != NONE { w.things[t].stock = be.core.max(w.things[t].stock - a.uses, 0.0) }
+    for e in a.fx {
+        let k = e.kind
+        if k == E_JOB { w.done[i] += e.b.to_u32() }
+        else if k == E_SKILL { w.skill_gain(i, e.a.to_u64(), e.b) }
+        else if k == E_MOOD { w.add_reason(i, R_PROUD, NONE, e.b) }
+        else if k == E_BODY && target != NONE {
+            let op = e.a.to_u8()
+            let b = w.body[t]
+            if op == BO_LOOK { w.look_at(i, t) }
+            else if op == BO_PULSE { let _ = w.learn(i, Fact { kind: F_PULSE, source: S_MEASURED, subj: target, from: NONE, x: w.x[t], y: w.y[t], val: w.measured(i, t, b.pulse, 10.0), when: w.tick, cert: 0.95 }) }
+            else if op == BO_BLEED { let _ = w.learn(i, Fact { kind: F_BLEED, source: S_MEASURED, subj: target, from: NONE, x: w.x[t], y: w.y[t], val: w.measured(i, t, b.bleed_rate() * 60.0, 30.0), when: w.tick, cert: 0.9 }) }
+            else if op == BO_BLOOD { let _ = w.learn(i, Fact { kind: F_BLOOD, source: S_MEASURED, subj: target, from: NONE, x: w.x[t], y: w.y[t], val: be.core.saturate(w.measured(i, t, b.fraction(), 0.1)), when: w.tick, cert: 0.9 }) }
+            else if op == BO_TOURNIQUET {
+                w.body[t].tourniquet = true
+                let _ = w.learn(i, Fact { kind: F_TREATED, source: S_OWN, subj: target, from: NONE, x: w.x[t], y: w.y[t], val: 2.0, when: w.tick, cert: 1.0 })
+            } else if op == BO_PRESS {
+                if w.body[t].presser == i.to_u32() { w.body[t].presser = NONE }
+                let _ = w.learn(i, Fact { kind: F_TREATED, source: S_OWN, subj: target, from: NONE, x: w.x[t], y: w.y[t], val: 1.0, when: w.tick, cert: 1.0 })
+            } else if op == BO_TRANSFUSE {
+                let _ = w.learn(i, Fact { kind: F_TREATED, source: S_OWN, subj: target, from: NONE, x: w.x[t], y: w.y[t], val: 3.0, when: w.tick, cert: 1.0 })
+            } else if op == BO_REPAIR {
+                if b.leg <= 0.0 {
+                    w.body[t].leg_lost = true
+                    w.say(i.to_u32(), "${w.name[i]} cannot save ${w.name[t]}'s leg and takes it off")
+                } else {
+                    w.body[t].repaired = true
+                    w.say(i.to_u32(), "${w.name[i]} repairs ${w.name[t]}'s leg")
+                }
+                w.body[t].wound = 0.0
+                w.body[t].tourniquet = false
+                w.body[t].pain = 0.4
+                let _ = w.learn(i, Fact { kind: F_TREATED, source: S_OWN, subj: target, from: NONE, x: w.x[t], y: w.y[t], val: 4.0, when: w.tick, cert: 1.0 })
+            } else if op == BO_TREAT {
+                w.body[t].ailment = be.core.max(b.ailment - e.b, 0.0)
+                if w.body[t].ailment <= 0.0 { w.body[t].pain = 0.0 }
+                let _ = w.learn(i, Fact { kind: F_TREATED, source: S_OWN, subj: target, from: NONE, x: w.x[t], y: w.y[t], val: 5.0, when: w.tick, cert: 1.0 })
+            }
+        }
+        else if k == E_BOARD { w.board_op(i, e.a.to_u32(), if a.target == T_PERSON { target } else { i.to_u32() }) }
+        else if k == E_CARRY { w.carry_op(i, e.a.to_u32(), target) }
+        else if k == E_RIDE { w.ride_op(i, e.a.to_u32(), target) }
+        else if k == E_TAKE { w.carrying[i] += e.b
+            w.things[t].stock = be.core.max(w.things[t].stock - e.b, 0.0) }
+        else if k == E_RESTOCK { w.things[t].stock += be.core.min(w.carrying[i], e.b)
+            w.carrying[i] = be.core.max(w.carrying[i] - e.b, 0.0)
+            let th = w.things[t]
+            let _ = w.learn(i, Fact { kind: F_EMPTY, source: S_OWN, subj: target, from: NONE, x: th.x, y: th.y, val: 0.0, when: w.tick, cert: 0.0 }) }
+        else if k == E_POST { w.post_task(i, e.a.to_u32(), if a.target == T_PERSON { target } else { w.patient_of(i) }) }
+        else if k == E_TASK_DONE { w.task_done(i, target, ai) }
+        else if k == E_LEAVE { w.leave(i) }
+    }
+    if a.goal == G_HELP && a.target == T_PERSON && target != NONE {
+        w.add_reason(i, R_HELPED, target, 0.12)
+        w.rel_change(i, t, 0.0, 0.0, 0.1)
+        w.rel_change(t, i, 0.25, 0.2, 0.1)
+        w.add_reason(t, R_THANKED, i.to_u32(), 0.08)
+    }
+}
+
+fn World.leave(mut w: World, i: u64) {
+    w.phase[i] = P_GONE
+    w.act[i] = NONE
+    w.act_cand[i] = NO_CAND
+}
+
+/// How a person's act reads in the timeline.
+pub fn World.describe_act(w: World, i: u64, ai: u32, target: u32) -> str {
+    let a = w.cat.acts[ai.to_u64()]
+    let who = w.name[i].clone()
+    let on = if target == NONE { "" } else if a.target == T_PERSON { " ${w.name[target.to_u64()]}" } else if a.target == T_THING { " (${w.thing_names[target.to_u64()]})" } else { "" }
+    if !a.does.is_empty() {
+        let who2 = if target == NONE || a.target == T_SELF { "" } else if a.target == T_PERSON { w.name[target.to_u64()].clone() } else { "the ${w.thing_names[target.to_u64()]}" }
+        return "$who ${a.does.replace("_", " ").replace("~", who2)}"
+    }
+    "$who ${a.name.replace("_", " ")}$on"
+}
+
+/// Advance one person's body and mind by `dt` seconds, deciding afresh whenever one thing ends. A long step does the same as
+/// many short ones, a decision late.
+pub fn World.advance(mut w: World, i: u64, dt: f32) {
+    let left = dt
+    let first = true
+    for _ in 0..16 {
+        // Stairs and lifts take time before anything else: the person is on the way and can do nothing else.
+        if w.wait[i] > 0.0 {
+            let paid = be.core.min(w.wait[i], left)
+            w.wait[i] -= paid
+            left -= paid
+        }
+        if left <= 0.0001 { break }
+        let ph = w.phase[i]
+        if ph == P_DOWN || ph == P_GONE { break }
+        if w.ride[i] != NONE && w.things[w.ride[i].to_u64()].driver != i.to_u32() {
+            // A passenger goes where the vehicle goes.
+            let v = w.things[w.ride[i].to_u64()]
+            w.x[i] = v.x
+            w.y[i] = v.y
+            if !(w.phase[i] == P_WALK || w.phase[i] == P_DO) { }
+        }
+        let due = w.dirty[i] || (w.tick - w.last_decide[i]) >= RECONSIDER
+        if ph == P_IDLE || (first && due && w.phase[i] != P_DO) || (first && w.dirty[i] && w.phase[i] == P_DO) {
+            let ch = w.decide(i)
+            w.why[i * WHY] = ch.top
+            w.why[i * WHY + 1] = ch.second
+            w.why[i * WHY + 2] = ch.third
+            w.last_decide[i] = w.tick
+            w.dirty[i] = false
+            let same = w.phase[i] != P_IDLE && ch.top.kind == w.act_cand[i].kind && ch.top.act == w.act_cand[i].act && ch.top.target == w.act_cand[i].target
+            if !same && ch.top.kind != K_NONE {
+                if w.track == i.to_u32() && w.logging { w.say_minor(i.to_u32(), w.why_text(i)) }
+                if w.phase[i] != P_IDLE { w.cancel_act(i) }
+                w.start(i, ch.top)
+            }
+            if w.phase[i] == P_IDLE { 
+                // Nothing to do.
+                left = 0.0
+                break
+            }
+        }
+        first = false
+        if w.phase[i] == P_WALK {
+            let (used, arrived) = w.walk(i, left)
+            left -= used
+            if arrived { w.begin_or_end(i) }
+            else { left = 0.0 }
+        } else if w.phase[i] == P_DO {
+            let c = w.act_cand[i]
+            let step = be.core.min(left, w.act_left[i])
+            if w.act[i] != NONE {
+                let a = w.cat.acts[w.act[i].to_u64()]
+                w.progress(i, a, w.act_target[i], step / a.secs, step)
+            }
+            w.act_left[i] -= step
+            left -= step
+            if w.act_left[i] <= 0.0001 {
+                if w.act[i] == NONE { w.phase[i] = P_IDLE
+                    w.dirty[i] = true } else { w.finish(i) }
+            }
+        }
+    }
+}
+
+fn World.begin_or_end(mut w: World, i: u64) {
+    let c = w.act_cand[i]
+    if c.kind == K_ACT || c.kind == K_TASK { w.begin(i) } else if c.kind == K_WANDER {
+        // Having come there, stand a while: the sociable don't stand long.
+        let rng = be.core.Random.place(w.seed, w.tick / 100, be.core.Entity { birth: i, lineage: 11 }, 5)
+        w.act[i] = NONE
+        w.act_left[i] = 5.0 + (60.0 - 40.0 * w.traits[i * 5 + EXTRA]) * rng.next_float()
+        w.phase[i] = P_DO
+    } else {
+        w.act[i] = NONE
+        w.act_cand[i] = NO_CAND
+        w.phase[i] = P_IDLE
+        w.dirty[i] = true
+    }
+}
+
+/// A choice in words.
+pub fn World.cand_name(w: World, c: Cand) -> str {
+    if c.kind == K_ACT || c.kind == K_TASK {
+        if c.act == NONE { return "?" }
+        let a = w.cat.acts[c.act.to_u64()]
+        let on = if c.target == NONE { "" } else if a.target == T_PERSON { " ${w.name[c.target.to_u64()]}" } else if a.target == T_THING { " (${w.thing_names[c.target.to_u64()]})" } else { "" }
+        let pre = if c.kind == K_TASK { "task: " } else { "" }
+        return "$pre${a.name}$on"
+    }
+    if c.kind == K_GOTO { return "go to ${w.place.rooms[c.target.to_u64()].name}" }
+    if c.kind == K_WANDER { return "wander" }
+    "nothing"
+}
+
+fn part(label: str, v: f32) -> str {
+    if be.core.abs(v) < 0.005 { return "" }
+    let tenths = (v * 100.0).round().to_i32()
+    let sign = if tenths < 0 { "-" } else { "+" }
+    let mag = if tenths < 0 { -tenths } else { tenths }
+    " $label$sign${mag / 100}.${if mag % 100 < 10 { "0" } else { "" }}${mag % 100}"
+}
+
+fn World.cand_line(w: World, c: Cand) -> str {
+    "${w.cand_name(c)} ${(c.score * 100.0).round().to_i32().to_f32() / 100.0} [${part("need", c.need)}${part("traits", c.traits)}${part("values", c.values)}${part("mood", c.mood)}${part("rel", c.rel)}${part("dist", c.dist)}${part("job", c.job)}${part("goal", c.goal)}${part("commit", c.commit)} ]"
+}
+
+/// Why they chose what they did: the top candidates with their score parts, for an inspector.
+pub fn World.why_text(w: World, i: u64) -> str {
+    let a = w.why[i * WHY]
+    let b = w.why[i * WHY + 1]
+    let c = w.why[i * WHY + 2]
+    let out = "[why ${w.name[i]}] ${w.cand_line(a)}"
+    if b.kind != K_NONE { out.push(" | then ${w.cand_line(b)}") }
+    if c.kind != K_NONE { out.push(" | then ${w.cand_line(c)}") }
+    out
+}
