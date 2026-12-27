@@ -4,6 +4,8 @@
 # fetch it again. `fetch.sh` gets everything, `fetch.sh jolt spark` just those.
 set -eu
 cd "$(dirname "$0")"
+# If a download folder vanishes, git must fail, not go on to work on Blood Engine itself.
+export GIT_CEILING_DIRECTORIES="$PWD"
 wanted=" $* "
 failed=$(mktemp)
 trap 'rm -f "$failed"' EXIT
@@ -11,14 +13,13 @@ trap 'rm -f "$failed"' EXIT
 download() { # name repo commit [--no-cone] paths...
     name=$1 repo=$2 commit=$3
     shift 3
-    tmp=".fetch-$name"
-    rm -rf "$tmp"
+    tmp=".fetch-$name-$$"
     git init -q "$tmp" &&
         git -C "$tmp" remote add origin "https://github.com/$repo" &&
         git -C "$tmp" sparse-checkout set "$@" &&
         git -C "$tmp" fetch -q --depth 1 --filter=blob:none origin "$commit" &&
         git -C "$tmp" checkout -q FETCH_HEAD &&
-        mv "$tmp" "$name" && echo "$name: $commit" || echo "$name" >> "$failed"
+        [ ! -e "$name" ] && mv "$tmp" "$name" && echo "$name: $commit" || { rm -rf "$tmp"; echo "$name" >> "$failed"; }
 }
 
 running=0
@@ -41,6 +42,7 @@ fetch gnm google/GNM 69a73d4e70c0daacdb2af9e71cc8e52260868781 gnm/shape
 fetch jolt jrouwe/JoltPhysics cf16769bb0ede9c45d57d06068ff0689e9702f5c Jolt Docs
 fetch treegen SamG-Coder/ProcThreeTree c7b5fd57b5a43af0daf56aab553f4e7918e08a28 src test docs/guides
 fetch treegen-native SamG-Coder/treegen-native 6c5558c16d0b433b8cc844e9d5cb91a649b3ac57 src include samples tests tools pbr
+fetch vrooom google/vrooom 66eae3665d598a7fb9eea356f5106a659758a306 crates docs tests
 
 # Graphics
 fetch wgpu gfx-rs/wgpu a0c9d51b7b2e08407b077462542eecdcc1e4a934 wgpu-hal wgpu-types naga/src
@@ -61,6 +63,12 @@ fetch sky sebh/UnrealEngineSkyAtmosphere 183ead5bdacc701b3b626347a680a2f3cd3d4fb
 fetch tree-impostors SamG-Coder/SmartImposter a38419b6dbb6d33f1b720b510da7269cee072b4b src shaders tools
 fetch spark sparkjsdev/spark 6af54f082c6d11a39418e6ca50a17bccb45170c6 src rust test
 fetch spz nianticlabs/spz 467602e5fb483717f1b83a7cc3b63a11d1f1b6ab src tests
+fetch iso-native SamG-Coder/iso-native 5df43f7b8c40604b5d391e4002b2db947dba76bf src include shaders docs
+fetch nanite-webgpu Scthe/nanite-webgpu b9cd33f65bb3cdba0464717e0fa621d330d2116f src
+fetch occlusion GameTechDev/MaskedOcclusionCulling 1fd7974456cffa481a1a534328a1d02523d19ce8 Example
+fetch fsr2 GPUOpen-Effects/FidelityFX-FSR2 1680d1edd5c034f88ebbbb793d8b88f8842cf804 src/ffx-fsr2-api docs
+fetch material-maker RodZill4/material-maker bc8ed144edba4229d50913ad485664b7bc40b6af addons/material_maker
+fetch effekseer effekseer/Effekseer b5700082b49bc5f919610880dafddc90211a9a4e Dev/Cpp/Effekseer Dev/Cpp/EffekseerRendererCommon
 
 # Hair, cloth, water, destruction
 fetch tressfx GPUOpen-Effects/TressFX ba0bdacdfb964e38522fda812bf23169bc5fa603 src
@@ -75,6 +83,12 @@ fetch ocean-waves 2Retr0/GodotOceanWaves a171446f8174348895aaafc426576c26261058b
 fetch web-ocean Noniv/web-ocean a07c7fd522ef0a897601c114f927a49d93d95520 js
 fetch grass 2Retr0/GodotGrass 3785bec8e2567f57faf3b9a6c0e617af710d090a \
     --no-cone '/LICENSE' '/README.md' '/assets/**/*.g*' '/*.gd' '!*.glb' '!*.gltf'
+fetch rivers SamG-Coder/MountainRIver ed17b133ce37f8c97e93262681041d2aded2d8e2 src
+fetch fire SamG-Coder/RealFireThreeJS 7a1f993a80726dd694d2384ee2dd3c24ada5682d src
+fetch splish InteractiveComputerGraphics/SPlisHSPlasH 043c373094728d599f4b3999a043fe6520bae662 SPlisHSPlasH
+fetch ppf-contact st-tech/ppf-contact-solver 6be140eb846500457438b47b4ab64345ab150d82 crates eigsys
+fetch off-road SamG-Coder/aussie-outback-4x4 f87d79d32c7e9df642107747845fbcaf33f3ed77 \
+    crates/solstice-vehicle crates/solstice-physics crates/solstice-procgen crates/solstice-bake
 
 # People: movement and behaviour
 fetch motion-matching orangeduck/Motion-Matching 57b7250e0d34a4e456a34d47e24c2f05fdcc711e \
@@ -88,6 +102,12 @@ fetch dem-bones electronicarts/dem-bones 09b899b4158ebb59c0c7a7f58e996eef52be77e
 fetch recast recastnavigation/recastnavigation 9f4ce64458dfae86e1239c525ddc219c4e9e06f1 \
     Recast Detour DetourCrowd DetourTileCache Tests
 fetch behavior-tree BehaviorTree/BehaviorTree.CPP 4a4d1ca18c2fba690e950ec2ef0a883c49162346 include src examples docs
+fetch human-gen SamG-Coder/HumanGenProc 63a1591eea999e4c18aa57abc78348ad09da1212 crates docs
+fetch mhr facebookresearch/MHR f03a9bf60d630801093edf096de03d92eeea46cd mhr tools
+fetch audio2face NVIDIA/Audio2Face-3D-SDK 1ca0f02535ed774f5dbcd724a31cd486368dc783 audio2face-sdk audio2x-common licenses
+fetch rhubarb DanielSWolf/rhubarb-lip-sync 9b9573cd21b253c9ba58739bbd1aa0b50b991bff rhubarb/src
+fetch mimickit xbpeng/MimicKit f4f3203cea51336572c70b9b126fcf899878858a mimickit
+fetch england-rpg SamG-Coder/EnglandRPG 2d4a622644ac2e38969aa01e5fb52654dc294978 src shaders
 
 # Worlds
 fetch fast-noise Auburn/FastNoiseLite 785f37a9ad76e283586a379675085f2063ae03f7 C GLSL HLSL
@@ -96,11 +116,20 @@ fetch markov-junior mxgmn/MarkovJunior 42aaf24bcf54ae164fba49c0a59348297904a676 
 fetch erosion dandrino/terrain-erosion-3-ways 58cdebf74bf9b0b08de61187fbd0ecebd4bb2386 --no-cone '/*.py' '/*.md' '/LICENSE*'
 fetch infinigen princeton-vl/infinigen 3a33ea7191a9cece395eb572ee6136643b3c2a80 \
     --no-cone /LICENSE '/README.md' '/src/**/*.py' '/src/**/*.cpp' '/src/**/*.h' '/src/**/*.glsl' '/src/**/LICENSE*' '/src/**/NOTICE*'
+fetch terraforge Jaysmito101/TerraForge3D 1915e90551b420a73f794083c0400c0ac9c34b28 TerraForge3D/include TerraForge3D/src
+fetch city-tour jstrait/city-tour 0a39ac62e2ef9a66a8ce9861e9ed0894b43621a2 src test
+fetch city-gpu SamG-Coder/stratum aa500b0bcfe3fa1abb1a313255cc0e5b4d913795 kernels src docs
+fetch smart-core SamG-Coder/SmartCore 9b09130a8c4721a05e6210a60b6266dd32ed0e66 src docs
+fetch manifold elalish/manifold 32fa4d833716696336d151e117f70b5c26ccf8d6 src include
+fetch coacd SarahWeiii/CoACD 841fcd66e8720722db48abf633f59172dba5d2f8 src
+fetch xatlas jpcy/xatlas f700c7790aaa030e794b52ba7791a05c085faf0c source/xatlas
 
 # Sound and files
 fetch steam-audio ValveSoftware/steam-audio b93101c9dc1c80c7489b15755aea3e2b69873077 core/src core/doc
 fetch miniaudio mackron/miniaudio 877ea4a7c2601c7b0f2a44e83dfac42e6470fea6 --no-cone '/miniaudio.*' /LICENSE /README.md /examples/ '!*.mp3' '!*.wav' '!*.flac'
 fetch cgltf jkuhlmann/cgltf 85cd62382dfea638278962690cf515023f33ed00 test
+fetch rmlui mikke89/RmlUi c77e89e5b3e82f9eba7586b53787645da3493916 Source Include
+fetch msdfgen Chlumsky/msdfgen 231498ffac0961fb444197c438363e5364aba200 core ext
 
 wait
 if [ -s "$failed" ]; then

@@ -11,6 +11,7 @@ copies aren't in git.
 | `jolt/` | [Jolt Physics](https://github.com/jrouwe/JoltPhysics) 5.7.0 | MIT | What Box3D lacks, on the same solver: ragdolls first, then characters and vehicles |
 | `treegen-native/` | [TreeGen, native](https://github.com/SamG-Coder/treegen-native) | MIT | Trees and plants, to `engine/trees`. C++ that its author tests against the original |
 | `treegen/` | [TreeGen Studio](https://github.com/SamG-Coder/ProcThreeTree) 2.30.0 | MIT; its `src/studies` has a notice of its own | What the native one leaves out: levels of detail, wind, growth |
+| `vrooom/` | [VROOOM](https://github.com/google/vrooom), Google | Apache 2.0 | Drawing on the processor, with no graphics card, to `engine/raster`: triangles, depth, textures. Not its Vulkan driver, which needs a compiler that writes machine code while it runs |
 
 Left out of GNM: `gnm/prediction`, which fits heads to photos and video of real people.
 
@@ -35,6 +36,12 @@ Only source code is downloaded. Clips, trained models and art in these projects 
 | `tree-impostors/` | [SmartImposter](https://github.com/SamG-Coder/SmartImposter) | MIT | Forests of far-off trees |
 | `spark/` | [Spark](https://github.com/sparkjsdev/spark), World Labs | MIT | Gaussian splats: file formats, sorting, detail levels and drawing |
 | `spz/` | [SPZ](https://github.com/nianticlabs/spz) | MIT | Small splat files |
+| `iso-native/` | [iso-native](https://github.com/SamG-Coder/iso-native) | MIT | A small, readable engine on raw Vulkan, with ray tracing: the guide for a Vulkan layer under `be.gfx` |
+| `nanite-webgpu/` | [Nanite WebGPU](https://github.com/Scthe/nanite-webgpu) | MIT | Another take on Unreal's Nanite, well explained |
+| `occlusion/` | [Masked Occlusion Culling](https://github.com/GameTechDev/MaskedOcclusionCulling), Intel | Apache 2.0 | Skipping what is hidden, like Umbra |
+| `fsr2/` | [FSR 2](https://github.com/GPUOpen-Effects/FidelityFX-FSR2), AMD | MIT | Drawing small and scaling up sharply, like DLSS |
+| `material-maker/` | [Material Maker](https://github.com/RodZill4/material-maker) | MIT | Surfaces made from nodes, like Substance Designer |
+| `effekseer/` | [Effekseer](https://github.com/effekseer/Effekseer) | MIT | Sparks, magic and other particle effects, like PopcornFX |
 | **Hair, cloth, water, destruction** | | | |
 | `tressfx/` | [TressFX](https://github.com/GPUOpen-Effects/TressFX) | MIT | Hair movement |
 | `strand-hair/` | [Frostbitten hair](https://github.com/Scthe/frostbitten-hair-webgpu) | MIT | Drawing hair strand by strand |
@@ -44,6 +51,11 @@ Only source code is downloaded. Clips, trained models and art in these projects 
 | `newton/` | [Newton](https://github.com/newton-physics/newton) | Apache 2.0 | Physics on the GPU |
 | `fluid/` | [WebGPU Ocean](https://github.com/matsuoka-601/WebGPU-Ocean) | MIT | Splashing water from particles |
 | `ocean-waves/`, `web-ocean/` | [GodotOceanWaves](https://github.com/2Retr0/GodotOceanWaves), [web-ocean](https://github.com/Noniv/web-ocean) | MIT | Open sea |
+| `rivers/` | [Mountain River](https://github.com/SamG-Coder/MountainRIver) | MIT | Rivers and waterfalls that flow round rocks |
+| `fire/` | [Real Fire](https://github.com/SamG-Coder/RealFireThreeJS) | MIT | Fire and smoke, simulated and drawn as a volume, like EmberGen. Small: about 600 lines |
+| `splish/` | [SPlisHSPlasH](https://github.com/InteractiveComputerGraphics/SPlisHSPlasH) | MIT | Many kinds of liquid, to compare with |
+| `ppf-contact/` | [ZOZO's contact solver](https://github.com/st-tech/ppf-contact-solver) | Apache 2.0; its Blender add-on is GPL and not fetched | Cloth that never passes through itself, like Marvelous Designer |
+| `off-road/` | [Aussie Outback 4x4](https://github.com/SamG-Coder/aussie-outback-4x4) | MIT | A truck with low range and lockers, ruts and mud |
 | `grass/` | [GodotGrass](https://github.com/2Retr0/GodotGrass) | MIT | Grass blade by blade |
 | **People** | | | |
 | `motion-matching/` | [Learned Motion Matching](https://github.com/orangeduck/Motion-Matching) | MIT, code only | Movement picked from recorded clips every few frames |
@@ -54,15 +66,30 @@ Only source code is downloaded. Clips, trained models and art in these projects 
 | `dem-bones/` | [Dem Bones](https://github.com/electronicarts/dem-bones), EA | BSD 3-Clause | Turning simulated shapes into bones |
 | `recast/` | [Recast and Detour](https://github.com/recastnavigation/recastnavigation) | Zlib | Finding ways through a level, and crowds |
 | `behavior-tree/` | [BehaviorTree.CPP](https://github.com/BehaviorTree/BehaviorTree.CPP) | MIT | What characters decide to do |
+| `human-gen/` | [HumanGenProc](https://github.com/SamG-Coder/HumanGenProc) | MIT; some formulas from NumPy, BSD 3-Clause | Skin, muscle, bone and hair by code, to go with GNM |
+| `mhr/` | [Momentum Human Rig](https://github.com/facebookresearch/MHR), Meta | Apache 2.0 | A second full human model, with levels of detail: compare with GNM |
+| `audio2face/` | [Audio2Face-3D SDK](https://github.com/NVIDIA/Audio2Face-3D-SDK), NVIDIA | MIT, code only; the models have their own licence | Faces that speak from sound |
+| `rhubarb/` | [Rhubarb Lip Sync](https://github.com/DanielSWolf/rhubarb-lip-sync) | MIT | Mouth shapes from speech without a neural network, like FaceFX |
+| `mimickit/` | [MimicKit](https://github.com/xbpeng/MimicKit) | Apache 2.0 | Training bodies that balance and stumble by themselves, like Euphoria |
+| `england-rpg/` | [EnglandRPG](https://github.com/SamG-Coder/EnglandRPG) | MIT, code only; its art and data have notices | A whole role-playing game in Rust and Vulkan: villagers, cloth, combat, falls |
 | **Worlds** | | | |
 | `fast-noise/` | [FastNoiseLite](https://github.com/Auburn/FastNoiseLite) | MIT | Noise for terrain |
 | `erosion/` | [Terrain erosion](https://github.com/dandrino/terrain-erosion-3-ways) | MIT | Rivers and worn mountains |
 | `wfc/`, `markov-junior/` | [Wave Function Collapse](https://github.com/mxgmn/WaveFunctionCollapse), [MarkovJunior](https://github.com/mxgmn/MarkovJunior) | MIT | Towns and rooms from rules or an example |
 | `infinigen/` | [Infinigen](https://github.com/princeton-vl/infinigen) | BSD 3-Clause; some folders have notices | Whole landscapes and houses, made in Blender |
-| **Sound and files** | | | |
+| `terraforge/` | [TerraForge3D](https://github.com/Jaysmito101/TerraForge3D) | MIT | Landscapes from nodes with erosion on the GPU, like Gaea and World Machine |
+| `city-tour/` | [City Tour](https://github.com/jstrait/city-tour) | MIT | A road network that follows the land, lots and buildings, like CityEngine |
+| `city-gpu/` | [Stratum](https://github.com/SamG-Coder/stratum) | MIT | A city made and drawn on the GPU |
+| `smart-core/` | [Smart Core](https://github.com/SamG-Coder/SmartCore) | MIT | Endless land with drainage, lawns, clouds, and houses with roofs and joinery |
+| `manifold/` | [Manifold](https://github.com/elalish/manifold) | Apache 2.0 | Cutting and joining solid shapes without cracks |
+| `coacd/` | [CoACD](https://github.com/SarahWeiii/CoACD) | MIT | Splitting any shape into simple ones for physics |
+| `xatlas/` | [xatlas](https://github.com/jpcy/xatlas) | MIT | Unfolding meshes so textures fit |
+| **Sound, menus and files** | | | |
 | `steam-audio/` | [Steam Audio](https://github.com/ValveSoftware/steam-audio) | Apache 2.0 | Sound that echoes and is blocked by walls |
 | `miniaudio/` | [miniaudio](https://github.com/mackron/miniaudio) | Public domain or MIT-0 | Playing sound, in C Blood can call |
 | `cgltf/` | [cgltf](https://github.com/jkuhlmann/cgltf) | MIT | Loading glTF models |
+| `rmlui/` | [RmlUi](https://github.com/mikke89/RmlUi) | MIT | Menus and HUDs from HTML and CSS, like Scaleform |
+| `msdfgen/` | [msdfgen](https://github.com/Chlumsky/msdfgen) | MIT | Text that stays sharp at any size |
 
 To add a project: check its licence covers what you need (models and art often have their own), pin a commit in
 `fetch.sh`, add its licence to `licenses/`, and add a row here.
