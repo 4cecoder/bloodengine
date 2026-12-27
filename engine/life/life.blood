@@ -1,0 +1,164 @@
+/// One person's life: what the other files do, together, from one seed.
+namespace be.life
+
+/// The mood's face eases in this fast and out this fast, in 1/s: 90% of the way in 0.43 s and out in 0.87 s (by eye;
+/// expressions come on faster than they go).
+priv const MOOD_IN: f32 = 9.0
+priv const MOOD_OUT: f32 = 4.5
+
+/// Re-express the face when it has moved this far on average: a twentieth of a millimetre (metres).
+priv const FACE_TOLERANCE: f32 = 0.00005
+
+/// Someone going about their business, or standing still. Make one for each person with `Life.born`, set what
+/// they should be doing, and call `step` 60 times a second (`STEP`): whatever the screen's rate, every machine
+/// that steps the same number of times with the same inputs gets the same person.
+///
+/// Each frame:
+///
+/// ```blood
+/// p.step(kit)
+/// let pose = p.body(kit)                       // walking or standing, breathing and swaying
+/// let eyes = p.eyes()                          // add to the eye joints' rotations
+/// if p.take_face(kit) is .Some(expression) {   // only when the face has changed
+///     shape = neutral.clone()
+///     m.express(mut shape, expression)         // about 3 ms for a body: budget it, and spread it
+/// }
+/// ```
+///
+/// The face is the dear part: `Model.express` adds to a shape, so a changed face means a fresh copy of the
+/// person's neutral shape and an `express`, about 3 ms on the body model. `take_face` says `None` while the face
+/// hasn't moved by a twentieth of a millimetre, which is nearly all the time: a blink changes it for about 12
+/// frames in 200, and a mood for about half a second. With many people, take at most a few faces a frame:
+/// a face that isn't taken stays due, so the rest can wait for the next frame.
+pub struct Life {
+    /// What the person is to be doing. Set them whenever, but any of them can be a number between: out
+    /// of range or not a number is held to the nearest end, or 0.
+    /// Metres a second to go at, and how hard they're working, from 0 (rest) to 1 (flat out).
+    pub speed: f32
+    pub effort: f32
+    /// How tense and how on edge, each from 0 to 1: both make blinks more frequent.
+    pub stress: f32
+    pub alertness: f32
+    /// How much longer the legs are than the clips' body, from `Library.leg_ratio`.
+    pub legs: f32
+    random: be.core.Random
+    face: Face
+    blink: Blink
+    eyes: Eyes
+    breath: Breath
+    sway: Sway
+    gait: Gait
+    /// How far the face has moved since it was last taken, and how shut the eyes were.
+    moved: f32
+    shut: f32
+    /// How much they're standing about, from 1 to 0 as they set off, and back over a second.
+    stood: f32
+}
+
+/// The same `seed` makes the same person on any machine, from the first step; seeds next to each other
+/// make people that have nothing in common.
+pub fn Life.born(seed: i64, k: Kit) -> Life {
+    let random = be.core.Random.seeded(seed)
+    // Each part has a stream of its own, so that nothing one does changes what another does.
+    let face = random.fork_off()
+    let blink = Blink.born(random.fork_off())
+    let eyes = Eyes.born(random.fork_off())
+    let breath = Breath.born(random.fork_off())
+    let sway = Sway.born(random.fork_off())
+    Life {
+        speed: 0.0, effort: 0.0, stress: 0.0, alertness: 0.5, legs: 1.0
+        random: face, face: Face.new(k.reach.len()), blink, eyes, breath, sway, gait: Gait.born()
+        moved: 1.0, shut: 0.0, stood: 1.0
+    }
+}
+
+/// Changes the mood: the face eases to it, on its way out slower than on its way in. `mix` is how much of each
+/// of `Kit.faces`' inputs ("happy", "surprise" and so on; see `Kit.mood`), none for neutral. Each call
+/// picks a new face of that kind: don't call it every frame.
+pub fn Life.mood(mut p: Life, k: Kit, mix: [be.human.Amount]) fails { be.human.UnknownInput } {
+    p.face.aim(k.mood(mut p.random, mix)?, MOOD_IN, MOOD_OUT)
+}
+
+/// One step of `STEP`.
+pub fn Life.step(mut p: Life, k: Kit) {
+    p.face.step(k.reach)
+    p.blink.step(sane(p.alertness, 0.0, 1.0), sane(p.stress, 0.0, 1.0))
+    p.eyes.step()
+    p.breath.step(p.effort)
+    p.sway.step()
+    p.gait.step(k.gaits, p.speed, p.legs_now())
+    let standing = 1.0 - smooth(p.gait.speed / 0.4)
+    p.stood += std.f32.clamp(standing - p.stood, -STEP, STEP)
+    p.moved += p.face.take_moved() + (p.blink.amount - p.shut).abs() * k.close_reach
+    p.shut = p.blink.amount
+}
+
+priv fn Life.legs_now(p: Life) -> f32 { sane(p.legs, 0.5, 2.0) }
+
+/// The expression numbers for the face now, blink included: what `Model.express` takes, on top of the
+/// person's neutral shape.
+pub fn Life.expression(p: Life, k: Kit) -> Vec<f32> {
+    let out = k.eyes_shut(p.blink.amount)
+    for i in 0..out.len() { out[i] = out[i] + p.face.now[i] }
+    out
+}
+
+/// The face, if it has changed enough to show since the last time this gave it (or ever); `None` if not.
+pub fn Life.take_face(mut p: Life, k: Kit) -> Option<Vec<f32>> {
+    if p.moved <= FACE_TOLERANCE { return .None }
+    p.moved = 0.0
+    .Some(p.expression(k))
+}
+
+/// How shut the eyes are, from 0 to 1.
+pub fn Life.blinking(p: Life) -> f32 { p.blink.amount }
+
+/// How the eyes are turned from where they look, small: add `Gaze.rotation` to each eye joint's rotation,
+/// or a look-at's. Both eyes move together.
+pub fn Life.eyes(p: Life) -> Gaze { p.eyes.gaze() }
+
+/// Breaths a minute now, and how deep, where 1 is a calm breath.
+pub fn Life.breaths(p: Life) -> (f32, f32) { (p.breath.rate(), p.breath.size()) }
+
+/// How fast the person is going, in metres a second: move them by this, the way they face.
+pub fn Life.ground_speed(p: Life) -> f32 { p.gait.speed }
+
+/// Idle, walk, jog or sprint, whichever suits `speed`, in place: the hips don't go on.
+pub fn Life.walk(p: Life, k: Kit) -> be.anim.Pose { p.gait.pose(k.gaits, k.lib, p.legs_now()) }
+
+/// `base`, with breathing and sway on top: any clip that stands or moves. The sway fades as they go.
+pub fn Life.layer(p: Life, k: Kit, base: be.anim.Pose) -> be.anim.Pose {
+    let pose = be.anim.Pose { turns: base.turns.clone(), root: base.root }
+    let j = k.joints
+    // A joint's own axes: the first tilts sideways, the second forwards, the third twists. For the spine and
+    // hips, forwards is positive, and so is towards the person's left.
+    let breath = p.breath.fill() * p.breath.size()
+    // The chest lifts and leans back a little, and the shoulders rise.
+    add_turn(mut pose, j.spine_1, 0.0, -0.0044 * breath, 0.0)
+    add_turn(mut pose, j.spine_2, 0.0, -0.007 * breath, 0.0)
+    add_turn(mut pose, j.spine_3, 0.0, -0.0087 * breath, 0.0)
+    let shrug = -0.0052 * breath * (1.0 + 1.5 * p.breath.effort())
+    add_turn(mut pose, j.left_shoulder, shrug, 0.0, 0.0)
+    add_turn(mut pose, j.right_shoulder, shrug, 0.0, 0.0)
+    let lean = p.sway.lean(p.stood)
+    add_turn(mut pose, 0, lean.hips_roll, 0.0, 0.0)
+    let legs = p.legs_now()
+    let across = lean.hips_x * legs
+    pose.root = pose.root.add(be.core.Vec3.new(across, 0.0, 0.0))
+    // The feet stay where they are: the hips move over them, so the legs lean the other way, and the feet turn to stay flat.
+    let hips_height = j.hips_height * legs
+    let leg_height = j.leg_height * legs
+    let leg = -(across + hips_height * lean.hips_roll) / leg_height
+    // The right leg's first axis points the other way from the left's.
+    for (hip, foot, side) in [(j.left_leg, j.left_foot, 1.0f32), (j.right_leg, j.right_foot, -1.0f32)] {
+        add_turn(mut pose, hip, side * leg, 0.0, 0.0)
+        add_turn(mut pose, foot, -side * (leg + lean.hips_roll), 0.0, 0.0)
+    }
+    for spine in [j.spine_1, j.spine_2, j.spine_3] {
+        add_turn(mut pose, spine, lean.spine_roll / 3.0, lean.spine_pitch / 3.0, lean.spine_twist / 3.0)
+    }
+    pose
+}
+
+/// A person going about: `walk` with `layer` on it.
+pub fn Life.body(p: Life, k: Kit) -> be.anim.Pose { p.layer(k, p.walk(k)) }

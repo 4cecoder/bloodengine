@@ -1,0 +1,172 @@
+/// Getting about: idle, walk, jog and sprint clips, blended and played so that feet stay where they land.
+namespace be.life
+
+/// A clip is missing, or isn't one that can be walked in.
+pub struct NoGait { pub why: str }
+
+/// A loop of a clip, and where in it each step falls.
+@derive(Copy)
+priv struct Cycle {
+    clip: u64
+    duration: f32
+    /// How far the hips move over the loop: the clip's own idea of how far one loop goes.
+    travel: be.core.Vec3
+    /// How far into the loop, from 0 to 1, the left foot is at the middle of its time on the ground. Clips
+    /// are played so that these line up.
+    marker: f32
+}
+
+/// The clips for the speeds, with what they say about themselves.
+pub struct Gaits {
+    idle: Cycle
+    walk: Cycle
+    jog: Cycle
+    sprint: Cycle
+}
+
+/// How fast, in metres a second, a loop of the clip goes.
+fn Cycle.speed(c: Cycle) -> f32 { c.travel.z / c.duration }
+
+/// The slowest a walk is played, as a share of its own speed: slower than that, less of it is mixed with idle
+/// (chosen by eye).
+priv const SLOWEST: f32 = 0.5
+/// How much faster than the sprint someone may be made to go.
+priv const OVERSPEED: f32 = 1.12
+/// How fast the speed can change, in m/s²: sprinters pull away at 4 to 9 (Morin 2012); stopping is quicker.
+priv const ACCELERATES: f32 = 5.0
+priv const BRAKES: f32 = 8.0
+
+priv fn cycle_of(lib: be.anim.Library, m: be.human.Model, shape: be.human.Shape, name: str, loops: bool) -> Cycle fails { NoGait } {
+    let .Some(clip) = lib.clip(name) else { fail NoGait { why: "no clip $name" } }
+    let duration = lib.duration(clip)
+    let travel = lib.sample(clip, duration, false).root.sub(lib.sample(clip, 0.0, false).root)
+    if !loops { return Cycle { clip, duration, travel, marker: 0.0 } }
+    if !(travel.z > 0.5) { fail NoGait { why: "$name goes nowhere" } }
+    let .Some(foot) = m.joint("left_foot") else { fail NoGait { why: "no left_foot" } }
+    // Where the foot is low is where it's on the ground. Take the middle of that, round the loop.
+    let n: u64 = 48
+    let heights: Vec<f32> = []
+    for i in 0..n {
+        let p = lib.sample(clip, duration * i.to_f32() / n.to_f32(), true)
+        heights.push(m.bones(shape, p.rotations(), p.root)[foot].at.y)
+    }
+    let lowest = heights[0]
+    for h in heights { lowest = std.f32.min(lowest, h) }
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for i in 0..n {
+        if heights[i] < lowest + 0.04 {
+            let angle = be.core.TAU * i.to_f32() / n.to_f32()
+            x += be.core.cos(angle)
+            y += be.core.sin(angle)
+        }
+    }
+    let marker = be.core.atan2(y, x) / be.core.TAU
+    Cycle { clip, duration, travel, marker: if marker < 0.0 { marker + 1.0 } else { marker } }
+}
+
+/// The clips for each speed, by name.
+pub fn Gaits.find(lib: be.anim.Library, m: be.human.Model, shape: be.human.Shape, idle: str, walk: str, jog: str, sprint: str) -> Gaits fails { NoGait } {
+    let g = Gaits {
+        idle: cycle_of(lib, m, shape, idle, false)?, walk: cycle_of(lib, m, shape, walk, true)?
+        jog: cycle_of(lib, m, shape, jog, true)?, sprint: cycle_of(lib, m, shape, sprint, true)?
+    }
+    if !(g.walk.speed() < g.jog.speed() && g.jog.speed() < g.sprint.speed()) { fail NoGait { why: "walk, jog and sprint aren't in order of speed" } }
+    g
+}
+
+/// The fastest speed, for the body the clips are made for.
+pub fn Gaits.top_speed(g: Gaits) -> f32 { g.sprint.speed() * OVERSPEED }
+
+/// How fast the walk, jog and sprint go, in metres a second, as the clips' body does.
+pub fn Gaits.walk_speed(g: Gaits) -> f32 { g.walk.speed() }
+pub fn Gaits.jog_speed(g: Gaits) -> f32 { g.jog.speed() }
+pub fn Gaits.sprint_speed(g: Gaits) -> f32 { g.sprint.speed() }
+
+/// How far a loop of the walk, jog and sprint goes: the stride.
+pub fn Gaits.walk_stride(g: Gaits) -> f32 { g.walk.travel.z }
+pub fn Gaits.jog_stride(g: Gaits) -> f32 { g.jog.travel.z }
+pub fn Gaits.sprint_stride(g: Gaits) -> f32 { g.sprint.travel.z }
+
+/// What to play: two clips, 0 idle to 3 sprint, how much of the second, and how many loops a second.
+@derive(Copy)
+pub struct Mix {
+    pub first: u64
+    pub second: u64
+    pub amount: f32
+    pub loops: f32
+}
+
+/// What to play to go at `speed` metres a second, as the clips' body goes. Each clip goes at a speed of its own;
+/// to go at one in between, two are mixed and their loops run together, at the pace that has the mix cover
+/// `speed` in a second: the mix's stride is the clips' strides mixed in the same way.
+pub fn Gaits.mix(g: Gaits, speed: f32) -> Mix {
+    let v = sane(speed, 0.0, g.top_speed())
+    let walk = g.walk.speed()
+    let jog = g.jog.speed()
+    let sprint = g.sprint.speed()
+    if v < walk {
+        // Slower than a walk: a walk that's at least half as fast as it was made, and less of it still.
+        let rate = std.f32.max(v / walk, SLOWEST)
+        return Mix { first: 0, second: 1, amount: v / (rate * walk), loops: rate / g.walk.duration }
+    }
+    if v < jog {
+        let a = (v - walk) / (jog - walk)
+        return Mix { first: 1, second: 2, amount: a, loops: v / (g.walk.travel.z + (g.jog.travel.z - g.walk.travel.z) * a) }
+    }
+    if v < sprint {
+        let a = (v - jog) / (sprint - jog)
+        return Mix { first: 2, second: 3, amount: a, loops: v / (g.jog.travel.z + (g.sprint.travel.z - g.jog.travel.z) * a) }
+    }
+    Mix { first: 3, second: 3, amount: 0.0, loops: v / g.sprint.travel.z }
+}
+
+/// Where someone is in going about: how fast, and where in the step.
+@derive(Copy)
+pub struct Gait {
+    /// Metres a second, ground speed. Move the person by this, in the way they face.
+    pub speed: f32
+    phase: f32
+    idle: f32
+}
+
+pub fn Gait.born() -> Gait { Gait { speed: 0.0, phase: 0.0, idle: 0.0 } }
+
+/// `wanted` metres a second; the speed follows it at a pace people can manage. `legs` is
+/// `Library.leg_ratio`: longer legs go faster for the same clips.
+pub fn Gait.step(mut g: Gait, gaits: Gaits, wanted: f32, legs: f32) {
+    let to = sane(wanted, 0.0, gaits.top_speed() * legs)
+    let by = if to > g.speed { ACCELERATES * STEP } else { BRAKES * STEP }
+    g.speed = if to > g.speed { std.f32.min(g.speed + by, to) } else { std.f32.max(g.speed - by, to) }
+    let mix = gaits.mix(g.speed / legs)
+    g.phase += mix.loops * STEP
+    g.phase -= std.f32.floor(g.phase)
+    g.idle += STEP
+    if g.idle >= gaits.idle.duration { g.idle -= gaits.idle.duration }
+}
+
+priv fn Gaits.cycle_at(g: Gaits, slot: u64) -> Cycle {
+    if slot == 0 { g.idle } else if slot == 1 { g.walk } else if slot == 2 { g.jog } else { g.sprint }
+}
+
+/// The pose, in place: the hips go up and down and sway as they do in the clips, but don't move on.
+pub fn Gait.pose(g: Gait, gaits: Gaits, lib: be.anim.Library, legs: f32) -> be.anim.Pose {
+    gaits.pose_at(lib, g.speed / legs, g.phase, g.idle).stride(legs)
+}
+
+/// The pose of going at `speed` metres a second, as the clips' body goes, `phase` of the way through a step cycle
+/// (0 to 1; 0 is the middle of the left foot's time on the ground, and 0.5 the right's), with idle `idle_time`
+/// seconds in. A cycle is two steps.
+pub fn Gaits.pose_at(g: Gaits, lib: be.anim.Library, speed: f32, phase: f32, idle_time: f32) -> be.anim.Pose {
+    let mix = g.mix(speed)
+    let a = g.sample(lib, mix.first, phase, idle_time)
+    if mix.amount <= 0.0 || mix.first == mix.second { return a }
+    a.mix(g.sample(lib, mix.second, phase, idle_time), mix.amount)
+}
+
+priv fn Gaits.sample(g: Gaits, lib: be.anim.Library, slot: u64, phase: f32, idle_time: f32) -> be.anim.Pose {
+    let c = g.cycle_at(slot)
+    let t = if slot == 0 { idle_time } else { (phase + c.marker - std.f32.floor(phase + c.marker)) * c.duration }
+    let p = lib.sample(c.clip, t, true)
+    be.anim.Pose { turns: p.turns, root: p.root.sub(c.travel.scale(t / c.duration)) }
+}

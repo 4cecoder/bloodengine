@@ -1,0 +1,94 @@
+/// Small eye movements: jumps (saccades) and slow drift.
+namespace be.life
+
+/// How an eye is turned from where it is looking, for each eye joint, in radians. Add it to the joint's
+/// rotation: `Vec3` is an axis-angle along the joint's own axes, like `Pose.rotations`.
+@derive(Copy)
+pub struct Gaze {
+    /// Positive is up, and positive is towards the person's left (+x).
+    pub up: f32 = 0.0
+    pub left: f32 = 0.0
+}
+
+pub fn Gaze.rotation(g: Gaze) -> be.core.Vec3 { be.core.Vec3.new(-g.up, g.left, 0.0) }
+
+@derive(Copy)
+pub struct Eyes {
+    random: be.core.Random
+    /// Where the eyes are now: a jump's offset, a drift, and the sum of both.
+    jump: Gaze
+    drift: Gaze
+    /// A jump under way: from, to, and how far into it, in seconds. `took` below 0 is none.
+    from: Gaze
+    to: Gaze
+    took: f32
+    lasts: f32
+    /// Seconds until the next jump, and until the drift picks a new way.
+    hold: f32
+    drift_to: Gaze
+    drift_for: f32
+}
+
+/// The furthest an eye goes from where it looks: a few degrees, 4.5 (Rayner 1998 gives about 4 for scenes).
+priv const REACH: f32 = 0.0785
+/// A microsaccade is 0.1 to 0.3 degrees, and drift stays within about 0.1 (Martinez-Conde 2004).
+priv const MICRO: f32 = 0.0035
+priv const DRIFT: f32 = 0.0017
+
+pub fn Eyes.born(move random: be.core.Random) -> Eyes {
+    Eyes {
+        random, jump: Gaze {}, drift: Gaze {}, from: Gaze {}, to: Gaze {}, took: -1.0, lasts: 1.0
+        hold: 0.3, drift_to: Gaze {}, drift_for: 0.5
+    }
+}
+
+/// The offset of both eyes now, which look the same way.
+pub fn Eyes.gaze(e: Eyes) -> Gaze { Gaze { up: e.jump.up + e.drift.up, left: e.jump.left + e.drift.left } }
+
+/// A jump's shape: 0 to 1, fastest in the middle, with no jolt at either end.
+fn jump_shape(x: f32) -> f32 {
+    let t = std.f32.clamp(x, 0.0, 1.0)
+    t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+}
+
+pub fn Eyes.step(mut e: Eyes) {
+    if e.took >= 0.0 {
+        e.took += STEP
+        let s = jump_shape(e.took / e.lasts)
+        e.jump = Gaze { up: e.from.up + (e.to.up - e.from.up) * s, left: e.from.left + (e.to.left - e.from.left) * s }
+        if e.took >= e.lasts {
+            e.jump = e.to
+            e.took = -1.0
+        }
+    } else {
+        e.hold -= STEP
+        if e.hold <= 0.0 { e.jump_to() }
+    }
+    // The drift eases towards a spot it picks again every half second or so.
+    e.drift_for -= STEP
+    if e.drift_for <= 0.0 {
+        e.drift_for = 0.4 + 0.8 * e.random.next_float()
+        e.drift_to = Gaze { up: (e.random.next_float() * 2.0 - 1.0) * DRIFT, left: (e.random.next_float() * 2.0 - 1.0) * DRIFT }
+    }
+    let k = 1.5 * STEP
+    e.drift = Gaze { up: e.drift.up + (e.drift_to.up - e.drift.up) * k, left: e.drift.left + (e.drift_to.left - e.drift.left) * k }
+}
+
+/// Starts a jump. Most are microsaccades; the rest are of a degree or two, and lean back towards the middle
+/// so that the eyes don't wander off.
+priv fn Eyes.jump_to(mut e: Eyes) {
+    let micro = e.random.next_float() < 0.6
+    let size = if micro { MICRO } else { 0.0175 * 1.2 * std.f32.abs(normal(mut e.random)) + 0.0125 }
+    let size = std.f32.min(size, 0.07)
+    let (x, y) = e.random.next_direction2()
+    let aim = Gaze { up: e.jump.up * 0.5 + size * y * 0.7, left: e.jump.left * 0.5 + size * x }
+    aim.up = std.f32.clamp(aim.up, -REACH, REACH)
+    aim.left = std.f32.clamp(aim.left, -REACH, REACH)
+    let far = std.f32.sqrt((aim.up - e.jump.up) * (aim.up - e.jump.up) + (aim.left - e.jump.left) * (aim.left - e.jump.left))
+    e.from = e.jump
+    e.to = aim
+    // 21 ms and 2.2 ms a degree (Carpenter 1988), at least two steps.
+    e.lasts = std.f32.max(0.021 + 0.126 * far, 2.0 * STEP)
+    e.took = 0.0
+    e.hold = if micro { 0.15 + 0.6 * e.random.next_float() } else { 0.3 + 1.3 * e.random.next_float() * e.random.next_float() }
+}

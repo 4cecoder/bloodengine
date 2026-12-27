@@ -1,0 +1,255 @@
+/// What everyone shares: the face networks, the clips, and what a joint is called.
+namespace be.life
+
+/// Something a person needs from the files isn't there.
+pub struct Missing { pub what: str }
+
+priv struct Joints {
+    left_leg: u64
+    right_leg: u64
+    left_foot: u64
+    right_foot: u64
+    /// How far below the hips, and below the legs' joints, the feet are at rest.
+    hips_height: f32
+    leg_height: f32
+    spine_1: u64
+    spine_2: u64
+    spine_3: u64
+    left_shoulder: u64
+    right_shoulder: u64
+}
+
+/// The face moves at least this far on average (metres) for a mood of full strength: below it a mood reads
+/// weakly, and the rest are as strong as they come (surprise comes out at 1.7 mm, happy at 2.4, and
+/// the strongest at 4.6). 2.8 is where a smile stops looking like a grimace, by eye.
+priv const LEAST_MOOD: f32 = 0.0028
+
+/// How far each of faces.benet's moods moves the face on average at gain 1, over many samples, in
+/// millimetres, measured with `life_demo measure` on the body model.
+priv const MOOD_MEANS: [(str, f32); 20] = [
+    ("surprise", 1.72), ("disgust", 1.65), ("suck", 2.79), ("compress_face", 4.61), ("stretch_face", 4.60)
+    ("happy", 2.43), ("squint", 2.84), ("platysma", 1.94), ("blow", 2.33), ("funneler", 2.28)
+    ("smile_wide", 2.75), ("corners_down", 1.39), ("pucker", 2.15), ("wink_left", 1.94), ("wink_right", 2.10)
+    ("mouth_left", 3.39), ("mouth_right", 3.46), ("lips_roll_in", 3.55), ("snarl", 2.54), ("tongue_center", 1.84)
+]
+
+/// How many samples make a mood's typical face, how many a mood is tried with, and how much of the typical
+/// face is mixed into the one that's picked.
+priv const TYPICAL_OF: u64 = 32
+priv const TRIES: u64 = 3
+priv const TYPICAL_SHARE: f32 = 0.3
+/// A number of the blink is kept if it moves the face at least this share of what the biggest does.
+/// A number of an expression is kept if it moves the face at least this share of what the biggest does:
+/// under that is under a tenth of a millimetre, and each costs time in `express`.
+priv const KEEP: f32 = 0.01
+
+pub struct Kit {
+    pub faces: be.human.Net
+    pub lib: be.anim.Library
+    pub gaits: Gaits
+    /// About how far a unit of each expression moves the face on average, in metres, when they're added up: a
+    /// face's size is the sum of its numbers times these.
+    reach: Vec<f32>
+    /// For up to 256 vertices of the face, how far and which way each expression moves them: x, y and z,
+    /// vertex after vertex, expression after expression.
+    moves: Vec<f32>
+    vertices: u64
+    /// How far each of `faces`' moods should move the face, on average, at full strength, in metres.
+    target: Vec<f32>
+    /// The typical face of each of its moods: the mean of many samples, one after another.
+    typical: Vec<f32>
+    /// The expressions that shut both eyes, all the way, and how far that moves the face on average.
+    close: Vec<f32>
+    close_reach: f32
+    joints: Joints
+}
+
+priv fn find(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn joint(m: be.human.Model, name: str) -> u64 fails { Missing } {
+    let .Some(j) = m.joint(name) else { fail Missing { what: name.clone() } }
+    j
+}
+
+/// Gets ready for people on body `m`. `faces` is faces.benet, `headset` headset.benet, and `lib` clips of
+/// that body with "Idle_Loop", "Walk_Loop", "Jog_Fwd_Loop" and "Sprint_Loop" in them.
+/// Takes a few tenths of a second: a shape for each of the model's expressions, to find how far each goes.
+pub fn Kit.make(m: be.human.Model, move faces: be.human.Net, headset: be.human.Net, move lib: be.anim.Library) -> Kit fails { Missing } {
+    if !m.takes_expression(faces) { fail Missing { what: "faces for this model" } }
+    if !lib.fits(m) { fail Missing { what: "clips for this body" } }
+    let .Some(mask) = m.group("hockey_mask") else { fail Missing { what: "hockey_mask" } }
+    let n = m.expression_names.len()
+    let shape = m.shape([])
+    // Up to 256 of the face's vertices, evenly, and how far and which way each expression moves them.
+    let all: Vec<u64> = []
+    for v in 0..m.vertex_count() { if m.in_group(v, mask) { all.push(v) } }
+    let every = (all.len() + 255) / 256
+    let vertices: Vec<u64> = []
+    for i in 0..all.len() { if i % every == 0 { vertices.push(all[i]) } }
+    let moves: Vec<f32> = Vec.with_capacity(n * vertices.len() * 3)
+    let reach: Vec<f32> = []
+    for i in 0..n {
+        let one: Vec<f32> = Vec.filled(n, 0.0)
+        one[i] = 1.0
+        let moved = be.human.Shape { vertices: shape.vertices.clone(), joints: shape.joints.clone() }
+        m.express(mut moved, one)
+        let sum: f32 = 0.0
+        for v in vertices {
+            let d = moved.vertices[v].sub(shape.vertices[v])
+            moves.push(d.x)
+            moves.push(d.y)
+            moves.push(d.z)
+            sum += d.length()
+        }
+        reach.push(sum / vertices.len().to_f32())
+    }
+    // Expressions mix, so their reaches don't add up: a face moves this much of the sum, over samples of each
+    // mood. It's for telling when a face has moved enough to show, which only has to be about right.
+    let random = be.core.Random.seeded(1)
+    let seen: f32 = 0.0
+    let summed: f32 = 0.0
+    for i in 0..24u64 {
+        let name = faces.input_names[i % faces.input_names.len()].clone()
+        let face = faces.sample(mut random, [be.human.Amount { of: name, is: 1.0 }]) catch { _ => fail Missing { what: "faces" } }
+        seen += face_size(moves, vertices.len(), face)
+        for q in 0..n { summed += face[q].abs() * reach[q] }
+    }
+    for i in 0..n { reach[i] = reach[i] * seen / std.f32.max(summed, 1.0e-9) }
+    // Samples of one mood differ a lot, and some barely read as it: the mean of many reads as it does.
+    let typical: Vec<f32> = Vec.with_capacity(faces.input_names.len() * n)
+    for name in faces.input_names {
+        let mean: Vec<f32> = Vec.filled(n, 0.0)
+        for _ in 0..TYPICAL_OF {
+            let face = faces.sample(mut random, [be.human.Amount { of: name.clone(), is: 1.0 }]) catch { _ => fail Missing { what: "faces" } }
+            for q in 0..n { mean[q] = mean[q] + face[q] / TYPICAL_OF.to_f32() }
+        }
+        for q in 0..n { typical.push(mean[q]) }
+    }
+    let target: Vec<f32> = []
+    for name in faces.input_names {
+        let mean: f32 = LEAST_MOOD
+        for (known, mm) in MOOD_MEANS { if known == name { mean = std.f32.max(mean, mm * 0.001) } }
+        target.push(mean)
+    }
+    let none: Vec<f32> = Vec.filled(headset.noise + headset.input_names.len(), 0.0)
+    let at_rest = headset.run(none.clone())
+    let close: Vec<f32> = Vec.filled(n, 0.0)
+    for side in ["eyes_closed_l", "eyes_closed_r"] {
+        let .Some(i) = find(headset.input_names, side) else { fail Missing { what: "$side in headset" } }
+        let inputs = none.clone()
+        inputs[headset.noise + i] = 1.0
+        let out = headset.run(inputs)
+        if out.len() != n { fail Missing { what: "headset for this model" } }
+        for q in 0..n { close[q] = close[q] + out[q] - at_rest[q] }
+    }
+    prune(mut close, reach)
+    let close_reach: f32 = 0.0
+    for q in 0..n { close_reach += close[q].abs() * reach[q] }
+    let gaits = Gaits.find(lib, m, shape, "Idle_Loop", "Walk_Loop", "Jog_Fwd_Loop", "Sprint_Loop") catch {
+        NoGait { why } => fail Missing { what: why }
+    }
+    let joints = Joints {
+        left_leg: joint(m, "left_leg")?, right_leg: joint(m, "right_leg")?, left_foot: joint(m, "left_foot")?, right_foot: joint(m, "right_foot")?
+        hips_height: shape.joints[0].y - shape.joints[joint(m, "left_foot")?].y
+        leg_height: shape.joints[joint(m, "left_leg")?].y - shape.joints[joint(m, "left_foot")?].y
+        spine_1: joint(m, "spine_1")?, spine_2: joint(m, "spine_2")?, spine_3: joint(m, "spine_3")?
+        left_shoulder: joint(m, "left_shoulder")?, right_shoulder: joint(m, "right_shoulder")?
+    }
+    Kit { faces, lib, gaits, reach, moves, vertices: vertices.len(), target, typical, close, close_reach, joints }
+}
+
+/// How far the expression numbers `face` move the face, on average over its vertices.
+priv fn face_size(moves: [f32], vertices: u64, face: [f32]) -> f32 {
+    let at: Vec<f32> = Vec.filled(vertices * 3, 0.0)
+    for i in 0..face.len() {
+        let c = face[i]
+        if c == 0.0 { continue }
+        let from = i * vertices * 3
+        for k in 0..vertices * 3 { at[k] = at[k] + c * moves[from + k] }
+    }
+    let sum: f32 = 0.0
+    for v in 0..vertices { sum += std.f32.sqrt(at[v * 3] * at[v * 3] + at[v * 3 + 1] * at[v * 3 + 1] + at[v * 3 + 2] * at[v * 3 + 2]) }
+    sum / vertices.to_f32()
+}
+
+/// How far these expression numbers move the face, on average over its vertices, in metres.
+pub fn Kit.face_size(k: Kit, face: [f32]) -> f32 { face_size(k.moves, k.vertices, face) }
+
+/// An expression for a mood: how much of each of faces.benet's named inputs, as `Net.sample` takes them,
+/// but their sum is how strong the mood is, from 0 (neutral) to 1, which is as strong as the face goes
+/// for any mood; blends of moods work too. A different one each time from `random`, but each reads as the
+/// mood: the closest of a few samples to the mood's typical face, with some of that face mixed in. And the same
+/// size: each is scaled to move the face as far on average as that mood should (see `LEAST_MOOD`). The numbers that
+/// hardly move it are left out, so `express` has fewer to do.
+pub fn Kit.mood(k: Kit, mut random: be.core.Random, mix: [be.human.Amount]) -> Vec<f32> fails { be.human.UnknownInput } {
+    let total: f32 = 0.0
+    for a in mix { total += sane(a.is, 0.0, 1.0) }
+    let n = k.reach.len()
+    let neutral: Vec<f32> = Vec.filled(n, 0.0)
+    if total < 0.001 { return neutral }
+    let named: Vec<be.human.Amount> = []
+    let want: f32 = 0.0
+    let typical: Vec<f32> = Vec.filled(n, 0.0)
+    for a in mix {
+        let share = sane(a.is, 0.0, 1.0) / total
+        named.push(be.human.Amount { of: a.of.clone(), is: share })
+        let .Some(i) = find(k.faces.input_names, a.of) else { fail be.human.UnknownInput { name: a.of.clone() } }
+        want += share * k.target[i]
+        for q in 0..n { typical[q] = typical[q] + share * k.typical[i * n + q] }
+    }
+    want = want * std.f32.min(total, 1.0)
+    let best: Vec<f32> = []
+    let nearest: f32 = -2.0
+    for _ in 0..TRIES {
+        let face = k.faces.sample(mut random, named.clone())?
+        let c = cosine(face, typical)
+        if c > nearest {
+            nearest = c
+            best = move face
+        }
+    }
+    let face = best
+    for q in 0..n { face[q] = face[q] * (1.0 - TYPICAL_SHARE) + typical[q] * TYPICAL_SHARE }
+    prune(mut face, k.reach)
+    let seen = k.face_size(face.clone())
+    let by = if seen > 1.0e-6 { std.f32.clamp(want / seen, 0.1, 10.0) } else { 0.0 }
+    for q in 0..n { face[q] = face[q] * by }
+    face
+}
+
+/// Zeroes the numbers that move the face by under `KEEP` of what the biggest does.
+priv fn prune(mut face: Vec<f32>, reach: [f32]) {
+    let biggest: f32 = 0.0
+    for q in 0..face.len() { biggest = std.f32.max(biggest, face[q].abs() * reach[q]) }
+    for q in 0..face.len() { if face[q].abs() * reach[q] < KEEP * biggest { face[q] = 0.0 } }
+}
+
+/// How alike two faces are, from -1 to 1.
+fn cosine(a: [f32], b: [f32]) -> f32 {
+    let ab: f32 = 0.0
+    let aa: f32 = 0.0
+    let bb: f32 = 0.0
+    for i in 0..a.len() {
+        ab += a[i] * b[i]
+        aa += a[i] * a[i]
+        bb += b[i] * b[i]
+    }
+    ab / std.f32.max(std.f32.sqrt(aa * bb), 1.0e-9)
+}
+
+/// How far a unit of each expression moves the face on average, in metres: for `Face.step`.
+pub fn Kit.reach(k: Kit) -> [f32] { k.reach.view_of() }
+
+/// The expression numbers that shut both eyes by `amount`, 0 open to 1 shut, to add to any face. Whatever
+/// else the face is doing, the lids close the same way.
+pub fn Kit.eyes_shut(k: Kit, amount: f32) -> Vec<f32> {
+    let by = sane(amount, 0.0, 1.0)
+    let out: Vec<f32> = []
+    for c in k.close { out.push(c * by) }
+    out
+}

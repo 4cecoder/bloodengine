@@ -1,0 +1,1077 @@
+/// People who look alive, from small files: engine/life/fixtures (tools/life/fixtures.py) and engine/human/fixtures.
+namespace be.life.tests
+
+priv const HUMAN: str = "engine/human/fixtures/body.behuman"
+priv const FIXTURES: str = "engine/life/fixtures"
+
+priv struct Rig {
+    m: be.human.Model
+    kit: be.life.Kit
+}
+
+priv fn rig() -> Rig needs { std.sys.Fs } fails { std.sys.IoError, be.human.BadModel, be.anim.BadAnim, be.life.Missing } {
+    let m = be.human.Model.load(std.sys.Fs.read(HUMAN)?)?
+    let faces = be.human.Net.load(std.sys.Fs.read("$FIXTURES/faces.benet")?)?
+    let headset = be.human.Net.load(std.sys.Fs.read("$FIXTURES/headset.benet")?)?
+    let lib = be.anim.Library.load(std.sys.Fs.read("$FIXTURES/gait.beanim")?)?
+    let kit = be.life.Kit.make(m, faces, headset, lib)?
+    Rig { m, kit }
+}
+
+priv fn mood(name: str, amount: f32) -> Vec<be.human.Amount> { [be.human.Amount { of: name.clone(), is: amount }] }
+
+priv fn finite(x: f32) -> bool { x == x && x.abs() < 1.0e6 }
+
+priv fn dot(a: be.anim.Quat, b: be.anim.Quat) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+
+/// Whether every joint's turn is a real turn, and the hips are somewhere.
+priv fn sound(p: be.anim.Pose) -> bool {
+    for q in p.turns {
+        if !(finite(q.x) && finite(q.y) && finite(q.z) && finite(q.w)) { return false }
+        if (dot(q, q) - 1.0).abs() > 0.001 { return false }
+    }
+    finite(p.root.x) && finite(p.root.y) && finite(p.root.z)
+}
+
+/// The furthest any joint is turned between two poses, in radians.
+priv fn turned(a: be.anim.Pose, b: be.anim.Pose) -> f32 {
+    let worst: f32 = 0.0
+    for j in 0..a.turns.len() {
+        let d = std.f32.min(dot(a.turns[j], b.turns[j]).abs(), 1.0)
+        worst = std.f32.max(worst, std.f32.sqrt(8.0 * (1.0 - d)))
+    }
+    worst
+}
+
+priv fn all_finite(v: [f32]) -> bool {
+    for x in v { if !finite(x) { return false } }
+    true
+}
+
+/// The mean distance the face's vertices move, in metres, for these expression numbers.
+priv fn moved(r: Rig, expression: [f32]) -> f32 {
+    let shape = r.m.shape([])
+    let group = r.m.group("hockey_mask") ?? 0
+    let face = be.human.Shape { vertices: shape.vertices.clone(), joints: shape.joints.clone() }
+    r.m.express(mut face, expression)
+    let sum: f32 = 0.0
+    let n: u64 = 0
+    for v in 0..r.m.vertex_count() {
+        if r.m.in_group(v, group) {
+            sum += face.vertices[v].sub(shape.vertices[v]).length()
+            n += 1
+        }
+    }
+    sum / n.to_f32()
+}
+
+test "a kit finds what it needs, and says what is missing" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        assert r.kit.gaits.top_speed() > 8.0
+        let m = be.human.Model.load(std.sys.Fs.read(HUMAN)?)?
+        let faces = be.human.Net.load(std.sys.Fs.read("$FIXTURES/faces.benet")?)?
+        let lib = be.anim.Library.load(std.sys.Fs.read("$FIXTURES/gait.beanim")?)?
+        // Faces where the headset's network goes: nothing named eyes_closed_l.
+        let other = be.human.Net.load(std.sys.Fs.read("$FIXTURES/faces.benet")?)?
+        assert (try be.life.Kit.make(m, faces, other, lib)) is .Err(_)
+    }
+}
+
+test "the same seed makes the same person, other seeds other people" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let a = fingerprint(r, 41)?
+        assert a == fingerprint(r, 41)?
+        assert all_finite(a)
+        assert a != fingerprint(r, 42)?
+        assert a != fingerprint(r, 4141)?
+    }
+}
+
+/// What one person looks like over ten seconds of walking, speaking and being nervous.
+priv fn fingerprint(r: Rig, seed: i64) -> Vec<f32> fails { be.human.UnknownInput } {
+    let p = be.life.Life.born(seed, r.kit)
+    p.speed = 3.0
+    p.effort = 0.5
+    p.stress = 0.3
+    p.mood(r.kit, mood("happy", 1.0))?
+    let out: Vec<f32> = []
+    for i in 0..600u64 {
+        if i == 300 { p.mood(r.kit, mood("surprise", 0.8))? }
+        p.step(r.kit)
+        if i % 25 == 0 {
+            let e = p.expression(r.kit)
+            let pose = p.body(r.kit)
+            let gaze = p.eyes()
+            let (rate, depth) = p.breaths()
+            for k in [0u64, 1, 5, 100, 200, 300, 382] { out.push(e[k]) }
+            for j in [0u64, 1, 3, 8, 33, 60] { out.push(pose.turns[j].x + pose.turns[j].y + pose.turns[j].z) }
+            out.push(pose.root.x)
+            out.push(pose.root.y)
+            out.push(gaze.up)
+            out.push(gaze.left)
+            out.push(rate)
+            out.push(depth)
+            out.push(p.blinking())
+            out.push(p.ground_speed())
+        }
+    }
+    out
+}
+
+/// A person's blinks over `minutes`: when each starts, in steps.
+priv fn blinks(seed: i64, minutes: u64, alertness: f32, stress: f32) -> Vec<u64> {
+    let b = be.life.Blink.born(be.core.Random.seeded(seed))
+    let starts: Vec<u64> = []
+    let before: f32 = 0.0
+    for i in 0..minutes * 3600 {
+        b.step(alertness, stress)
+        if before == 0.0 && b.amount > 0.0 { starts.push(i) }
+        before = b.amount
+    }
+    starts
+}
+
+test "blinks come as often as people's, and irregularly" {
+    provide { std.sys.Host } {
+        let total: f32 = 0.0
+        let slowest: f32 = 100.0
+        let quickest: f32 = 0.0
+        let doubles: u64 = 0
+        let all: u64 = 0
+        let shortest: u64 = 1000000
+        let spread: f32 = 0.0
+        for seed in 0..40i64 {
+            let starts = blinks(seed, 10, 0.5, 0.0)
+            let rate = starts.len().to_f32() / 10.0
+            total += rate
+            slowest = std.f32.min(slowest, rate)
+            quickest = std.f32.max(quickest, rate)
+            let gaps: Vec<f32> = []
+            for i in 1..starts.len() {
+                let gap = starts[i] - starts[i - 1]
+                shortest = std.num.min(shortest, gap)
+                gaps.push(gap.to_f32() / 60.0)
+                if gap < 40 { doubles += 1 }
+                all += 1
+            }
+            let mean: f32 = 0.0
+            for g in gaps { mean += g }
+            mean = mean / gaps.len().to_f32()
+            let variance: f32 = 0.0
+            for g in gaps { variance += (g - mean) * (g - mean) }
+            spread += std.f32.sqrt(variance / gaps.len().to_f32()) / mean
+        }
+        // 10 to 25 a minute is what people do; the mean of people is about 17.
+        assert slowest > 9.0 && quickest < 28.0
+        assert total / 40.0 > 15.0 && total / 40.0 < 20.0
+        // Blinks are never at one steady rate: the spread of gaps is a half of their mean or more.
+        assert spread / 40.0 > 0.45
+        // Some are doubles (a gap under two thirds of a second), but not many.
+        assert doubles * 100 > all * 3 && doubles * 100 < all * 25
+        assert shortest >= 12
+        // People differ from one another.
+        assert blinks(1, 10, 0.5, 0.0).len() != blinks(2, 10, 0.5, 0.0).len() || blinks(1, 10, 0.5, 0.0) != blinks(2, 10, 0.5, 0.0)
+    }
+}
+
+test "stress and alertness bring blinks sooner" {
+    provide { std.sys.Host } {
+        let calm: u64 = 0
+        let tense: u64 = 0
+        let drowsy: u64 = 0
+        let both: u64 = 0
+        let frightened: u64 = 0
+        for seed in 0..20i64 {
+            calm += blinks(seed, 5, 0.5, 0.0).len()
+            drowsy += blinks(seed, 5, 0.0, 0.0).len()
+            tense += blinks(seed, 5, 0.5, 1.0).len()
+            both += blinks(seed, 5, 1.0, 1.0).len()
+            frightened += blinks(seed, 5, 1.0, 0.0).len()
+        }
+        assert drowsy < calm && calm < frightened && calm * 3 < tense * 2 && tense < both
+        // 17 a minute calm, and up to about 40.
+        assert both.to_f32() / 100.0 < 45.0 && both.to_f32() / 100.0 > 30.0
+    }
+}
+
+test "a blink closes quickly, opens more slowly, and is smooth" {
+    provide { std.sys.Host } {
+        let down: u64 = 0
+        let up: u64 = 0
+        let worst: f32 = 0.0
+        let tallest: f32 = 0.0
+        let fully: u64 = 0
+        for seed in 0..10i64 {
+            let b = be.life.Blink.born(be.core.Random.seeded(seed))
+            let before: f32 = 0.0
+            for _ in 0..7200 {
+                b.step(0.5, 0.0)
+                if b.amount > before { up += 1 } else if b.amount < before { down += 1 }
+                worst = std.f32.max(worst, (b.amount - before).abs())
+                tallest = std.f32.max(tallest, b.amount)
+                before = b.amount
+                assert b.amount >= 0.0 && b.amount <= 1.0
+            }
+            if tallest > 0.999 { fully += 1 }
+        }
+        assert up * 3 < down * 2 && up * 3 > down
+        // 75 ms to close is 4 or 5 steps: no step is more than a third of the way.
+        assert worst < 0.45
+        assert fully == 10
+    }
+}
+
+test "shut eyes are the expression that headset.benet calls eyes_closed" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let open = r.kit.eyes_shut(0.0)
+        assert open == Vec.filled(383, 0.0)
+        let shut = r.kit.eyes_shut(1.0)
+        assert r.kit.eyes_shut(0.5)[1] * 2.0 == shut[1]
+        assert r.kit.eyes_shut(7.0) == shut && r.kit.eyes_shut(-1.0) == open
+        // About a centimetre of lid at the most: it moves the face, but not the whole of it.
+        let a = moved(r, shut)
+        assert a > 0.0002 && a < 0.01
+        let m = r.m
+        let shape = m.shape([])
+        let face = be.human.Shape { vertices: shape.vertices.clone(), joints: shape.joints.clone() }
+        m.express(mut face, shut)
+        let left_eye = m.group("left_orbital_region") ?? 0
+        let right_eye = m.group("right_orbital_region") ?? 0
+        let nose = m.group("nose_region") ?? 0
+        let l: f32 = 0.0
+        let rr: f32 = 0.0
+        let nn: f32 = 0.0
+        for v in 0..m.vertex_count() {
+            let d = face.vertices[v].sub(shape.vertices[v]).length()
+            if m.in_group(v, left_eye) { l = std.f32.max(l, d) }
+            if m.in_group(v, right_eye) { rr = std.f32.max(rr, d) }
+            if m.in_group(v, nose) { nn = std.f32.max(nn, d) }
+        }
+        assert l > 0.001 && rr > 0.001 && l < 0.03 && rr < 0.03
+        assert l / rr < 3.0 && rr / l < 3.0
+        assert nn < l * 0.5
+    }
+}
+
+test "eyes jump a little, drift, and stay near where they look" {
+    provide { std.sys.Host } {
+        let jumps: u64 = 0
+        let seconds: u64 = 0
+        let reach: f32 = 0.0
+        let worst: f32 = 0.0
+        let mean: f32 = 0.0
+        let steps: u64 = 0
+        let tiny: f32 = 1.0
+        for seed in 0..10i64 {
+            let e = be.life.Eyes.born(be.core.Random.seeded(seed))
+            let before = e.gaze()
+            let moving = false
+            for _ in 0..3600 {
+                e.step()
+                let now = e.gaze()
+                let by = std.f32.max((now.up - before.up).abs(), (now.left - before.left).abs())
+                worst = std.f32.max(worst, by)
+                reach = std.f32.max(reach, std.f32.max(now.up.abs(), now.left.abs()))
+                mean += now.left.abs() + now.up.abs()
+                steps += 1
+                // A jump is a step the drift can't make.
+                let jumping = by > 0.0004
+                if jumping && !moving { jumps += 1 }
+                moving = jumping
+                before = now
+            }
+            seconds += 60
+        }
+        // Within about 4.5 degrees, never more than 4.5 degrees in one step (a saccade of 4 degrees is two or three steps).
+        assert reach < 0.082
+        assert worst < 0.08
+        // A few jumps a second: microsaccades are 1 to 2 a second, and the rest add some.
+        let per_second = jumps.to_f32() / seconds.to_f32()
+        assert per_second > 0.7 && per_second < 3.0
+        // About a degree from where they look, on average.
+        assert mean / (steps.to_f32() * 2.0) > 0.003 && mean / (steps.to_f32() * 2.0) < 0.03
+        // The eyes of two people aren't in step.
+        let a = be.life.Eyes.born(be.core.Random.seeded(1))
+        let b = be.life.Eyes.born(be.core.Random.seeded(2))
+        for _ in 0..600 { a.step()
+            b.step() }
+        assert a.gaze().left != b.gaze().left
+        // As a joint's turn: up is a turn about the first axis, backwards.
+        let g = be.life.Gaze { up: 0.1, left: 0.2 }
+        assert g.rotation() == be.core.Vec3.new(-0.1, 0.2, 0.0)
+        let _ = tiny
+    }
+}
+
+test "the eyes turn the way they say they do" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let m = r.m
+        let shape = m.shape([])
+        let left = m.group("left_eye") ?? 0
+        let right = m.group("right_eye") ?? 0
+        // Where the middle of each eye's pupil is, as the eye's joints turn.
+        let g = be.life.Gaze { up: 0.1, left: 0.2 }
+        let r0: Vec<be.core.Vec3> = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+        let r1 = r0.clone()
+        r1[m.joint("left_eye") ?? 0] = g.rotation()
+        r1[m.joint("right_eye") ?? 0] = g.rotation()
+        let a = m.pose(shape, r0, be.core.Vec3.ZERO)
+        let b = m.pose(shape, r1, be.core.Vec3.ZERO)
+        for group in [left, right] {
+            // The vertices at the front of the eye, which is where its pupil is.
+            let middle = be.core.Vec3.ZERO
+            let n: f32 = 0.0
+            for v in 0..m.vertex_count() {
+                if m.in_group(v, group) {
+                    middle = middle.add(a[v])
+                    n += 1.0
+                }
+            }
+            middle = middle.scale(1.0 / n)
+            let by = be.core.Vec3.ZERO
+            let front: f32 = 0.0
+            for v in 0..m.vertex_count() {
+                if m.in_group(v, group) && a[v].z > middle.z + 0.001 {
+                    by = by.add(b[v].sub(a[v]))
+                    front += 1.0
+                }
+            }
+            assert front > 0.0
+            by = by.scale(1.0 / front)
+            assert by.y > 0.00005 && by.x > by.y * 1.2
+        }
+    }
+}
+
+test "breathing eases to effort and back, and is smooth" {
+    provide { std.sys.Host } {
+        let slowest: f32 = 100.0
+        let quickest: f32 = 0.0
+        for seed in 0..30i64 {
+            let b = be.life.Breath.born(be.core.Random.seeded(seed))
+            slowest = std.f32.min(slowest, b.rate())
+            quickest = std.f32.max(quickest, b.rate())
+        }
+        // 12 to 20 a minute at rest.
+        assert slowest > 11.5 && quickest < 20.0 && slowest != quickest
+        let b = be.life.Breath.born(be.core.Random.seeded(7))
+        let rest = b.rate()
+        // At rest: count the breaths in five minutes by the lungs' fullest moments.
+        let before: f32 = 0.0
+        let rising = false
+        let count: u64 = 0
+        let worst: f32 = 0.0
+        for _ in 0..18000 {
+            b.step(0.0)
+            let fill = b.fill()
+            if rising && fill < before && before > 0.9 { count += 1 }
+            worst = std.f32.max(worst, (fill - before).abs())
+            rising = fill > before
+            before = fill
+        }
+        let per_minute = count.to_f32() / 5.0
+        assert per_minute > rest * 0.9 && per_minute < rest * 1.1
+        assert worst < 0.06
+        // Flat out for a minute: 40 to 46 a minute, and about three times as deep. No sudden changes of rate.
+        let depth = b.size()
+        let step: f32 = 0.0
+        let last = b.rate()
+        for _ in 0..3600 {
+            b.step(1.0)
+            step = std.f32.max(step, (b.rate() - last).abs())
+            last = b.rate()
+        }
+        assert b.rate() > 40.0 && b.rate() < 46.0 && b.size() > depth * 2.5 && b.size() < depth * 3.1
+        assert step < 0.25
+        // Rest again: back to where it was in a couple of minutes, but not at once.
+        for _ in 0..600 { b.step(0.0) }
+        assert b.rate() > rest * 1.2
+        for _ in 0..7200 { b.step(0.0) }
+        assert (b.rate() - rest).abs() < rest * 0.02 && (b.size() - depth).abs() < depth * 0.02
+        // Effort out of range is held to its ends; not a number is rest.
+        let c = be.life.Breath.born(be.core.Random.seeded(7))
+        for _ in 0..3600 { c.step(1.0e30) }
+        assert c.rate() < 46.0
+        for _ in 0..3600 { c.step(-5.0) }
+        for _ in 0..7200 { c.step(0.0 / 0.0) }
+        assert (c.rate() - rest).abs() < rest * 0.02
+    }
+}
+
+/// How the person's chest and shoulders are, over `seconds` of breathing in a rest pose and not moving.
+@derive(Copy)
+struct Chest { forward: f32, up: f32, shoulder: f32 }
+
+priv fn chest(r: Rig, seed: i64, effort: f32, seconds: u64) -> Vec<Chest> {
+    let p = be.life.Life.born(seed, r.kit)
+    p.effort = effort
+    p.speed = 2.0
+    // Moving, so that sway is off, and then the breath has settled.
+    for _ in 0..1800 { p.step(r.kit) }
+    let shape = r.m.shape([])
+    let head = r.m.joint("head") ?? 0
+    let arm = r.m.joint("left_arm") ?? 0
+    let out: Vec<Chest> = []
+    for _ in 0..seconds * 60 {
+        p.step(r.kit)
+        let pose = p.layer(r.kit, be.anim.Pose.rest(r.m.joint_count()))
+        let b = r.m.bones(shape, pose.rotations(), pose.root)
+        out.push(Chest { forward: b[head].at.z, up: b[head].at.y, shoulder: b[arm].at.y })
+    }
+    out
+}
+
+priv fn range(v: [Chest], f: Chest -> f32) -> f32 {
+    let low = f(v[0])
+    let high = low
+    for c in v {
+        low = std.f32.min(low, f(c))
+        high = std.f32.max(high, f(c))
+    }
+    high - low
+}
+
+test "breathing is subtle, moves the chest back and the shoulders up, and grows with effort" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let calm = chest(r, 3, 0.0, 30)
+        let hard = chest(r, 3, 1.0, 30)
+        // At rest: a few millimetres at the head, a millimetre or two at the shoulder.
+        let calm_head = range(calm) { c => c.forward }
+        let calm_arm = range(calm) { c => c.shoulder }
+        assert calm_head > 0.002 && calm_head < 0.02
+        // Flat out: more, but still not a lurch.
+        let hard_head = range(hard) { c => c.forward }
+        let hard_arm = range(hard) { c => c.shoulder }
+        assert hard_head > calm_head * 2.0 && hard_head < 0.06
+        assert hard_arm > calm_arm * 2.0 && hard_arm < 0.02
+        // In goes with back and up: the head's furthest back is when the shoulder's highest.
+        let back = calm[0]
+        let high = calm[0]
+        for c in calm {
+            if c.forward < back.forward { back = c }
+            if c.shoulder > high.shoulder { high = c }
+        }
+        assert (back.shoulder - high.shoulder).abs() < calm_arm * 0.35
+    }
+}
+
+test "weight shifts and sway, differently for each person, and not when moving about" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let rest = be.anim.Pose.rest(r.m.joint_count())
+        let across: Vec<Vec<f32>> = []
+        
+        for seed in 0..10i64 {
+            let p = be.life.Life.born(seed, r.kit)
+            let xs: Vec<f32> = []
+            for i in 0..18000u64 {
+                p.step(r.kit)
+                if i % 60 == 0 { xs.push(p.layer(r.kit, rest).root.x) }
+            }
+            let low = xs[0]
+            let high = xs[0]
+            for x in xs {
+                low = std.f32.min(low, x)
+                high = std.f32.max(high, x)
+            }
+            // The hips move a centimetre or two to one side or the other, but no further.
+            assert high - low > 0.008 && high < 0.036 && low > -0.036
+            across.push(xs)
+        }
+        // For every two people, the hips are in different places most of the time.
+        for a in 0..10u64 {
+            for b in a + 1..10 {
+                let apart: u64 = 0
+                for i in 0..across[a].len() { if (across[a][i] - across[b][i]).abs() > 0.001 { apart += 1 } }
+                assert apart * 10 > across[a].len() * 7
+            }
+        }
+        // Two people in the same clip are never the same.
+        let one = be.life.Life.born(1, r.kit)
+        let two = be.life.Life.born(2, r.kit)
+        let clip = r.kit.lib.clip("Idle_Loop") ?? 0
+        let same: u64 = 0
+        for i in 0..1800u64 {
+            one.step(r.kit)
+            two.step(r.kit)
+            let base = r.kit.lib.sample(clip, i.to_f32() / 60.0, true)
+            if i > 60 && turned(one.layer(r.kit, base), two.layer(r.kit, base)) < 0.002 { same += 1 }
+        }
+        assert same * 20 < 1800
+        // Going somewhere: none of it. They go from standing to walking, and the layer is only breathing.
+        let p = be.life.Life.born(1, r.kit)
+        p.speed = 3.0
+        for _ in 0..1200 { p.step(r.kit) }
+        let layered = p.layer(r.kit, rest)
+        assert layered.root == rest.root
+        assert layered.turns[0] == rest.turns[0]
+    }
+}
+
+test "turns about a joint's axes go the way the layers assume" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let shape = r.m.shape([])
+        let head = r.m.joint("head") ?? 0
+        // How far a joint is moved when one other joint is turned by 0.1 about its first, second or third axis.
+        let by = be.core.Vec3.ZERO
+        for side in ["left", "right"] {
+            let pose = be.anim.Pose.rest(r.m.joint_count())
+            be.life.add_turn(mut pose, r.m.joint("${side}_shoulder") ?? 0, -0.1, 0.0, 0.0)
+            let arm = r.m.joint("${side}_arm") ?? 0
+            let b = r.m.bones(shape, pose.rotations(), pose.root)
+            // A shoulder turned backwards about its first axis goes up, about 0.16 m out.
+            assert b[arm].at.y - shape.joints[arm].y > 0.012
+        }
+        for k in 0..3u64 {
+            let pose = be.anim.Pose.rest(r.m.joint_count())
+            be.life.add_turn(mut pose, r.m.joint("spine_2") ?? 0, if k == 0 { 0.1 } else { 0.0 }, if k == 1 { 0.1 } else { 0.0 }, if k == 2 { 0.1 } else { 0.0 })
+            let b = r.m.bones(shape, pose.rotations(), pose.root)
+            by = b[head].at.sub(shape.joints[head])
+            // Sideways tilts the head towards -x, forwards towards +z, and a twist hardly moves it.
+            if k == 0 { assert by.x < -0.02 }
+            if k == 1 { assert by.z > 0.02 }
+            if k == 2 { assert by.x.abs() < 0.01 && by.z.abs() < 0.01 }
+        }
+    }
+}
+
+priv fn along(v: [f32], goal: [f32]) -> f32 {
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    for i in 0..v.len() {
+        a += v[i] * goal[i]
+        b += goal[i] * goal[i]
+    }
+    a / b
+}
+
+test "a face eases into a mood quicker than out of it, and never past it" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let random = be.core.Random.seeded(3)
+        let goal = r.kit.mood(mut random, mood("happy", 1.0))?
+        let f = be.life.Face.new(383)
+        f.aim(goal.clone(), 9.0, 4.5)
+        let before: f32 = 0.0
+        let up: u64 = 0
+        let top: f32 = 0.0
+        let worst: f32 = 0.0
+        for i in 1..400u64 {
+            f.step(r.kit.reach())
+            let s = along(f.now, goal)
+            if s >= 0.9 && up == 0 { up = i }
+            top = std.f32.max(top, s)
+            worst = std.f32.max(worst, s - before)
+            assert s >= before - 0.00001
+            before = s
+        }
+        // 90% of the way in 0.43 s: 26 steps.
+        assert up >= 24 && up <= 28
+        assert top < 1.001 && f.now == goal
+        // No step of more than a sixteenth of the way.
+        assert worst < 0.06
+        let down: u64 = 0
+        f.aim(Vec.filled(383, 0.0), 9.0, 4.5)
+        for i in 1..400u64 {
+            f.step(r.kit.reach())
+            if along(f.now, goal) <= 0.1 && down == 0 { down = i }
+            assert along(f.now, goal) >= -0.001
+        }
+        // 0.87 s: out takes twice as long as in.
+        assert down >= 48 && down <= 56
+        assert f.now == Vec.filled(383, 0.0)
+        // Turned back in the middle of going, it goes on from where it is: no jump.
+        f.aim(goal.clone(), 9.0, 4.5)
+        for _ in 0..10 { f.step(r.kit.reach()) }
+        let mid = along(f.now, goal)
+        f.aim(Vec.filled(383, 0.0), 9.0, 4.5)
+        f.step(r.kit.reach())
+        assert (along(f.now, goal) - mid).abs() < 0.05
+    }
+}
+
+/// The face without the blink.
+priv fn face_of(p: be.life.Life, r: Rig) -> Vec<f32> {
+    let e = p.expression(r.kit)
+    let shut = r.kit.eyes_shut(p.blinking())
+    for i in 0..e.len() { e[i] = e[i] - shut[i] }
+    e
+}
+
+test "a mood is sampled when it changes, and the face stays the one it was" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let p = be.life.Life.born(5, r.kit)
+        p.mood(r.kit, mood("happy", 1.0))?
+        for _ in 0..240 { p.step(r.kit) }
+        let one = face_of(p, r)
+        for _ in 0..240 { p.step(r.kit) }
+        // Four seconds on, it's the same face, to the last digit.
+        assert face_of(p, r) == one
+        assert one != Vec.filled(383, 0.0)
+        // The same kind of mood again is another face.
+        p.mood(r.kit, mood("happy", 1.0))?
+        for _ in 0..300 { p.step(r.kit) }
+        let two = face_of(p, r)
+        assert two != one
+        assert (try p.mood(r.kit, mood("grumpy", 1.0))) is .Err(_)
+        // Neutral goes back to the person's own face.
+        p.mood(r.kit, [])?
+        for _ in 0..600 { p.step(r.kit) }
+        assert face_of(p, r) == Vec.filled(383, 0.0)
+    }
+}
+
+test "every mood moves the face about as far as it should" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let random = be.core.Random.seeded(9)
+        // Names whose raw average is under 2.8 mm are brought up to it, and those over it stay.
+        for (name, want) in [("surprise", 0.0028f32), ("happy", 0.0028), ("disgust", 0.0028), ("wink_left", 0.0028), ("compress_face", 0.00461), ("lips_roll_in", 0.00355)] {
+            let sum: f32 = 0.0
+            let low: f32 = 1.0
+            let high: f32 = 0.0
+            for _ in 0..40 {
+                let a = moved(r, r.kit.mood(mut random, mood(name, 1.0))?)
+                sum += a
+                low = std.f32.min(low, a)
+                high = std.f32.max(high, a)
+            }
+            assert (sum / 40.0 - want).abs() < want * 0.03
+            // Each sample is as far as that, give or take a twentieth: raw ones range from half to double.
+            assert low > want * 0.95 && high < want * 1.05
+        }
+        // Half a mood is half the movement, none is none, and a blend is as strong as its parts.
+        let half = moved(r, r.kit.mood(mut random, mood("happy", 0.5))?)
+        assert half > 0.0012 && half < 0.0016
+        assert r.kit.mood(mut random, mood("happy", 0.0))? == Vec.filled(383, 0.0)
+        assert r.kit.mood(mut random, [])? == Vec.filled(383, 0.0)
+        let both = moved(r, r.kit.mood(mut random, [be.human.Amount { of: "happy", is: 0.5 }, be.human.Amount { of: "surprise", is: 0.5 }])?)
+        assert both > 0.0025 && both < 0.0031
+        // Over the top is no more than all of it.
+        let over = moved(r, r.kit.mood(mut random, mood("happy", 5.0))?)
+        assert over < 0.0030
+    }
+}
+
+test "the face is given when it has changed, and not otherwise" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let p = be.life.Life.born(8, r.kit)
+        // The first time: the neutral face to start from.
+        let first = p.take_face(r.kit)
+        assert first is .Some(_)
+        assert p.take_face(r.kit) is .None
+        let last = first.unwrap_or([])
+        let given: u64 = 0
+        let skipped_worst: f32 = 0.0
+        for _ in 0..3600 {
+            p.step(r.kit)
+            if p.take_face(r.kit) is .Some(e) {
+                given += 1
+                last = e
+            } else {
+                // What it skipped is below what shows: a tenth of a millimetre.
+                let now = p.expression(r.kit)
+                for i in 0..now.len() { now[i] = now[i] - last[i] }
+                skipped_worst = std.f32.max(skipped_worst, moved(r, now))
+            }
+        }
+        // A blink is a dozen steps in two hundred.
+        assert given > 20 && given < 900
+        assert skipped_worst < 0.0001
+        // A mood: given every step while it moves, and not at all once it has stopped.
+        p.mood(r.kit, mood("surprise", 1.0))?
+        let moving: u64 = 0
+        for _ in 0..30 {
+            p.step(r.kit)
+            if p.take_face(r.kit) is .Some(_) { moving += 1 }
+        }
+        assert moving >= 18
+    }
+}
+
+test "feet that are down slide little at any speed, for any legs" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        for v in [0.1f32, 0.3, 0.5, 0.8, 0.94, 1.5, 2.5, 3.5, 4.5, 5.17, 6.5, 7.5, 8.5] {
+            let s = be.life.foot_slide(r.m, r.kit, v, 1.0)
+            assert s.planted > 20
+            // Under a seventh of the speed, and a third of a metre a second: the clips' own feet slide 0.15 jogging and 0.5 at the most.
+            assert s.mean < 0.15 * v + 0.3
+        }
+        // Longer legs go faster for the same speed of clip, and the feet are as still.
+        for legs in [0.8f32, 1.25] {
+            let s = be.life.foot_slide(r.m, r.kit, 2.0 * legs, legs)
+            assert s.mean < 0.15 * 2.0 * legs + 0.3
+        }
+    }
+}
+
+test "the clips are mixed so that they cover the speed asked for, and change smoothly" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let gaits = r.kit.gaits
+        let last_loops: f32 = 0.0
+        let last = be.life.Mix { first: 0, second: 0, amount: 0.0, loops: 0.0 }
+        let v: f32 = 0.0
+        let most_amount: f32 = 0.0
+        let most_loops: f32 = 0.0
+        let n: u64 = 0
+        while v <= 8.9 {
+            let mix = gaits.mix(v)
+            // The weights of idle, walk, jog and sprint.
+            let w = [0.0f32, 0.0, 0.0, 0.0]
+            w[mix.first] += 1.0 - mix.amount
+            w[mix.second] += mix.amount
+            let last_w = [0.0f32, 0.0, 0.0, 0.0]
+            last_w[last.first] += 1.0 - last.amount
+            last_w[last.second] += last.amount
+            if n > 0 {
+                for i in 0..4u64 { most_amount = std.f32.max(most_amount, (w[i] - last_w[i]).abs()) }
+                most_loops = std.f32.max(most_loops, (mix.loops - last_loops).abs())
+            }
+            // The mix's loops a second times its stride is the speed, from the first slow walk up. The stride is each
+            // clip's travel in a loop, mixed as the clips are.
+            if v >= 0.5 {
+                let strides = [0.0f32, gaits.walk_stride(), gaits.jog_stride(), gaits.sprint_stride()]
+                let stride = 0.0
+                for i in 0..4u64 { stride += w[i] * strides[i] }
+                assert (mix.loops * stride - v).abs() < 0.002 * v
+            }
+            // At most two clips are mixed, and the speeds are in order.
+            assert mix.second >= mix.first && mix.amount >= 0.0 && mix.amount <= 1.0
+            last = mix
+            last_loops = mix.loops
+            n += 1
+            v += 0.01
+        }
+        // 0.01 m/s of speed changes nothing by more than 3% of the way, and a loop a second by a few hundredths.
+        assert most_amount < 0.03 && most_loops < 0.03
+        // Standing still is idle alone; flat out is the sprint alone.
+        assert gaits.mix(0.0).amount == 0.0 && gaits.mix(0.0).first == 0
+        assert gaits.mix(8.9).first == 3 && gaits.mix(8.9).amount == 0.0
+        // Not a number is standing still, and too fast is flat out.
+        assert gaits.mix(0.0 / 0.0).first == 0 && gaits.mix(1.0e30).first == 3
+    }
+}
+
+/// How far the left foot is ahead of the hips (z) at a point in the step cycle, at a speed, and the right.
+priv fn feet_ahead(r: Rig, speed: f32, phase: f32) -> (f32, f32) {
+    let shape = r.m.shape([])
+    let pose = r.kit.gaits.pose_at(r.kit.lib, speed, phase, 0.0)
+    let b = r.m.bones(shape, pose.rotations(), pose.root)
+    let lf = r.m.joint("left_foot") ?? 0
+    let rf = r.m.joint("right_foot") ?? 0
+    (b[lf].at.z - b[0].at.z, b[rf].at.z - b[0].at.z)
+}
+
+test "the steps of every speed are in phase" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let gaits = r.kit.gaits
+        let speeds = [gaits.walk_speed(), 1.8, 2.5, 3.5, gaits.jog_speed(), 6.0, gaits.sprint_speed()]
+        let series: Vec<Vec<f32>> = []
+        let rights: Vec<Vec<f32>> = []
+        for v in speeds {
+            let left: Vec<f32> = []
+            let right: Vec<f32> = []
+            for k in 0..24u64 {
+                let (l, rr) = feet_ahead(r, v, k.to_f32() / 24.0)
+                left.push(l)
+                right.push(rr)
+            }
+            series.push(left)
+            rights.push(right)
+            // The middle of the left foot's time down is at 0: the foot is going back relative to the hips,
+            // as a foot on the ground does.
+            let (before, _) = feet_ahead(r, v, -0.02)
+            let (after, _) = feet_ahead(r, v, 0.02)
+            assert after < before - 0.01
+        }
+        // The left foot is forward and back at the same moments in every speed, and the other way half a cycle on.
+        for a in 0..series.len() {
+            for b in a + 1..series.len() {
+                let same = correlation(series[a], series[b])
+                assert same > 0.7
+                let half: Vec<f32> = []
+                for k in 0..24u64 { half.push(series[b][(k + 12) % 24]) }
+                assert correlation(series[a], half) < -0.5
+                // And the right, which is not quite half a cycle behind in every clip, but about.
+                assert correlation(rights[a], rights[b]) > 0.7
+            }
+        }
+    }
+}
+
+priv fn correlation(a: [f32], b: [f32]) -> f32 {
+    let ma: f32 = 0.0
+    let mb: f32 = 0.0
+    for i in 0..a.len() {
+        ma += a[i]
+        mb += b[i]
+    }
+    ma = ma / a.len().to_f32()
+    mb = mb / a.len().to_f32()
+    let ab: f32 = 0.0
+    let aa: f32 = 0.0
+    let bb: f32 = 0.0
+    for i in 0..a.len() {
+        ab += (a[i] - ma) * (b[i] - mb)
+        aa += (a[i] - ma) * (a[i] - ma)
+        bb += (b[i] - mb) * (b[i] - mb)
+    }
+    ab / std.f32.sqrt(aa * bb)
+}
+
+test "the ground speed follows the speed asked for, no faster than a person can" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let g = be.life.Gait.born()
+        let last: f32 = 0.0
+        let fastest: f32 = 0.0
+        let slowest: f32 = 0.0
+        for i in 0..3000u64 {
+            let wanted = if i < 600 { 0.0 } else if i < 1500 { 5.0 } else { 0.0 }
+            g.step(r.kit.gaits, wanted, 1.0)
+            fastest = std.f32.max(fastest, g.speed - last)
+            slowest = std.f32.min(slowest, g.speed - last)
+            last = g.speed
+            if i == 1499 { assert (g.speed - 5.0).abs() < 0.001 }
+        }
+        // 5 m/s² on the way up (a sixtieth of a second at a time), 8 on the way down, and it gets there.
+        assert fastest < 5.0 / 60.0 + 0.0001 && fastest > 5.0 / 60.0 - 0.0001
+        assert slowest > -8.0 / 60.0 - 0.0001 && slowest < -8.0 / 60.0 + 0.0001
+        assert g.speed == 0.0
+        // Longer legs go further for the same clips: the clips' speed times the ratio.
+        let tall = be.life.Gait.born()
+        for _ in 0..3000 { tall.step(r.kit.gaits, 4.0, 1.25) }
+        assert (tall.speed - 4.0).abs() < 0.001
+        for _ in 0..3000 { tall.step(r.kit.gaits, 40.0, 1.25) }
+        assert tall.speed < r.kit.gaits.top_speed() * 1.25 + 0.001 && tall.speed > r.kit.gaits.sprint_speed() * 1.25
+    }
+}
+
+test "nothing jumps between steps" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let rest = be.anim.Pose.rest(r.m.joint_count())
+        let worst_layer: f32 = 0.0
+        let worst_root: f32 = 0.0
+        let worst_walk: f32 = 0.0
+        let worst_face: f32 = 0.0
+        let worst_speed: f32 = 0.0
+        for seed in 0..3i64 {
+            let p = be.life.Life.born(seed, r.kit)
+            let before = p.layer(r.kit, rest)
+            let walked = p.walk(r.kit)
+            let face = p.expression(r.kit)
+            let speed: f32 = 0.0
+            for i in 0..3600u64 {
+                // Stand, speed up to a sprint and slow down again, breathing hard and changing mood now and then.
+                p.speed = if i < 600 { 0.0 } else if i < 1500 { 1.0 + (i - 600).to_f32() / 120.0 } else if i < 1800 { 8.0 } else { 0.0 }
+                p.effort = if i < 900 { 0.0 } else if i < 2400 { 1.0 } else { 0.0 }
+                p.stress = if i > 2000 { 1.0 } else { 0.0 }
+                if i % 400 == 100 { p.mood(r.kit, mood(if i % 800 == 100 { "surprise" } else { "happy" }, 1.0))? }
+                if i % 400 == 300 { p.mood(r.kit, [])? }
+                p.step(r.kit)
+                let now = p.layer(r.kit, rest)
+                worst_layer = std.f32.max(worst_layer, turned(now, before))
+                worst_root = std.f32.max(worst_root, now.root.sub(before.root).length())
+                before = now
+                let w = p.walk(r.kit)
+                worst_walk = std.f32.max(worst_walk, turned(w, walked))
+                walked = w
+                let f = p.expression(r.kit)
+                let diff: Vec<f32> = []
+                for k in 0..f.len() { diff.push(f[k] - face[k]) }
+                worst_face = std.f32.max(worst_face, r.kit.face_size(diff))
+                face = f
+                worst_speed = std.f32.max(worst_speed, (p.ground_speed() - speed).abs())
+                speed = p.ground_speed()
+            }
+        }
+        // The layers: a tenth of a degree and a millimetre a step.
+        assert worst_layer < 0.003 && worst_root < 0.001
+        // The clips' own knees swing a half a radian in a step at a jog.
+        assert worst_walk < 0.7
+        // The face: a blink is the quickest, about 3 mm of the face's average in a step at the most.
+        assert worst_face < 0.004
+        assert worst_speed < 8.0 / 60.0 + 0.0001
+    }
+}
+
+
+test "extreme inputs give numbers, not nonsense" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let nan: f32 = 0.0 / 0.0
+        let inf: f32 = 1.0 / 0.0
+        let odd = [nan, inf, -inf, 1.0e30, -1.0e30, 0.0, 1.0, -3.0, 1.0e-30]
+        let n = odd.len()
+        for i in 0..n * 3 {
+            let p = be.life.Life.born(i.to_i64(), r.kit)
+            p.speed = odd[i % n]
+            p.effort = odd[(i * 2 + 1) % n]
+            p.stress = odd[(i * 3 + 2) % n]
+            p.alertness = odd[(i + 4) % n]
+            p.legs = odd[(i * 5 + 3) % n]
+            p.mood(r.kit, [be.human.Amount { of: "surprise", is: odd[i % n] }, be.human.Amount { of: "happy", is: odd[(i + 5) % n] }])?
+            for t in 0..400u64 {
+                p.step(r.kit)
+                if t % 20 == 0 {
+                    assert all_finite(p.expression(r.kit))
+                    assert sound(p.body(r.kit)) && sound(p.walk(r.kit))
+                    assert sound(p.layer(r.kit, be.anim.Pose.rest(r.m.joint_count())))
+                    let g = p.eyes()
+                    assert finite(g.up) && finite(g.left) && finite(p.blinking()) && p.blinking() <= 1.0
+                    let (rate, depth) = p.breaths()
+                    assert rate > 5.0 && rate < 50.0 && finite(depth) && depth < 10.0
+                    assert p.ground_speed() >= 0.0 && p.ground_speed() < 12.0
+                }
+            }
+        }
+        // The same of the parts alone.
+        let b = be.life.Blink.born(be.core.Random.seeded(1))
+        for _ in 0..1000 { b.step(nan, inf) }
+        assert finite(b.amount)
+        let g = be.life.Gait.born()
+        for _ in 0..100 { g.step(r.kit.gaits, nan, nan) }
+        assert g.speed == 0.0
+        let f = be.life.Face.new(383)
+        f.aim(Vec.filled(383, 1.0), 9.0, 4.5)
+        for _ in 0..600 { f.step(r.kit.reach()) }
+        assert f.now == Vec.filled(383, 1.0)
+        assert all_finite(r.kit.eyes_shut(nan)) && all_finite(r.kit.eyes_shut(inf))
+    }
+}
+
+test "everything goes back to rest" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let p = be.life.Life.born(12, r.kit)
+        let (rest_rate, rest_depth) = p.breaths()
+        // Flat out, frightened, and surprised, for twenty seconds.
+        p.speed = 8.0
+        p.effort = 1.0
+        p.stress = 1.0
+        p.alertness = 1.0
+        p.legs = 1.2
+        p.mood(r.kit, mood("surprise", 1.0))?
+        for _ in 0..1200 { p.step(r.kit) }
+        let (hard_rate, hard_depth) = p.breaths()
+        assert hard_rate > 40.0 && hard_depth > rest_depth * 2.5 && p.ground_speed() > 7.0
+        assert p.expression(r.kit) != Vec.filled(383, 0.0)
+        // Then nothing at all, for three minutes.
+        p.speed = 0.0
+        p.effort = 0.0
+        p.stress = 0.0
+        p.alertness = 0.5
+        p.mood(r.kit, [])?
+        for _ in 0..10800 { p.step(r.kit) }
+        let (rate, depth) = p.breaths()
+        assert (rate - rest_rate).abs() < rest_rate * 0.02 && (depth - rest_depth).abs() < rest_depth * 0.02
+        assert p.ground_speed() == 0.0
+        let mix = r.kit.gaits.mix(p.ground_speed())
+        assert mix.first == 0 && mix.amount == 0.0
+        assert face_of(p, r) == Vec.filled(383, 0.0)
+        // They're standing and swaying again.
+        let fidgeted: f32 = 0.0
+        for _ in 0..600 {
+            p.step(r.kit)
+            fidgeted = std.f32.max(fidgeted, std.f32.abs(p.layer(r.kit, be.anim.Pose.rest(r.m.joint_count())).root.x))
+        }
+        assert fidgeted < 0.036
+        let g = p.eyes()
+        assert g.up.abs() < 0.082 && g.left.abs() < 0.082
+        // The blinks are as often as a calm person's: the last five minutes' count, as `blinks` counts them.
+        let count: u64 = 0
+        let before: f32 = 0.0
+        for _ in 0..18000 {
+            p.step(r.kit)
+            if before == 0.0 && p.blinking() > 0.0 { count += 1 }
+            before = p.blinking()
+        }
+        assert count > 40 && count < 140
+    }
+}
+
+priv fn nonzero(v: [f32]) -> u64 {
+    let n: u64 = 0
+    for x in v { if x != 0.0 { n += 1 } }
+    n
+}
+
+test "a mood has few numbers to express, and a blink is the headset's eyes_closed" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let random = be.core.Random.seeded(11)
+        let numbers: u64 = 0
+        let alike: f32 = 0.0
+        let first = r.kit.mood(mut random, mood("happy", 1.0))?
+        for _ in 0..40 {
+            let face = r.kit.mood(mut random, mood("happy", 1.0))?
+            numbers += nonzero(face)
+            // The same kind of face, not the same face.
+            alike += correlation(face, first) / 40.0
+            assert face != first
+        }
+        assert alike > 0.3 && alike < 0.99
+        // Numbers that hardly move the face are left out.
+        assert numbers / 40 < 383 * 3 / 4 && numbers / 40 > 5
+        // The blink is that headset's two eyes_closed, to a tenth of a millimetre, and a few numbers of it.
+        let headset = be.human.Net.load(std.sys.Fs.read("$FIXTURES/headset.benet")?)?
+        let full: Vec<f32> = Vec.filled(383, 0.0)
+        for side in ["eyes_closed_l", "eyes_closed_r"] {
+            let inputs: Vec<f32> = Vec.filled(headset.input_names.len(), 0.0)
+            for i in 0..inputs.len() { if headset.input_names[i] == side { inputs[i] = 1.0 } }
+            let out = headset.run(inputs)
+            for i in 0..383 { full[i] = full[i] + out[i] }
+        }
+        let shut = r.kit.eyes_shut(1.0)
+        assert nonzero(shut) < 100 && nonzero(shut) > 5
+        let a = be.human.Shape { vertices: r.m.shape([]).vertices, joints: r.m.shape([]).joints }
+        let b = be.human.Shape { vertices: r.m.shape([]).vertices, joints: r.m.shape([]).joints }
+        r.m.express(mut a, shut)
+        r.m.express(mut b, full)
+        for v in 0..a.vertices.len() { assert a.vertices[v].sub(b.vertices[v]).length() < 0.0002 }
+    }
+}
+
+test "the feet stay where they are while the hips shift over them" {
+    provide { std.sys.Host } {
+        let r = rig()?
+        let shape = r.m.shape([])
+        let lf = r.m.joint("left_foot") ?? 0
+        let rf = r.m.joint("right_foot") ?? 0
+        let idle = r.kit.lib.clip("Idle_Loop") ?? 0
+        let worst: f32 = 0.0
+        let hips_moved: f32 = 0.0
+        let up: f32 = 0.0
+        for seed in 0..4i64 {
+            let p = be.life.Life.born(seed, r.kit)
+            for i in 0..7200u64 {
+                p.step(r.kit)
+                if i % 30 == 0 {
+                    let base = r.kit.lib.sample(idle, i.to_f32() / 60.0, true)
+                    let layered = p.layer(r.kit, base)
+                    let a = r.m.bones(shape, base.rotations(), base.root)
+                    let b = r.m.bones(shape, layered.rotations(), layered.root)
+                    hips_moved = std.f32.max(hips_moved, (b[0].at.x - a[0].at.x).abs())
+                    for f in [lf, rf] {
+                        worst = std.f32.max(worst, (b[f].at.x - a[f].at.x).abs())
+                        up = std.f32.max(up, (b[f].at.y - a[f].at.y).abs())
+                    }
+                }
+            }
+        }
+        // The hips go a centimetre or two, the feet about 2 mm.
+        assert hips_moved > 0.01 && worst < 0.004 && up < 0.003
+    }
+}

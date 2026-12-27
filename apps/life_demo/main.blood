@@ -1,0 +1,427 @@
+/// Run tools/human/build.sh and tools/anim/build.sh once, then `blood run --release life_demo.main`, or
+/// `blood run --release life_demo.main -- measure`.
+namespace life_demo
+
+priv const BODY: str = "assets/human/body.behuman"
+priv const HEAD: str = "assets/human/head.behuman"
+priv const FACES: str = "assets/human/faces.benet"
+priv const HEADSET: str = "assets/human/headset.benet"
+priv const CLIPS: str = "assets/anim/ual.beanim"
+
+priv struct Stuff {
+    body: be.human.Model
+    head: be.human.Model
+    kit: be.life.Kit
+    headset: be.human.Net
+}
+
+priv fn material_name(material: be.human.Material) -> str {
+    match material {
+        .Skin => "skin"
+        .LeftEyeInside => "left_eye_inside"
+        .LeftEyeOutside => "left_eye_outside"
+        .RightEyeInside => "right_eye_inside"
+        .RightEyeOutside => "right_eye_outside"
+        .Teeth => "teeth"
+        .Tongue => "tongue"
+    }
+}
+
+/// `vertices` of `m` for an OBJ file, starting numbering after `first` vertices already written.
+priv fn obj_part(mut out: std.bytes.Bytes, m: be.human.Model, vertices: [be.core.Vec3], first_vertex: u64, first_corner: u64) {
+    for v in vertices { out.push_str("v ${v.x} ${v.y} ${v.z}\n") }
+    for n in m.normals(vertices) { out.push_str("vn ${n.x} ${n.y} ${n.z}\n") }
+    for c in m.corners { out.push_str("vt ${c.u} ${c.v}\n") }
+    for part in m.parts {
+        out.push_str("usemtl ${material_name(part.material)}\n")
+        for i in part.first..part.first + part.count {
+            let index = m.indices[i].to_u64()
+            let vertex = first_vertex + m.corners[index].vertex.to_u64() + 1
+            out.push_str("${if i % 3 == 0 { "f" } else { "" }} $vertex/${first_corner + index + 1}/$vertex${if i % 3 == 2 { "\n" } else { "" }}")
+        }
+    }
+}
+
+priv fn load_model(path: str) -> be.human.Model needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.eprintln("$path isn't there: run tools/human/build.sh and tools/anim/build.sh first")
+        fail Failed {}
+    }
+    let file = std.sys.Fs.read(path)?
+    be.human.Model.load(file) catch {
+        be.human.BadModel { why } => {
+            std.sys.Stdio.eprintln("$path: $why")
+            fail Failed {}
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Failed {}
+
+priv fn load() -> Stuff needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Failed } {
+    let body = load_model(BODY)?
+    let head = load_model(HEAD)?
+    let faces_file = std.sys.Fs.read(FACES)?
+    let faces = be.human.Net.load(faces_file) catch { be.human.BadModel { why } => {
+        std.sys.Stdio.eprintln("$FACES: $why")
+        fail Failed {}
+    } }
+    let headset_file = std.sys.Fs.read(HEADSET)?
+    let headset = be.human.Net.load(headset_file) catch { be.human.BadModel { why } => {
+        std.sys.Stdio.eprintln("$HEADSET: $why")
+        fail Failed {}
+    } }
+    let clips_file = std.sys.Fs.read(CLIPS)?
+    let lib = be.anim.Library.load(clips_file) catch { be.anim.BadAnim { why } => {
+        std.sys.Stdio.eprintln("$CLIPS: $why")
+        fail Failed {}
+    } }
+    let kit = be.life.Kit.make(body, faces, headset, lib) catch { be.life.Missing { what } => {
+        std.sys.Stdio.eprintln("the files don't fit: $what")
+        fail Failed {}
+    } }
+    Stuff { body, head, kit, headset }
+}
+
+priv fn millis(from: u64, to: u64) -> f64 { (to - from).to_f64() / 1000000.0 }
+
+priv fn mood(name: str, amount: f32) -> Vec<be.human.Amount> { [be.human.Amount { of: name.clone(), is: amount }] }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let started = std.perf.now_ns()
+    let stuff = load() catch {
+        Failed {} => return 1
+        _ => ?
+    }
+    std.sys.Stdio.write_out("loaded in ${millis(started, std.perf.now_ns())} ms\n")?
+    std.sys.Fs.make_dir_all("out")?
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "measure" { return measure(stuff)? }
+    if args.len() > 0 && args[0] == "moods" { return moods(stuff)? }
+    let _ = faces(stuff) catch {
+        be.human.UnknownInput { name } => {
+            std.sys.Stdio.eprintln("no mood $name")
+            return 1
+        }
+        _ => ?
+    }
+    idle_people(stuff)?
+}
+
+/// One face, going from neutral to happy, blinking, and to surprised and back: every frame is the face as `Life` has it.
+priv fn faces(s: Stuff) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, be.human.UnknownInput } {
+    let random = be.core.Random.seeded(2027)
+    let shape = s.head.shape(s.head.random_identity(mut random, 0.6))
+    let p = be.life.Life.born(7, s.kit)
+    let none: Vec<be.core.Vec3> = []
+    let frame: u64 = 0
+    let clock: u64 = 0
+    let log = "faces:"
+    // (name, seconds after the mood changed)
+    let plan: Vec<(str, f32)> = [("neutral", 0.0), ("happy", 0.1), ("happy", 0.2), ("happy", 0.4), ("happy", 1.5), ("blink", 0.0), ("surprise", 0.1), ("surprise", 0.2), ("surprise", 0.4), ("surprise", 1.5), ("neutral", 0.3), ("neutral", 0.9), ("neutral", 2.5)]
+    for step in plan {
+        let (what, after) = step
+        // A mood changes at the first of its frames, and the frames after it are later in the same mood.
+        if what == "happy" && after == 0.1 { p.mood(s.kit, mood("happy", 1.0))? }
+        if what == "surprise" && after == 0.1 { p.mood(s.kit, mood("surprise", 1.0))? }
+        if what == "neutral" && after == 0.3 { p.mood(s.kit, [])? }
+        let wanted = (after * 60.0).to_u64()
+        if after == 0.1 || (what == "neutral" && after == 0.3) { clock = 0 }
+        let steps = if what == "neutral" && after == 0.0 { 60 } else if wanted > clock { wanted - clock } else { 0 }
+        if what != "blink" { clock = wanted }
+        // Frames that aren't blinks are for when the eyes are open.
+        if what == "blink" {
+            // Three frames of a blink: closing, shut, opening.
+            let seen_shut = false
+            let got: u64 = 0
+            let guard: u64 = 0
+            while got < 3 && guard < 6000 {
+                p.step(s.kit)
+                guard += 1
+                let a = p.blinking()
+                let take = (got == 0 && a > 0.3) || (got == 1 && a > 0.98) || (got == 2 && seen_shut && a < 0.6)
+                if a > 0.98 { seen_shut = true }
+                if take {
+                    save_face(s, p, shape, "out/face_${frame}_blink_${got}.obj", none)?
+                    log.push(" blink$got=$a")
+                    got += 1
+                }
+            }
+            frame += 1
+            continue
+        }
+        for _ in 0..steps { p.step(s.kit) }
+        // Wait out a blink so the eyes are open in this frame.
+        let guard: u64 = 0
+        while p.blinking() > 0.0 && guard < 100 {
+            p.step(s.kit)
+            guard += 1
+        }
+        save_face(s, p, shape, "out/face_${frame}_${what}.obj", none)?
+        frame += 1
+    }
+    std.sys.Stdio.write_out("$log\nsaved $frame face frames, out/face_N_*.obj\n")?
+    0
+}
+
+priv fn save_face(s: Stuff, p: be.life.Life, shape: be.human.Shape, path: str, none: [be.core.Vec3]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let face = be.human.Shape { vertices: shape.vertices.clone(), joints: shape.joints.clone() }
+    s.head.express(mut face, p.expression(s.kit))
+    // The eyes' small turns, on the head's eye joints.
+    let turns: Vec<be.core.Vec3> = Vec.filled(s.head.joint_count(), be.core.Vec3.ZERO)
+    let g = p.eyes().rotation()
+    turns[s.head.joint("left_eye") ?? 0] = g
+    turns[s.head.joint("right_eye") ?? 0] = g
+    let out = std.bytes.Bytes.new()
+    obj_part(mut out, s.head, s.head.pose(face, turns, be.core.Vec3.ZERO), 0, 0)
+    std.sys.Fs.write(path, out.into_vec())?
+}
+
+/// Three people with the same shape in the same idle clip, from the same moment of it: all that differs is what `Life` does.
+priv fn idle_people(s: Stuff) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let random = be.core.Random.seeded(2027)
+    let shape = s.body.shape(s.body.random_identity(mut random, 0.6))
+    let legs = s.kit.lib.leg_ratio(s.body, shape)
+    let idle = s.kit.lib.clip("Idle_Loop") ?? 0
+    let people: Vec<be.life.Life> = []
+    for seed in [1i64, 2, 3] {
+        let p = be.life.Life.born(seed, s.kit)
+        p.legs = legs
+        people.push(p)
+    }
+    let faces: Vec<be.human.Shape> = []
+    for _ in 0..3u64 { faces.push(be.human.Shape { vertices: shape.vertices.clone(), joints: shape.joints.clone() }) }
+    let cost_step: u64 = 0
+    let cost_pose: u64 = 0
+    let cost_face: u64 = 0
+    let faced: u64 = 0
+    let frames: u64 = 0
+    let seconds: Vec<u64> = [3u64, 9, 15, 21].to_vec()
+    let steps: u64 = 21 * 60 + 1
+    for i in 0..steps {
+        for p in mut people {
+            let t0 = std.perf.now_ns()
+            p.step(s.kit)
+            cost_step += std.perf.now_ns() - t0
+        }
+        if i % 60 == 0 && seconds.contains(i / 60) {
+            let t = (i / 60).to_f32()
+            let out = std.bytes.Bytes.new()
+            let vertices_before: u64 = 0
+            let corners_before: u64 = 0
+            for k in 0..3u64 {
+                let p = people[k]
+                let t0 = std.perf.now_ns()
+                // The clip at its own time, and the person on top of it.
+                let base = s.kit.lib.sample(idle, t, true).stride(legs)
+                let pose = p.layer(s.kit, base)
+                let turns = pose.rotations()
+                let g = p.eyes().rotation()
+                turns[s.body.joint("left_eye") ?? 0] = turns[s.body.joint("left_eye") ?? 0].add(g)
+                turns[s.body.joint("right_eye") ?? 0] = turns[s.body.joint("right_eye") ?? 0].add(g)
+                let t1 = std.perf.now_ns()
+                let face = faces[k]
+                if p.take_face(s.kit) is .Some(e) {
+                    faces[k] = be.human.Shape { vertices: shape.vertices.clone(), joints: shape.joints.clone() }
+                    s.body.express(mut faces[k], e)
+                    face = faces[k]
+                    faced += 1
+                }
+                let t2 = std.perf.now_ns()
+                cost_pose += t1 - t0
+                cost_face += t2 - t1
+                let at = be.core.Vec3.new((k.to_f32() - 1.0) * 1.1, 0.0, 0.0)
+                obj_part(mut out, s.body, s.body.pose(face, turns, pose.root.add(at)), vertices_before, corners_before)
+                vertices_before += s.body.vertex_count()
+                corners_before += s.body.corners.len()
+            }
+            std.sys.Fs.write("out/idle_${i / 60}s.obj", out.into_vec())?
+            frames += 1
+        }
+    }
+    let people_steps = (steps * 3).to_f64()
+    std.sys.Stdio.write_out("idle: ${millis(0, cost_step) * 1000.0 / people_steps} us a person's step; ")?
+    std.sys.Stdio.write_out("the pose layer ${millis(0, cost_pose) * 1000.0 / (frames * 3).to_f64()} us; ")?
+    std.sys.Stdio.write_out("$faced faces made, ${if faced > 0 { millis(0, cost_face) / faced.to_f64() } else { 0.0 }} ms each\n")?
+    std.sys.Stdio.write_out("saved out/idle_Ns.obj, three people each\n")?
+    0
+}
+
+/// Five faces of each of a few moods, for a look at how alike they are: out/mood_<name>_<n>.obj.
+priv fn moods(s: Stuff) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let random = be.core.Random.seeded(2027)
+    let shape = s.head.shape(s.head.random_identity(mut random, 0.6))
+    for name in ["happy", "surprise", "disgust", "corners_down", "snarl", "squint"] {
+        for k in 0..5u64 {
+            let face = s.kit.mood(mut random, mood(name, 1.0)) catch { be.human.UnknownInput => return 1 }
+            let moved = be.human.Shape { vertices: shape.vertices.clone(), joints: shape.joints.clone() }
+            s.head.express(mut moved, face)
+            let out = std.bytes.Bytes.new()
+            obj_part(mut out, s.head, s.head.pose(moved, [], be.core.Vec3.ZERO), 0, 0)
+            std.sys.Fs.write("out/mood_${name}_$k.obj", out.into_vec())?
+        }
+    }
+    std.sys.Stdio.write_out("saved out/mood_<name>_<n>.obj\n")?
+    0
+}
+
+priv fn correlation(a: [f32], b: [f32]) -> f32 {
+    let ma: f32 = 0.0
+    let mb: f32 = 0.0
+    for i in 0..a.len() {
+        ma += a[i]
+        mb += b[i]
+    }
+    ma = ma / a.len().to_f32()
+    mb = mb / a.len().to_f32()
+    let ab: f32 = 0.0
+    let aa: f32 = 0.0
+    let bb: f32 = 0.0
+    for i in 0..a.len() {
+        ab += (a[i] - ma) * (b[i] - mb)
+        aa += (a[i] - ma) * (a[i] - ma)
+        bb += (b[i] - mb) * (b[i] - mb)
+    }
+    ab / std.f32.sqrt(aa * bb)
+}
+
+priv fn mm(x: f32) -> f32 { x * 1000.0 }
+
+/// The numbers behind the people: how far each mood moves a face, with and without the strength `Kit.mood` gives it,
+/// then what the clips do on real feet, and what a person costs.
+priv fn measure(s: Stuff) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let random = be.core.Random.seeded(77)
+    let shape = s.body.shape([])
+    let mask = s.body.group("hockey_mask") ?? 0
+    let head_shape = s.head.shape([])
+    let head_mask = s.head.group("hockey_mask") ?? 0
+    std.sys.Stdio.write_out("moods, mm the face moves on average (low and high are the weakest and strongest tenth of 100 samples)\n")?
+    std.sys.Stdio.write_out("name  raw: body mean low high peak, head mean | kit.mood: mean low high peak\n")?
+    for name in s.kit.faces.input_names {
+        let raw = be.life.spread(s.body, shape, mask, s.kit.faces, name, 1.0, 100, mut random) catch { be.human.UnknownInput => return 1 }
+        let head = be.life.spread(s.head, head_shape, head_mask, s.kit.faces, name, 1.0, 100, mut random) catch { be.human.UnknownInput => return 1 }
+        let made: Vec<Vec<f32>> = []
+        for _ in 0..100u64 { made.push(s.kit.mood(mut random, mood(name, 1.0)) catch { be.human.UnknownInput => return 1 }) }
+        let now = be.life.spread_of(s.body, shape, mask, made)
+        std.sys.Stdio.write_out("$name  ${mm(raw.mean)} ${mm(raw.low)} ${mm(raw.high)} ${mm(raw.peak)}, ${mm(head.mean)} | ${mm(now.mean)} ${mm(now.low)} ${mm(now.high)} ${mm(now.peak)}\n")?
+    }
+
+    // How alike a mood's faces are to its mean face (correlation of the 383 numbers), raw and as `Kit.mood` makes them.
+    for name in ["happy", "surprise", "corners_down", "snarl"] {
+        let typical: Vec<f32> = Vec.filled(383, 0.0)
+        for _ in 0..300u64 {
+            let c = s.kit.faces.sample(mut random, mood(name, 1.0)) catch { be.human.UnknownInput => return 1 }
+            for i in 0..383 { typical[i] = typical[i] + c[i] / 300.0 }
+        }
+        let raw: f32 = 0.0
+        let made: f32 = 0.0
+        for _ in 0..100u64 {
+            raw += correlation(s.kit.faces.sample(mut random, mood(name, 1.0)) catch { be.human.UnknownInput => return 1 }, typical) / 100.0
+            made += correlation(s.kit.mood(mut random, mood(name, 1.0)) catch { be.human.UnknownInput => return 1 }, typical) / 100.0
+        }
+        std.sys.Stdio.write_out("$name: faces correlate with the mean face $raw raw, $made as made\n")?
+    }
+
+    // Rates over 50 people, ten minutes each.
+    let blink_low: f32 = 100.0
+    let blink_high: f32 = 0.0
+    let blink_sum: f32 = 0.0
+    let rest_low: f32 = 100.0
+    let rest_high: f32 = 0.0
+    let gaze_far: f32 = 0.0
+    for seed in 0..50i64 {
+        let b = be.life.Blink.born(be.core.Random.seeded(seed))
+        let count: u64 = 0
+        let before: f32 = 0.0
+        for _ in 0..36000u64 {
+            b.step(0.5, 0.0)
+            if before == 0.0 && b.amount > 0.0 { count += 1 }
+            before = b.amount
+        }
+        let rate = count.to_f32() / 10.0
+        blink_low = std.f32.min(blink_low, rate)
+        blink_high = std.f32.max(blink_high, rate)
+        blink_sum += rate
+        let breath = be.life.Breath.born(be.core.Random.seeded(seed))
+        rest_low = std.f32.min(rest_low, breath.rate())
+        rest_high = std.f32.max(rest_high, breath.rate())
+        let eyes = be.life.Eyes.born(be.core.Random.seeded(seed))
+        for _ in 0..3600u64 {
+            eyes.step()
+            gaze_far = std.f32.max(gaze_far, std.f32.max(eyes.gaze().up.abs(), eyes.gaze().left.abs()))
+        }
+    }
+    std.sys.Stdio.write_out("blinks a minute over 50 people: ${blink_low} to ${blink_high}, mean ${blink_sum / 50.0}\n")?
+    std.sys.Stdio.write_out("breaths a minute at rest over 50 people: ${rest_low} to ${rest_high}; eyes at the furthest ${gaze_far * 57.29578} degrees\n")?
+
+    // The clips on real feet.
+    let g = s.kit.gaits
+    std.sys.Stdio.write_out("clips go at walk ${g.walk_speed()}, jog ${g.jog_speed()}, sprint ${g.sprint_speed()} m/s, with strides ${g.walk_stride()}, ${g.jog_stride()}, ${g.sprint_stride()} m\n")?
+    for v in [0.1f32, 0.3, 0.5, 0.94, 1.5, 2.5, 3.5, 4.5, 5.17, 6.5, 7.96, 8.9] {
+        let m = g.mix(v)
+        let slide = be.life.foot_slide(s.body, s.kit, v, 1.0)
+        std.sys.Stdio.write_out("speed $v: clips ${m.first} and ${m.second} by ${m.amount}, ${m.loops} loops a second; feet slide ${slide.mean} m/s on average, worst ${slide.worst} (${slide.planted} steps down)\n")?
+    }
+    for legs in [0.85f32, 1.15] {
+        let slide = be.life.foot_slide(s.body, s.kit, 3.0 * legs, legs)
+        std.sys.Stdio.write_out("legs $legs at ${3.0 * legs} m/s: feet slide ${slide.mean} m/s on average, worst ${slide.worst}\n")?
+    }
+
+    // What a person costs.
+    let p = be.life.Life.born(1, s.kit)
+    p.speed = 3.0
+    let t0 = std.perf.now_ns()
+    for _ in 0..6000u64 { p.step(s.kit) }
+    let t1 = std.perf.now_ns()
+    let used: f32 = 0.0
+    for _ in 0..6000u64 {
+        p.step(s.kit)
+        used += p.body(s.kit).root.y
+    }
+    let t2 = std.perf.now_ns()
+    p.mood(s.kit, mood("surprise", 1.0)) catch { be.human.UnknownInput => return 1 }
+    for _ in 0..600u64 { p.step(s.kit) }
+    let hard = p.expression(s.kit)
+    let in_a_mood: u64 = 0
+    for c in hard { if c != 0.0 { in_a_mood += 1 } }
+    std.sys.Stdio.write_out("a mood's face uses $in_a_mood of 383 numbers\n")?
+    let t3 = std.perf.now_ns()
+    for _ in 0..50u64 {
+        let face = be.human.Shape { vertices: shape.vertices.clone(), joints: shape.joints.clone() }
+        s.body.express(mut face, hard.clone())
+        used += face.vertices[0].x
+    }
+    let t4 = std.perf.now_ns()
+    for _ in 0..50u64 {
+        let face = be.human.Shape { vertices: shape.vertices.clone(), joints: shape.joints.clone() }
+        s.body.express(mut face, s.kit.eyes_shut(1.0))
+        used += face.vertices[0].x
+    }
+    let t5 = std.perf.now_ns()
+    // How much of the lids' numbers are kept, and what the rest would have done.
+    let kept: u64 = 0
+    let shut = s.kit.eyes_shut(1.0)
+    for c in shut { if c != 0.0 { kept += 1 } }
+    let full: Vec<f32> = Vec.filled(383, 0.0)
+    for side in ["eyes_closed_l", "eyes_closed_r"] {
+        let inputs: Vec<f32> = Vec.filled(s.headset.noise + s.headset.input_names.len(), 0.0)
+        for i in 0..s.headset.input_names.len() { if s.headset.input_names[i] == side { inputs[s.headset.noise + i] = 1.0 } }
+        let out = s.headset.run(inputs)
+        for q in 0..383u64 { full[q] = full[q] + out[q] }
+    }
+    let a = be.human.Shape { vertices: shape.vertices.clone(), joints: shape.joints.clone() }
+    let b = be.human.Shape { vertices: shape.vertices.clone(), joints: shape.joints.clone() }
+    s.body.express(mut a, shut)
+    s.body.express(mut b, full)
+    let worst: f32 = 0.0
+    let total: f32 = 0.0
+    for v in 0..a.vertices.len() {
+        let d = a.vertices[v].sub(b.vertices[v]).length()
+        worst = std.f32.max(worst, d)
+        total += d
+    }
+    std.sys.Stdio.write_out("blink keeps $kept of 383 numbers; against all of them, the worst vertex is ${mm(worst)} mm out and the average ${mm(total / a.vertices.len().to_f32())}\n")?
+    std.sys.Stdio.write_out("a person's step ${millis(t0, t1) * 1000.0 / 6000.0} us; step and body pose ${millis(t1, t2) * 1000.0 / 6000.0} us; copy and express of a mood ${millis(t3, t4) / 50.0} ms, of a blink ${millis(t4, t5) / 50.0} ms (checksum $used)\n")?
+    0
+}
