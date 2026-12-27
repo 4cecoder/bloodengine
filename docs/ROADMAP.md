@@ -112,6 +112,20 @@ decide for themselves. In order:
 | Sleep, hinges, ball joints, ray casts | In progress | Box3D |
 | Vehicles: wheels, suspension, tyres, engine; getting in and out | After joints | `jolt`, `off-road` |
 
+## Getting about
+
+There's no fast travel: every journey happens, and anyone can take any of these, player or not.
+
+| Way | What makes it real |
+|---|---|
+| On foot: walk, jog, sprint, crouch, crawl, climb, swim, limp | Weight, breath and tiredness; stairs, slopes, wet floors; carrying things and people |
+| Skateboard, bicycle, motorbike | Balance and lean, pushing and pedalling, kerbs, falls that hurt |
+| Car, van, taxi, bus, ambulance, lorry | Suspension, tyres on dry and wet road, gears, damage; doors, seats and belts used by hand. A taxi is hailed, told where, and paid |
+| Boat, metro, cable car | Waves and tides; timetables that people live by |
+| Helicopter | Rotor lift, ground effect, torque and wind, as Arma does it; start-up by its own switches; lands on the hospital's roof |
+
+Vehicles take the same roads and laws for everyone. In what they simulate, Arma 3 and 4 are the bar; the ideas are used, never their code.
+
 ## Drawing
 
 | Part | State | From |
