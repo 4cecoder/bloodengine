@@ -23,6 +23,9 @@ struct Frame {
     float4 shadow;      // light depth range in metres, shadow map size, floor pattern offset x and z
     float4 contact;     // x, z, radius and strength of the soft dark patch under a standing figure
     float4 floor_p;     // checker strength
+    float4 room_low;    // the inside of a building, a box; w: whether there is one
+    float4 room_high;
+    float4 room_light;
 };
 
 struct Material { float4 base; float4 pbr; };   // pbr: roughness, metalness
@@ -138,6 +141,18 @@ float3 ambient_light(float3 n, constant Frame& f) {
     return mix(f.ground.rgb, sky, t);
 }
 
+// How far indoors a place is, 0 to 1: within a hand's width of the box's edge it is between.
+float indoors(float3 world, constant Frame& f) {
+    if (f.room_low.w == 0.0) return 0.0;
+    float3 in = min(world - f.room_low.xyz, f.room_high.xyz - world);
+    return smoothstep(-0.06, 0.06, min(in.x, min(in.y, in.z)));
+}
+
+// The light all around: the sky and ground outside, and the walls, floor and lamps inside.
+float3 ambient_at(float3 world, float3 n, constant Frame& f) {
+    return mix(ambient_light(n, f), f.room_light.rgb * (0.9 - 0.1 * n.y + 0.06 * n.x), indoors(world, f));
+}
+
 float3 shade(float3 world, float3 n, float3 base, float rough, float metal, float ao, constant Frame& f, depth2d<float> map, float2 frag) {
     float3 v = normalize(f.cam.xyz - world);
     n = normalize(n);
@@ -158,7 +173,7 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     float3 diffuse = base * (1.0 - metal) * (1.0 - fr) / PI;
     float3 direct = (diffuse + d * vis * fr) * ndl * sh * f.sun_color.rgb * PI;
     // Sky light: diffuse from the hemisphere, specular from the sky in the mirror direction.
-    float3 amb = ambient_light(n, f) * base * (1.0 - metal) * ao;
+    float3 amb = ambient_at(world, n, f) * base * (1.0 - metal) * ao;
     float3 r = reflect(-v, n);
     float4 c0 = float4(-1, -0.0275, -0.572, 0.022), c1 = float4(1, 0.0425, 1.04, -0.04);
     float4 rr = rough * c0 + c1;
@@ -166,6 +181,7 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     float2 ab = float2(-1.04, 1.04) * aa + rr.zw;
     float3 spec_env = sky_glow(float3(r.x, max(r.y, 0.0), r.z), f);
     if (r.y < 0.0) spec_env = mix(spec_env, f.ground.rgb, saturate(-r.y * 3.0));
+    spec_env = mix(spec_env, f.room_light.rgb, indoors(world, f));
     float occl = mix(1.0, saturate(0.4 + 0.6 * sh), 0.5) * ao;
     float3 amb_spec = spec_env * (f0 * ab.x + ab.y) * occl;
     return direct + amb + amb_spec;
@@ -258,7 +274,7 @@ fragment float4 fs_eye(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], co
     float sh = ndl > -0.3 ? shadow_term(in.world, world_n, saturate(ndl), map, f, in.clip.xy) : 0.0;
     float open = (1.0 - 0.72 * smoothstep(-0.02, 0.45, p.y)) * (1.0 - 0.35 * smoothstep(0.15, 0.5, -p.y)) * (1.0 - 0.55 * smoothstep(0.3, 0.85, abs(p.x)));
     float3 sun = f.sun_color.rgb * sh * mix(0.35, 1.0, open);
-    float3 sky = ambient_light(world_n, f) * open;
+    float3 sky = ambient_at(in.world, world_n, f) * open;
 
     // The white: light goes a little way in and comes out red at the shadow's edge.
     float back = smoothstep(rim, 1.0, rho);
@@ -314,6 +330,7 @@ fragment float4 fs_eye(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], co
     c += sun * saturate(ndl) * min(d * 0.25 * (0.025 + 0.975 * pow(1.0 - saturate(dot(v, h)), 5.0)), 60.0);
     float3 mirror = to_world * reflect(-v, n);
     float3 seen = mirror.y > 0.0 ? sky_glow(mirror, f) : mix(f.horizon.rgb, f.ground.rgb, saturate(-mirror.y * 6.0));
+    seen = mix(seen, f.room_light.rgb * (1.2 + 0.8 * mirror.y), indoors(in.world, f));
     float brow = 1.0 - 0.75 * smoothstep(0.35, 0.8, mirror.y);
     c += seen * fres * brow * open;
     c = fog(c, in.world, f);
