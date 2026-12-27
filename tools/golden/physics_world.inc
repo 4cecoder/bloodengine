@@ -197,5 +197,37 @@ static void world(void)
         out("world_spin");
     }
 
+    // a plate with more bodies on it than the graph has colours, so that some contacts overflow
+    if (want("world_crowd")) {
+        begin();
+        WScene s = wscene_create(-10.0f);
+        wscene_ground(&s);
+        wrest = 0.2f; wroll = 0.05f;
+        wscene_box(&s, (b3Vec3){ 0.0f, 0.6f, 0.0f }, b3Quat_identity, 4.0f, 0.25f, 3.0f, b3Vec3_zero, b3Vec3_zero);
+        for (int i = 0; i < 40; i++) {
+            float y = rf(1.2f, 2.0f);
+            b3Quat q = rq();
+            b3Vec3 v = rv(2.0f);
+            wfric = rf(0.1f, 0.9f);
+            wrest = i % 4 == 0 ? 0.0f : rf(0.1f, 0.6f);
+            wroll = i % 3 == 0 ? 0.0f : rf(0.01f, 0.1f);
+            b3Vec3 p = { -3.5f + (i % 8) * 1.0f, y, -2.0f + (i / 8) * 1.0f };
+            if (i % 3 == 0) wscene_box(&s, p, q, 0.3f, 0.25f, 0.2f, v, b3Vec3_zero);
+            else if (i % 3 == 1) wscene_sphere(&s, p, q, 0.3f, v, b3Vec3_zero);
+            else wscene_capsule(&s, p, q, 0.2f, 0.2f, v, b3Vec3_zero);
+        }
+        int most = 0;
+        for (int i = 1; i <= 120; i++) {
+            b3World_Step(s.w, 1.0f / 60.0f, 4);
+            int n = b3World_GetCounters(s.w).colorCounts[23];
+            if (n > most) most = n;
+            hu((uint32_t)n);
+            if (i % 5 == 0) wscene_hash(&s);
+        }
+        fprintf(stderr, "world_crowd: at most %d overflow contacts\n", most);
+        b3DestroyWorld(s.w);
+        out("world_crowd");
+    }
+
     close_tests();
 }

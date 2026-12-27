@@ -1,0 +1,314 @@
+/// The solver for contacts that fit no graph colour, for example a big plate with dozens of bodies on it.
+/// Ported from Box3D (MIT, Erin Catto): the `_Mesh` functions of src/contact_solver.c, which the overflow colour runs one contact
+/// at a time, before the other colours. It is the same method as contact_solver.blood, but its sums round in another order.
+namespace be.physics
+
+/// `index_a` and `index_b` are the awake index plus one, 0 for a body that is not awake.
+@derive(Copy)
+struct OverflowContact {
+    index_a: u64 = 0
+    index_b: u64 = 0
+    contact_id: u64 = 0
+    point_count: u64 = 0
+    ma: f32 = 0.0
+    mb: f32 = 0.0
+    ia: Mat3 = MAT3_ZERO
+    ib: Mat3 = MAT3_ZERO
+    soft: Softness = Softness {}
+    normal: be.core.Vec3 = be.core.Vec3 {}
+    tangent1: be.core.Vec3 = be.core.Vec3 {}
+    tangent2: be.core.Vec3 = be.core.Vec3 {}
+    center_a: be.core.Vec3 = be.core.Vec3 {}
+    center_b: be.core.Vec3 = be.core.Vec3 {}
+    twist_mass: f32 = 0.0
+    twist_impulse: f32 = 0.0
+    tm_xx: f32 = 0.0
+    tm_xy: f32 = 0.0
+    tm_yy: f32 = 0.0
+    fi_x: f32 = 0.0
+    fi_y: f32 = 0.0
+    rolling_mass: Mat3 = MAT3_ZERO
+    rolling_impulse: be.core.Vec3 = be.core.Vec3 {}
+    friction: f32 = 0.0
+    restitution: f32 = 0.0
+    rolling_resistance: f32 = 0.0
+    tv1: f32 = 0.0
+    tv2: f32 = 0.0
+    points: [WPoint; 4] = [WPoint {}, WPoint {}, WPoint {}, WPoint {}]
+}
+
+/// The two bodies of a contact while it is being solved.
+@derive(Copy)
+struct Pair {
+    a: BodyState = BodyState {}
+    b: BodyState = BodyState {}
+}
+
+priv fn pair_of(states: Vec<BodyState>, c: OverflowContact) -> Pair {
+    Pair { a: gather_body(states, c.index_a), b: gather_body(states, c.index_b) }
+}
+
+priv fn put_back(mut states: Vec<BodyState>, c: OverflowContact, p: Pair) {
+    scatter_body(mut states, c.index_a, p.a)
+    scatter_body(mut states, c.index_b, p.b)
+}
+
+/// Pushes the bodies apart by `impulse` at the anchors.
+priv fn push_at(p: Pair, c: OverflowContact, ra: be.core.Vec3, rb: be.core.Vec3, impulse: be.core.Vec3) -> Pair {
+    let r = p
+    r.a.v = mul_sub(p.a.v, c.ma, impulse)
+    r.a.w = p.a.w.sub(mul_mv(c.ia, ra.cross(impulse)))
+    r.b.v = mul_add(p.b.v, c.mb, impulse)
+    r.b.w = p.b.w.add(mul_mv(c.ib, rb.cross(impulse)))
+    r
+}
+
+/// Turns the bodies against each other by `impulse`.
+priv fn turn(p: Pair, c: OverflowContact, impulse: be.core.Vec3) -> Pair {
+    let r = p
+    r.a.w = p.a.w.sub(mul_mv(c.ia, impulse))
+    r.b.w = p.b.w.add(mul_mv(c.ib, impulse))
+    r
+}
+
+/// How fast the anchors move apart.
+priv fn speed_at(p: Pair, ra: be.core.Vec3, rb: be.core.Vec3) -> be.core.Vec3 {
+    p.b.v.add(p.b.w.cross(rb)).sub(p.a.v.add(p.a.w.cross(ra)))
+}
+
+priv fn separation_at(p: Pair, normal: be.core.Vec3, cp: WPoint) -> f32 {
+    let ds = p.b.dp.sub(p.a.dp).add(rotate(p.b.dq, cp.anchor_b).sub(rotate(p.a.dq, cp.anchor_a)))
+    ds.dot(normal) + cp.base_separation
+}
+
+/// b3PrepareContacts_Mesh. Returns whether any contact has restitution.
+fn overflow_prepare(w: World, dynamic: Softness, stat: Softness) -> (Vec<OverflowContact>, bool) {
+    let out: Vec<OverflowContact> = []
+    let any_restitution = false
+    let warm_scale = if w.enable_warm_starting { 1.0 } else { 0.0 }
+    let inv_tau = 1.0 / SPECULATIVE_DISTANCE
+    for i in 0..w.colors[OVERFLOW_INDEX].convex.len() {
+        let id = w.colors[OVERFLOW_INDEX].convex[i]
+        let c = w.contacts[id]
+        let m = c.manifold
+        let index_a = if c.encoded_a >= 0 { c.encoded_a.to_u64() + 1 } else { 0 }
+        let index_b = if c.encoded_b >= 0 { c.encoded_b.to_u64() + 1 } else { 0 }
+        let sa = if index_a == 0 { BodySim {} } else { w.sims[index_a - 1] }
+        let sb = if index_b == 0 { BodySim {} } else { w.sims[index_b - 1] }
+        let ma = sa.inv_mass
+        let mb = sb.inv_mass
+        let ia = sa.inv_inertia_world
+        let ib = sb.inv_inertia_world
+        let is_static = w.bodies[c.body_a].kind == BODY_STATIC || w.bodies[c.body_b].kind == BODY_STATIC
+        let normal = m.normal
+        let tangent1 = perp(normal)
+        let tangent2 = tangent1.cross(normal)
+        let both = add_mm(ia, ib)
+        let o = OverflowContact {
+            index_a, index_b, contact_id: id, point_count: m.point_count
+            ma, mb, ia, ib, soft: if is_static { stat } else { dynamic }
+            normal, tangent1, tangent2
+            rolling_mass: invert_matrix(both)
+            friction: c.friction, restitution: c.restitution, rolling_resistance: c.rolling_resistance
+            tv1: c.tangent_velocity.dot(tangent1), tv2: c.tangent_velocity.dot(tangent2)
+            twist_impulse: warm_scale * m.twist_impulse
+            rolling_impulse: mul_sv(warm_scale, m.rolling_impulse)
+            fi_x: warm_scale * m.friction_impulse.dot(tangent1)
+            fi_y: warm_scale * m.friction_impulse.dot(tangent2)
+        }
+        let bounces = c.restitution > 0.0
+        if bounces { any_restitution = true }
+        let p = pair_of(w.states, o)
+        let center_a = zero3()
+        let center_b = zero3()
+        let total_weight = 0.0
+        for k in 0..o.point_count {
+            let mp = m.points[k]
+            let ra = mp.anchor_a
+            let rb = mp.anchor_b
+            let rna = ra.cross(normal)
+            let rnb = rb.cross(normal)
+            let mass = ma + mb + rna.dot(mul_mv(ia, rna)) + rnb.dot(mul_mv(ib, rnb))
+            o.points[k] = WPoint {
+                anchor_a: ra, anchor_b: rb
+                base_separation: mp.separation - rb.sub(ra).dot(normal)
+                normal_impulse: warm_scale * mp.normal_impulse
+                normal_mass: if mass > 0.0 { 1.0 / mass } else { 0.0 }
+                relative_velocity: if bounces { normal.dot(speed_at(p, ra, rb)) } else { 0.0 }
+            }
+            let weight = clampf(2.0 - mp.separation * inv_tau, MIN_FRICTION_WEIGHT, 1.0)
+            center_a = mul_add(center_a, weight, ra)
+            center_b = mul_add(center_b, weight, rb)
+            total_weight = total_weight + weight
+        }
+        let inv_weight = 1.0 / total_weight
+        center_a = mul_sv(inv_weight, center_a)
+        center_b = mul_sv(inv_weight, center_b)
+        o.center_a = center_a
+        o.center_b = center_b
+        for k in 0..o.point_count { o.points[k].lever_arm = distance(o.points[k].anchor_a, center_a) }
+        let rta1 = center_a.cross(tangent1)
+        let rta2 = center_a.cross(tangent2)
+        let rtb1 = center_b.cross(tangent1)
+        let rtb2 = center_b.cross(tangent2)
+        let kxx = ma + mb + rta1.dot(mul_mv(ia, rta1)) + rtb1.dot(mul_mv(ib, rtb1))
+        let kyy = ma + mb + rta2.dot(mul_mv(ia, rta2)) + rtb2.dot(mul_mv(ib, rtb2))
+        let kxy = rta1.dot(mul_mv(ia, rta2)) + rtb1.dot(mul_mv(ib, rtb2))
+        let det2 = kxx * kyy - kxy * kxy
+        if absf(det2) > 1000.0 * FLT_MIN {
+            let inv_det = 1.0 / det2
+            o.tm_xx = inv_det * kyy
+            o.tm_xy = -inv_det * kxy
+            o.tm_yy = inv_det * kxx
+        }
+        let k_twist = normal.dot(mul_mv(both, normal))
+        o.twist_mass = if k_twist > 0.0 { 1.0 / k_twist } else { 0.0 }
+        out.push(o)
+    }
+    (out, any_restitution)
+}
+
+/// b3WarmStartContacts_Mesh
+fn overflow_warm_start(mut states: Vec<BodyState>, cs: Vec<OverflowContact>) {
+    for i in 0..cs.len() {
+        let c = cs[i]
+        let p = pair_of(states, c)
+        for k in 0..c.point_count {
+            let cp = c.points[k]
+            p = push_at(p, c, cp.anchor_a, cp.anchor_b, mul_sv(cp.normal_impulse, c.normal))
+        }
+        p = push_at(p, c, c.center_a, c.center_b, mul_sv(c.fi_x, c.tangent1).add(mul_sv(c.fi_y, c.tangent2)))
+        p = turn(p, c, mul_sv(c.twist_impulse, c.normal))
+        p = turn(p, c, c.rolling_impulse)
+        put_back(mut states, c, p)
+    }
+}
+
+/// b3PushContacts_Mesh: pushes overlapping bodies apart, softly.
+fn overflow_push(mut states: Vec<BodyState>, mut cs: Vec<OverflowContact>, inv_h: f32, contact_speed: f32) {
+    for i in 0..cs.len() {
+        let c = cs[i]
+        let p = pair_of(states, c)
+        for k in 0..c.point_count {
+            let cp = c.points[k]
+            let s = separation_at(p, c.normal, cp)
+            let bias = s * inv_h
+            let mass_scale = 1.0
+            let impulse_scale = 0.0
+            if !(s > 0.0) {
+                bias = maxf(c.soft.mass_scale * c.soft.bias_rate * s, -contact_speed)
+                mass_scale = c.soft.mass_scale
+                impulse_scale = c.soft.impulse_scale
+            }
+            let vn = speed_at(p, cp.anchor_a, cp.anchor_b).dot(c.normal)
+            let change = -cp.normal_mass * (mass_scale * vn + bias) - impulse_scale * cp.normal_impulse
+            let total = maxf(cp.normal_impulse + change, 0.0)
+            cs[i].points[k].normal_impulse = total
+            p = push_at(p, c, cp.anchor_a, cp.anchor_b, mul_sv(total - cp.normal_impulse, c.normal))
+        }
+        put_back(mut states, c, p)
+    }
+}
+
+/// b3SolveContacts_Mesh: contact without the bias, then twist, rolling and friction.
+fn overflow_relax(mut states: Vec<BodyState>, mut cs: Vec<OverflowContact>, inv_h: f32) {
+    for i in 0..cs.len() {
+        let c = cs[i]
+        let p = pair_of(states, c)
+        let total_normal = 0.0
+        let twist_limit = 0.0
+        for k in 0..c.point_count {
+            let cp = c.points[k]
+            let s = separation_at(p, c.normal, cp)
+            let bias = if s > 0.0 { s * inv_h } else { 0.0 }
+            let vn = speed_at(p, cp.anchor_a, cp.anchor_b).dot(c.normal)
+            let total = maxf(cp.normal_impulse + -cp.normal_mass * (vn + bias), 0.0)
+            cs[i].points[k].normal_impulse = total
+            cs[i].points[k].total_normal_impulse = cp.total_normal_impulse + total
+            total_normal = total_normal + total
+            twist_limit = twist_limit + cp.lever_arm * total
+            p = push_at(p, c, cp.anchor_a, cp.anchor_b, mul_sv(total - cp.normal_impulse, c.normal))
+        }
+
+        let max_twist = c.friction * twist_limit
+        let twist_speed = c.normal.dot(p.b.w.sub(p.a.w))
+        let twist = clampf(c.twist_impulse + -c.twist_mass * twist_speed, -max_twist, max_twist)
+        cs[i].twist_impulse = twist
+        p = turn(p, c, mul_sv(twist - c.twist_impulse, c.normal))
+
+        if c.rolling_resistance > 0.0 {
+            let rolling = c.rolling_impulse.add(neg(mul_mv(c.rolling_mass, p.b.w.sub(p.a.w))))
+            let most = c.rolling_resistance * total_normal
+            let size2 = rolling.dot(rolling)
+            if size2 > most * most + FLT_EPSILON { rolling = mul_sv(most / std.f32.sqrt(size2), rolling) }
+            cs[i].rolling_impulse = rolling
+            p = turn(p, c, rolling.sub(c.rolling_impulse))
+        }
+
+        let vr = speed_at(p, c.center_a, c.center_b)
+        let vt_x = vr.dot(c.tangent1) - c.tv1
+        let vt_y = vr.dot(c.tangent2) - c.tv2
+        let fx = c.fi_x + -(c.tm_xx * vt_x + c.tm_xy * vt_y)
+        let fy = c.fi_y + -(c.tm_xy * vt_x + c.tm_yy * vt_y)
+        let most = c.friction * total_normal
+        let size2 = fx * fx + fy * fy
+        if size2 > most * most {
+            let scale = most / std.f32.sqrt(size2)
+            fx = fx * scale
+            fy = fy * scale
+        }
+        cs[i].fi_x = fx
+        cs[i].fi_y = fy
+        p = push_at(p, c, c.center_a, c.center_b, blend2(fx - c.fi_x, c.tangent1, fy - c.fi_y, c.tangent2))
+        put_back(mut states, c, p)
+    }
+}
+
+/// b3ApplyRestitution_Mesh, without propagation as in the other colours.
+fn overflow_restitution(mut states: Vec<BodyState>, mut cs: Vec<OverflowContact>, inv_h: f32, threshold: f32) {
+    for i in 0..cs.len() {
+        let c = cs[i]
+        if c.restitution == 0.0 { continue }
+        let p = pair_of(states, c)
+        for k in 0..c.point_count {
+            let cp = c.points[k]
+            let compression = cp.total_normal_impulse - cp.restitution_impulse
+            let armed = c.restitution > 0.0 && cp.relative_velocity < -threshold && compression > 0.0
+            let bias = c.restitution * cp.relative_velocity
+            if !armed {
+                let s = separation_at(p, c.normal, cp)
+                bias = if s > 0.0 { s * inv_h } else { 0.0 }
+            }
+            let vn = speed_at(p, cp.anchor_a, cp.anchor_b).dot(c.normal)
+            let total = maxf(cp.normal_impulse + -cp.normal_mass * (vn + bias), 0.0)
+            let impulse = total - cp.normal_impulse
+            let approach = minf(maxf(-cp.normal_mass * vn, 0.0), maxf(impulse, 0.0))
+            if armed {
+                // a bounce never gives back more than the hit put in
+                let allowance = c.restitution * (compression + approach) - cp.restitution_impulse
+                impulse = minf(impulse, approach + maxf(allowance, 0.0))
+            }
+            cs[i].points[k].normal_impulse = cp.normal_impulse + impulse
+            cs[i].points[k].restitution_impulse = cp.restitution_impulse + (impulse - approach)
+            cs[i].points[k].total_normal_impulse = cp.total_normal_impulse + impulse
+            p = push_at(p, c, cp.anchor_a, cp.anchor_b, mul_sv(impulse, c.normal))
+        }
+        put_back(mut states, c, p)
+    }
+}
+
+/// b3StoreImpulses_Mesh: the impulses go back to the manifolds for the next step's warm start.
+fn overflow_store(cs: Vec<OverflowContact>, mut contacts: Vec<Contact>) {
+    for i in 0..cs.len() {
+        let c = cs[i]
+        let m = contacts[c.contact_id].manifold
+        m.twist_impulse = c.twist_impulse
+        m.friction_impulse = blend2(c.fi_x, c.tangent1, c.fi_y, c.tangent2)
+        m.rolling_impulse = c.rolling_impulse
+        for k in 0..c.point_count {
+            m.points[k].normal_impulse = c.points[k].normal_impulse
+            m.points[k].total_normal_impulse = c.points[k].total_normal_impulse
+        }
+        contacts[c.contact_id].manifold = m
+    }
+}

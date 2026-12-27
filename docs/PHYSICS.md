@@ -28,7 +28,7 @@ Box3D is read from Cheetah's copy, `reference/cheetah/packages/box3d/box3d/src`.
 | 3 | Dynamic tree, broad phase | `dynamic_tree.c`, `broad_phase.c` | 3,291 | Done (`tree.blood`, golden) |
 | 3 | Distance, time of impact | `distance.c` | 1,924 | Done (`distance.blood`, golden); shape cast is left |
 | 3 | Convex manifolds | `convex_manifold.c`, `manifold.c` | 1,796 | Done for sphere, capsule and box hull pairs (golden); hull data with a vertex count that is not a multiple of 4 is unproven |
-| 3 | Contact lifetime, graph colouring, contact recycling | `contact.c`, `constraint_graph.c` | 1,245 | Done except the overflow colour (a contact that needs it is an `assert`) |
+| 3 | Contact lifetime, graph colouring, contact recycling | `contact.c`, `constraint_graph.c` | 1,245 | Done, with the overflow colour (`overflow_solver.blood`, golden: a plate with 40 bodies on it) |
 | 3 | Soft Step solver (wide contact solver, per lane) | `solver.c`, `contact_solver.c`, `contact_solver_wide.inl` | 5,123 | Done (golden: stack, pile with all three shape kinds, bounce, fast ball, spin) |
 | 3 | Islands, sleeping | `island.c`, `solver_set.c` | 1,608 | **Left.** The golden scenes turn sleep off |
 | 4 | Joints: spherical, revolute | `joint.c`, `spherical_joint.c`, `revolute_joint.c` | 3,373 | **Left.** Next in line, with the joint step of the solver (`b3PrepareJointsTask` and friends) and the collide-connected test in `bodies_should_collide` |
@@ -54,7 +54,7 @@ Order: finish milestone 1, then ragdolls, because animation-driven ragdolls are 
 | 8 | Buoyancy | Jolt `Body` buoyancy in `MotionProperties` | small | After queries |
 | 9 | General convex hulls | Box3D `hull.c` (quickhull) | 3,354 | |
 | 10 | Mesh, compound, height field | Box3D `mesh.c`, `compound.c`, `height_field.c` | | |
-| 11 | Overflow colour, bullets, more joint types | Box3D `contact_solver.c`, `solver.c`, `joint.c` family | | |
+| 11 | Bullets, more joint types | Box3D `solver.c`, `joint.c` family | | |
 | 12 | Threads | Box3D `solver.c` stages | | The scalar result must not change |
 
 ## Known differences
