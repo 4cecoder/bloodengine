@@ -31,6 +31,12 @@ blood run --release human_demo.main     # Saves four people to out/people.obj
 | `tools/human` | Builds the human models from Google's weights, and the tests from Google's code |
 | `tools/anim` | Fits Quaternius's CC0 clips to the body |
 
-Code from Cheetah is MIT licensed: [licenses/PurrNet-Cheetah-MIT.txt](licenses/PurrNet-Cheetah-MIT.txt).
-The human models and their code are from Google GNM, Apache 2.0:
-[licenses/Google-GNM-Apache-2.0.txt](licenses/Google-GNM-Apache-2.0.txt).
+## Licence
+
+Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other projects, which keep their own licences:
+
+| Project | What came from it | Licence |
+|---|---|---|
+| PurrNet Cheetah | Netcode, game state, deterministic math | [MIT](licenses/PurrNet-Cheetah-MIT.txt) |
+| Google GNM | The human models and their code | [Apache 2.0](licenses/Google-GNM-Apache-2.0.txt) |
+| Box3D | Physics | [MIT](licenses/Box3D-MIT.txt) |
