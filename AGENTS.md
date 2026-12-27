@@ -9,11 +9,11 @@ Windsor Tower second. The seed varies people and situations, never the map.
 
 | | Mission Hospital | Windsor Tower |
 |---|---|---|
-| What it's like in life | A hospital in Asheville, North Carolina | An apartment tower in Barra da Tijuca, Rio de Janeiro |
+| What it's like in life | A hospital in Asheville, North Carolina | A tall hotel by the beach in Barra da Tijuca, Rio de Janeiro (the Windsor Tower Hotel) |
 | Where it is in the game | **Moved** to a mountain in Rio: 2,681 m east and 2,329 m north of Windsor Tower, about 80 m up | **Stays where it really is**: 23.0116 S, 43.3219 W, by the shore. It's the map's origin (0, 0) |
 | What stands round it | The garages, lots, roads and buildings of its own campus, which move with it as one piece | Its real neighbours in Barra |
 | Work on it | First | Second |
-| Files | `assets/world/hospital.txt`, `assets/world/grounds.txt` | None yet: it'll have files of its own |
+| Files | `assets/world/hospital.txt`, `assets/world/grounds.txt` | `assets/world/windsor.txt`, made by `tools/world/windsor.py` |
 
 - The hospital never stands on or replaces Windsor Tower, and neither borrows the other's rooms, looks or neighbours.
 - `hospital.txt` and `grounds.txt` are in the hospital's own metres: (0, 0) there is a corner of the hospital, not the map's origin.
