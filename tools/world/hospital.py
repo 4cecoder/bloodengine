@@ -247,7 +247,7 @@ def ways_in(l, doors):
             deep = min(1.2, (x1 - x0 if ax == 'x' else y1 - y0) * .4)
             low = abs(q - (x0 if ax == 'x' else y0)) < EPS
             u, v = (q, q + deep) if low else (q - deep, q)
-            out[n].append(((u, a, v, a + w) if ax == 'x' else (a, u, a + w, v), ax + '-+'[not low]))
+            out[n].append(((u, a - .15, v, a + w + .15) if ax == "x" else (a - .15, u, a + w + .15, v), ax + '-+'[not low]))
     return out
 
 
