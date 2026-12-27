@@ -1,79 +1,137 @@
-# Minds: what works, what doesn't, what's next
+# Minds and the hospital
 
-`engine/mind` (`be.mind`) is what people know, want, decide, say and do together, and the places they do it in. The first milestone
-is partly done. Try `blood run --release mind_demo.main -- apps/mind_demo/scenes/accident.txt --hours 2`.
+This is a text simulation for a game. It is not medical advice. From the project root run
 
-## What works (tested)
-- place.blood (self-contained, no dependence on the rest): rooms as polygons, walls with height and thickness, doors with hinge and
-  width, windows, links, things; `level NAME floor= h=` storeys; `link kind=stairs|lift`; two-pass parse so doors and links can name
-  rooms that come later; clear errors with line numbers. Old files (no `level`) read exactly as before (test).
-- Routes: one binary-heap search per room (not all-pairs Floyd). Walking table and a "chair" table (bed/wheelchair: no stairs).
-  Stairs cost = height / 0.3 m/s; lift = 20 s + 2 s a storey; both are added to route cost and are also served as `wait` seconds
-  (`World.wait`, paid in `World.advance`; x1.5 if hurt). `World.chair[i]` picks the lift-only table.
-  Measured on beasty (release): 1,500 rooms / 12 levels made-up place: parse 10 ms, routes 255-360 ms, tables 36 MB.
-  The real assets/world/hospital.txt (1,237 rooms, 13 levels): parse 19 ms, routes 375 ms, 24 MB. Try:
-  `blood run --release mind_demo.main -- --place assets/world/hospital.txt` and `-- --bigplace`.
-- Tests for storeys (levels_tests.blood): stairs trip, lift trip for a bed, overlap in plan, bad link lines, old file unchanged,
-  people on another level cannot see each other, 1,500-room routing, and the real hospital (data_tests.blood).
-- Save/load (save.blood): versioned (1) little-endian, `MIND` magic, check number; `World.save() -> Vec<u8>`, `World.load(Vec<u8>)`
-  fails `SaveError` (never traps: counts bounds-checked, floats must be finite). Tests: N ticks + save + load + M ticks gives the same
-  bytes as N+M straight; truncated, flipped byte, wrong magic refused; loaded world makes nobody new.
-  `apps/mind_demo --save FILE --load FILE` written (untried end to end). gen.blood: `make_person(seed, number, jobs)` is pure
-  (test), household = number / 4, `World.populate(n, first)` for benchmarks.
-- Steps 1-4 as in the brief (world as data, person, senses and facts, utility deciding with a kept "why"), plus code for steps 5-10
-  (relations, talk, teams, LOD, director, scene parser, demo). Only steps 1-4, storeys, save and file loading have real tests.
-- Demo: `blood run --release mind_demo.main -- apps/mind_demo/scenes/accident.txt --hours 2 [--why NAME] [--all] [--seed N]`;
-  `--people N --bench` (prints best of 5 x 200 ticks, per-tick us). Scenes: accident.txt (13 people), hospital_day.txt (20 people, main),
-  market_morning.txt (5, second). Place: apps/mind_demo/places/hospital.txt (a small one-storey test place).
+```sh
+blood run --release mind_demo.main -- apps/mind_demo/scenes/cyclist.txt --hours 1.75
+blood run --release mind_demo.main -- apps/mind_demo/scenes/hospital_day.txt --hours 2.5
+blood run --release mind_demo.main -- apps/mind_demo/scenes/accident.txt --hours 1.5 --why Ana
+```
 
-## Missing or half done against the brief
-- NOT done: tests for steps 5-9 (relations, talk templating, teams/takeover, LOD agreement, director, body/patient rules); the LOD
-  agreement measurement; the 1,000-person benchmark has been written (`--people 1000 --bench`) but not run or tuned; the 10
-  planted-bug exercise; docs/MIND.md (must document the place format incl. levels, catalogue, scene, save formats; no em dashes);
-  `blood lint` clean-up; copying into the project.
-- Generator `make_person` does not yet use a "short past" beyond two codes; family links are only numbers (household = n/4).
-- Levels: people have no z; level is the level of their current room. Lifts do not hold a bed or limit capacity; no per-person old
-  age. Carrying (`carry_op`) teleports a patient to the nearest bed regardless of level.
-- Vision/hearing: same level only; sound between levels counts as three walls.
+The cyclist uses the full building. The other two use the small street fixture. Use
+`--all` for routine work, bids, cuts and final positions. Change `window=3000` to
+`window=90` for a survivor who loses the leg. Pain eases over time. The injury leaves
+a persistent mobility penalty and lift-only routes. Anatomy, crutches and prostheses
+are outside this package.
 
-## Known bugs (found reading the demo, not fixed)
-1. FREE-CHOICE LEAK: acts that exist only for tasks (`attend`, `park_ambulance`, `lift_patient`, `receive_patient`, `unload_patient`,
-   `call_ahead`...) have `target=person`, so decide.blood builds ordinary K_ACT candidates for them once people know of other people
-   (scenes now give `knows=all`). Result in hospital_day: "Ben parks the ambulance and brings Lena out" with no patient. Fix: mark
-   acts used in any task's roles (`ActDef.in_task`, set in Catalogue.finish) and skip them in the K_ACT loops in `choose`
-   (decide.blood around line 240-256). Do this first.
-2. The ambulance chain in accident.txt runs to the hospital door (call, press, measure, lift, drive, unload, receive) but the
-   patient then sits in the waiting room with a crowd of bystanders still pressing the wound; triage/doctor/surgeon part never
-   reached in the runs I saw. Needs tuning: bystanders should stop when staff take over; `wheel_to_bed` after `receive_patient`.
-3. People mostly stay at home in market_morning (company need builds slowly, they do not know each other, wander was lowered).
-   Few visible differences between traits in a short run.
-4. `--why` prints a line at every re-decision (noisy); print only when the top choice changes.
-5. Long runs: hospital_day for 3.5 h took more than a minute wall-clock on a loaded machine; profile before the 1,000-person bench.
-6. The ambulance drives in a straight line (no road graph).
-7. No central dispatcher by design: `call_ambulance` posts the task straight to the paramedic audience.
+## Writing a scene
 
-## Non-obvious design choices
-- Decision is the pure function `choose(me, cat, routes, needs, traits, values, skills, facts, rels, goals)`: it receives no World, so
-  "never read the world directly" is enforced by the types. `World.decide` is the only bridge and passes slices of that person's memory.
-- Randomness is keyed (`Random.place(seed, tick, entity, field)`), never a shared stream, so draws do not depend on detail level or order.
-- `advance` sub-steps and re-decides whenever one thing ends, so coarse LOD steps behave like fine ones (LOD intervals: near 1, mid 4,
-  far 30, out 300 ticks; DT 0.1 s; 864000 ticks a day).
-- Tasks: `post_task` dedupes on (def, target), forever (done tasks too). Each role slot has a holder and a `finished` flag; a holder who
-  finishes zeroes their own F_TASK fact so they do not bid again. Holders are the nearest bidder, lower index on ties, recomputed
-  every tick; a leaver's slot reopens.
-- Catalogue data is text (acts, kinds, jobs, styles, tasks) in catalogue.blood `DEFAULT_CATALOGUE`; `does=` text uses `_` for space
-  and `~` for the target name; `story=1` puts an act in the timeline, others are "minor" (shown with `--all`).
-- Scenes: `knows=all` gives a person the whole place; `ailment=`, `wants=ACT:WEIGHT`; events `event HH:MM injure NAME wound= window=`.
-- Static texts (place, catalogue) are stored in the save, so a save is self-contained; a loaded world never regenerates people.
-- Gotchas hit: `priv` is file scoped; `replace` in python edits can silently do nothing (check); tests that read files need
-  `provide { std.sys.Host } { ... }`; a test cannot stop a person deciding, so movement tests call `w.advance(i, secs)` directly.
+```text
+scene Cyclist at the forecourt
+place assets/world/hospital.txt
+start 08:00
+roster hospital
+person Eva at=50,88 importance=1
+person Leo at=51,88 importance=1
+person Isa at=49,88 phone=0 importance=1
+person Lia job=visitor at=1.waiting
+event 08:00 injure Eva wound=0.95 window=3000
+direct Eva stage=1.forecourt wait=attend_incident hurry=resus stage=1.trauma1 wait=transfer stage=3.theatre_a1 hurry=surgery wait=postop stage=4.recovery_a1 cut=admit stage=7.room01
+```
 
-## Exact next steps
-1. Fix bug 1 (in_task), rerun hospital_day and accident, read the timeline critically.
-2. Fix bug 2 so the story reaches triage, transfusion, surgery and the ward; check the leg-lost branch with a late `window`.
-3. Write tests for steps 5-9 (see missing list), each with a planted-bug check; add the LOD agreement test (all near vs mixed vs out:
-   location by the hour, needs, jobs done close) and measure.
-4. Run `--people 1000 --bench`, report best of several and `/usr/bin/time -l` instructions; optimise to under 2 ms/tick.
-5. Make the 20-person hospital day interesting on an ordinary day (queue by triage, breaks, supplies running out).
-6. Plant at least 10 bugs one at a time, record which tests catch them, add tests for misses.
-7. Write docs/MIND.md; clean lint; `blood check`, `blood lint engine/mind apps/mind_demo`, `blood test --release engine/mind apps/mind_demo`.
+Times use a 24-hour clock. The injury is discovered with some blood already lost.
+`wound` ranges from 0 to 1. `window` gives the fictional limb viability budget in
+seconds. Shock spends it faster. A short window is a story device, not a medical cutoff.
+
+A person can start in a named room or at a ground-floor point. Optional fields include
+`work=ROOM home=ROOM knows=all phone=0 traits=C:.8,A:.7 skills=aid:.6 values=care:.9`.
+For a walk-in use `ailment=.5 wants=check_in:3` near a known reception desk. A scene can
+add catalogue lines and `thing NAME kind=K at=x,y`. Use `seed 27` or `--seed 27` to
+change the generated staff and keyed choices. The map stays fixed.
+
+Each `direct` line appends ordered camera cues for one person. `stage` centres the
+first watcher on a room. `wait` advances one tick per playback frame until that
+person's named task finishes. `hurry` batches up to 30 ticks and `cut` up to 300,
+hiding intervening lines in the normal timeline. Every tick still runs. A missing
+clinician can leave a cue waiting until the run ends. This controls text playback
+and detail allocation. There is no rendered camera or real-time player.
+
+## How work moves
+
+`roster hospital` builds 62 paired posts, changing at 07:00 and 19:00 with staggered
+half-hour breaks. They cover all eight pods, theatre teams, ICU and ward stations,
+ambulance, triage, imaging and support services. The roster is a sample, not full
+staffing for 1,237 rooms. Staff at rest can wait at their posts. Ancillary rounds,
+cleaning, meals, security and pharmacy checks are timed job counts and lines.
+Off-duty staff remain on the map. A visitor role can take a bedside request.
+
+A mind scores known actions from needs, traits, values, goals, relationships and
+travel. Task roles stay out of free choice. A completed act can advertise more work.
+The clinic ticket keeps triage priority and posting order. Bidders compete on route
+cost, speed, skill and conscientiousness. A late bidder with a material advantage can
+relieve a walker. Losing a holder reopens the slot. Treatment spends dressing packs.
+Porters learn of an empty cabinet and can draw from a finite store.
+
+This models one major incident per casualty. Requests deduplicate by task and person
+for the life of the save. Care paths are authored in the catalogue. The people doing
+the work are chosen at runtime. The ambulance travels in a straight line, and crew
+members can arrive separately. Lifts have a wait but no capacity. On large maps routine
+sight searches only the observer's room. Inactive and distant people miss observations.
+The roster and room names assume this particular hospital.
+
+## Clinical scope
+
+- The [WHO adult IITT](https://cdn.who.int/media/docs/default-source/integrated-health-services-%28ihs%29/csy/iitt/triage-and-treatment_adult.pdf)
+  supplies red, yellow and green priorities. The subset covers response, extreme pulse,
+  bleeding and threatened limb. Walk-in severity represents symptoms abstractly.
+- The [Resuscitation Council UK ABCDE approach](https://www.resus.org.uk/library/abcde-approach)
+  orders the survey. Staff estimate observations with skill-dependent error.
+  [ATLS haemorrhage classes](https://www.ncbi.nlm.nih.gov/books/NBK470382/)
+  inform blood loss bands. Continuous vital signs, initial loss, bleeding control
+  and fracture findings are game approximations.
+- [NICE NG39](https://www.nice.org.uk/guidance/ng39/chapter/recommendations)
+  informs bleeding control, the early treatment window and limiting imaging in
+  instability. Portable films can overlap blood replacement. The
+  [CRASH-2 trial](https://pubmed.ncbi.nlm.nih.gov/21702233/) informs the timed
+  tranexamic acid course. The game tracks delivered dose without modelling drug
+  efficacy. Blood is an abstract volume. There is no compatibility testing,
+  component protocol, full differential diagnosis or anaesthetic pharmacology.
+
+## Data and replay
+
+Place files use metres and plan coordinates x,z written as x,y. A `level NAME floor=0 h=4`
+starts a storey. A `room NAME x,y x,y x,y ... kind=K group=G` defines a polygon.
+Walls take endpoints and `h=`, `t=`. Windows take a point, width, heading and sill.
+Doors use `door NAME rooms=A,B hinge=x,y width=1 heading=90`. A `link rooms=A,B at=x,y`
+across floors requires `kind=stairs` or `kind=lift`. Beds use the lift-only route table.
+Room references may precede definitions. Without levels the map has one ground floor.
+
+The catalogue is ordered text. Styles set pace, directness, jargon and stress. Jobs
+supply hours, breaks, skills and style. Acts supply seconds, target, preconditions
+(`pre`), effects (`fx`) and a description (`does`, underscores for spaces, tilde for
+the target). Kinds list acts and stock. Tasks use
+`roles=NAME:COUNT:ACT:JOB:SKILL:MIN`. Numeric `post` effects index task lines from
+zero. Keep their order when extending the catalogue.
+
+`--save FILE` and `--load FILE` write and resume a self-contained little-endian
+`MIND` version 5 snapshot. It carries seed, tick, place and catalogue text, things,
+tasks, queue, events, log, cues, watchers, budgets and people including their current
+actions, memories, relationships, shifts and bodies. The trailing 32-bit checksum
+detects accidental damage. Use trusted local files. Earlier versions are refused.
+A resumed demo prints only new lines. A 15-minute save followed by 90 more minutes
+matched an uninterrupted 105-minute cyclist run byte for byte.
+
+## Checks
+
+`blood test --release engine/mind` includes the two outcomes and real lift journey.
+Four clerks crossing a doorway were compared at one and two hours with near, mixed
+and out-of-sight budgets. All rooms agreed, completed jobs differed by at most one
+and every need differed by less than 0.005. This measures integration drift under
+known work, not agreement in unsighted emergencies.
+
+Twelve isolated mutations in a scratch copy were caught. The role test counts
+candidates. Clinical tests caught lost limb priority, a raised pulse cutoff, flat
+pressure, flat breathing, ineffective bleeding control and an accelerated loading
+dose. Social tests caught missing listener and room checks and lost trust. Team
+tests caught inverted conscientiousness and disabled takeover. The first pass
+missed the role leak, early dose and bleeding rate. Direct assertions caught all
+three on repetition.
+
+Run `blood run --release mind_demo.main -- --people 1000 --bench`. For whole-process
+figures build with `blood build mind_demo.main -o /tmp/mind_demo` and use
+`/usr/bin/time -l /tmp/mind_demo --people 1000 --bench` on macOS or `-v` on Linux.
+The tick timer excludes setup. It uses the small street map, logging off, two
+watchers, 50 near, 166 mid, 400 far and 384 out, 300 warm-up ticks and five
+consecutive blocks of 200. It does not measure a thousand simultaneous emergencies.
+On this Linux x86-64 machine the release binary measured 1,685 microseconds per
+tick at best and 1,739 microseconds on average.

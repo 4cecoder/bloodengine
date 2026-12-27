@@ -57,6 +57,7 @@ pub fn World.pick_news(w: World, i: u64, j: u64) -> Option<Fact> {
     let top: f32 = 0.0
     for k in 0..w.nfacts[i].to_u64() {
         let f = w.facts[i * FACTS + k]
+        if (f.kind == F_FELL || f.kind == F_HURT) && (w.handed[i] == f.subj || w.tick - std.num.min(f.when,w.tick) > 1200) { continue }
         let v = news_value(f.kind) * f.eff(w.tick)
         if v <= top || f.subj == j.to_u32() && f.kind != F_EMPTY { continue }
         if (f.kind == F_HURT && f.val < 0.3) || (f.kind == F_FELL && f.eff(w.tick) < 0.4) { continue }
@@ -114,6 +115,7 @@ pub fn World.patient_of(w: World, i: u64) -> u32 {
 
 
 /// The meaning of a line of speech, before any words.
+@derive(Copy)
 pub struct Meaning {
     pub kind: u8
     pub from: u32
@@ -269,12 +271,12 @@ pub fn World.render(w: World, m: Meaning) -> str {
     let s = w.cat.styles[w.style[from].to_u64()].s
     let strain = be.core.saturate(w.need(from, SAFETY) * 1.4 + (if w.body[from].hurt { 0.2 } else { 0.0 }))
     let hurried = strain * s.stress > 0.35
-    let direct = s.direct > 0.6
-    let tech = s.jargon > 0.6
+    let direct = s.direct > 0.6 && w.on_shift(from)
+    let tech = s.jargon > 0.6 && w.on_shift(from) && w.on_shift(to) && w.skills[to * 5 + AID] >= 0.5 && !w.body[to].hurt && w.room[from] == w.room[to]
     let name = w.name[to].clone()
     let subj = if m.subj == NONE || m.subj.to_u64() >= w.n { "someone" } else { w.name[m.subj.to_u64()].clone() }
     let line = if m.kind == SP_GREET {
-        if direct { "Morning, $name." } else { "Hello, $name. How are you getting on?" }
+        if direct { "Hello, $name." } else { "Hello, $name. How are you getting on?" }
     } else if m.kind == SP_ASK {
         if tech && m.subj != NONE { "Mechanism and time of injury for $subj?" } else if direct { "What happened to $subj?" } else { "Sorry, could you tell me what happened to $subj?" }
     } else if m.kind == SP_REQUEST {
@@ -304,11 +306,49 @@ priv fn World.tell_line(w: World, m: Meaning, tech: bool, hurried: bool) -> str 
         else if m.val > 0.6 { "$subj is bleeding badly." } else if m.val > 0.2 { "$subj is bleeding a little." } else { "$subj doesn't seem to be bleeding." }
     }
     else if k == F_CONSCIOUS { if m.val > 0.5 { "$subj is awake." } else { "$subj is not responding." } }
-    else if k == F_PULSE { if tech { "Pulse ${m.val.to_i32()}." } else { "$subj's heart is racing, about ${m.val.to_i32()}." } }
+    else if k == F_PULSE { if tech { "Pulse ${m.val.to_i32()}." } else { "$subj has a heart rate of ${m.val.to_i32()}." } }
     else if k == F_BLEED { if tech { "Estimated loss ${m.val.to_i32()} mil a minute." } else { "$subj is losing a lot of blood." } }
     else if k == F_BLOOD { if tech { "Volume status ${(m.val * 100.0).to_i32()} percent." } else { "$subj has lost a lot of blood." } }
     else if k == F_TREATED { if m.val < 1.5 { "Pressure is on the wound." } else if m.val < 2.5 { "There is a tourniquet on." } else if m.val < 3.5 { "Fluids are running." } else { "That's been treated." } }
     else if k == F_EMPTY { "The ${w.thing_names[m.subj.to_u64()]} is empty." }
     else if k == F_DEAD { "$subj is dead." }
     else { "Something happened by the $at." }
+}
+
+/// The recipient of a consult is the actual clinician who examined the patient.
+/// They exchange observations by phone across departments.
+pub fn World.clinical_line(mut w: World, i: u64, t: u64, act: str) {
+    let who = w.name[i].clone()
+    let patient = w.name[t].clone()
+    if act == "operate" {
+        for task in w.tasks {
+            if task.target != t.to_u32() || !task.done || w.cat.tasks[task.def.to_u64()].name != "survey" { continue }
+            let j = task.holders[0].to_u64()
+            if j >= w.n || w.phase[j] == P_GONE || w.phase[j] == P_DOWN || !w.phone[i] || !w.phone[j] { continue }
+            w.hand_over(j, i, t.to_u32())
+            let doc = w.name[j].clone()
+            let pulse = w.find_fact(j, F_PULSE, t.to_u32())
+            if pulse is .Some(f) && f.val > 100.0 {
+                w.say(j.to_u32(), "$doc to $who by phone: Could pain explain the tachycardia? Pulse was ${f.val.round().to_i32()} on arrival.")
+                w.say(i.to_u32(), "$who to $doc: Pain could contribute. With that much blood loss I'd treat this as shock. Send the repeat pressure.")
+            } else {
+                w.say(j.to_u32(), "$doc to $who by phone: Could this just be a fracture?")
+                w.say(i.to_u32(), "$who to $doc: A fracture alone wouldn't explain the bleeding. I'll check the vessels.")
+            }
+            return
+        }
+    }
+    if w.body[t].consc < 0.5 || w.body[t].dead { return }
+    let line = match act {
+        "attend" => "I'm here. Keep still while I stop the bleeding."
+        "receive_patient" => "You're in the emergency department. I'll stay with you while we move."
+        "film" => "I'll bring the plate to you. Tell me if it hurts when I slide it in."
+        "transfuse" => "You've lost blood. We're giving you some back. Tell me if you feel different."
+        "induce" => "I'll look after your breathing while you're asleep. I'm right beside you."
+        "review" => if w.body[t].leg_lost { "I'm sorry. They couldn't save your leg. Would you like someone here with you?" } else { "The operation is over. How does your leg feel now?" }
+        "bedside" => "I brought your charger. Shall I sit here a while?"
+        _ => return
+    }
+    w.say(i.to_u32(), "$who to $patient: $line")
+    w.rel_change(t, i, 0.04, 0.08, 0.05)
 }

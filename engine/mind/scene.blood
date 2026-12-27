@@ -39,6 +39,8 @@ pub struct Scene {
     pub place: str
     pub seed: u32
     pub start: u32
+    pub direction: Vec<(u64,Vec<str>)>
+    pub roster: bool
     pub watchers: Vec<(f32, f32)>
     /// Catalogue lines, with the scene line each came from.
     pub catalogue: str
@@ -59,7 +61,7 @@ priv fn clock(s: str, line: u64) -> u32 fails { SceneError } {
 }
 
 pub fn Scene.parse(text: str) -> Scene fails { SceneError } {
-    let sc = Scene { name: "", place: "", seed: 1, start: 7 * 36000, watchers: [], catalogue: "", things: [], people: [], events: [] }
+    let sc = Scene { direction: [], roster: false, name: "", place: "", seed: 1, start: 7 * 36000, watchers: [], catalogue: "", things: [], people: [], events: [] }
     let at: u64 = 0
     for raw in text.lines() {
         at += 1
@@ -69,6 +71,11 @@ pub fn Scene.parse(text: str) -> Scene fails { SceneError } {
         if ws.is_empty() { continue }
         let head = ws[0].clone()
         if head == "scene" { sc.name = std.text.join(ws[1..].to_vec(), " ") }
+        else if head == "direct" {
+            if ws.len() < 3 { fail serr(at,"write direct NAME stage=ROOM wait=TASK hurry=TASK cut=TASK") }
+            sc.direction.push((at,ws.clone()))
+        }
+        else if head == "roster" && ws.len() == 2 && ws[1] == "hospital" { sc.roster = true }
         else if head == "place" {
             if ws.len() != 2 { fail serr(at, "write place FILE, naming the place file") }
             sc.place = ws[1].clone()
@@ -102,12 +109,12 @@ pub fn Scene.parse(text: str) -> Scene fails { SceneError } {
     sc
 }
 
-priv fn room_or_point(w: World, v: str, line: u64) -> (f32, f32) fails { SceneError } {
-    if v.contains(",") { return point(v, line) catch { PlaceError { line, why } => fail serr(line, why) } }
+priv fn room_or_point(w: World, v: str, at: u64) -> (f32, f32) fails { SceneError } {
+    if v.contains(",") { return point(v, at) catch { PlaceError { line, why } => fail serr(line, why) } }
     for r in w.place.rooms {
         if r.name == v { return r.centre() }
     }
-    fail serr(line, "no room called $v in the place: check the spelling against the place file")
+    fail serr(at, "no room called $v in the place: check the spelling against the place file")
 }
 
 priv fn room_index(w: World, v: str, line: u64) -> u32 fails { SceneError } {
@@ -127,7 +134,7 @@ pub fn World.know_places(mut w: World, i: u64, names: Vec<str>) {
         for n in names {
             if n == rm.name || (!rm.group.is_empty() && n == rm.group) || n == "all" { known = true }
         }
-        if known {
+        if known && !w.cat.kinds[w.things[t].kind.to_u64()].acts.is_empty() {
             let th = w.things[t]
             let _ = w.learn(i, Fact { kind: F_THING, source: S_OWN, subj: t.to_u32(), from: NONE, x: th.x, y: th.y, val: -1.0, when: w.tick, cert: 1.0, aux: th.kind, room: th.room })
         }
@@ -147,6 +154,7 @@ pub fn Scene.build(sc: Scene, place_text: str, catalogue: str) -> World fails { 
         let kind = value_of(ws, "kind") ?? ""
         w.add_thing(ws[1], kind, x, y, 0.0) catch { WorldError { why } => fail serr(ln, why) }
     }
+    if sc.roster { w.staff_hospital()? }
     for p in sc.watchers { w.watchers.push(p) }
     let index: u64 = 0
     for pl in sc.people {
@@ -157,10 +165,12 @@ pub fn Scene.build(sc: Scene, place_text: str, catalogue: str) -> World fails { 
             job = w.cat.job_index(j)
             if job == NONE { fail serr(ln, "no job called $j: define it with a job line, or pick one of the catalogue's") }
         }
+        let level: u32 = 0
         let (x, y) = room_or_point(w, value_of(ws, "at") ?? "", ln)?
         if value_of(ws, "at") is .Some(a) && !a.contains(",") {
             // Stand somewhere in the room, not everyone on its middle.
             let rm = w.place.rooms[room_index(w, a, ln)?.to_u64()].clone()
+            level = rm.level
             let rng = be.core.Random.place(sc.seed, 0, be.core.Entity { birth: index, lineage: 77 }, 8)
             for _ in 0..6 {
                 let k = rng.next_int_between(0, rm.xs.len().to_i32()).to_u64()
@@ -187,7 +197,7 @@ pub fn Scene.build(sc: Scene, place_text: str, catalogue: str) -> World fails { 
         }
         let speed = number_or(ws, "speed", 1.4, ln) catch { PlaceError { line, why } => fail serr(ln, why) }
         let phone = (value_of(ws, "phone") ?? "1") != "0"
-        let i = w.add_person(Spec { name: pl.name.clone(), job, home, work, x, y, traits, values, skills, speed, phone }).to_u64()
+        let i = w.add_person(Spec { level, name: pl.name.clone(), job, home, work, x, y, traits, values, skills, speed, phone }).to_u64()
         w.importance[i] = number_or(ws, "importance", 0.3, ln) catch { PlaceError { line, why } => fail serr(ln, why) }
         let ail = number_or(ws, "ailment", 0.0, ln) catch { PlaceError { line, why } => fail serr(ln, why) }
         if ail > 0.0 {
@@ -212,6 +222,26 @@ pub fn Scene.build(sc: Scene, place_text: str, catalogue: str) -> World fails { 
             }
         }
         index += 1
+    }
+    for (line, ws) in sc.direction {
+        let subject = NONE
+        for i in 0..w.n { if w.name[i] == ws[1] { subject = i.to_u32() } }
+        if subject == NONE { fail serr(line,"unknown subject ${ws[1]}") }
+        for k in 2..ws.len() {
+            let kv = ws[k].split("=")
+            if kv.len() != 2 { fail serr(line,"each direction needs a value") }
+            let c = Cue { subject, room: NO_ROOM, until: NONE, pace: 1, cut: false }
+            if kv[0] == "stage" { c.room = room_index(w,kv[1],line)? }
+            else {
+                c.until = w.cat.task_index(kv[1])
+                if c.until == NONE { fail serr(line,"unknown task ${kv[1]}") }
+                if kv[0] == "hurry" { c.pace = 30 }
+                else if kv[0] == "cut" { c.pace = 300
+                    c.cut = true }
+                else if kv[0] != "wait" { fail serr(line,"use stage, wait, hurry or cut") }
+            }
+            w.cues.push(c)
+        }
     }
     for ev in sc.events {
         let who = NONE
