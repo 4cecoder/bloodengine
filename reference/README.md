@@ -90,6 +90,25 @@ Only source code is downloaded. Clips, trained models and art in these projects 
 | `cgltf/` | [cgltf](https://github.com/jkuhlmann/cgltf) | MIT | Loading glTF models |
 | `rmlui/` | [RmlUi](https://github.com/mikke89/RmlUi) | MIT | Menus and HUDs from HTML and CSS, like Scaleform |
 | `msdfgen/` | [msdfgen](https://github.com/Chlumsky/msdfgen) | MIT | Text that stays sharp at any size |
+| **People: skin, eyes, falling** | | | |
+| `neural-shaders/` | [NeuralShaders](https://github.com/DragonLord1998/NeuralShaders) | Apache 2.0 | Skin coloured by melanin and blood, pores, goosebumps, sweat that beads and runs, wet skin, lips, nails, lashes, hair |
+| `emil-ragdoll/` | [EMIL](https://github.com/temabot41-dev/emil-ragdoll) | MIT; `third_party`, left out, has its own | A ragdoll with muscles that balances, staggers, braces and shields itself |
+| **Papers of 2025 and 2026, with code** | | | |
+| `nedo/` | [NeDO](https://github.com/zhojyu/nedo), December 2026 | Apache 2.0, weights included | Cloth solved by a small network, with nothing passing through anything. To `engine/cloth` |
+| `tiny-nedo/` | [TinyNeDO](https://github.com/wrong-nebula/tinyNeDO) | Apache 2.0 | The same on a web page's graphics card, with soft bodies, tearing and smoke |
+| `newton-neural/` | [Newton Neural](https://github.com/newton-physics/newton-neural) | Apache 2.0 | NeDO inside NVIDIA's Newton, with rigid bodies |
+| `fast-collision/` | [Fast Collision Detection](https://github.com/LuckyIYI/fast-collision-detection) | MIT | Cloth finding itself, in Metal |
+| `avbd-web/` | [three-avbd](https://github.com/sbobyn/three-avbd) | MIT | Augmented Vertex Block Descent (SIGGRAPH 2025) in compute shaders |
+| `open-cloth-sim/` | [openClothSim](https://github.com/ig-shadow-walker/openClothSim) | Apache 2.0 | Skirts, robes and coats on game characters |
+| `mpm-lite/` | [MPM Lite](https://github.com/f1shel/mpm-lite), SIGGRAPH 2026 | Apache 2.0 | Snow, sand and mud with fewer sums |
+| `fast-vem/` | [Fast VEM Fluid](https://github.com/oliver-zrz-cyber/FastVEM-Code), SIGGRAPH 2026 | Apache 2.0 | Liquid round awkward shapes |
+| `gaussian-fluids/` | [Gaussian Fluids](https://github.com/xjr01/Gaussian-Fluids-Code) | MIT | Swirls without a grid. Slow: for baking |
+| `geotransport/` | [Stochastic Geomorphological Transport](https://github.com/erosiv/geotransport) | MIT | Erosion that makes real-looking valleys |
+| `ardy/` | [ARDY](https://github.com/nv-tlabs/ardy), NVIDIA | Code Apache 2.0; its weights aren't fetched, so check theirs | Movement made up as it goes, by where a character should be |
+| `unirig/` | [UniRig](https://github.com/VAST-AI-Research/UniRig), SIGGRAPH 2025 | Code MIT; check the weights | Bones for any creature's mesh, as a tool |
+| **Water, more** | | | |
+| `wavelets/` | [Water Surface Wavelets](https://github.com/lecopivo/WaterSurfaceWavelets) | MIT | Waves that go round rocks and boats |
+| `flip-sph/` | [Fluid](https://github.com/jeantimex/fluid) | MIT | Splashing liquid in compute shaders: SPH and FLIP |
 
 To add a project: check its licence covers what you need (models and art often have their own), pin a commit in
 `fetch.sh`, add its licence to `licenses/`, and add a row here.

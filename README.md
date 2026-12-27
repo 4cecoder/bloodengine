@@ -4,7 +4,7 @@ A multiplayer-first 3D game engine written in [Blood](https://github.com/anomaly
 
 The netcode is a port of [PurrNet Cheetah](https://github.com/PurrNet/Cheetah): every machine runs the same
 simulation from the same inputs, predicts ahead and rolls back when it guessed wrong. Early: see
-[docs/PORTING.md](docs/PORTING.md) for what works.
+[docs/PORTING.md](docs/PORTING.md) for what works, and [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -14,7 +14,7 @@ blood run loopback_demo.main
 tools/human/build.sh                    # Once: downloads Google's models, 170 MB
 blood run --release anim_demo.main      # Saves a walk to out/, frame by frame
 blood run --release human_demo.main     # Saves four people to out/people.obj
-blood run --release viewer.main         # Opens a window with someone walking: drag to look round
+blood run --release viewer.main         # Opens a window with someone walking: drag to look round, F for the face
 ```
 
 | Folder | What it holds |
@@ -27,8 +27,9 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `engine/ik` | Feet on any ground, eyes and head that follow, hands that reach: see [docs/ANIMATION.md](docs/ANIMATION.md) |
 | `engine/physics` | Rigid bodies, exactly as Box3D moves them; joints to come: see [docs/PHYSICS.md](docs/PHYSICS.md) |
 | `engine/life` | What makes people seem alive: moods, blinks, breathing, small eye movements, walk to sprint |
+| `engine/trees` | 406 kinds of tree, grown from a seed exactly as TreeGen grows them: see [docs/TREES.md](docs/TREES.md) |
 | `engine/gfx` | A window and the graphics card, on Metal so far: see [docs/RENDERING.md](docs/RENDERING.md) |
-| `engine/render` | Meshes, materials, sun, soft shadows and sky, on top of `gfx` |
+| `engine/render` | Meshes, materials, eyes, sun, soft shadows and sky, on top of `gfx` |
 | `reference/` | The projects we port from, fetched by `reference/fetch.sh` |
 | `apps/` | Runnable demos |
 | `tools/golden` | Runs Cheetah's C code to generate the tests the port must pass |

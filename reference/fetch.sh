@@ -109,6 +109,26 @@ fetch rhubarb DanielSWolf/rhubarb-lip-sync 9b9573cd21b253c9ba58739bbd1aa0b50b991
 fetch mimickit xbpeng/MimicKit f4f3203cea51336572c70b9b126fcf899878858a mimickit
 fetch england-rpg SamG-Coder/EnglandRPG 2d4a622644ac2e38969aa01e5fb52654dc294978 src shaders
 
+# People: skin, eyes and sweat, falling and balance; and waves on lakes and rivers
+fetch neural-shaders DragonLord1998/NeuralShaders 32cdd8405531f85568168d8e30b047c8664210d0 src train tests tools
+fetch emil-ragdoll temabot41-dev/emil-ragdoll 818545974234385e31e5307cd40c8e034afef190 core docs bench
+fetch wavelets lecopivo/WaterSurfaceWavelets 69c88a77b1832b17f2e60e762128df465f7076ab src modules
+fetch flip-sph jeantimex/fluid 9daf3ae2add7dedc3eadcc10da5e4a44ef1b771f src
+
+# Papers of 2025 and 2026 with code
+fetch nedo zhojyu/nedo c9134bfb432291fb196ecbac6e19c8f402718c62 nedo checkpoints examples
+fetch tiny-nedo wrong-nebula/tinyNeDO 4add69b0a58375a8cace0a77036ca5d99e071dfa --no-cone '/LICENSE*' '/README.md' '**/*.js' '**/*.wgsl' '**/*.ts'
+fetch newton-neural newton-physics/newton-neural 0973e30d15d09c9a16b89d6aeba30495f1c5395e --no-cone '/LICENSE*' '/README.md' '**/*.py'
+fetch fast-collision LuckyIYI/fast-collision-detection 47f460342bbdd64c2ecf6a30f4267368fd4a21b7 --no-cone '/LICENSE*' '/README.md' '**/*.metal' '**/*.swift' '**/*.h' '**/*.c' '**/*.cu' '**/*.py'
+fetch avbd-web sbobyn/three-avbd 40e4db872220b89589c9731b3064f279b92eef02 src
+fetch mpm-lite f1shel/mpm-lite 3c0d06fa44efe93735f1dc2d21a8385c6604ae5a --no-cone '/LICENSE*' '/README.md' '**/*.py'
+fetch fast-vem oliver-zrz-cyber/FastVEM-Code 8fbbea92caa2b03c640befdf4e39a582604cbf83 --no-cone '/LICENSE*' '/README.md' '**/*.cpp' '**/*.h' '**/*.cu' '**/*.hpp'
+fetch gaussian-fluids xjr01/Gaussian-Fluids-Code 1aaa0e9656d95f1d34730c12fb46f2b72df66e65 --no-cone '/LICENSE*' '/README.md' '**/*.py'
+fetch geotransport erosiv/geotransport 97e893502f7c2e45e4ffa3c93518a7dfd9aa9454 --no-cone '/LICENSE*' '/README.md' '**/*.py' '**/*.cu' '**/*.hpp' '**/*.cpp'
+fetch ardy nv-tlabs/ardy e706e27acc88070918308a10922b8f7174d0825e --no-cone '/LICENSE*' '/README.md' '**/*.py'
+fetch unirig VAST-AI-Research/UniRig 6793c6640ff01c8fb389f3993434124bb43d2933 src configs
+fetch open-cloth-sim ig-shadow-walker/openClothSim 129885ee89d7b9cbfde94f5983d709034e8798ca --no-cone '/LICENSE*' '/README.md' '**/*.cs' '**/*.js' '**/*.ts' '**/*.compute' '**/*.wgsl' '**/*.hlsl'
+
 # Worlds
 fetch fast-noise Auburn/FastNoiseLite 785f37a9ad76e283586a379675085f2063ae03f7 C GLSL HLSL
 fetch wfc mxgmn/WaveFunctionCollapse de7d22e705e816b62b4d613199d0463820fcaef3 samples

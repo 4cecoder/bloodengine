@@ -46,7 +46,7 @@ Posing the body on the CPU is 2.5 to 3.5 ms (`Model.pose` plus normals), upload 
 
 ## Known flaws and what's next
 
-- The body has no textures, hair or iris: eyes are white balls, skin is one flat colour.
+- The body has no hair, and its skin is one flat colour.
 - Shadows cover a 3.5 m radius around the figure: one map, no cascades. Long shadows are cut off past it.
 - No texture or normal-map support yet in `be.render` (the `Gpu` interface has textures; materials do not).
 - Next: skinning on the card (upload bone matrices, not vertices); cascades; a real sky model (`reference/sky`);
