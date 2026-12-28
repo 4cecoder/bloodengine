@@ -164,3 +164,36 @@ total share of cover stays; movement by follow-the-leader on about 400 guides, f
 nearest head under 1.5 ms is likely (the strand pass measured at no more than the noise of 1 ms on the Mac); 20 people at 0.8 ms for all hair
 is only possible if the others stay on cards and shell, as planned. Neither is measured well yet: `time against` has a spread of 1 to 2 ms on
 this machine in a street frame.
+
+## 8. Shape first: the outline, the growth field, guides (28 December 2026)
+
+**Hairline.** Measured along the skin from the glabella (the front-most point of each 3 mm of height on the centre line, summed), each head is
+fitted to a target of 8 cm in the middle, 7.6 to 8.4 over people (`hairline_target`), by moving the forehead line (`fit_lift`) because heads
+differ in how tall the forehead is. The test `the hairline of an adult is four fingers above the glabella...` checks 6.8 to 9.2 cm for adults of
+25 to 45 and a mean within 0.5 cm of 8 cm. Measured on those heads after fitting: 6.9 to 8.6 cm, mean 7.9. Before fitting they measured 6.4 to 9.3 cm, mean 7.8.
+
+**Vault height.** The model's crown stands about 11 cm above the eye line (the top of the head is `0.09 m` from the head's centre, which is
+6 mm below the eyes, and the highest vertex is 11 to 12.5 cm over the eyes). Published head heights: eye height standing against stature
+differs by about 11 to 13 cm in adults (men's stature 1756 mm against eye height 1628 mm, women's 1626 against 1515, as remembered from the ANSUR
+tables: to be re-read from the source before anyone leans on them). So the vault is in range, not low; what makes a front view read as bald is the
+8 cm hairline leaving 2 to 3 cm of skull above it, so the hair has to stand 3 to 5 cm over that to give the mass. The head was not changed.
+
+**Outline.** `Skull.end` is now the real outline by angle from straight ahead: forehead line, frontal corner, temple point (which recedes with age),
+a sideburn tongue in front of the ear that stops at the eye line, the ear (a hole the hair stays above: the test `no hair covers an ear` checks every
+ear vertex lies outside the outline), the line behind the ear and down to the nape. The old rule that cut the shell at the eyes' height
+(`r.y < 0`) is gone; only the ears are excluded (`Skull.on_ear`).
+
+**Growth field.** `growth_angle(part, whorl, sweep, a, phi)` is the direction of growth on the skull as an angle from straight down it: forward on
+top, away from the parting, back at the temples, round the whorl at the crown. The test `the growth field does not jump between neighbouring roots`
+bounds the change between roots 2 mm apart (worst measured 0.059 rad, bound 0.10), leaving out a hand's breadth round the parting.
+
+**Guides.** A lattice of 24 by 17 = 408 guides over the skull, each 7 points walked from its root along the field, standing off the skin, drooping,
+resting on the body (`Body`, a height map of the skin below the chin) for long hair. A strand's points are the four nearest guides blended in its
+own frame, with a wave shared by its clump and, for long hair, locks that part towards the tips (a coarse and a fine cell). The old lock paths
+remain for the other cuts and for the middle and far levels. Cuts using guides so far: `Straight` (a short men's cut: 7.5 cm on top, 1.6 at the
+sides, 2.6 at the back) and `Long`.
+
+**What the numbers say about single strands.** A strand is expanded to 0.6 px each side and keeps its true share of that pixel as coverage by
+hash. At 0.5 to 1 m that is about a tenth, and the ribbon is thinner than a pixel, so 15,000 to 20,000 strands over a bell of 30 cm hair give a
+curtain that is about half transparent, not a mass. Strands are therefore the texture and the edge; the mass is the shell (short hair) or cards laid on
+the same guides (long hair, 300 plus 460 over the top). This is what a studio's strand renderers pay for with 100,000 strands and 5 ms.

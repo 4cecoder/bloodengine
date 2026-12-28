@@ -43,6 +43,7 @@ everything held and 1 if not.
 | `reflect 0` or `reflect 1` | Turns reflections off or on for the pictures that follow (on to begin with) |
 | `scale S` | Draws the pictures that follow at S (0.5 to 1) times their size and enlarges them with a cubic filter; 1 to begin with |
 | `shot FILE face D` | A picture of the player from D metres ahead, looking back at them |
+| `shot FILE body DIST TURN HEIGHT PITCH` | A picture of the player from DIST metres, TURN degrees round (0 behind, 90 their right, 180 in front), looking at HEIGHT metres up their body, PITCH degrees down (default 0) |
 | `time N` | The graphics card's time for a frame here, over N frames |
 
 `--size WxH` sets the size of pictures. In a test, use `Script.act` and `Town.step` directly: see `apps/town/town_tests.blood`.
