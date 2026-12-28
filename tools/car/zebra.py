@@ -58,6 +58,8 @@ def render(v, n, tris, eye, target, w=800, h=450, fov=30.0):
             # Stripes in the azimuth of the reflected ray, fine in elevation: a studio ceiling of light bars.
             # Bars of light running along the car, set round it: the angle of the reflected ray about the car's own long axis.
             az = np.arctan2(refl[..., 2], refl[..., 1])
+            # Surfaces facing the car's ends reflect along its axis, where those bars fan out: they get upright bars instead.
+            az = np.where(np.abs(refl[..., 0]) > 0.7, 2.2 * refl[..., 2] + 0.9 * refl[..., 1], az)
             stripe = (np.floor(az / np.pi * 14.0) % 2).astype(float)
             col = (stripe[..., None] * np.array([235, 235, 235]) + (1 - stripe[..., None]) * np.array([25, 25, 30]))
         elif group in ("Pane", "Glass", "CarGlass"):
