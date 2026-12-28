@@ -18,20 +18,21 @@ fn campus_point(x: f32,y: f32,z: f32) -> be.core.Vec3 {
 fn outside(x: f32,z: f32) -> bool { x< -272.0 || x>392.0 || z< -200.0 || z>240.0 }
 
 struct District {
+    paving: StreetPlan
     land: be.land.Terrain
     network: be.traffic.Network
     fleet: be.traffic.Fleet
     index: be.traffic.Index
     first: u64
-    trees: Vec<be.place.Block> = []
     centre: be.core.Vec3 = be.core.Vec3.new(0.0,10000.0,0.0)
 }
 
 fn MotorPool.load_city(mut m: MotorPool) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !m.campus { return }
-    let land = be.land.load(std.sys.Fs.read("assets/world/land.bin")?) ?? return
+    let land = graded_land(std.sys.Fs.read("assets/world/land.bin")?,std.sys.Fs.read("assets/world/streets.grade")?) ?? return
     let patch = std.sys.Fs.read("assets/world/hospital.grade")?
     land.attach(move patch) ?? return
+    let paving=street_plan(std.sys.Fs.read("assets/world/streets.bin")?) ?? return
     let network = be.traffic.load(std.sys.Fs.read("assets/world/traffic.bin")?) ?? return
     let fleet = be.traffic.commuters(network,8,2400)
     // Start a few jobs already under way on the avenue.
@@ -61,7 +62,7 @@ fn MotorPool.load_city(mut m: MotorPool) needs { std.sys.Fs } fails { std.sys.Io
             break
         }
     }
-    m.city.push(District { land,network,fleet,index,first:m.rides.len() })
+    m.city.push(District { paving,land,network,fleet,index,first:m.rides.len() })
 }
 
 fn District.height(d: District,x: f32,z: f32) -> f32 {
@@ -69,40 +70,37 @@ fn District.height(d: District,x: f32,z: f32) -> f32 {
     d.land.height(w.x,w.z)-DATUM
 }
 
-fn District.grove(mut d: District,p: be.core.Vec3) {
-    if d.centre.sub(p).length()<32.0 { return }
-    d.centre = p
-    d.trees.clear()
-    let centre = city_point(p.x,p.z)
-    for i in 0..43u64 {
-        for j in 0..43u64 {
-            let s = d.land.stand(centre.x+(i.to_f32()-21.0)*4.5,centre.z+(j.to_f32()-21.0)*4.5) ?? continue
-            if s.kind!=.Tree { continue }
-            let q = campus_point(s.at.x,s.at.y,s.at.z)
-            d.trees.push(be.place.block(q.x,q.y,q.z,0.42,5.0,0.42,0.0,.Wood))
-        }
-    }
-}
-
-fn Ride.outer(mut v: Ride, d: District, u: be.drive.Input) {
+fn Ride.outer(mut v: Ride, d: District, u: be.drive.Input, rain:bool) {
+    let wet=if rain { 1.0f32 } else { 0.0 }
+    v.tyre=.None
     let x = v.car.x
     let z = v.car.z
     let w = city_point(x,z)
     let a = v.body().axes()
     let slope = be.core.Vec3.new((d.height(x+1.0,z)-d.height(x-1.0,z))*0.5,0.0,(d.height(x,z+1.0)-d.height(x,z-1.0))*0.5)
     v.tilt = be.core.Float2.new(slope.dot(a[0]),slope.dot(a[2]))
-    let g = be.drive.surface(d.land.ground(w.x,w.z),0.0,0.0,v.car.speed)
+    let g = be.drive.surface(d.land.ground(w.x,w.z),wet,0.0,v.car.speed)
+    let lift:f32=0.02
+    if d.paving.contact(w.x,w.z) is .Some(k) {
+        lift=street_lift(k)
+        if k==0 || k==1 { g=be.drive.surface(.Road,wet,0.0,v.car.speed) }
+        else {
+            let soil=be.streets.tread(w.x+w.z,if k==6 { 0.78 } else { 0.0 },wet)
+            if be.core.abs(v.car.speed)>1.0 { v.tyre=.Some(soil.event) }
+            g.mu=soil.grip
+            g.rolling=0.045
+        }
+    }
     if z< -200.0 && z> -296.0 && be.core.abs(z+200.0+0.455*(x-56.317))<4.5 { g = be.drive.Surface {} }
     g.grade = v.tilt.x; g.bank = -v.tilt.y
     v.car.step(u,g)
-    v.car.y = d.height(v.car.x,v.car.z)+0.02
+    v.car.y = d.height(v.car.x,v.car.z)+lift
     if v.car.y< -DATUM-0.4 { v.car.cabin.engine_out = true }
 }
 
 // Use the fleet's stable id for the same car through successive changes of focus.
 fn MotorPool.city_step(mut m: MotorPool,p: be.core.Vec3) {
     if m.city.is_empty() { return }
-    m.city[0].grove(p)
     if m.tick%12!=0 { return }
     let focus = city_point(p.x,p.z)
     let district = m.city.pop() ?? return
@@ -123,13 +121,16 @@ fn MotorPool.city_step(mut m: MotorPool,p: be.core.Vec3) {
             break
         }
     }
-    if manual!=NONE { district.fleet.sync(district.network,mut district.index,0.0,manual) }
-    else { district.fleet.step(district.network,mut district.index,0.0,0,[]) }
+    let wet=if m.rain { 1.0f32 } else { 0.0 }
+    if manual!=NONE { district.fleet.sync(district.network,mut district.index,wet,manual) }
+    else { district.fleet.step(district.network,mut district.index,wet,0,[]) }
     for i in first..m.rides.len() { if m.rides[i].osm && i!=m.seated { m.rides[i].hidden = true } }
     for j in 0..district.fleet.bodies.len() {
         let b = district.fleet.bodies[j]
         if b.id==manual { continue }
-        let q = campus_point(b.car.x,district.land.height(b.car.x,b.car.z),b.car.z)
+        let h=district.land.height(b.car.x,b.car.z)
+        if district.paving.contact(b.car.x,b.car.z) is .Some(k) { h+=street_lift(k) }
+        let q = campus_point(b.car.x,h,b.car.z)
         if !outside(q.x,q.z) { continue }
         let i = m.rides.len()
         for k in first..m.rides.len() { if m.rides[k].osm && m.rides[k].owner==b.id { i = k; break } }

@@ -1,0 +1,70 @@
+/// Authoring a junction uses the same plan as an imported section. Set
+/// radius to zero for a shared central node or to the circulating radius.
+namespace be.streets
+
+@derive(Copy)
+pub struct Hub { pub centre:be.roads.P, pub radius:f32 = 0.0 }
+
+priv fn radial(h:Hub,angle:f32,r:f32) -> be.roads.P {
+    h.centre.add(be.roads.p(be.core.cos(angle),be.core.sin(angle)).scale(r))
+}
+
+/// Supply headings in decreasing order around the junction. Each arm
+/// terminates in an outward port. Positive Z points south on the map.
+pub fn Hub.arms(h:Hub,mut plan:be.roads.Plan,angles:[f32],reach:f32,spec:be.roads.Spec) -> Vec<Port> {
+    let ports:Vec<Port> = []
+    if angles.len()<2 || reach<h.radius+5.0 || h.radius<0.0 || spec.lanes==0 { return ports }
+    if angles[0]-angles[angles.len()-1]>=be.core.TAU { return ports }
+    for i in 1..angles.len() { if angles[i]>=angles[i-1] { return ports } }
+    for angle in angles {
+        let a=radial(h,angle,h.radius)
+        let b=radial(h,angle,reach)
+        let id=plan.roads.len()
+        plan.roads.push(be.roads.Raw { spec,pts:[a,b],line:id,name:"arm" })
+        plan.hints.push((b,.Edge))
+        let strips:Vec<Strip> = []
+        if spec.walk_m>0.0 { strips.push(Strip { use_as:.Walk,width:spec.walk_m,end:spec.walk_m }) }
+        let width=spec.width/spec.lanes.to_f32()
+        for _ in 0..spec.lanes { strips.push(Strip { use_as:.Lane,width,end:width }) }
+        if spec.walk_p>0.0 { strips.push(Strip { use_as:.Walk,width:spec.walk_p,end:spec.walk_p }) }
+        ports.push(Port { at:be.core.Vec3.new(b.x,0.0,b.z),heading:angle,grade:0.0,strips })
+    }
+    if h.radius>0.0 {
+        let loop_spec=be.roads.Spec { kind:.Street,one:true,lanes:1,width:4.5,walk_m:1.5,walk_p:0.0 }
+        for i in 0..angles.len() {
+            let start=angles[i]
+            let end=angles[(i+1)%angles.len()]
+            if end>=start { end-=be.core.TAU }
+            let n=std.num.max(2u64,((start-end)*10.0).ceil().to_u64())
+            let pts:Vec<be.roads.P> = []
+            for j in 0..=n {
+                pts.push(radial(h,be.core.lerp(start,end,j.to_f32()/n.to_f32()),h.radius))
+            }
+            let id=plan.roads.len()
+            plan.roads.push(be.roads.Raw { spec:loop_spec,pts,line:id,name:"ring" })
+        }
+    }
+    ports
+}
+
+pub fn Hub.regular(h:Hub,mut plan:be.roads.Plan,n:u64,reach:f32,turn:f32,spec:be.roads.Spec) -> Vec<Port> {
+    let angles:Vec<f32> = []
+    for i in 0..n { angles.push(turn-be.core.TAU*i.to_f32()/n.to_f32()) }
+    h.arms(mut plan,angles,reach,spec)
+}
+
+@derive(Copy)
+pub struct Vehicle { pub wheelbase:f32, pub width:f32 }
+
+/// Low speed off-tracking, measured from the front axle circle.
+/// A radius below the wheelbase cannot be followed at steady lock.
+pub fn Vehicle.swept(v:Vehicle,r:f32) -> f32 {
+    if r<=v.wheelbase { return 1.0e6 }
+    v.width+r-std.f32.sqrt(r*r-v.wheelbase*v.wheelbase)
+}
+
+/// AASHTO stopping sight distance with 2.5 s response and 3.4 m/s²
+/// braking. Speed in m/s and grade positive uphill.
+pub fn sight(speed:f32,grade:f32) -> f32 {
+    2.5*speed+speed*speed/(2.0*be.core.max(0.1,3.4+9.81*grade))
+}

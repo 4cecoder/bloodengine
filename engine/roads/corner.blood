@@ -1,0 +1,77 @@
+/// One rule for the corners of every outline: what meets at a corner says whether it flows, stays hard or is left rough.
+/// Flowing outlines (carriageways, kerb returns, lanes, garden paths) are arcs of their design radius, sampled so that no turn
+/// between successive segments passes `FLOW_TURN` and the chord is never more than 1 cm off the arc. Hard outlines (plot
+/// corners, plinths, cut stone, walls, the edges of ramps) keep their survey points exactly. Rough ones (rock, eroded earth)
+/// are the land's own. An edge two outlines share is solved once and both take the same points.
+namespace be.roads
+
+@derive(Copy, Eq)
+pub enum Corner { Flowing, Hard, Rough }
+
+/// What an outline is made of at a corner.
+@derive(Copy, Eq)
+pub enum Edge { Carriageway, KerbReturn, Lane, Path, Pavement, Island, Lawn, Plot, Plinth, Stone, Wall, RampEdge, Rock, Earth }
+
+/// A corner's kind from the two outlines that meet there. A hard edge wins over a flowing one, and rough over both only if both
+/// are rough: a lawn's corner against a plot stays hard, because the plot's is.
+pub fn corner_of(a: Edge, b: Edge) -> Corner {
+    let ka = kind_of(a)
+    let kb = kind_of(b)
+    if ka == .Hard || kb == .Hard { return .Hard }
+    if ka == .Rough && kb == .Rough { return .Rough }
+    if ka == .Rough || kb == .Rough { return .Flowing }
+    .Flowing
+}
+
+pub fn kind_of(e: Edge) -> Corner {
+    match e {
+        .Carriageway => .Flowing, .KerbReturn => .Flowing, .Lane => .Flowing, .Path => .Flowing, .Pavement => .Flowing, .Island => .Flowing, .Lawn => .Flowing
+        .Plot => .Hard, .Plinth => .Hard, .Stone => .Hard, .Wall => .Hard, .RampEdge => .Hard
+        .Rock => .Rough, .Earth => .Rough
+    }
+}
+
+/// The largest turn between successive segments of anything flowing: 6 degrees.
+pub const FLOW_TURN: f32 = 0.10471976
+/// The most a chord may stray from its arc.
+pub const FLOW_SAG: f32 = 0.01
+
+/// Points round an arc of radius `r` about `c`, from angle `a0` through `sweep` (either way), the ends included. The step keeps
+/// the turn under `FLOW_TURN` and the chord under `sag`.
+pub fn arc_points(c: P, r: f32, a0: f32, sweep: f32, sag: f32) -> Vec<P> {
+    let by_sag = 2.0 * be.core.acos(be.core.clamp(1.0 - sag / be.core.max(r, 0.05), -1.0, 1.0))
+    let step = be.core.min(by_sag, FLOW_TURN * 0.98)
+    let n = be.core.max(1.0, (be.core.abs(sweep) / step).ceil()).to_u64()
+    let out: Vec<P> = []
+    for i in 0..=n {
+        let a = a0 + sweep * i.to_f32() / n.to_f32()
+        out.push(c.add(dir(a).scale(r)))
+    }
+    out
+}
+
+/// The largest turn, in radians, between successive segments of a polyline.
+pub fn max_turn(pts: [P]) -> f32 {
+    let worst: f32 = 0.0
+    for i in 1..std.num.max(pts.len(), 1) - 1 {
+        let d0 = pts[i].sub(pts[i - 1])
+        let d1 = pts[i + 1].sub(pts[i])
+        if d0.length() < 1.0e-6 || d1.length() < 1.0e-6 { continue }
+        worst = be.core.max(worst, be.core.abs(wrap(d1.heading() - d0.heading())))
+    }
+    worst
+}
+
+test "corner kinds follow what meets, and an arc is sampled finely enough at any radius" {
+    assert corner_of(.KerbReturn, .Pavement) == .Flowing
+    assert corner_of(.Pavement, .Plot) == .Hard
+    assert corner_of(.Rock, .Earth) == .Rough
+    assert corner_of(.Rock, .Lawn) == .Flowing
+    for r in [1.5f32, 4.0, 9.0, 60.0] {
+        let pts = arc_points(p(0.0, 0.0), r, 0.3, 1.9, FLOW_SAG)
+        assert max_turn(pts) <= FLOW_TURN
+        // The chord's middle is within a centimetre of the circle.
+        for i in 1..pts.len() { assert r - pts[i - 1].mix(pts[i], 0.5).length() <= FLOW_SAG + 1.0e-4 }
+        assert pts[0].dist(dir(0.3).scale(r)) < 1.0e-4
+    }
+}

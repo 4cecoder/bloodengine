@@ -152,6 +152,7 @@ pub fn crossing(node: u64, tick: u64) -> f32 {
 }
 
 pub fn red(e: Edge, tick: u64) -> bool {
+    if !e.signal { return false }
     let phase = (tick+e.b*17)%360
     if be.core.abs(e.dx)>be.core.abs(e.dz) { phase>=145 } else { phase<150 || phase>=295 }
 }
@@ -207,6 +208,7 @@ priv fn lead(f: Fleet, ix: Index, n: Network, id: u64, lane: u64) -> Lead {
             best = Lead { gap: stop, speed: 0.0 }
         }
         r = path.tail
+        if r!=0 { l=connection(e,n.edge(r),l) }
     }
     best
 }
@@ -215,11 +217,25 @@ priv fn change(f: Fleet, ix: Index, n: Network, id: u64, limit: f32, accel: f32)
     let t = f.trips[id]
     let e = n.edge(t.route)
     if e.lanes<2 || f.jobs[id].cooldown>0 || t.along<12.0 || e.length-t.along<12.0 { return t.lane }
+    // Favour the turn lane before the stop line, still subject to
+    // normal rear-gap and emergency-vehicle checks.
+    let next=n.paths[t.route].tail
+    let preference=t.lane
+    if next!=0 && e.junction && e.length-t.along<85.0 {
+        let out=n.edge(next)
+        let bend=e.dx*out.dz-e.dz*out.dx
+        if bend>0.55 { preference=0 }
+        if bend< -0.55 { preference=e.lanes-1 }
+    }
     for lane in 0..e.lanes {
         if lane+1!=t.lane && t.lane+1!=lane { continue }
         let ahead = lead(f,ix,n,id,lane)
         if ahead.gap<3.0 { continue }
         let gain = idm(t.driver,t.speed,limit,ahead.gap,ahead.speed)-accel
+        if preference!=t.lane {
+            if (lane>t.lane)!=(preference>t.lane) { continue }
+            gain+=1.5
+        }
         let before: f32 = 0.0
         let after: f32 = 0.0
         let rear: f32 = 100.0
@@ -248,13 +264,16 @@ priv fn change(f: Fleet, ix: Index, n: Network, id: u64, limit: f32, accel: f32)
 
 priv fn target(n: Network, t: Trip, look: f32) -> Point {
     let r = t.route
+    let lane=t.lane
     let d = t.along+look
     while d>n.edge(r).length && n.paths[r].tail!=0 {
-        d -= n.edge(r).length
+        let approach=n.edge(r)
+        d -= approach.length
         r = n.paths[r].tail
+        lane=connection(approach,n.edge(r),lane)
     }
     let e = n.edge(r)
-    n.at(r,d,offset(e,std.num.min(t.lane,e.lanes-1)))
+    n.at(r,d,offset(e,std.num.min(lane,e.lanes-1)))
 }
 
 pub fn position(n: Network, t: Trip) -> Point { n.at(t.route,t.along,t.lateral) }
@@ -329,8 +348,8 @@ priv fn progress(mut t: Trip, n: Network, distance: f32) {
             return
         }
         t.along -= n.edge(t.route).length
+        t.lane=connection(n.edge(t.route),n.edge(next),t.lane)
         t.route = next
-        t.lane = std.num.min(t.lane,n.edge(next).lanes-1)
         t.served = false
     }
 }
@@ -466,7 +485,7 @@ priv fn Fleet.update(mut f: Fleet, n: Network, mut ix: Index, wet: f32, manual: 
 pub fn pedestrian(n: Network, edge: u64, tick: u64) -> Option<Point> {
     let e = n.edges[edge]
     let phase = crossing(e.b,tick)
-    if !e.junction || phase<0.0 { return .None }
+    if !e.junction || !e.signal || phase<0.0 { return .None }
     let width = 3.3*e.lanes.to_f32()
     let start = offset(e,0)-2.65
     let lateral = start+phase*(width+2.0)

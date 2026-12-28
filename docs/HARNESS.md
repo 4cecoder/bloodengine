@@ -33,6 +33,9 @@ everything held and 1 if not.
 | `heard` | What each foot came down on since last asked, `!` for a landing |
 | `shot FILE BACK` | A picture over the player's shoulder, from BACK metres or the nearest wall |
 | `plan STYLE FILE` | Save a local place file for brick, colonial, barra or shop. |
+| `atworld X Z HEIGHT` | Stand at survey coordinates, HEIGHT metres above the map |
+| `streetmesh FILE` | Export the drawn terrain and paving triangles around the observer for the [street checks](STREETS.md) |
+| `streetdrive` | Time 600 CPU terrain and paving steps east at 70 m/s, without GPU upload |
 | `street FILE` | CPU eye-height PPM of the architecture. See [SHAPES](SHAPES.md). |
 | `shot FILE` | A picture through the player's eyes, as PNG. Needs a graphics card, and no window |
 | `reflect 0` or `reflect 1` | Turns reflections off or on for the pictures that follow (on to begin with) |
