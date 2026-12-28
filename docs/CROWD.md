@@ -75,3 +75,34 @@ Up to 32 people walk the pavements within 95 m of the player, fewer at night. Th
 round trees, posts, each other and the player, stop now and then, and one in three walks with a friend. They come and go out of
 sight. Not there yet: crossing the road, shops and doors to go to, sitting, phones, carrying things, being hit by a car, the
 promenade at Windsor.
+
+## The throng (`engine/render/throng.blood`, `engine/crowd/{bake,mob,gather}.blood`)
+
+A crowd of hundreds, with the present people kept for those who are near. Needs `assets/human/body_throng.belod`
+(`tools/human/build.sh`); without it the town has no throng and nothing else changes.
+
+- **Bodies.** `pick_bodies` takes 16 people of the street, two for each of four ages (child, under 40, under 60, older) and
+  each sex, children dressed like anybody. `Baker` dresses each at two levels (about 1,200 and 225 triangles) as one mesh: skin,
+  shirt, trousers and a coat from the same `cut`, hair painted on the crown, shoes painted on the foot, four joints a vertex and a
+  part number for colour.
+- **Cycles.** Stand, walk, jog, run, talk, sit, crouch, lie (the bed-rest hold) and dance, 32 frames each, baked once from the
+  same code that moves people near (`sample`'s). Walk, jog and run are cut by distance, so `advance_phase` keeps a planted foot
+  still. The card reads two frames and blends them.
+- **Drawing.** One instanced draw per body and list (near, far beyond 30 m, fading, shadow). Colours, skin, hair and print are in
+  the instance, so 192 wardrobe entries share 16 meshes. Shadows are cast by the simple body within the shadow range, and the
+  motion pass has the throng too.
+- **Hand-over.** Within 13 m a walker is given one of 32 bodies of the crowd's own, of the same kind, with their skin, hair and
+  clothes and the same point in their step. The small body is dithered away over 0.18 s (`discard_fragment`, in that pipeline
+  only); beyond 17 m it is the other way round. Shape differs a little where the walker's own wardrobe differs from the baked
+  body's, which the dither hides.
+- **Walkers** (`mob.blood`): a 2 m grid for neighbours; a decision every frame within 30 m, every 4th within 90 m and every 16th
+  beyond; the count follows the hour and the place (pavement, sand and grass each hold so many m² a person at the busiest);
+  on the sand 28% lie, 18% sit, 12% stand and 12% play.
+- **Script.** `throng N` puts N about the player (`throng auto` goes back to the hour and place, `throng count` says what there is),
+  and `without throng` leaves it out of a picture.
+
+Not done: skirts and dresses (people who wear them are left out of the 16); sitting on sand (the sit clips are for chairs, so a
+sitter on the beach crouches or floats); towels, parasols, sunbeds, ball games, swimming (no clips or props); beach clothes
+(the beach has the street's wardrobe); sitting on benches, shops and doors to go into; changing from one cycle to another is a
+cut, not a blend; the far body has no face; the half-depth shading pass does not include the throng; lying people float a
+few centimetres; the hand-over runs one person a frame and has no test (it needs the card).
