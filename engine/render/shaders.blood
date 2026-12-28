@@ -792,7 +792,7 @@ void paint(int id, float3 p, float3 ln, float3 world, float far, MetalMaps mm, t
 """
 
 /// All of it: light and sky, then the patterns of surfaces, then lacquer and worn metal, then what draws with all of it.
-pub const MSL: str = "$LIGHT_MSL$SURFACE_MSL$PAINT_MSL$METAL_MSL$CAR_PAINT_MSL$CLOTH_MSL$FACADE_MSL\n#define LIT_PAINT 0\n#define LIT_NAME fs_main\n#define LIT_CUT 1\n$LIT_MSL\n#undef LIT_NAME\n#undef LIT_CUT\n#define LIT_NAME fs_solid\n#define LIT_CUT 0\n$LIT_MSL\n#undef LIT_NAME\n#undef LIT_PAINT\n#define LIT_PAINT 1\n#define LIT_NAME fs_paint\n$LIT_MSL\n$DRAW_MSL"
+pub const MSL: str = "$LIGHT_MSL$SURFACE_MSL$PAINT_MSL$METAL_MSL$CAR_PAINT_MSL$CLOTH_MSL$FACADE_MSL\n#define LIT_PAINT 0\n#define LIT_CITY 0\n#define LIT_NAME fs_main\n#define LIT_CUT 1\n$LIT_MSL\n#undef LIT_NAME\n#undef LIT_CUT\n#define LIT_NAME fs_solid\n#define LIT_CUT 0\n$LIT_MSL\n#undef LIT_NAME\n#undef LIT_PAINT\n#define LIT_PAINT 1\n#define LIT_NAME fs_paint\n$LIT_MSL\n#undef LIT_NAME\n#undef LIT_PAINT\n#define LIT_PAINT 0\n#undef LIT_CITY\n#define LIT_CITY 1\n#undef LIT_CUT\n#define LIT_CUT 1\n#define LIT_NAME fs_city\n$LIT_MSL\n#undef LIT_NAME\n#undef LIT_CUT\n#define LIT_CUT 0\n#define LIT_NAME fs_city_solid\n$LIT_MSL\n$DRAW_MSL"
 
 // What most things are drawn with. A shader that may leave pixels out keeps the card from skipping what's hidden behind other things, so
 // there are two of them out of one text: `fs_main` for the city's houses while they change over, and `fs_solid` for all the rest.
@@ -825,6 +825,47 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
     float far = length(f.cam.xyz - in.world), ao = soft_shade(in.clip.xy, shades, f);
     MetalMaps mm = { m_rust, m_rust_nr };
     paint(kind, in.local, in.ln, in.world, far, mm, base, rough, metal, n, lk);
+#elif LIT_CITY
+    // The city's walls, roofs and trims (kind 30) have a function of their own: with everything else in one it outgrew what the card keeps for one.
+    Look lk = no_look();
+    float far = length(f.cam.xyz - in.world), ao = soft_shade(in.clip.xy, shades, f);
+    {
+        // The city from afar: two levels cross over by a dither, and the plainer one's normals are twice as long to tell it.
+        bool distant = dot(in.ln, in.ln) > 3.0;
+        float3 ln0 = distant ? 0.5 * in.ln : in.ln;
+        // A wall's distance to its vertical corner rides in the y of its normal (apps/town/walls.blood): take it out before the length is read.
+        // Faces that look up or down carry it in the x instead (their x is otherwise 0).
+        float ey = ln0.y, ex = ln0.x;
+        bool flat_ = abs(ey) > 0.7;
+        bool edged_v = !flat_ && abs(ey) > 0.0015 && abs(ey) < 0.0125;
+        bool edged_h = flat_ && abs(ex) > 0.0015 && abs(ex) < 0.0125 && abs(ln0.z) < 0.0001;
+        bool edged = edged_v || edged_h;
+        float3 ln = float3(edged_h ? 0.0 : ln0.x, edged_v ? 0.0 : ln0.y, ln0.z);
+        float ec = edged_h ? ex : ey;
+        float edge_d = edged ? (abs(ec) - 0.002) * 64.0 : 9.0, edge_s = ec > 0.0 ? 1.0 : -1.0;
+        if (edged_v) n.y -= (distant ? 2.0 : 1.0) * ey;
+        if (edged_h) n.x -= (distant ? 2.0 : 1.0) * ex;
+        float xs = (length(ln) - 1.0) * 128.0;
+        int S = int(floor(xs + 0.0004));
+        float fx = xs - float(S);
+        float3 un = normalize(ln);
+        // The two levels are dithered into each other, and what the dither throws away is not worked out first.
+#if LIT_CUT
+        float threshold = fract(52.982 * fract(dot(floor(in.clip.xy) + f.still.x, float2(0.06711056, 0.00583715))));
+        if (distant ? threshold < m.base.x : threshold >= m.base.x) discard_fragment();
+        if ((length(ln) - 1.0) * 128.0 >= 47.999 && threshold >= 1.0 - smoothstep(150.0, 165.0, far)) discard_fragment();
+#endif
+        bool photos = fm.plaster.get_width() > 4;
+        if (photos && xs < 47.999 && fx > 0.0015 && abs(un.y) < 0.3) {
+            int code = int(floor((fx - 0.002) / 0.996 * 2048.0));
+            facade(S, clamp(code, 0, 2047), in.world, ln, normalize(f.cam.xyz - in.world), far, f.params.x, edge_d, edge_s, fm, f, base, rough, n, lk, emit);
+        } else {
+            dress(30, in.local, ln, in.world, base, rough, n, lk.tangent);
+            if (photos && xs >= 47.999 && S >= 54 && S < 96) trim_look(S - 48, in.world, ln, far, f.params.x, fm, f, base, rough, n, lk, emit);
+            if (photos && xs < 47.999 && un.y > 0.45 && (S / 8 == 1 || S / 8 == 5)) roof_tiles(in.world, ln, normalize(f.cam.xyz - in.world), far, float(S % 8) / 7.0, fm, base, rough, n);
+            if (edged) edge_round(in.world, un, edge_d, 0.010, far, f, base, rough, n);
+        }
+        }
 #else
     if (kind == 23) {
         float3 glow = fog(base * 1.9 / max(f.params.x, 0.01), in.world, f, heaven);
@@ -849,37 +890,6 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
         wild(in.world, (f.cam.xyz - in.world) / max(far, 0.01), in.world.y + f.screen.w, far, base, rough, n, sm, gm, f.cam.xyz, f.lie, lot);
         // The soft shade looks a metre or so about, which on a far hill is less than its own depth's grain.
         ao = mix(ao, 1.0, smoothstep(40.0, 160.0, far)) * open;
-    }
-    else if (kind == 30) {
-        // The city from afar: two levels cross over by a dither, and the plainer one's normals are twice as long to tell it.
-        bool distant = dot(in.ln, in.ln) > 3.0;
-        float3 ln0 = distant ? 0.5 * in.ln : in.ln;
-        // A wall's distance to its vertical corner rides in the y of its normal (apps/town/walls.blood): take it out before the length is read.
-        float ey = ln0.y;
-        bool edged = abs(ey) > 0.0015 && abs(ey) < 0.0125;
-        float3 ln = edged ? float3(ln0.x, 0.0, ln0.z) : ln0;
-        float edge_d = edged ? (abs(ey) - 0.002) * 64.0 : 9.0, edge_s = ey > 0.0 ? 1.0 : -1.0;
-        if (edged) n.y -= (distant ? 2.0 : 1.0) * ey;
-        float xs = (length(ln) - 1.0) * 128.0;
-        int S = int(floor(xs + 0.0004));
-        float fx = xs - float(S);
-        float3 un = normalize(ln);
-        // The two levels are dithered into each other, and what the dither throws away is not worked out first.
-#if LIT_CUT
-        float threshold = fract(52.982 * fract(dot(floor(in.clip.xy) + f.still.x, float2(0.06711056, 0.00583715))));
-        if (distant ? threshold < m.base.x : threshold >= m.base.x) discard_fragment();
-        if ((length(ln) - 1.0) * 128.0 >= 47.999 && threshold >= 1.0 - smoothstep(150.0, 165.0, far)) discard_fragment();
-#endif
-        bool photos = fm.plaster.get_width() > 4;
-        if (photos && xs < 47.999 && fx > 0.0015 && abs(un.y) < 0.3) {
-            int code = int(floor((fx - 0.002) / 0.996 * 1024.0));
-            facade(S, clamp(code, 0, 1023), in.world, ln, normalize(f.cam.xyz - in.world), far, f.params.x, edge_d, edge_s, fm, f, base, rough, n, lk, emit);
-        } else {
-            dress(30, in.local, ln, in.world, base, rough, n, lk.tangent);
-            if (edged) edge_round(in.world, un, edge_d, 0.010, far, f, n);
-            if (photos && xs >= 47.999 && S >= 54 && S < 96) trim_look(S - 48, in.world, ln, far, f.params.x, fm, f, base, rough, n, lk, emit);
-            if (photos && xs < 47.999 && un.y > 0.45 && (S / 8 == 1 || S / 8 == 5)) roof_tiles(in.world, ln, normalize(f.cam.xyz - in.world), far, float(S % 8) / 7.0, fm, base, rough, n);
-        }
     }
     else if (kind == 31) cloth(m.base, m.pbr, in.local, in.ln, in.tag, in.tag2, in.world, base, rough, n, lk, weave);
     else {

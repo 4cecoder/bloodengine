@@ -30,6 +30,33 @@ Lay atl_lay(texture2d<float> A, texture2d<float> B, int t, float2 uv, bool near)
 float4 atl_c(texture2d<float> a, int t, float2 uv) { return a.sample(atl_s, atl_at(t, uv), gradient2d(dfdx(uv) * 0.332, dfdy(uv) * 0.332)); }
 
 
+// Where the surface turns towards, from how `d` falls across it: the direction, on the face, of the edge `d` measures the distance to.
+float3 edge_dir(float d, float3 world) {
+    float3 Px = dfdx(world), Py = dfdy(world);
+    float3 N = normalize(cross(Px, Py));
+    float2 dd = float2(dfdx(d), dfdy(d));
+    float3 g = (dd.x * cross(Py, N) - dd.y * cross(Px, N)) / (dot(Px, cross(Py, N)) + 1e-12);
+    return -g / max(length(g), 1e-6);
+}
+
+// An edge of a trim face (a slab's front or top, a coping, a ledge) that knows its distance: rounded over `rr` metres the way a wall's corner is,
+// widening and weakening under a pixel, and on a face that looks up, stained along it (the older the neighbourhood, the more).
+void edge_round(float3 world, float3 un, float edge_d, float rr, float far, constant Frame& f, thread float3& base, thread float& rough, thread float3& n) {
+    if (f.ground.w < 0.5 || far > 120.0 || edge_d > 5.0) return;
+    float pixw = max(length(dfdx(world)), length(dfdy(world)));
+    float reff = max(rr, 1.3 * pixw), sk = rr / reff;
+    float3 e = edge_dir(edge_d, world);
+    float ph = asin(clamp(1.0 - edge_d / reff, 0.0, 1.0));
+    n = normalize(normalize(n) + (e * sin(ph) - un * (1.0 - cos(ph))) * sk);
+    if (un.y > 0.7) {
+        float agew = noise2(floor(world.xz / 25.0) * 7.3 + 3.1);
+        float st = agew * (0.35 + 0.65 * noise2(world.xz * 11.0)) * (1.0 - smoothstep(0.0, 0.5, edge_d)) * (0.4 + 0.6 * noise2(world.xz * 2.3 + 9.0));
+        base *= 1.0 - 0.32 * st;
+        base = mix(base, float3(0.12, 0.13, 0.10), 0.35 * st * st);
+        rough = mix(rough, 0.97, st);
+    }
+}
+
 float3 paint_raw(float h) {
     // Rio's paints, as light: off-white, cream, salmon, pale green, light blue, terracotta, grey, ochre, pink, sand.
     if (h < 0.16) return float3(0.54, 0.50, 0.43);
@@ -101,14 +128,15 @@ float3 room_view(float3 p, float3 d, float w, float h, float depth, float hr, fl
     return c;
 }
 
-// A wall face with a bay code. `S` is 8 families + variant, `code` the grid phase and floor phase (992 and up: a plain wall, and its tint). `view` is towards
+// A wall face with a bay code. `S` is 8 families + variant, `code` the grid phase and floor phase (1024 and up: a plain wall, which keeps its floor phase and tint). `view` is towards
 // the eye. Returns the colour and fills `rough`, the glass coat and the glow.
 void facade(int S, int code, float3 world, float3 ln, float3 view, float far, float exposure, float edge_d, float edge_s, FacadeMaps fm, constant Frame& f,
             thread float3& base, thread float& rough, thread float3& n, thread Look& lk, thread float3& emit) {
     int fam = S / 8, vr = S % 8;
     float H = storey_h(fam), w = bay_w(fam, vr);
-    bool blank = code >= 992;
-    int sg = blank ? 0 : code % 8, ph = blank ? 0 : (code / 8) % 31, tint = blank ? code - 992 : (code / 8) / 31;
+    bool blank = code >= 1024;
+    int cd = code % 1024;
+    int sg = blank ? 0 : cd % 8, ph = (cd / 8) % 31, tint = (cd / 8) / 31;
     float3 Nn = normalize(float3(ln.x, 0.0, ln.z));
     float3 T = normalize(cross(float3(0, 1, 0), Nn));
     float u = dot(world, T);
@@ -225,7 +253,7 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
     rough = mix(rough, 0.97, streaks * 0.4);
     // Dirt under a ledge: a soft darkening just below the slab's underside, wide and faint.
     float under_slab = smoothstep(H - 0.5, H - 0.02, fv) * (1.0 - smoothstep(H - 0.02, H, fv) * 0.0);
-    wall *= 1.0 - 0.1 * under_slab * A * (0.5 + 0.5 * noise_f);
+    wall *= 1.0 - 0.1 * under_slab * A * (0.5 + 0.5 * noise_f) * smoothstep(0.3, 0.65, noise2(float2(us * 1.7, hb * 21.0 + fl)));
     wall *= 0.98 + 0.04 * lowf;
     if (nearl) { float k_n = mt == 3 || mt == 4 || mt == 5 ? 0.45 : mt == 2 ? 0.25 : 0.1; nrel = (T * L.nxy.x + float3(0, 1, 0) * L.nxy.y) * k_n * near_ * (1.0 + 0.8 * chip_pl); }
     float dirtD = streaks;
@@ -246,18 +274,34 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
         float pixw = max(length(dfdx(world)), length(dfdy(world)));
         float reff = max(rr, 1.3 * pixw), sk = rr / reff;
         float wob = 0.003 * (0.3 + 0.7 * A) * (noise2(float2(y * 3.1 + hb * 60.0, 1.3)) - 0.5) * 2.0;
-        float gd = dfdx(edge_d) * dfdx(u) + dfdy(edge_d) * dfdy(u);
-        float3 ecorner = T * (gd > 0.0 ? -1.0 : 1.0);
+        float3 ecorner = edge_dir(edge_d, world);
+        bool top_edge = edge_d < 5.0 && ecorner.y > 0.7;
         float dc = edge_d + wob;
         float hw = 1.0 - smoothstep(1.0, 1.5, footh);
         float cw = A * (0.15 + 0.85 * hw);
         float3 dn = float3(0.0);
-        if (edge_d < 5.0 && edge_s > 0.0) {
+        if (top_edge) {
+            // Below a coping or a slab's lip: algae and rain streaks start at the edge and run down, in strands of their own length, strongest in the first 20 to 60 cm, the more so the older the building. Nothing here is rounded: the lip covers the corner.
+            float cellw = 0.05 + 0.04 * hash21(float2(hb * 3.0, 1.0));
+            float cx = x / cellw + 40.0 * hb;
+            float ci = floor(cx), cf = cx - ci;
+            float h1 = hash21(float2(ci, hb * 13.0)), h2 = hash21(float2(ci + 17.0, hb * 7.0));
+            float slen = 0.10 + 0.60 * h2 * h2;
+            float across = smoothstep(0.0, 0.3, cf) * (1.0 - smoothstep(0.55, 0.95, cf));
+            float down = 1.0 - smoothstep(0.25 * slen, slen, edge_d + 0.04 * noise2(float2(ci * 1.7, edge_d * 6.0)));
+            float stk = step(0.30, h1) * across * down * (0.55 + 0.45 * noise2(float2(ci, edge_d * 9.0)));
+            // A wall whose top is within reach of the street (a garden wall) is weathered whatever the house behind it.
+            float At = (fl < 0.5 && fv + edge_d < 2.6) ? max(A, 0.5 + 0.5 * hash21(float2(hb * 5.0, 2.2))) : A;
+            float stain = stk * (0.1 + 0.9 * At);
+            base *= 1.0 - 0.55 * stain;
+            base = mix(base, float3(0.10, 0.11, 0.09), 0.5 * stain);
+            rough = mix(rough, 0.97, stain * 0.6);
+        } else if (edge_d < 5.0 && edge_s > 0.0) {
             float ph = asin(clamp(1.0 - max(dc, 0.0) / reff, 0.0, 1.0));
             dn += (ecorner * sin(ph) - Nn * (1.0 - cos(ph))) * sk;
             // Rubbed paint and chips, only where a cause reaches: hands and wheels low on the wall, more on the old.
             float cn = noise2(float2(y * 5.0 + k * 3.0, hb * 20.0));
-            float chipw = (0.006 + 0.03 * noise2(float2(y * 11.0, hb * 9.0 + k))) * smoothstep(0.5, 0.7, cn) * cw * 2.0;
+            float chipw = (0.006 + 0.03 * noise2(float2(y * 11.0, hb * 9.0 + k)) + 0.012 * noise2(float2(y * 47.0, hb * 3.0))) * smoothstep(0.45, 0.7, cn) * cw * 2.2;
             float rub = cw * hw * (1.0 - smoothstep(0.004, 0.02, dc));
             float inch = 1.0 - smoothstep(chipw * 0.8, chipw, dc);
             float3 plaster_ = mix(paint, float3(0.58, 0.56, 0.52), 0.7);
@@ -284,14 +328,15 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
         if (fl < 0.5) {
             float hj = 0.04 + 0.08 * noise2(float2(us * 3.0, hb * 11.0)) + 0.03 * noise2(float2(us * 17.0, hb * 5.0)) + 0.02 * noise2(float2(us * 61.0, 3.0));
             float below = 1.0 - smoothstep(hj * 0.4, hj, footh);
-            base *= 1.0 - 0.3 * (0.3 + 0.7 * A) * below;
+            base *= 1.0 - 0.16 * (0.3 + 0.7 * A) * below * (0.35 + 0.65 * noise2(float2(us * 7.0, hb * 2.0)));
             float moss = below * damp * A * smoothstep(0.35, 0.7, noise2(float2(us * 9.0, hb * 4.0)));
             base = mix(base, float3(0.16, 0.24, 0.09), moss * 0.55);
             rough = mix(rough, 0.95, below * 0.5);
         }
         // Under the slab above: a thin darker line.
-        float slab_ = (smoothstep(H - 0.05 - 0.03 * noise2(float2(us * 13.0, hb * 3.0)), H - 0.005, fv));
-        base *= 1.0 - 0.14 * (0.3 + 0.7 * A) * slab_;
+        // Under the slab above, in patches where the water ran, never as a ruled line.
+        float slab_ = smoothstep(H - 0.12 - 0.08 * noise2(float2(us * 5.0, hb * 3.0)), H - 0.01, fv) * smoothstep(0.45, 0.75, noise2(float2(us * 3.0, hb * 17.0 + fl)));
+        base *= 1.0 - 0.12 * (0.3 + 0.7 * A) * slab_;
         n = normalize(n + dn);
     }
     if (blank) return;
@@ -397,18 +442,6 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
 
 // Fittings of the near mesh, by their palette number from 6: glass, frames, plinth, door leaves, hardware, lobby glass, garage doors,
 // house numbers, intercoms, steps, canopies, fences and the porter's desk.
-// The top and bottom edges of an upright trim face (a slab's front, a roof's lip), which know their distance in the normals' y: rounded over `rr`
-// metres the same way a wall's corner is, widening and weakening under a pixel.
-void edge_round(float3 world, float3 un, float edge_d, float rr, float far, constant Frame& f, thread float3& n) {
-    if (f.ground.w < 0.5 || far > 120.0 || edge_d > 5.0) return;
-    float pixw = max(length(dfdx(world)), length(dfdy(world)));
-    float reff = max(rr, 1.3 * pixw), sk = rr / reff;
-    float dd = dfdx(edge_d) * dfdx(world.y) + dfdy(edge_d) * dfdy(world.y);
-    float3 e = float3(0.0, dd > 0.0 ? -1.0 : 1.0, 0.0);
-    float ph = asin(clamp(1.0 - edge_d / reff, 0.0, 1.0));
-    n = normalize(normalize(n) + (e * sin(ph) - un * (1.0 - cos(ph))) * sk);
-}
-
 void trim_look(int id, float3 world, float3 ln, float far, float exposure, FacadeMaps fm, constant Frame& f,
                thread float3& base, thread float& rough, thread float3& n, thread Look& lk, thread float3& emit) {
     float3 un = normalize(ln);
