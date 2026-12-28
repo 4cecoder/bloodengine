@@ -259,11 +259,20 @@ static void time_add(const char *name, double ms) {
     if (i == nlab) { if (nlab == MAXLAB) return; strlcpy(lab_name[nlab++], name, 32); }
     lab_cur[i] += ms;
 }
+// A card that refuses a frame shows black and goes on. Say so, a few times.
+static _Atomic int faults = 0;
+static void faulted(id<MTLCommandBuffer> c) {
+    if (c.status != MTLCommandBufferStatusError || ++faults > 5) return;
+    fprintf(stderr, "graphics: the card gave up on a frame: %s\n", c.error.localizedDescription.UTF8String);
+    // With BG_DEBUG=1, which passes it was at.
+    for (id<MTLCommandBufferEncoderInfo> e in c.error.userInfo[MTLCommandBufferEncoderInfoErrorKey])
+        if (e.errorState != MTLCommandEncoderErrorStateCompleted) fprintf(stderr, "graphics:   pass %s: state %ld\n", e.label.UTF8String, (long)e.errorState);
+}
 // Commits what has been encoded and waits, adding its time under `name`.
 static void time_commit(const char *name) {
     dispatch_semaphore_t s = inflight;
     __block double ms = 0;
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { ms = (c.GPUEndTime - c.GPUStartTime) * 1000.0; dispatch_semaphore_signal(s); }];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { faulted(c); ms = (c.GPUEndTime - c.GPUStartTime) * 1000.0; dispatch_semaphore_signal(s); }];
     [cb commit]; [cb waitUntilCompleted]; cb = nil;
     time_add(name, ms);
 }
@@ -298,6 +307,8 @@ int bg_texture_read(int ix, void *out, int n) {
     if (n != t.w * t.h * bpp(t.fmt)) { fail(@"read buffer is the wrong size"); return 0; }
     if (enc) { fail(@"read inside a pass"); return 0; }
     commit_wait();
+    // A picture of a frame the card gave up on is no picture.
+    if (faults) { fail(@"the card gave up on a frame"); return 0; }
     if (t.tex.storageMode == MTLStorageModeShared) {
         [t.tex getBytes:out bytesPerRow:t.w * bpp(t.fmt) fromRegion:MTLRegionMake2D(0, 0, t.w, t.h) mipmapLevel:0];
         return 1;
@@ -395,7 +406,9 @@ static void need_cb(void) {
     double t = now_ms();
     dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
     wait_ms_total += now_ms() - t;
-    cb = [queue commandBuffer];
+    MTLCommandBufferDescriptor *cd = [MTLCommandBufferDescriptor new];
+    if (getenv("BG_DEBUG")) cd.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    cb = [queue commandBufferWithDescriptor:cd];
 }
 
 static id<MTLTexture> swap(void) {
@@ -434,6 +447,7 @@ int bg_pass_begin(int color, int resolve, int depth, const float *clear, int fla
     }
     enc = [cb renderCommandEncoderWithDescriptor:rp];
     if (!enc) { fail(@"could not begin a pass"); return 0; }
+    enc.label = [NSString stringWithFormat:@"%s (%d by %d)", label, w, h];
     if (timing && !label[0]) strlcpy(label, "unnamed", sizeof label);
     [enc setFrontFacingWinding:MTLWindingCounterClockwise];
     return 1;
@@ -483,7 +497,7 @@ void bg_present(void) {
     if (!cb) return;
     if (drawable) [cb presentDrawable:drawable];
     dispatch_semaphore_t s = inflight;
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { gpu_ms_last = (c.GPUEndTime - c.GPUStartTime) * 1000.0; dispatch_semaphore_signal(s); }];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { faulted(c); gpu_ms_last = (c.GPUEndTime - c.GPUStartTime) * 1000.0; dispatch_semaphore_signal(s); }];
     [cb commit];
     cb = nil; drawable = nil;
     frame_no++;
@@ -504,7 +518,7 @@ void bg_finish(void) {
     }
     if (!cb) return;
     dispatch_semaphore_t s = inflight;
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { gpu_ms_last = (c.GPUEndTime - c.GPUStartTime) * 1000.0; dispatch_semaphore_signal(s); }];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { faulted(c); gpu_ms_last = (c.GPUEndTime - c.GPUStartTime) * 1000.0; dispatch_semaphore_signal(s); }];
     commit_wait();
     drawable = nil;
     frame_no++;

@@ -662,18 +662,89 @@ float3 bump(float3 world, float3 n, float h) {
     return normalize(abs(det) * n - g);
 }
 
-// Lacquered things: car paint (solid, with metallic flakes, pearl), painted plastic, lamp lenses. A base colour under a clear coat that
-// is slightly wavy (orange peel), with dust that gathers low down. `p` is the mesh's own place, so what glints and what's dusty
-// goes with the thing.
-void paint(int id, float3 p, float3 world, float far, thread float3& base, thread float& rough, thread float3& n, thread Look& lk) {
+"""
+
+const METAL_MSL: str = """
+// ---- Metal that wears: shared, so that cars, gates, poles and shutters rust the same way. ----
+// `MetalMaps` holds the pictures of rust (colour; and normal x, normal y, roughness in red, green and blue), CC0 scans, see assets/scans/README.md.
+// `wear_to_metal` takes how much a place asks for rust, `want` (0 to 1, from where water gathers and paint rubs: the caller knows its shape),
+// and wears whatever is there: first the paint goes to bare steel, then the steel rusts. `p` is the thing's own place, `ln` its own normal.
+struct MetalMaps { texture2d<float> rust; texture2d<float> rust_nr; };
+constexpr sampler metal_s(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(4));
+
+// Where on the picture a place is: the two axes it faces least along, a tile to 0.6 m.
+float2 metal_uv(float3 p, float3 ln) {
+    float3 a = abs(ln);
+    float2 q = (a.x > a.y && a.x > a.z) ? p.zy : (a.y > a.z ? p.xz : p.xy);
+    return q / 0.6;
+}
+
+void wear_to_metal(float want, float3 p, float3 ln, MetalMaps mm, thread float3& base, thread float& rough, thread float& metal, thread float3& n, thread float& coat) {
+    if (want <= 0.004) return;
+    float2 uv = metal_uv(p, ln);
+    float3 c = mm.rust.sample(metal_s, uv).rgb;
+    float3 nr = mm.rust_nr.sample(metal_s, uv).rgb;
+    // The picture's own patches make the edge of the wear ragged.
+    float m = want * 1.9 + (dot(c, float3(0.3, 0.5, 0.2)) - 0.2) * 2.4 - 0.45;
+    float bare = smoothstep(0.0, 0.10, m);
+    float rusty = smoothstep(0.36, 0.62, m);
+    float3 steel = float3(0.50, 0.51, 0.52) * (0.75 + 0.5 * nr.b);
+    base = mix(base, steel, bare);
+    metal = mix(metal, 1.0, bare);
+    rough = mix(rough, 0.45, bare);
+    base = mix(base, c * 1.15, rusty);
+    metal = mix(metal, 0.04, rusty);
+    rough = mix(rough, mix(nr.b, 1.0, 0.25), rusty);
+    float3 t = normalize(cross(n, float3(0.0, 1.0, 0.0)) + float3(1e-4, 0.0, 0.0));
+    float3 b = cross(n, t);
+    n = normalize(n + (t * (nr.r * 2.0 - 1.0) + b * (nr.g * 2.0 - 1.0)) * 0.8 * rusty);
+    coat = coat * (1.0 - bare);
+}
+
+// Bare, scratched steel, for a thing with no paint: the grey and the way light streaks on it.
+void steel_look(float3 p, float3 ln, MetalMaps mm, thread float3& base, thread float& rough, thread float& metal, thread float3& n) {
+    float2 uv = metal_uv(p, ln);
+    float3 nr = mm.rust_nr.sample(metal_s, uv).rgb;
+    base = float3(0.52, 0.53, 0.54) * (0.8 + 0.4 * nr.b);
+    metal = 1.0;
+    rough = 0.35 + 0.3 * nr.b;
+    float3 t = normalize(cross(n, float3(0.0, 1.0, 0.0)) + float3(1e-4, 0.0, 0.0));
+    n = normalize(n + (t * (nr.r * 2.0 - 1.0) + cross(n, t) * (nr.g * 2.0 - 1.0)) * 0.25);
+}
+"""
+
+const CAR_PAINT_MSL: str = """
+// ---- A car's paint: from the car's own place (x to the nose, y up from the tyres' foot, z across) and its age, kept in the length of the
+// normal: 1 for new, 1.25 a little dirty, 1.5 old, 1.75 very old. ----
+float edge_wear(float3 p, float3 ln, float age) {
+    float side = smoothstep(0.55, 0.8, abs(p.z));
+    // Wheel arch lips: the arch is an ellipse about (1.31, 0.21), 0.405 wide and 0.455 high.
+    float e = length(float2((abs(p.x) - 1.31) / 0.405, (p.y - 0.21) / 0.455));
+    float lip = smoothstep(1.45, 1.02, e) * smoothstep(0.9, 0.7, e * 0.0 + 0.8) * side;
+    float sill = smoothstep(0.40, 0.22, p.y) * side;
+    float door = smoothstep(0.58, 0.36, p.y) * side * 0.45;
+    float tail = smoothstep(-1.85, -2.1, p.x) * smoothstep(0.62, 0.3, p.y) * smoothstep(0.3, 0.6, abs(ln.x));
+    float seam = 0.0;
+    for (int i = 0; i < 3; i++) { float d = (p.x - (i == 0 ? -1.26 : i == 1 ? -0.28 : 0.7)) / 0.03; seam = max(seam, exp(-d * d)); }
+    seam *= smoothstep(0.85, 0.35, p.y) * side;
+    return saturate(lip * 0.9 + sill * 0.6 + door * 0.7 + tail * 0.7 + seam * 0.7);
+}
+
+void paint(int id, float3 p, float3 ln, float3 world, float far, MetalMaps mm, thread float3& base, thread float& rough, thread float& metal, thread float3& n, thread Look& lk) {
     n = normalize(n);
     float w = max(length(dfdx(world)), length(dfdy(world)));
+    float3 u = normalize(ln);
+    float cls = clamp(round((length(ln) - 1.0) / 0.25), 0.0, 3.0);
+    float age = cls / 3.0;
     float dirt = 0.0;
-    if (id != 29) {
+    // Dirt gathers low, so the roof and bonnet skip its noise, and a clean car afar skips it altogether.
+    if (id != 29 && p.y < 0.85 && (cls > 0.5 || far < 40.0)) {
         float low = 1.0 - smoothstep(0.10, 0.80, p.y);
         float streak = noise2(float2(p.x * 9.0 + p.z * 7.0, p.y * 1.4));
         float film = cloud2(float2(p.x + p.z * 0.7, p.z - p.x * 0.7) * 3.5 + p.y * 2.0);
-        dirt = saturate(low * smoothstep(0.30, 0.85, film * 0.65 + streak * 0.55) * 0.75 + 0.03);
+        // Mud and dust gather low, most behind the wheels where they throw it.
+        float behind = max(smoothstep(-1.2, -1.45, p.x) * smoothstep(-2.2, -1.9, p.x), smoothstep(0.35, 0.5, p.x) * smoothstep(1.15, 0.95, p.x)) * smoothstep(0.5, 0.75, abs(p.z));
+        dirt = saturate((low * smoothstep(0.30, 0.85, film * 0.65 + streak * 0.55) * (0.25 + 0.9 * age) + behind * low * (0.1 + 0.8 * age) * (0.5 + 0.5 * film)) * 0.85 + 0.01);
         base = mix(base, float3(0.17, 0.145, 0.11) * (0.7 + 0.6 * noise2(p.xz * 45.0 + p.y * 30.0)), dirt);
         rough = mix(rough, 0.9, dirt);
     }
@@ -689,11 +760,39 @@ void paint(int id, float3 p, float3 world, float far, thread float3& base, threa
         lk.flake = (id == 26 ? 1.0 : 0.35) * (1.0 - dirt) * (1.0 - smoothstep(16.0, 45.0, far));
     }
     if (id == 27) lk.pearl = 1.0 - dirt;
+    if (id == 29 || cls < 0.5 && far > 60.0) return;
+    // Wear, where wear is: lips, sills, door bottoms and seams rust; the bonnet's front edge is chipped by stones; roof and bonnet
+    // fade; bumper corners are scuffed.
+    float edge = edge_wear(p, u, age);
+    float chip_zone = smoothstep(1.75, 2.05, p.x) * smoothstep(0.35, 0.7, p.y) * (1.0 - step(0.5, abs(u.x) - 0.2));
+    float scuff_zone = smoothstep(1.85, 2.05, abs(p.x)) * smoothstep(0.5, 0.2, p.y) * smoothstep(0.45, 0.7, abs(p.z) + 0.25 * (1.0 - abs(u.x))) * (0.25 + 0.75 * age);
+    float up = smoothstep(0.62, 0.9, u.y);
+    // Most of a car's skin has none of these places: it leaves here, without the noises.
+    if (max(max(edge, chip_zone), max(scuff_zone, up * step(0.3, age))) < 0.004) return;
+    float film2 = cloud2(float2(p.x * 2.3 + p.z, p.z * 1.9 - p.x) * 2.0 + p.y);
+    float want = edge * (0.10 + 0.62 * age * age) * (0.55 + 0.9 * film2);
+    float3 cell2 = floor(p * 70.0);
+    float dots = step(1.0 - (0.012 + 0.08 * age) * chip_zone, hash31(cell2 + 3.0));
+    want = max(want, dots * 0.5);
+    float scuff = scuff_zone;
+    float streaks = noise2(float2(p.z * 55.0 + p.x * 8.0, p.y * 6.0));
+    base = mix(base, base * 0.35 + 0.05, scuff * smoothstep(0.35, 0.75, streaks) * 0.8);
+    rough = mix(rough, 0.6, scuff * 0.7);
+    float fade = up * smoothstep(0.35, 0.9, age) * (0.4 + 0.6 * film2);
+    base = mix(base, mix(base, float3(dot(base, float3(0.33))) * 1.25 + 0.04, 0.55), fade);
+    rough = mix(rough, 0.55, fade);
+    lk.coat = lk.coat * (1.0 - 0.8 * fade);
+    lk.coat_rough = mix(lk.coat_rough, 0.5, fade);
+    float coat = lk.coat;
+    wear_to_metal(want, p, u, mm, base, rough, metal, n, coat);
+    lk.coat = coat;
+    lk.flake *= 1.0 - saturate(want * 3.0);
+    lk.pearl *= 1.0 - saturate(want * 3.0);
 }
 """
 
-/// All of it: light and sky, then the patterns of surfaces, then lacquer, then what draws with all of it.
-pub const MSL: str = "$LIGHT_MSL$SURFACE_MSL$PAINT_MSL$CLOTH_MSL$FACADE_MSL\n#define LIT_NAME fs_main\n#define LIT_CUT 1\n$LIT_MSL\n#undef LIT_NAME\n#undef LIT_CUT\n#define LIT_NAME fs_solid\n#define LIT_CUT 0\n$LIT_MSL\n$DRAW_MSL"
+/// All of it: light and sky, then the patterns of surfaces, then lacquer and worn metal, then what draws with all of it.
+pub const MSL: str = "$LIGHT_MSL$SURFACE_MSL$PAINT_MSL$METAL_MSL$CAR_PAINT_MSL$CLOTH_MSL$FACADE_MSL\n#define LIT_PAINT 0\n#define LIT_NAME fs_main\n#define LIT_CUT 1\n$LIT_MSL\n#undef LIT_NAME\n#undef LIT_CUT\n#define LIT_NAME fs_solid\n#define LIT_CUT 0\n$LIT_MSL\n#undef LIT_NAME\n#undef LIT_PAINT\n#define LIT_PAINT 1\n#define LIT_NAME fs_paint\n$LIT_MSL\n$DRAW_MSL"
 
 // What most things are drawn with. A shader that may leave pixels out keeps the card from skipping what's hidden behind other things, so
 // there are two of them out of one text: `fs_main` for the city's houses while they change over, and `fs_solid` for all the rest.
@@ -710,15 +809,23 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
                         texture2d<float> g_asphalt_n [[texture(27)]], texture2d<float> g_paving [[texture(28)]], texture2d<float> g_paving_n [[texture(29)]],
                         texture2d<float> g_far [[texture(30)]], texture2d<float> g_mask [[texture(31)]], texture2d<float> g_high [[texture(32)]],
                         texture2d<float> g_yard [[texture(33)]], texture2d<float> g_grass_n [[texture(34)]], texture2d<float> g_soil_n [[texture(35)]], texture2d<float> g_path_n [[texture(36)]], texture2d<float> g_yardc [[texture(37)]], texture2d<float> g_yard_n [[texture(38)]], texture2d<float> g_slabs [[texture(39)]], texture2d<float> g_slabs_n [[texture(40)]], texture2d<float> g_pavers [[texture(41)]], texture2d<float> g_pavers_n [[texture(42)]],
-                        texture2d<float> g_straw [[texture(43)]], texture2d<float> g_straw_n [[texture(44)]], texture2d<float> g_weeds [[texture(45)]], texture2d<float> g_weeds_n [[texture(46)]]) {
-    FacadeMaps fm = { wl_plaster, wl_plaster_n, wl_concrete, wl_tile, wl_tile_n, wl_roof, wl_roof_n };
+                        texture2d<float> g_straw [[texture(43)]], texture2d<float> g_straw_n [[texture(44)]], texture2d<float> g_weeds [[texture(45)]], texture2d<float> g_weeds_n [[texture(46)]],
+                        texture2d<float> wl_atlas [[texture(47)]], texture2d<float> wl_atlas_n [[texture(48)]],
+                        texture2d<float> m_rust [[texture(49)]], texture2d<float> m_rust_nr [[texture(50)]]) {
+    FacadeMaps fm = { wl_plaster, wl_plaster_n, wl_concrete, wl_tile, wl_tile_n, wl_roof, wl_roof_n, wl_atlas, wl_atlas_n };
     float3 emit = float3(0.0);
     SandMaps sm = { sand_dry, sand_dry_n, sand_damp, sand_damp_n, sand_far };
     GroundMaps gm = { g_grass_a, g_grass_b, g_soil, g_path, g_litter, g_asphalt, g_asphalt_n, g_paving, g_paving_n, g_far, g_mask, g_high,
         g_yard, g_grass_n, g_soil_n, g_path_n, g_yardc, g_yard_n, g_slabs, g_slabs_n, g_pavers, g_pavers_n, g_straw, g_straw_n, g_weeds, g_weeds_n };
     float3 base = m.base.rgb, n = in.n;
-    float rough = m.pbr.x;
+    float rough = m.pbr.x, metal = m.pbr.y;
     int kind = int(m.pbr.z);
+#if LIT_PAINT
+    Look lk = no_look();
+    float far = length(f.cam.xyz - in.world), ao = soft_shade(in.clip.xy, shades, f);
+    MetalMaps mm = { m_rust, m_rust_nr };
+    paint(kind, in.local, in.ln, in.world, far, mm, base, rough, metal, n, lk);
+#else
     if (kind == 23) {
         float3 glow = fog(base * 1.9 / max(f.params.x, 0.01), in.world, f, heaven);
         return f.refl.y > 0.5 ? float4(glow, 1.0) : float4(finish(glow, in.clip.xy, f), 1.0);
@@ -768,15 +875,15 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
         }
     }
     else if (kind == 31) cloth(m.base, m.pbr, in.local, in.ln, in.tag, in.tag2, in.world, base, rough, n, lk, weave);
-    else if (kind >= 25) paint(kind, in.local, in.world, length(f.cam.xyz - in.world), base, rough, n, lk);
     else {
         dress(kind, in.local, in.ln, in.world, base, rough, n, lk.tangent);
         if (kind == 5 || kind == 18) street(kind == 18, in.world, far, f.cam.xyz, base, rough, n, gm);
     }
     // Brushed metal's highlight is a streak across the grooves.
     if (kind == 11 && m.pbr.y > 0.5) lk.aniso = 0.7;
+#endif
     Maps mp = { past, hdepth, cube, heaven };
-    float3 c = shade(in.world, n, base, rough, m.pbr.y, ao, f, map, in.clip.xy, mp, lk);
+    float3 c = shade(in.world, n, base, rough, metal, ao, f, map, in.clip.xy, mp, lk);
     c += emit;
     c = fog(c, in.world, f, heaven);
     if (f.refl.y > 0.5) return float4(c, 1.0);
@@ -805,6 +912,19 @@ fragment GlassOut fs_glass(VOut in [[stage_in]], constant Frame& f [[buffer(0)]]
     float3 l = f.sun_dir.xyz;
     Maps mp = { past, hdepth, cube, heaven };
     GlassOut o;
+    if (kind == 32) {
+        // Exhaust: the length of the normal is how thick this puff is. It's thickest where seen straight through and thins to nothing
+        // at its edge, so that no outline shows; it takes the light of the sky and a little of the sun's, and casts no shadow.
+        float dens = length(in.n);
+        float3 sn = in.n / max(dens, 1e-4);
+        float facing = abs(dot(sn, v));
+        float a = saturate(dens) * pow(facing, 1.6);
+        float3 e = ambient_at(in.world + sn * 0.3, sn, f) + f.sun_color.rgb * (0.30 + 0.30 * dot(sn, l));
+        float3 col = finish(fog(m.base.rgb * e, in.world, f, heaven), in.clip.xy, f) * a;
+        o.add = float4(col, 0.0);
+        o.keep = float4(1.0 - a);
+        return o;
+    }
     if (kind != 20) {
         // Cloth and etched glass spread the light of both sides: the brighter side shows on the darker.
         float3 near_ = ambient_at(in.world + n * 0.3, n, f), beyond = ambient_at(in.world - n * 0.5, -n, f);

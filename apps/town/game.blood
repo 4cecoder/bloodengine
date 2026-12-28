@@ -1,0 +1,124 @@
+/// The game as it runs: all that lasts from one picture to the next, and what a picture's time does to it. It stands apart from `main`
+/// so that its code can be changed while it runs (docs/LIVE.md): nothing in `Game` belongs to the code that made it.
+namespace town
+
+pub struct Game {
+    o: Options
+    f: Files
+    town: Town
+    kit: Vec<be.render.Material>
+    input: be.gfx.Input
+    r: be.render.Renderer
+    shown: Shown
+    p: Player
+    quick: f32
+    last: u64
+    looked: f32
+    closer: f32
+    crouch: bool
+    outside: bool
+    clicked: bool
+    fresh: bool
+    feet: be.sound.Feet
+    day: Day
+    pace: Pace
+    sharp: Sharp
+    /// The card's programs are to be made again with the world (`lively`).
+    remake: bool = false
+    /// There's no window.
+    unseen: bool = false
+}
+
+/// One picture, and the time that passed since the last. False when the window has been closed.
+fn Game.frame(mut g: Game) -> bool needs { be.gfx.Gpu, be.sound.Speaker, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError, std.sys.IoError, std.Malformed } {
+    let now = std.perf.now_ns()
+    let dt = be.core.min((now - g.last).to_f32() / 1.0e9, 0.1)
+    g.pace.add((now - g.last).to_f32() / 1.0e6, be.gfx.Gpu.stats().gpu_ms.to_f32())
+    g.last = now
+    be.gfx.Gpu.poll(mut g.input)
+    if g.input.closed { return false }
+    g.r.resize(g.input.width, g.input.height)?
+    // The first click takes the mouse; after that a click uses what you look at, as E does.
+    let click = g.input.left && !g.clicked
+    g.clicked = g.input.left
+    // The first look round needs no click, once the window has the keyboard.
+    if g.fresh && !g.input.held { be.gfx.Gpu.hold_mouse(true) } else { g.fresh = false }
+    if g.input.pressed(be.gfx.KEY_ESCAPE) { be.gfx.Gpu.hold_mouse(false) } else if g.input.left && !g.input.held { be.gfx.Gpu.hold_mouse(true); click = false }
+    if g.input.pressed(KEY_C) { g.crouch = !g.crouch }
+    // Whoever jumps or runs gets up for it.
+    if g.crouch && (g.input.pressed(be.gfx.KEY_SPACE) || g.input.shift && g.input.down(KEY_W)) { g.crouch = false }
+    if g.input.pressed(KEY_MINUS) { g.quick = be.core.max(g.quick / 1.15, 0.2) }
+    if g.input.pressed(KEY_EQUAL) { g.quick = be.core.min(g.quick * 1.15, 5.0) }
+    if g.input.pressed(KEY_V) && g.town.pool.seated==NONE { g.p.fly = !g.p.fly; g.crouch = false }
+    if g.input.pressed(KEY_B) { g.outside = !g.outside }
+    g.closer += ((if g.input.right { 1.0 } else { 0.0 }) - g.closer) * be.core.min(12.0 * dt, 1.0)
+    let aim = MOUSE * g.quick * (1.0 - 0.6 * g.closer)
+    let c = Controls {
+        ahead: axis(g.input, KEY_W, KEY_S), side: axis(g.input, KEY_D, KEY_A),
+        turn: axis(g.input, be.gfx.KEY_LEFT, be.gfx.KEY_RIGHT) * 1.8 * dt, climb: g.input.pressed(40) || g.input.pressed(be.gfx.KEY_SPACE) && g.input.down(KEY_W), run: g.input.shift, crouch: g.crouch || g.input.down(be.gfx.KEY_CONTROL), crawl: g.input.down(KEY_Z), jump: g.input.down(be.gfx.KEY_SPACE),
+        // macOS virtual key codes H, L, T, Q and R.
+        horn:g.input.down(4),light:g.input.pressed(37),hail:g.input.pressed(17),
+        signal:if g.input.pressed(12) { 1 } else if g.input.pressed(15) { -1 } else { 0 },
+        grab: g.input.pressed(5), toss: g.input.pressed(7), shove: g.input.pressed(35), use_: g.input.pressed(be.gfx.KEY_E) || click, up: g.input.pressed(be.gfx.KEY_UP), down: g.input.pressed(be.gfx.KEY_DOWN),
+    }
+    if g.input.held { c.turn -= g.input.mouse_dx * aim; c.nod = g.input.mouse_dy * aim }
+    // Short steps, however slow the drawing is; what's pressed or turned counts once.
+    g.town.time_of_day(g.day)
+    if !g.town.rounds.is_empty() && !g.town.rounds[0].care.is_empty() { g.town.rounds[0].care[0].rate=if g.input.down(be.gfx.KEY_N) { 120 } else { 1 } }
+    let n = (dt / 0.017).ceil().to_u64()
+    for _ in 0..n {
+        g.town.step(mut g.p, c, dt / n.to_f32())
+        c.turn = 0.0
+        c.nod = 0.0
+        c.light = false; c.signal = 0; c.hail = false
+        c.use_ = false
+        c.up = false
+        c.down = false
+    }
+    g.shown.scene.time += dt
+    g.town.homes.hour = g.day.hour().to_u64()
+    g.shown.follow(g.town, g.p.body.at, g.p.fly)?
+    // Time passes as it does, or an hour in two seconds while N is held.
+    g.day.time += dt.to_f64() * (if g.input.down(be.gfx.KEY_N) { 1800.0 } else { 1.0 }) / 86400.0
+    g.shown.lit(g.town, g.day)
+    let camera = g.shown.see(g.p, g.closer)
+    let seen = g.outside && over_shoulder(g.town, mut camera, g.p, 2.6 - 1.2 * g.closer)
+    g.shown.embodied(g.town, g.p, camera, g.r.width, g.r.height, seen, dt)?
+    let (wet, size) = g.town.echo(g.p.body.at)
+    be.sound.Speaker.room(wet, size)
+    for step in g.p.steps { g.feet.down(step.on, step.loud, step.hurry, if step.hurry > 1.0 { 0.0 } else if step.left { -0.14 } else { 0.14 }) }
+    g.p.steps = []
+    g.pace.world((std.perf.now_ns() - now).to_f32() / 1.0e6)
+    g.r.frame(g.shown.scene, camera)?
+
+    // Twice a second: has someone changed the world's files?
+    g.looked += dt
+    if g.looked < 0.5 { return true }
+    g.looked = 0.0
+    if !g.o.keep.is_empty() { keep(g.o.keep, g.p, g.quick) }
+    g.sharp.hot = cooler(be.gfx.Gpu.heat())
+    if g.o.steady && g.pace.n > 0 && g.sharp.step(g.pace.sum / g.pace.n.to_f32(), g.pace.works / g.pace.n.to_f32()) { g.r.scale(g.sharp.now)? }
+    g.pace.close("${g.sharp.now} ${g.p.body.at.x} ${g.p.body.at.y} ${g.p.body.at.z} ${g.p.yaw}")
+    if !g.o.pace.is_empty() { try { std.sys.Fs.write_atomic(g.o.pace, std.bytes.of_str(g.pace.text()))? } catch { _ => {} } }
+    let new = try { files(g.o)? } catch {
+        // Half written, or gone for a moment while it's replaced.
+        std.sys.IoError { path, kind } => return true
+        std.Malformed { .. } => return true
+    }
+    if new.rounds==g.f.rounds && new.front == g.f.front && new.place == g.f.place && new.grounds == g.f.grounds && new.materials == g.f.materials { return true }
+    let moved = new.rounds!=g.f.rounds || new.front != g.f.front || new.place != g.f.place || new.grounds != g.f.grounds
+    g.f = new
+    let k = materials(g.o, g.f) ?? return true
+    if moved { g.town = read(g.o, g.f) ?? return true; g.town.pool.load_city() ?? return true }
+    g.kit = k
+    let again = show(g.town, g.kit, g.o.open)?
+    again.scene.time = g.shown.scene.time
+    if embody(g.p, g.town.pool.people, g.town.rounds)? is .Some(me) { again.self_.push(me) }
+    be.gfx.Gpu.finish()
+    g.shown.free()
+    g.shown = again
+    if g.remake { g.r = renderer(if g.unseen { g.o.width } else { g.input.width }, if g.unseen { g.o.height } else { g.input.height }, g.unseen)?; g.r.scale(g.sharp.now)?; g.remake = false }
+    g.last = std.perf.now_ns()
+    std.sys.Stdio.eprintln("read the world again")
+    true
+}
