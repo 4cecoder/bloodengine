@@ -38,6 +38,26 @@ struct Controls {
     down: bool = false
 }
 
+/// `x` between `-most` and `most`, and 0 when it isn't a number.
+priv fn bounded(x: f32, most: f32) -> f32 { if x == x { be.core.clamp(x, -most, most) } else { 0.0 } }
+
+/// The same wishes with every amount within what a body can be asked for.
+fn Controls.sane(c: Controls) -> Controls {
+    let out = c
+    out.ahead = bounded(c.ahead, 1.0)
+    out.side = bounded(c.side, 1.0)
+    out.turn = bounded(c.turn, 7.0)
+    out.nod = bounded(c.nod, 7.0)
+    out
+}
+
+/// How much of a level stride is left on a slope that rises `grade` metres a metre: shorter uphill, and none where hands are needed.
+fn uphill(grade: f32) -> f32 {
+    if grade <= 0.0 { return be.core.max(1.0 + 0.25 * grade, 0.6) }
+    if grade >= 1.2 { return 0.0 }
+    1.0 / (1.0 + 2.2 * grade)
+}
+
 /// A foot that came down: on what, how loud, how hurried (more than 1 for a landing), and whether it was the left one.
 @derive(Copy)
 struct Footfall { on: be.sound.Under, loud: f32, hurry: f32, left: bool }
@@ -263,8 +283,17 @@ fn Town.under(t: Town, p: Player) -> be.sound.Under {
     sounds_like(t.ground.under(q), t.echo(q).0 > 0.0)
 }
 
+/// The height of the open land, without paving or buildings.
+fn Town.lie(t: Town, x: f32, z: f32) -> f32 {
+    if t.land.is_empty() || t.land[0].inside(x, z) { t.ground.grade.height(x, z) } else { t.land[0].height(x, z) }
+}
+
 /// One step of everything. `dt` is short: a fiftieth of a second or less.
-fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
+fn Town.step(mut t: Town, mut p: Player, asked: Controls, span: f32) {
+    // What's asked may come from another machine, so nothing in it is trusted to be a number, or a sensible one.
+    if !(span > 0.0) { return }
+    let dt = be.core.min(span, 0.1)
+    let c = asked.sane()
     p.yaw += c.turn
     p.pitch = be.core.clamp(p.pitch + c.nod, -1.5, 1.5)
     let ahead = be.core.Vec3.new(-be.core.sin(p.yaw), 0.0, -be.core.cos(p.yaw))
@@ -378,6 +407,12 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
     let tall = if c.crawl { CRAWLING } else if c.crouch { CROUCHED } else { be.place.TALL }
     if tall <= p.body.tall || t.ground.clear_above(p.body,tall) { p.body.tall = tall }
     let top = if p.body.tall == CRAWLING { 0.57 } else if p.body.tall < be.place.TALL { CREEP } else if c.ahead <= 0.0 { WALK } else if c.sprint { 7.2 } else if c.run { RUN } else if c.jog { 3.2 } else { WALK }
+    // The lie of the open land under the way the legs want to go.
+    if standing && !t.land.is_empty() && wish.length() > 0.05 {
+        let q = here.add(wish.normalize())
+        let low = t.lie(here.x, here.z)
+        if here.y < low + 0.3 { top *= uphill(t.lie(q.x, q.z) - low) }
+    }
     let grip: f32 = if !standing { 1.2 } else if wish.length() > 0.0 { 10.0 } else { 14.0 }
     p.speed = p.speed.add(wish.scale(top).sub(p.speed).scale(be.core.min(grip * dt, 1.0)))
     p.speed.y = 0.0
@@ -406,7 +441,9 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
     let went = be.core.Vec3.new(p.body.at.x - here.x, 0.0, p.body.at.z - here.z).scale(1.0 / dt)
     if standing && p.balance.impulse.length() == 0.0 && !p.air.active() {
         let lost = p.speed.sub(went)
-        if lost.length() > 1.35 { p.balance.hit(lost.scale(-0.58),false) } else if p.speed.length() > 3.8 && p.body.at.y-here.y > 0.025 { p.balance.hit(p.speed.scale(0.53),true) }
+        // A step trips a runner; a slope is only a slope.
+        let slope: f32 = if t.land.is_empty() { 0.0 } else { be.core.max(t.lie(p.body.at.x, p.body.at.z) - t.lie(here.x, here.z), 0.0) }
+        if lost.length() > 1.35 { p.balance.hit(lost.scale(-0.58),false) } else if p.speed.length() > 3.8 && p.body.at.y-here.y > 0.025 + slope { p.balance.hit(p.speed.scale(0.53),true) }
     }
     if went.length() < p.speed.length() * 0.95 { p.speed = went }
     if standing {
