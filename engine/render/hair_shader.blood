@@ -83,6 +83,12 @@ float strand_edge(float x, float i, float id) {
     return 1.0 - smoothstep(w - 0.28, w + 0.05, d);
 }
 
+// The chance a layer is seen by, from 0 to 1. In a steady picture each pixel steps by the golden ratio every frame, which fills the range evenly in a few
+// frames, where fresh noise never settles; a number of the strand's own keeps strands over one another from all being taken at once.
+float hair_dice(float2 p, float id, constant Frame& f) {
+    return fract(ign(p) + 0.754877 * fract(id * 0.569840) + 0.618034 * round(f.still.x / 5.588238));
+}
+
 fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant HairMat& m [[buffer(1)]],
                          depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]], texture2d<float> heaven [[texture(3)]], texture2d<float> hair_atlas [[texture(1)]]) {
     float kind = in.info.w, id = in.info.x, across = in.info.y, depth = in.info.z, along = in.along;
@@ -102,7 +108,7 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
         // samples take it as that many bits. Nothing is shaded for what isn't taken, so the cost is that of what is seen.
         cov = in.size.z;
         if (f.still.y > 0.5) {
-            if (cov <= ign(in.clip.xy + f.still.x * 7.0)) discard_fragment();
+            if (cov <= hair_dice(in.clip.xy, id, f)) discard_fragment();
         } else {
             uint bits = 0;
             float r = ign(in.clip.xy + id);
@@ -225,9 +231,10 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
     Lobes lb = hair_lobes(t, l, v, col, beta, 0.04 * (h1 - 0.5));
     float gain = 0.5 * (0.6 + 0.4 * shine) * (1.0 - 0.5 * curl);
     // Behind the hair the sun gets through only as TT, and less where the hair is thick.
+    // (Hair turned away from the sun has the rest of the hair before it: the glow is a thin rim, not a halo.)
     // A brow or lash is one fibre against skin: the light through it is not seen as its own warm glow.
     float thru = brow ? 0.12 : 1.0;
-    float3 spec = (lb.front * wrap + lb.through * thru * mix(0.35, 1.0, saturate(1.0 - depth * 0.5))) * gain / PI;
+    float3 spec = (lb.front * wrap + lb.through * thru * exp(7.0 * min(ndl, 0.0)) * mix(0.35, 1.0, saturate(1.0 - depth * 0.5))) * gain / PI;
     float ao = soft_shade(in.clip.xy, shades, f);
     float3 amb = ambient_at(in.world, nh, f) * col * mix(0.55, 1.0, ao) * 1.15;
     // Sky mirrored faintly off the cuticle, widest at grazing angles.
@@ -242,15 +249,18 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
     sky += mix(sky_c, float3(dot(sky_c, float3(0.3, 0.6, 0.1))), 0.7) * sheen * (brow ? 0.4 : 1.0);
     // The broad white band of a dark head under an open sky (Kajiya and Kay 1989): the sky above taken as one light, a highlight where the strand
     // is square to the half-way direction, moved a little for each strand so that they glint one by one.
+    // (Strands of one lock, 64 numbers to a lock, are turned alike, so that a lock takes the light or leaves it as one.)
+    float own = single && !brow ? hash21(float2(floor(id / 64.0), seed * 37.0 + 2.0)) : 0.5;
     float3 up_l = normalize(float3(0.15, 1.0, 0.1));
     float3 hh = normalize(up_l + v);
-    float sth = clamp(dot(t, hh) + 0.16 * (h1 - 0.5), -1.0, 1.0);
+    float sth = clamp(dot(t, hh) + 0.16 * (h1 - 0.5) + 0.22 * (own - 0.5), -1.0, 1.0);
     float kk = pow(sqrt(max(1.0 - sth * sth, 0.0)), 110.0);
     // The paint under the hair has no strands of its own to glint: its band is the head's roundness taken by the same light, broken up by grain.
     if (kind == 1.0) kk = pow(saturate(dot(nh, hh)), 40.0) * (0.25 + 0.7 * noise2(in.local.xz * 1100.0 + in.local.y * 900.0) + 0.5 * noise2(in.local.xz * 260.0 + in.local.y * 200.0));
     float3 sky_up = ambient_at(in.world, up_l, f);
-    float3 neutral = float3(dot(sky_up, float3(0.3, 0.6, 0.1))) * float3(1.0, 0.97, 0.93);   // the white of the cuticle, not the blue of the sky
-    float3 band_hl = neutral * kk * (0.25 + 0.5 * shine) * (0.5 + h2) * (brow ? 0.3 : (kind == 1.0 ? 0.6 : 1.0)) * mix(0.6, 1.0, ao) * (1.0 - 0.5 * curl);
+    float3 neutral = float3(dot(sky_up, float3(0.3, 0.6, 0.1))) * float3(1.0, 0.97, 0.93);   // the cuticle has no colour of its own
+    neutral = mix(neutral, sky_up, 0.4);
+    float3 band_hl = neutral * kk * (0.25 + 0.5 * shine) * (single && !brow ? 0.15 + 3.0 * h2 * h2 : 0.5 + h2) * (brow ? 0.3 : (kind == 1.0 ? 0.6 : 1.0)) * mix(0.6, 1.0, ao) * (1.0 - 0.5 * curl);
     float3 c = ((diff + spec) * sun + amb * (0.8 + 0.2 * saturate(ndl)) + sky) * root * inner + band_hl * mix(0.5, 1.0, inner) * mix(0.5, 1.0, root);
     c = fog(c, in.world, f, heaven);
     float4 shown = f.refl.y > 0.5 ? float4(c, 1.0) : float4(finish(c, in.clip.xy, f), 1.0);
@@ -263,7 +273,7 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
     uint mask = 0;
     for (int s = 0; s < 4; s++) if (cov > (float(s) + 0.5) * 0.25) mask |= (1u << s);
     if (cov >= 0.98) mask = 15u;
-    if (f.still.y > 0.5) mask = cov > ign(in.clip.xy + f.still.x) ? 15u : 0u;
+    if (f.still.y > 0.5) mask = cov > hair_dice(in.clip.xy, id, f) ? 15u : 0u;
     if (single) mask = sbits;
     HairOut o; o.colour = shown; o.mask = mask;
     return o;
