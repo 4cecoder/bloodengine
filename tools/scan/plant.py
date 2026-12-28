@@ -1,0 +1,202 @@
+"""Makes a plant file for `be.render.ScanTree` from a glTF scan (Poly Haven's island_tree_02 and its like):
+    plant.py OUT.plant SCAN.gltf [--scale S]
+
+The scan is a tree of 30 thousand real leaf meshes (24 triangles each), 5 thousand twigs and a trunk with its limbs, about 700 thousand
+triangles. That is far more than a card can draw for a tree among others, so each level keeps some of the twigs, the leaves that sit on
+them (fewer, and each larger, so that the crown fills as much sky), and a coarser trunk:
+
+  * a leaf is rebuilt as 3 by 2 points over its own shape (its length, width, fold along the midrib and droop fitted from the scan's
+    points), textured with the leaf's own photograph, whose alpha cuts the outline in the shader;
+  * a twig is a thin four sided tube along its own axis, with the taper it had;
+  * the trunk and limbs are clustered on a grid of 3D cells (positions shared by cell, picture coordinates by cell and picture cell,
+    so that neither cracks open at a seam).
+Leaf normals lean out from the crown's middle, and each corner carries how deep in the crown it is (to darken the inside).
+
+File: "BPLT", number of levels, then for each level three groups (leaves, twigs, trunk): vertex count, index count, 12 floats a vertex
+(x y z, bend, nx ny nz, phase, u v inside, height as a share of the tree's) and then the indices as 32 bit numbers. Little endian.
+Original code; the scan is CC0 (see assets/scans/README.md)."""
+import argparse,json,struct
+import numpy as np
+
+def load(path):
+    g=json.load(open(path));base=path.rsplit('/',1)[0]+'/'
+    blob={}
+    def buf(i):
+        if i not in blob: blob[i]=open(base+g['buffers'][i]['uri'],'rb').read()
+        return blob[i]
+    def acc(i):
+        a=g['accessors'][i];v=g['bufferViews'][a['bufferView']]
+        n={'VEC3':3,'VEC2':2,'SCALAR':1}[a['type']];dt={5126:'<f4',5125:'<u4',5123:'<u2'}[a['componentType']]
+        x=np.frombuffer(buf(v['buffer']),dt,a['count']*n,v.get('byteOffset',0)+a.get('byteOffset',0))
+        return x.reshape(-1,n) if n>1 else x
+    out=[]
+    for p in g['meshes'][0]['primitives']:
+        a=p['attributes']
+        out.append((acc(a['POSITION']).astype('f8'),acc(a['NORMAL']).astype('f8'),acc(a['TEXCOORD_0']).astype('f8'),acc(p['indices']).reshape(-1,3).astype(np.int64)))
+    return out
+
+def components(n,I):
+    """A label for every point: the smallest index it is joined to."""
+    lab=np.arange(n)
+    for _ in range(400):
+        m=np.minimum(np.minimum(lab[I[:,0]],lab[I[:,1]]),lab[I[:,2]])
+        new=lab.copy()
+        for c in range(3): np.minimum.at(new,I[:,c],m)
+        new=new[new]
+        if (new==lab).all(): break
+        lab=new
+    return lab
+
+def split(P,N,T,I):
+    """Lists of (point indices) per component."""
+    lab=components(len(P),I)
+    tri=lab[I[:,0]]
+    order=np.argsort(tri,kind='stable');ts=tri[order]
+    cuts=np.flatnonzero(np.diff(ts))+1
+    groups=np.split(order,cuts)
+    return [np.unique(I[g].ravel()) for g in groups]
+
+def frame(p):
+    c=p.mean(0);u,s,vt=np.linalg.svd(p-c,full_matrices=False)
+    return c,vt  # rows: long, wide, normal
+
+def hash01(i,salt):
+    x=(i*2654435761+salt*40503)&0xFFFFFFFF;x^=x>>15;x=(x*2246822519)&0xFFFFFFFF;x^=x>>13
+    return (x&0xFFFFFF)/16777216.0
+
+def leaf_mesh(P,pts,T,centre,grow,rows,tris,phase):
+    """One leaf as a 2 by 3 grid (tip and base; edge, midrib, edge) over its own shape. Appends vertex rows and triangles."""
+    p=P[pts];c,f=frame(p);loc=(p-c)@f.T
+    s,t,z=loc[:,0],loc[:,1],loc[:,2]
+    ls=s.max()-s.min()+1e-9;lt=t.max()-t.min()+1e-9
+    sm=(s.max()+s.min())/2;tm=(t.max()+t.min())/2
+    uv=T[pts];A=np.c_[s,t,np.ones(len(s))]
+    cu=np.linalg.lstsq(A,uv[:,0],rcond=None)[0];cv=np.linalg.lstsq(A,uv[:,1],rcond=None)[0]
+    sn=(s-sm)/ls;tn=(t-tm)/(lt/2)
+    B=np.c_[np.ones(len(s)),sn,sn*sn,np.abs(tn),tn]
+    co=np.linalg.lstsq(B,z,rcond=None)[0]
+    base=len(rows)
+    for si in (-0.5,0.5):
+        for ti in (-1.0,0.0,1.0):
+            zz=co[0]+co[1]*si+co[2]*si*si+co[3]*abs(ti)+co[4]*ti
+            lp=np.array([sm+si*ls*grow,tm+ti*lt/2*grow,zz*grow])
+            w=lp@f+c
+            ps=sm+si*ls;pt=tm+ti*lt/2
+            dzds=co[1]+2*co[2]*si;dzdt=co[3]*np.sign(ti)+co[4]
+            nl=np.array([-dzds/ls,-dzdt/(lt/2),1.0]);nl/=np.linalg.norm(nl)
+            nw=nl@f
+            rows.append((w,nw,cu[0]*ps+cu[1]*pt+cu[2],cv[0]*ps+cv[1]*pt+cv[2],phase))
+    for q in range(2):
+        a=base+q;b=a+1;cc=a+3;d=cc+1
+        tris+=[[a,b,d],[a,d,cc]]
+
+def twig_mesh(P,pts,rows,tris,phase):
+    p=P[pts];c,f=frame(p);ax=f[0]
+    if ax[1]<0: ax=-ax
+    proj=(p-c)@ax;lo,hi=proj.min(),proj.max();L=hi-lo+1e-9
+    def radius(sel):
+        q=p[sel]-c;perp=q-np.outer(q@ax,ax);return max(np.linalg.norm(perp,axis=1).mean()*0.95,0.0015)
+    r0=radius(proj<lo+0.3*L);r1=radius(proj>hi-0.3*L)
+    e1=f[1];e2=np.cross(ax,e1)
+    base=len(rows)
+    for k,(d,r) in enumerate(((lo,r0),(hi,r1))):
+        for i in range(4):
+            a=i/4*2*np.pi;dirn=np.cos(a)*e1+np.sin(a)*e2
+            rows.append((c+ax*d+dirn*r,dirn,i/4*0.12,d/0.30,phase))
+    for i in range(4):
+        j=(i+1)%4;a,b,cc,d=base+i,base+j,base+4+i,base+4+j
+        tris+=[[a,b,d],[a,d,cc]]
+
+def trunk_mesh(P,N,T,I,cell,uvcell):
+    """Clusters on a grid: positions by 3D cell only, picture coordinates by cell and picture cell."""
+    key=np.floor(P/cell).astype(np.int64)
+    k3,inv3=np.unique(key,axis=0,return_inverse=True);inv3=inv3.ravel()
+    pos=np.zeros((len(k3),3));cnt=np.bincount(inv3,minlength=len(k3)).astype('f8')
+    nor=np.zeros((len(k3),3))
+    for c in range(3):
+        pos[:,c]=np.bincount(inv3,P[:,c],len(k3))/cnt;nor[:,c]=np.bincount(inv3,N[:,c],len(k3))
+    nor/=np.linalg.norm(nor,axis=1,keepdims=True)+1e-9
+    uq=np.floor(T/uvcell).astype(np.int64)
+    kk=np.c_[inv3,uq];ku,invu=np.unique(kk,axis=0,return_inverse=True);invu=invu.ravel()
+    cu=np.bincount(invu,minlength=len(ku)).astype('f8')
+    uvm=np.c_[np.bincount(invu,T[:,0],len(ku))/cu,np.bincount(invu,T[:,1],len(ku))/cu]
+    cell_of=ku[:,0]
+    tri=invu[I]
+    cells=cell_of[tri]
+    ok=(cells[:,0]!=cells[:,1])&(cells[:,1]!=cells[:,2])&(cells[:,0]!=cells[:,2])
+    # The scan stands on a disc of ground, pictured as white stone: leave it out.
+    ymean=P[I][:,:,1].mean(1);ny=N[I][:,:,1].mean(1)
+    ok&=~((ymean<0.06)&(ny>0.5))
+    tri=tri[ok]
+    used=np.unique(tri);remap=-np.ones(len(ku),np.int64);remap[used]=np.arange(len(used))
+    return pos[cell_of[used]],nor[cell_of[used]],uvm[used],remap[tri]
+
+LEVELS=[  # twig share, leaves wanted, leaf growth, trunk cell
+    (0.12,6500,2.2,0.045),
+    (0.03,1800,4.2,0.12),
+    (0.0,500,8.0,0.28),
+]
+
+def build(path,scale):
+    (tp,tn,tt,ti),(lp,ln,lt,li),(bp,bn,bt,bi)=load(path)
+    # prim order in the scan: trunk, leaves, twigs
+    leaf_pts=split(lp,ln,lt,li);twig_pts=split(bp,bn,bt,bi)
+    lcent=np.array([lp[x].mean(0) for x in leaf_pts])
+    top=max(tp[:,1].max(),lp[:,1].max())
+    allp=np.vstack([lp[::40]]);centre=np.array([allp[:,0].mean(),np.median(allp[:,1]),allp[:,2].mean()])
+    radius=np.linalg.norm((allp-centre)*np.array([1,1.4,1]),axis=1).max()
+    levels=[]
+    for lv,(ft,nleaf,grow,cell) in enumerate(LEVELS):
+        groups=[]
+        # twigs first, then the leaves that sit on them
+        kept=[i for i in range(len(twig_pts)) if hash01(i,7)<ft]
+        near=set()
+        for i in kept:
+            for q in np.floor(bp[twig_pts[i]][::4]/0.04).astype(np.int64): near.add((q[0],q[1],q[2]))
+        cand=[]
+        for i,c in enumerate(lcent):
+            q=np.floor(c/0.04).astype(np.int64)
+            if ft==0 or any((q[0]+a,q[1]+b,q[2]+d) in near for a in (-1,0,1) for b in (-1,0,1) for d in (-1,0,1)): cand.append(i)
+        if len(cand)>nleaf: cand=sorted(cand,key=lambda i:hash01(i,11))[:nleaf]
+        rows=[];tris=[]
+        for i in cand: leaf_mesh(lp,leaf_pts[i],lt,centre,grow,rows,tris,hash01(i,3))
+        groups.append(('leaf',rows,tris))
+        rows=[];tris=[]
+        have=set()
+        for i in cand:
+            q=np.floor(lcent[i]/0.05).astype(np.int64)
+            for a in (-1,0,1):
+                for b in (-1,0,1):
+                    for d in (-1,0,1): have.add((q[0]+a,q[1]+b,q[2]+d))
+        if ft>0: kept=[i for i in kept if any(tuple(np.floor(bp[twig_pts[i]][::8]/0.05).astype(np.int64)) in have for _ in (0,))] if False else [i for i in kept if any(tuple(q) in have for q in np.floor(bp[twig_pts[i]][::8]/0.05).astype(np.int64))]
+        for i in kept: twig_mesh(bp,twig_pts[i],rows,tris,hash01(i,5))
+        groups.append(('twig',rows,tris))
+        pos,nor,uv,idx=trunk_mesh(tp,tn,tt,ti,cell,1/48)
+        rows=[(pos[i],nor[i],uv[i,0],uv[i,1],0.0) for i in range(len(pos))]
+        groups.append(('trunk',rows,idx.tolist()))
+        levels.append(groups)
+        print('level',lv,[(g[0],len(g[1]),len(g[2])) for g in groups])
+    return levels,centre,radius,top
+
+def write(out,levels,centre,radius,top,scale):
+    with open(out,'wb') as f:
+        f.write(b'BPLT');f.write(struct.pack('<I',len(levels)))
+        for groups in levels:
+            for name,rows,tris in groups:
+                v=np.zeros((len(rows),12),'<f4')
+                for i,(w,nw,u,vv,ph) in enumerate(rows):
+                    out_dir=w-centre;out_dir[1]*=0.0;ln=np.linalg.norm(out_dir)+1e-9;out_dir/=ln
+                    inside=min(np.linalg.norm((w-centre)*np.array([1,1.4,1]))/radius,1.0) if name=='leaf' or name=='twig' else 0.0
+                    n=np.array(nw,'f8')
+                    if name=='leaf':
+                        n=n if n[1]>=0 else -n
+                        n=n+(w-centre)/(np.linalg.norm(w-centre)+1e-9)*1.4;n/=np.linalg.norm(n)+1e-9
+                    p=(w-np.array([centre[0],0.0,centre[2]]))*scale
+                    v[i]=[p[0],p[1],p[2],1.0 if name=='leaf' else 0.0,n[0],n[1],n[2],ph,u,vv,inside,max(w[1],0)/top]
+                idx=np.array(tris,'<u4').ravel()
+                f.write(struct.pack('<II',len(v),len(idx)));f.write(v.tobytes());f.write(idx.tobytes())
+
+if __name__=='__main__':
+    ap=argparse.ArgumentParser();ap.add_argument('out');ap.add_argument('source');ap.add_argument('--scale',type=float,default=1.0)
+    o=ap.parse_args()
+    lv,c,r,t=build(o.source,o.scale);write(o.out,lv,c,r,t,o.scale)
