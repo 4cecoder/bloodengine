@@ -115,10 +115,30 @@ pub fn in_the_open(kind: str) -> bool { kind == "street" || kind == "terrace" ||
 /// Level, and square to the wall.
 priv fn across(w: be.mind.Wall) -> be.core.Vec3 { be.core.Vec3.new(w.y1 - w.y2, 0.0, w.x2 - w.x1).normalize() }
 
+/// Whether the room on side `n` of the wall carries on past one of its ends.
+priv fn goes_round(p: be.mind.Place, w: be.mind.Wall, r: u32, n: be.core.Vec3, far: bool) -> bool {
+    let u = be.core.Vec3.new(w.x2 - w.x1, 0.0, w.y2 - w.y1).normalize().scale(if far { 0.3 } else { -0.3 })
+    p.room_at((if far { w.x2 } else { w.x1 }) + u.x + n.x * 0.3, (if far { w.y2 } else { w.y1 }) + u.z + n.z * 0.3, 0) == r
+}
+
+/// A stretch of a wall, cut off at the ends of the wall's line unless it may go on past them.
+priv fn clipped(w: be.mind.Wall, b: Block, before: bool, after: bool) -> Block {
+    let u = be.core.Vec3.new(w.x2 - w.x1, 0.0, w.y2 - w.y1)
+    let long = u.length()
+    let way = u.scale(1.0 / long)
+    let middle = (b.at.x - w.x1) * way.x + (b.at.z - w.y1) * way.z
+    let from = middle - b.size.x * 0.5
+    let to = middle + b.size.x * 0.5
+    if !before && from < 0.0 { from = 0.0 }
+    if !after && to > long { to = long }
+    let shift = way.scale((from + to) * 0.5 - middle)
+    Block { at: b.at.add(shift), size: be.core.Vec3.new(be.core.max(to - from, 0.0), b.size.y, b.size.z), turn: b.turn, stuff: b.stuff }
+}
+
 /// A thin layer on the side of a stretch of wall that `n` points to, from `low` above the stretch's foot.
 priv fn skin(b: Block, n: be.core.Vec3, thick: f32, low: f32, up: f32, deep: f32, stuff: Stuff) -> Block {
     let at = b.at.add(n.scale((thick + deep) * 0.5))
-    Block { at: be.core.Vec3.new(at.x, b.at.y + low, at.z), size: be.core.Vec3.new(b.size.x, up, deep), turn: b.turn, stuff }
+    Block { at: be.core.Vec3.new(at.x, b.at.y + low, at.z), size: be.core.Vec3.new(b.size.x - deep * 0.2, up, deep), turn: b.turn, stuff }
 }
 
 /// Lamps let into a ceiling whose underside is at `y`, a grid of tiles' edges, and slats of wood where visitors wait.
@@ -143,8 +163,8 @@ priv fn fit_ceiling(kind: str, b: Box2, y: f32, mut out: Vec<Block>) {
     }
     let gx = (wide / 0.6).to_u64()
     let gy = (deep / 0.6).to_u64()
-    for i in 1..gx { out.push(block(b.x0 + i.to_f32() * 0.6, y - 0.008, (b.y0 + b.y1) * 0.5, 0.02, 0.008, deep, 0.0, .Panel)) }
-    for j in 1..gy { out.push(block((b.x0 + b.x1) * 0.5, y - 0.008, b.y0 + j.to_f32() * 0.6, wide, 0.008, 0.02, 0.0, .Panel)) }
+    for i in 1..gx { out.push(block(b.x0 + i.to_f32() * 0.6, y - 0.008, (b.y0 + b.y1) * 0.5, 0.0213, 0.008, deep, 0.0, .Panel)) }
+    for j in 1..gy { out.push(block((b.x0 + b.x1) * 0.5, y - 0.008, b.y0 + j.to_f32() * 0.6, wide, 0.008, 0.0213, 0.0, .Panel)) }
 }
 
 /// One storey of `all`, as boxes at its true height. Ceilings carry the floor above, and are left out over stairs that go on
@@ -162,6 +182,8 @@ pub fn build_storey(all: [Storey], i: u64) -> Building {
     let plain = be.mind.Place { name: "", levels: [], rooms: [], walls: walls.clone(), doors: s.place.doors.clone(), windows: s.place.windows.clone(), links: [], items: [] }
     for k in 0..plain.walls.len() {
         let w = plain.walls[k]
+        // The open tops of low walls would lie in one plane where two meet.
+        if w.height < 2.0 && w.x1 == w.x2 { w.height -= 0.003 }
         let from = faced.len()
         build_wall(plain, w, facing(looks[k]) ?? .Plaster, mut faced)
         // Which sides are rooms: they get plaster over the facing, a skirting, and a rail where beds and trolleys go by.
@@ -172,12 +194,15 @@ pub fn build_storey(all: [Storey], i: u64) -> Building {
             let kind = s.place.rooms[r.to_u64()].kind.clone()
             if in_the_open(kind) { continue }
             for i in from..faced.len() {
-                let b = faced[i]
-                if b.stuff != (facing(looks[k]) ?? .Plaster) || b.size.x < 0.02 { continue }
+                if faced[i].stuff != (facing(looks[k]) ?? .Plaster) { continue }
+                // Round the outside of a corner it goes on as the wall does; inside one it stops at the wall's line, or it would show
+                // through the wall it meets.
+                let b = clipped(w, faced[i], goes_round(s.place, w, r, n, false), goes_round(s.place, w, r, n, true))
+                if b.size.x < 0.02 { continue }
                 if facing(looks[k]) is .Some(_) { faced.push(skin(b, n, w.thick, 0.0, b.size.y, 0.012, .Plaster)) }
                 if kind == "toilet" { faced.push(skin(b, n, w.thick, 0.0, be.core.min(b.size.y, be.core.max(2.4 - b.at.y, 0.01)), 0.02, .Ceramic)) }
                 if b.at.y > 0.0 || b.size.y < 0.5 { continue }
-                faced.push(skin(b, n, w.thick, 0.03, 0.12, 0.022, .Trim))
+                faced.push(skin(b, n, w.thick, 0.03, 0.115, 0.022, .Trim))
                 if kind == "corridor" || kind == "ambulance_hall" { faced.push(skin(b, n, w.thick, 0.82, 0.14, 0.045, .Wood)) }
                 if kind == "patient" || kind == "icu" || kind == "treatment" || kind == "trauma" { faced.push(skin(b, n, w.thick, 0.15, be.core.min(1.0, b.size.y - 0.15), 0.018, .Wood)) }
             }
@@ -193,7 +218,10 @@ pub fn build_storey(all: [Storey], i: u64) -> Building {
         if from_below { out.floors.push(slab(Box2 { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y0 + LANDING }, y, 0.03, .Stone)) }
         // A lift's shaft has a pit: its car brings the floor.
         else if r.kind == "lift" { if i == 0 { out.floors.push(slab(b, y - 0.3, 0.03, .Concrete)) } }
-        else if r.kind != "void" && !(shaft && i > 0) { out.floors.push(slab(b, y, 0.03, floor_of(r.kind))) }
+        else if r.kind != "void" && !(shaft && i > 0) {
+            // A room inside a room, such as a bathroom, has its floor on top of the other's.
+            out.floors.push(slab(b, y, if r.kind == "bath" { 0.036 } else { 0.03 }, floor_of(r.kind)))
+        }
         if open_air { continue }
         let above = i + 1 < all.len()
         let goes_on = above && (r.kind == "stairs" && has(all[i + 1], "stairs", b) || shaft && has(all[i + 1], r.kind, b) || has(all[i + 1], "void", b))
