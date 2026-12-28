@@ -80,6 +80,17 @@ pub struct Pattern {
     /// The skin that each ring of each shoe goes round, and where the shoes' vertices start.
     priv round: Vec<Vec<u32>>
     priv shoes: u64
+    /// How far each cloth vertex is, in metres, from the nearest edge that was cut, and whether that edge is an opening (a collar,
+    /// a waistband) and not a hem. `making` turns these into what the shader draws.
+    priv edge: Vec<f32>
+    priv opening: Vec<bool>
+    /// Where the side seam runs: the way round a limb or the trunk it lies (a unit vector), the axis it goes round, the
+    /// radius, and where the ring of a collar or a waist is in z.
+    priv seam_at: Vec<be.core.Vec3>
+    priv seam_axis: Vec<be.core.Vec3>
+    priv seam_radius: Vec<f32>
+    priv ring_z: Vec<f32>
+    priv cut_of: Vec<u32>
 }
 
 /// Which garments cover each vertex of a body, and the head's vertices. Made once for a level, for every cut there is.
@@ -212,7 +223,7 @@ pub fn cover(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep: [u3
 pub fn cut(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep: [u32], indices: [u32], c: Cutting) -> Pattern {
     let (points, zones, t) = measure(m, sk, average, keep)
     let n = points.len()
-    let out = Pattern { from: [], indices: [], parts: Vec.filled(GARMENTS, (0u32, 0u32)), shift: [], ease: [], hem: [], leg: [], starts: [], next: [], rounds: Vec.filled(GARMENTS, 0u64), round: [], shoes: 0 }
+    let out = Pattern { from: [], indices: [], parts: Vec.filled(GARMENTS, (0u32, 0u32)), shift: [], ease: [], hem: [], leg: [], starts: [], next: [], rounds: Vec.filled(GARMENTS, 0u64), round: [], shoes: 0, edge: [], opening: [], seam_at: [], seam_axis: [], seam_radius: [], ring_z: [], cut_of: [] }
     let garments: Vec<u64> = [UNDER]
     if c.bottom != .Brief { garments.push(TROUSERS) }
     garments.push(SHIRT)
@@ -235,6 +246,25 @@ pub fn cut(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep: [u32]
                     let (f, way) = far[v]
                     out.from.push(k)
                     out.hem.push(f <= 0.0)
+                    out.edge.push(be.core.clamp(f, 0.0, 0.5))
+                    out.opening.push(way.y > 0.5)
+                    out.cut_of.push(g.to_u32())
+                    let up_axis = be.core.Vec3.new(0.0, 1.0, 0.0)
+                    let arm_side: u64 = if (points[v].x > 0.0) == (t.shoulder[0].x > 0.0) { 0 } else { 1 }
+                    let limb_here = zones[v] == .Arm || zones[v] == .Forearm
+                    if limb_here {
+                        let axis = (if zones[v] == .Arm { t.elbow[arm_side].sub(t.shoulder[arm_side]) } else { t.wrist[arm_side].sub(t.elbow[arm_side]) }).normalize()
+                        // The seam runs along the underside of the arm.
+                        let under = up_axis.neg().sub(axis.scale(axis.dot(up_axis.neg()))).normalize()
+                        out.seam_axis.push(axis)
+                        out.seam_at.push(under)
+                        out.seam_radius.push(0.045)
+                    } else {
+                        out.seam_axis.push(up_axis)
+                        out.seam_at.push(be.core.Vec3.new(if points[v].x > 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0))
+                        out.seam_radius.push(match zones[v] { .Thigh => 0.085, .Shin => 0.055, .Foot => 0.05, _ => 0.15 })
+                    }
+                    out.ring_z.push(if g == TROUSERS || g == UNDER { t.hips.z } else { t.neck.z })
                     out.shift.push(if f < 0.0 { way.scale(f) } else { be.core.Vec3.ZERO })
                     let p = points[v]
                     let z = zones[v]
@@ -284,7 +314,11 @@ pub fn cut(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep: [u32]
             let best: f32 = 9.0
             for v in lot { let q = points[v.to_u64()]; if q.y + be.core.abs(q.dot(along) - here) < best { best = q.y + be.core.abs(q.dot(along) - here); near = v } }
             let first = out.from.len().to_u32()
-            for _ in 0..RING { out.from.push(near); out.shift.push(along); out.ease.push(0.0); out.hem.push(false); out.leg.push(false) }
+            for _ in 0..RING {
+                out.from.push(near); out.shift.push(along); out.ease.push(0.0); out.hem.push(false); out.leg.push(false)
+                out.edge.push(0.5); out.opening.push(false); out.cut_of.push(SHOES.to_u32()); out.ring_z.push(0.0)
+                out.seam_axis.push(be.core.Vec3.new(0.0, 1.0, 0.0)); out.seam_at.push(be.core.Vec3.new(1.0, 0.0, 0.0)); out.seam_radius.push(0.05)
+            }
             out.round.push(lot)
             if i + 1 == STATIONS { continue }
             for k in 0..RING.to_u32() {
@@ -492,5 +526,140 @@ test "clothes keep off the skin, end in straight hems, and leave the head and ha
         let sole: f32 = 9.0
         for v in p.shoes..at.len() { sole = be.core.min(sole, at[v].y) }
         assert sole < floor && sole > floor - 0.02
+    }
+}
+
+/// What the shader needs to draw the making of each cloth vertex, as eight numbers: metres to the nearest hem, to the nearest
+/// seam, to the nearest opening's edge, a spare; then which band to draw there (1 a collar, 2 a waistband, 0 none), the z of its
+/// ring, and two spare. `skin` and `normals` are the body this pattern was cut for, at rest.
+pub fn Pattern.making(p: Pattern, normals: [be.core.Vec3]) -> Vec<[f32; 8]> {
+    let out: Vec<[f32; 8]> = []
+    for v in 0..p.from.len() {
+        let far = 1.0f32
+        let g = p.cut_of[v].to_u64()
+        if g == SHOES || g == SOLES { out.push([far, far, far, 0.0, 0.0, 0.0, 0.0, 0.0]); continue }
+        let n = normals[p.from[v].to_u64()]
+        let axis = p.seam_axis[v]
+        let round = n.sub(axis.scale(n.dot(axis)))
+        let seam = far
+        if round.length() > 0.2 {
+            let cos = round.normalize().dot(p.seam_at[v])
+            seam = p.seam_radius[v] * std.f32.acos(be.core.clamp(cos, -1.0, 1.0))
+        }
+        let band: f32 = if p.opening[v] && g == SHIRT { 1.0 } else if p.opening[v] && (g == TROUSERS) { 2.0 } else { 0.0 }
+        let id: f32 = if g == SHIRT || g == OUTER { 1.0 } else if g == TROUSERS { 2.0 } else { 3.0 }
+        out.push([if p.opening[v] { far } else { p.edge[v] }, seam, if p.opening[v] { p.edge[v] } else { far }, id, band, p.ring_z[v], if axis.y > 0.99 { 1.0 } else { 0.0 }, 0.0])
+    }
+    out
+}
+
+priv const SECTORS: u64 = 18
+priv const LEVEL: f32 = 0.03
+/// How much narrower, for each metre it falls, cloth hung from the widest place above it becomes: a shirt falls a little in, not straight.
+priv const FALL: f32 = 0.22
+
+/// The widest radius of cloth at a level and way round, read between the grid's cells.
+priv fn Pattern.radius_at(grid: [f32], levels: u64, angle: f32, level: f32) -> f32 {
+    let q = (angle + be.core.PI) / (2.0 * be.core.PI) * SECTORS.to_f32() - 0.5
+    let k0f = be.core.floor(q)
+    let t = q - k0f
+    let k0 = ((k0f + SECTORS.to_f32() * 4.0).to_u64()) % SECTORS
+    let k1 = (k0 + 1) % SECTORS
+    let lf = be.core.clamp(level, 0.0, (levels - 1).to_f32() - 0.001)
+    let l0 = be.core.floor(lf).to_u64()
+    let u = lf - l0.to_f32()
+    let a = grid[k0 * levels + l0] * (1.0 - t) + grid[k1 * levels + l0] * t
+    let b = grid[k0 * levels + l0 + 1] * (1.0 - t) + grid[k1 * levels + l0 + 1] * t
+    a * (1.0 - u) + b * u
+}
+
+/// Lets a shirt or coat hang from where it is widest, as cloth does, and not follow the body in: it bridges the hollow under the chest
+/// and at the waist, and over the belly. Soft folds run down it, deeper towards the hem, different for each person (`seed`).
+/// Moves `at` (from `sew`), outwards only.
+pub fn Pattern.hang(p: Pattern, mut at: Vec<be.core.Vec3>, seed: u32) {
+    for g in [SHIRT, OUTER] {
+        let (first, count) = p.parts[g];
+        if count == 0 { continue }
+        let low: u64 = 0xffffffff
+        let high: u64 = 0
+        for i in first..first + count { let v = p.indices[i.to_u64()].to_u64(); if v < low { low = v }; if v > high { high = v } }
+        let top: f32 = -9.0
+        let bottom: f32 = 9.0
+        for v in low..=high {
+            if p.seam_axis[v].y < 0.99 { continue }
+            top = be.core.max(top, at[v].y)
+            bottom = be.core.min(bottom, at[v].y)
+        }
+        if top < bottom + 0.3 { continue }
+        let levels = ((top - bottom) / LEVEL).to_u64() + 2
+        // The middle line at each level.
+        let sx: Vec<f32> = Vec.filled(levels, 0.0)
+        let sz: Vec<f32> = Vec.filled(levels, 0.0)
+        let n: Vec<f32> = Vec.filled(levels, 0.0)
+        for v in low..=high {
+            if p.seam_axis[v].y < 0.99 { continue }
+            let l = ((top - at[v].y) / LEVEL).to_u64()
+            sx[l] += at[v].x; sz[l] += at[v].z; n[l] += 1.0
+        }
+        for l in 0..levels { if n[l] > 0.0 { sx[l] /= n[l]; sz[l] /= n[l] } else if l > 0 { sx[l] = sx[l - 1]; sz[l] = sz[l - 1] } }
+        // The widest it is, at each level and way round, below the shoulders; the cells nothing falls in are filled from their neighbours.
+        let raw: Vec<f32> = Vec.filled(SECTORS * levels, 0.0)
+        for v in low..=high {
+            if p.seam_axis[v].y < 0.99 || top - at[v].y < 0.16 { continue }
+            let l = std.num.min(((top - at[v].y) / LEVEL + 0.5).to_u64(), levels - 1)
+            let dx = at[v].x - sx[l]
+            let dz = at[v].z - sz[l]
+            let k = (((be.core.atan2(dx, dz) + be.core.PI) / (2.0 * be.core.PI)) * SECTORS.to_f32()).to_u64() % SECTORS
+            raw[k * levels + l] = be.core.max(raw[k * levels + l], std.f32.sqrt(dx * dx + dz * dz))
+        }
+        for _ in 0..6u64 {
+            let before = raw.clone()
+            for k in 0..SECTORS { for l in 0..levels {
+                if before[k * levels + l] > 0.0 { continue }
+                let sum: f32 = 0.0
+                let c: f32 = 0.0
+                for (dk, dl) in [(SECTORS - 1, 0u64), (1, 0), (0, 1), (0, levels - 1)] {
+                    let o = before[((k + dk) % SECTORS) * levels + (l + dl) % levels]
+                    if o > 0.0 && !((dl == 1 && l + 1 >= levels) || (dl == levels - 1 && l == 0)) { sum += o; c += 1.0 }
+                }
+                if c > 0.0 { raw[k * levels + l] = sum / c }
+            } }
+        }
+        for _ in 0..2u64 {
+            let before = raw.clone()
+            for k in 0..SECTORS { for l in 1..levels - 1 {
+                let a = before[((k + SECTORS - 1) % SECTORS) * levels + l]
+                let b = before[((k + 1) % SECTORS) * levels + l]
+                raw[k * levels + l] = (before[k * levels + l] * 2.0 + a + b + before[k * levels + l - 1] * 0.5 + before[k * levels + l + 1] * 0.5) / 5.0
+            } }
+        }
+        let env = raw.clone()
+        for k in 0..SECTORS { for l in 1..levels { env[k * levels + l] = be.core.max(raw[k * levels + l], env[k * levels + l - 1] - FALL * LEVEL) } }
+        // The grid is only as fine as the body's rings: smooth what the sweep left stepped.
+        for _ in 0..5u64 {
+            let before = env.clone()
+            for k in 0..SECTORS { for l in 1..levels - 1 {
+                env[k * levels + l] = (before[k * levels + l - 1] + before[k * levels + l] * 2.0 + before[k * levels + l + 1] + before[((k + 1) % SECTORS) * levels + l] * 0.5 + before[((k + SECTORS - 1) % SECTORS) * levels + l] * 0.5) / 5.0
+            } }
+        }
+        let phase: Vec<f32> = []
+        for k in 0..3u64 { phase.push(((seed.to_u64() * 2654435761 + k * 97531) >> 8 & 1023).to_f32() / 1023.0 * 6.2831853) }
+        for v in low..=high {
+            if p.seam_axis[v].y < 0.99 { continue }
+            let lf = (top - at[v].y) / LEVEL
+            let l = be.core.min(lf, (levels - 1).to_f32()).to_u64()
+            let dx = at[v].x - sx[l]
+            let dz = at[v].z - sz[l]
+            let r = std.f32.sqrt(dx * dx + dz * dz)
+            if r < 0.01 { continue }
+            let a = be.core.atan2(dx, dz)
+            let hanging = be.core.smoothstep(0.14, 0.30, top - at[v].y)
+            let want = be.core.max(r, Pattern.radius_at(env, levels, a, lf) * hanging + r * (1.0 - hanging))
+            // Folds: shallow near the chest, deeper lower down, running along the fall.
+            let amp = (0.0015 + 0.0065 * be.core.saturate((top - at[v].y - 0.15) / 0.40)) * hanging
+            let ripple = 0.5 * be.core.sin(a * 5.0 + phase[0]) + 0.3 * be.core.sin(a * 8.0 + phase[1] + at[v].y * 2.0) + 0.2 * be.core.sin(a * 12.0 + phase[2])
+            let to = be.core.max(want + amp * (0.5 + ripple), r)
+            at[v] = be.core.Vec3.new(sx[l] + dx / r * to, at[v].y, sz[l] + dz / r * to)
+        }
     }
 }
