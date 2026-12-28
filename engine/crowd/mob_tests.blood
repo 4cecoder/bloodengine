@@ -1,0 +1,173 @@
+/// The throng's simulation: the grid, the walk, the count, the places. No card and no body needed.
+namespace be.crowd
+
+priv fn wardrobe() -> Vec<Wardrobe> {
+    let out: Vec<Wardrobe> = []
+    for i in 0..64u32 { out.push(Wardrobe { bucket: i % 8, tone: 0.3, skin: 0xc8a080, hair: 0x211916, top: 0xf0eee6 + i, bottom: 0x3a5476, shoes: 0x1f2a44, edge: 0xf4efe2, design: i % 6 }) }
+    out
+}
+
+priv fn variants() -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for b in 0..8u32 { out.push([b * 2, b * 2 + 1]) }
+    out
+}
+
+priv fn mob() -> Mob { Mob.new(7, wardrobe(), variants(), Vec.filled<f32>(16, 1.0)) }
+
+/// (Ground is looked at by the metre square, so the edges are good to a metre.) A street 5 m wide along x, with sand to the south of it and a wall to the north.
+priv fn pavement_strip(x: f32, z: f32) -> u32 { if z > -2.5 && z < 2.5 { GROUND_PAVEMENT } else if z >= 2.5 && z < 60.0 { GROUND_SAND } else { GROUND_BLOCKED } }
+priv fn level_ground(x: f32, z: f32) -> f32 { 0.0 }
+
+test "the grid finds exactly the neighbours that looking at every pair does" {
+    let random = be.core.Random.seeded(3)
+    let points: Vec<be.core.Vec3> = []
+    for _ in 0..700u64 { points.push(be.core.Vec3.new(random.next_float() * 120.0 - 60.0, 0.0, random.next_float() * 120.0 - 60.0)) }
+    let grid = Grid.build(points)
+    for q in 0..60u64 {
+        let at = be.core.Vec3.new(random.next_float() * 120.0 - 60.0, 0.0, random.next_float() * 120.0 - 60.0)
+        let r: f32 = 0.5 + 2.4 * random.next_float()
+        let found: Vec<u64> = []
+        for i in grid.near(at, r) { if points[i].sub(at).lengthsq() <= r * r { found.push(i) } }
+        found.sort_by_key({ k => k.to_i64() })
+        let want: Vec<u64> = []
+        for i in 0..points.len() { if points[i].sub(at).lengthsq() <= r * r { want.push(i) } }
+        assert found == want
+    }
+}
+
+test "a step cycle goes by the ground covered: the same sum as the walking body, so that feet do not slide, and none when standing" {
+    let a = Agent { on: true, speed: 1.4, scale: 1.0, phase: 0.0 }
+    let p = advance_phase(a.phase, 10.0, 1.4, 1.0)
+    assert be.core.abs(p - be.core.frac(10.0 / stride_of(1.4, 1.0))) < 0.0001
+    // Twice as far is twice the cycles; taller legs take longer strides, so fewer cycles over the same ground.
+    let walked = be.core.frac(advance_phase(0.0, 3.0, 1.4, 1.0) + advance_phase(0.0, 3.0, 1.4, 1.0))
+    assert be.core.abs(walked - be.core.frac(advance_phase(0.0, 6.0, 1.4, 1.0))) < 0.0001
+    assert advance_phase(0.25, 3.0, 1.4, 1.1) - 0.25 < advance_phase(0.25, 3.0, 1.4, 1.0) - 0.25
+    assert advance_phase(0.25, 0.0, 0.0, 1.0) == 0.25
+}
+
+test "people keep to the pavement and the sand and never stand where there is a wall, and walk" {
+    let m = mob()
+    let eye = be.core.Vec3.new(0.0, 0.0, 0.0)
+    let walked: f32 = 0.0
+    for k in 0..1800u64 {
+        let before: Vec<Agent> = m.agents.clone()
+        m.step(1.0 / 60.0, eye, be.core.Vec3.new(1.0, 0.0, 0.0), 80, pavement_strip, level_ground)
+        for i in 0..before.len() {
+            if !m.agents[i].on || !before[i].on { continue }
+            assert pavement_strip(m.agents[i].at.x, m.agents[i].at.z) != GROUND_BLOCKED
+            walked += m.agents[i].at.sub(before[i].at).length()
+        }
+    }
+    assert m.count() >= 60
+    assert walked > 200.0
+}
+
+test "the count goes to the number wanted, and comes down when fewer are" {
+    let m = mob()
+    let eye = be.core.Vec3.new(0.0, 0.0, 0.0)
+    for _ in 0..900u64 { m.step(1.0 / 60.0, eye, be.core.Vec3.new(1.0, 0.0, 0.0), 300, pavement_strip, level_ground) }
+    assert m.count() >= 285 && m.count() <= 300
+    for _ in 0..1800u64 { m.step(1.0 / 60.0, eye, be.core.Vec3.new(1.0, 0.0, 0.0), 40, pavement_strip, level_ground) }
+    assert m.count() <= 60
+}
+
+/// A square of open ground 20 m across, 60 m off along x.
+priv fn plaza(x: f32, z: f32) -> u32 { if x > 50.0 && x < 70.0 && z > -10.0 && z < 10.0 { GROUND_PAVEMENT } else { GROUND_BLOCKED } }
+
+test "nobody walks into anybody: in a crowd of a tenth of a person to the square metre, hardly anyone has someone within a third of a metre" {
+    let m = mob()
+    // Looking away from it, so that people can arrive there; and a dense crowd needs steering, which is done for people within 90 m.
+    let eye = be.core.Vec3.new(0.0, 0.0, 0.0)
+    let touching: u64 = 0
+    let samples: u64 = 0
+    for k in 0..2400u64 {
+        m.step(1.0 / 60.0, eye, be.core.Vec3.new(-1.0, 0.0, 0.0), 100, plaza, level_ground)
+        if k < 1200 || k % 20 != 0 { continue }
+        for i in 0..m.agents.len() {
+            if !m.agents[i].on { continue }
+            samples += 1
+            for j in 0..m.agents.len() {
+                if j == i || !m.agents[j].on || m.agents[i].with == j || m.agents[j].with == i { continue }
+                if m.agents[i].at.sub(m.agents[j].at).length() < 0.3 { touching += 1; break }
+            }
+        }
+    }
+    assert samples > 3000
+    assert touching * 40 < samples
+}
+
+test "most of a throng is thought about only now and then: a thousand walkers cost under a third of a thousand decisions a frame" {
+    let m = mob()
+    let eye = be.core.Vec3.new(0.0, 0.0, 0.0)
+    for _ in 0..1500u64 { m.step(1.0 / 60.0, eye, be.core.Vec3.new(1.0, 0.0, 0.0), 1000, pavement_strip, level_ground) }
+    assert m.count() > 900
+    let total: u64 = 0
+    for _ in 0..60u64 { m.step(1.0 / 60.0, eye, be.core.Vec3.new(1.0, 0.0, 0.0), 1000, pavement_strip, level_ground); total += m.decided }
+    assert total / 60 < 330
+    assert total / 60 > 20
+}
+
+test "the crowd follows the hour and the place: a quiet night, a busy noon, the beach by day" {
+    assert density(3.0, GROUND_PAVEMENT) < 0.2 * density(12.5, GROUND_PAVEMENT)
+    assert density(18.0, GROUND_PAVEMENT) > density(15.0, GROUND_PAVEMENT) * 0.8
+    assert density(13.0, GROUND_SAND) > 4.0 * density(22.0, GROUND_SAND)
+    assert density(13.0, GROUND_BLOCKED) == 0.0
+    assert density(13.0, GROUND_GRASS) < density(13.0, GROUND_PAVEMENT)
+}
+
+test "at the beach people lie, sit and play; in the street they hardly do" {
+    let m = mob()
+    let eye = be.core.Vec3.new(0.0, 0.0, 20.0)
+    for _ in 0..600u64 { m.step(1.0 / 60.0, eye, be.core.Vec3.new(0.0, 0.0, 1.0), 400, pavement_strip, level_ground) }
+    let lying: u64 = 0
+    let sitting: u64 = 0
+    let playing: u64 = 0
+    let on_sand: u64 = 0
+    let lying_street: u64 = 0
+    for a in m.agents {
+        if !a.on { continue }
+        if a.at.z >= 2.5 {
+            on_sand += 1
+            if a.doing == .Lie { lying += 1 }
+            if a.doing == .Sit { sitting += 1 }
+            if a.doing == .Play { playing += 1 }
+        } else if a.at.z < 1.4 && (a.doing == .Lie || a.doing == .Sit) { lying_street += 1 }
+    }
+    assert on_sand > 100
+    assert lying * 10 > on_sand * 2 && sitting * 10 > on_sand && playing * 100 > on_sand * 3
+    assert lying_street == 0
+}
+
+test "nobody comes into being where the viewer can see: a new person is far off or behind" {
+    let m = mob()
+    let eye = be.core.Vec3.new(0.0, 0.0, 0.0)
+    let ahead = be.core.Vec3.new(1.0, 0.0, 0.0)
+    for _ in 0..1200u64 { m.step(1.0 / 60.0, eye, ahead, 200, pavement_strip, level_ground) }
+    let seen = m.count()
+    for k in 0..600u64 {
+        let before: Vec<bool> = []
+        for a in m.agents { before.push(a.on) }
+        m.step(1.0 / 60.0, eye, ahead, 250, pavement_strip, level_ground)
+        for i in 0..m.agents.len() {
+            if !m.agents[i].on || (i < before.len() && before[i]) { continue }
+            let off = m.agents[i].at.sub(eye)
+            assert off.length() > 40.0 || off.dot(ahead) < 0.0
+        }
+    }
+    assert seen > 100
+}
+
+test "a person is shown by the throng and the near body in turn, and never neither: the fade goes one way or the other by frames" {
+    let f: f32 = 1.0
+    // Wanting to be near: the throng's share falls to nothing over a few frames, then stays.
+    let frames: u64 = 0
+    while f > 0.0 { f = fade_step(f, true, 1.0 / 60.0); frames += 1; assert frames < 100 }
+    assert frames >= 6 && frames <= 20
+    assert fade_step(0.0, true, 1.0 / 60.0) == 0.0
+    // Changing its mind in the middle turns it round.
+    let g = fade_step(fade_step(fade_step(1.0, true, 1.0 / 60.0), true, 1.0 / 60.0), false, 1.0 / 60.0)
+    assert g > 0.7 && g < 1.0
+    assert fade_step(1.0, false, 1.0 / 60.0) == 1.0
+}

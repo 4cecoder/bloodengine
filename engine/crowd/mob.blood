@@ -1,0 +1,521 @@
+/// The simulation of a throng: a thousand walkers and more, each a few numbers, kept apart through a uniform grid of 2 m cells. Near
+/// the viewer they steer round each other, and look where they are going a few times a second; further off they do so less often,
+/// spread over frames; far off they follow their path and nothing more. They are moved every frame all the same, so that nobody
+/// is seen to jump. Nothing here touches the card: `Throng` (throng.blood) draws what this moves.
+namespace be.crowd
+
+pub const NO_AGENT: u64 = 0xffffffffffffffff
+/// What the ground is where someone would stand, for `Mob.step`.
+pub const GROUND_BLOCKED: u32 = 0
+pub const GROUND_PAVEMENT: u32 = 1
+pub const GROUND_SAND: u32 = 2
+pub const GROUND_GRASS: u32 = 3
+
+/// The cycles baked for each kind of body, in the order of the matrices in `be.render.ThrongKind`.
+pub const CYCLE_STAND: u32 = 0
+pub const CYCLE_WALK: u32 = 1
+pub const CYCLE_JOG: u32 = 2
+pub const CYCLE_RUN: u32 = 3
+pub const CYCLE_TALK: u32 = 4
+pub const CYCLE_SIT: u32 = 5
+pub const CYCLE_CROUCH: u32 = 6
+pub const CYCLE_LIE: u32 = 7
+pub const CYCLE_DANCE: u32 = 8
+pub const CYCLES: u64 = 9
+
+/// How far from the viewer people are looked after every frame, and every fourth; and where they are let go.
+priv const NEAR_RING: f32 = 30.0
+priv const MID_RING: f32 = 90.0
+/// A new person is no nearer than this, and is not in front of the viewer unless that far.
+priv const SPAWN_NEAR: f32 = 45.0
+priv const SPAWN_FRONT: f32 = 150.0
+priv const GONE: f32 = 260.0
+/// Seconds that the throng and a near body take to change places.
+priv const FADE_SECONDS: f32 = 0.18
+
+@derive(Copy, Eq)
+pub enum Doing { Walk, Stand, Talk, Sit, Lie, Play }
+
+/// What someone wears and looks like, drawn from a list made when the bodies are baked. `bucket` says which of the bodies fit them.
+@derive(Copy)
+pub struct Wardrobe {
+    pub bucket: u32
+    pub tone: f32
+    pub skin: u32
+    pub hair: u32
+    pub top: u32
+    pub bottom: u32
+    pub shoes: u32
+    pub edge: u32
+    pub design: u32
+}
+
+@derive(Copy)
+pub struct Agent {
+    pub on: bool = false
+    pub at: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: -1000.0, z: 0.0 }
+    pub heading: f32 = 0.0
+    /// Where the feet are turning to, the pace they like, and the one they are at.
+    pub wish: f32 = 0.0
+    pub pace: f32 = 1.3
+    pub speed: f32 = 0.0
+    /// How much room there is ahead, 0 to 1: it slows them. And how the ground rises, metres a metre, where they are heading.
+    pub room: f32 = 1.0
+    pub rise: f32 = 0.0
+    pub doing: Doing = .Walk
+    /// Seconds still to go on what they are doing.
+    pub rest: f32 = 0.0
+    /// Whom they walk or talk with.
+    pub with: u64 = NO_AGENT
+    /// Where they are in their step, 0 to 1 and round: it moves by the ground covered.
+    pub phase: f32 = 0.0
+    pub variant: u32 = 0
+    pub scale: f32 = 1.0
+    pub look: Wardrobe = Wardrobe { bucket: 0, tone: 0.5, skin: 0xc8a080, hair: 0x211916, top: 0xf0eee6, bottom: 0x3a5476, shoes: 0x1f2a44, edge: 0xf4efe2, design: 0 }
+    /// Where and how they were a frame ago, for motion.
+    pub was_at: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: -1000.0, z: 0.0 }
+    pub was_heading: f32 = 0.0
+    pub was_phase: f32 = 0.0
+    /// Whose body is theirs when they are near (a person of the crowd), and how much of them the throng shows meanwhile.
+    pub slot: u64 = NO_AGENT
+    pub fade: f32 = 1.0
+}
+
+/// Metres a step cycle covers, for someone at `speed` with legs of `size` (1 is the average): the same sum the walking body does, so that
+/// a person drawn by the throng and the same person near have their feet in the same place.
+pub fn stride_of(speed: f32, size: f32) -> f32 { size * (1.12 + 0.34 * speed / size) }
+
+/// Where in the cycle someone is after going `dist` metres at `speed`: standing still moves nothing.
+pub fn advance_phase(phase: f32, dist: f32, speed: f32, size: f32) -> f32 {
+    if dist <= 0.0 { return phase }
+    be.core.frac(phase + dist / stride_of(speed, size))
+}
+
+/// How much of the throng's body shows, after a frame of wanting a near one or not.
+pub fn fade_step(fade: f32, near: bool, dt: f32) -> f32 {
+    be.core.clamp(fade + (if near { -dt } else { dt }) / FADE_SECONDS, 0.0, 1.0)
+}
+
+/// How crowded a place is at an hour, 0 to 1 of its busiest: what the count follows.
+pub fn density(hour: f32, ground: u32) -> f32 {
+    // Pavements by the hour from 0: quiet at night, the morning, a lunch and an evening busy time.
+    let street: [f32; 25] = [0.06, 0.05, 0.04, 0.04, 0.05, 0.12, 0.35, 0.7, 0.9, 0.7, 0.65, 0.85, 1.0, 1.0, 0.85, 0.8, 0.85, 0.95, 1.0, 0.7, 0.5, 0.35, 0.2, 0.12, 0.06]
+    // The beach: empty at night, early runners, then full from late morning to late afternoon.
+    let shore: [f32; 25] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.03, 0.1, 0.2, 0.35, 0.55, 0.8, 1.0, 1.0, 1.0, 1.0, 0.95, 0.75, 0.45, 0.2, 0.08, 0.04, 0.03, 0.03, 0.02, 0.0]
+    let h = be.core.clamp(hour - 24.0 * be.core.floor(hour / 24.0), 0.0, 24.0)
+    let i = h.to_u64()
+    let t = h - i.to_f32()
+    let k = std.num.min(i + 1, 24)
+    if ground == GROUND_PAVEMENT { return street[i] + (street[k] - street[i]) * t }
+    if ground == GROUND_SAND { return shore[i] + (shore[k] - shore[i]) * t }
+    if ground == GROUND_GRASS { return 0.4 * (street[i] + (street[k] - street[i]) * t) }
+    0.0
+}
+
+/// People to a square metre at the busiest, by what they stand on: a pavement at midday has one in thirty square metres.
+priv fn mob_room(ground: u32) -> f32 {
+    if ground == GROUND_PAVEMENT { 30.0 } else if ground == GROUND_SAND { 40.0 } else if ground == GROUND_GRASS { 600.0 } else { 1.0e9 }
+}
+
+// ---- The grid ----
+
+priv const MEMO: u64 = 32768
+priv const CELLS: u64 = 4096
+priv const CELL: f32 = 2.0
+
+/// Points kept by 2 m cell, in a table of buckets: asking who is within a few metres looks only in the cells round.
+pub struct Grid {
+    priv starts: Vec<u32>
+    priv items: Vec<u32>
+    priv xs: Vec<f32>
+    priv zs: Vec<f32>
+}
+
+priv fn mob_cell(cx: i64, cz: i64) -> u64 { ((cx * 73856093) ^ (cz * 19349663)).to_u64() & (CELLS - 1) }
+
+pub fn Grid.build(points: [be.core.Vec3]) -> Grid {
+    let counts: Vec<u32> = Vec.filled(CELLS + 1, 0)
+    let xs: Vec<f32> = []
+    let zs: Vec<f32> = []
+    let cells: Vec<u64> = []
+    for p in points {
+        xs.push(p.x)
+        zs.push(p.z)
+        let c = mob_cell(be.core.floor(p.x / CELL).to_i64(), be.core.floor(p.z / CELL).to_i64())
+        cells.push(c)
+        counts[c + 1] += 1
+    }
+    for c in 0..CELLS { counts[c + 1] += counts[c] }
+    let starts = counts.clone()
+    let items: Vec<u32> = Vec.filled(points.len(), 0)
+    let fill: Vec<u32> = Vec.filled(CELLS, 0)
+    for i in 0..points.len() {
+        let c = cells[i]
+        items[(starts[c] + fill[c]).to_u64()] = i.to_u32()
+        fill[c] += 1
+    }
+    Grid { starts, items, xs, zs }
+}
+
+/// The points within `r` metres of `at` on the ground (the first of which is the point itself, if it is one).
+pub fn Grid.near(g: Grid, at: be.core.Vec3, r: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let x0 = be.core.floor((at.x - r) / CELL).to_i64()
+    let x1 = be.core.floor((at.x + r) / CELL).to_i64()
+    let z0 = be.core.floor((at.z - r) / CELL).to_i64()
+    let z1 = be.core.floor((at.z + r) / CELL).to_i64()
+    // Two cells of the square can share a bucket: each is looked in once.
+    let seen: Vec<u64> = []
+    for cx in x0..=x1 {
+        for cz in z0..=z1 {
+            let c = mob_cell(cx, cz)
+            let again = false
+            for s in seen { if s == c { again = true } }
+            if again { continue }
+            seen.push(c)
+            for k in g.starts[c].to_u64()..g.starts[c + 1].to_u64() {
+                let i = g.items[k].to_u64()
+                let dx = g.xs[i] - at.x
+                let dz = g.zs[i] - at.z
+                if dx * dx + dz * dz <= r * r { out.push(i) }
+            }
+        }
+    }
+    out.sort_by_key({ k => k.to_i64() })
+    out
+}
+
+// ---- The mob ----
+
+pub struct Mob {
+    pub agents: Vec<Agent>
+    /// Decisions made in the last step, and people there are.
+    pub decided: u64
+    priv live: u64
+    priv grid: Grid
+    priv ids: Vec<u64>
+    priv dice: be.core.Random
+    priv wardrobe: Vec<Wardrobe>
+    priv variants: Vec<Vec<u32>>
+    priv legs: Vec<f32>
+    priv tick: u64
+    /// How readily people stand on grass, against pavement and sand.
+    pub open_share: f32 = 0.03
+    /// The census of the place: points looked at by kind, to find how many people the place holds at the busiest.
+    priv seen: [u64; 4]
+    /// What the ground is in each metre square asked about lately: it does not change, and asking can be slow.
+    priv memo_keys: Vec<i64>
+    priv memo_kinds: Vec<u8>
+    priv looked: u64
+    priv held: f32
+    priv ahead_hold: bool
+}
+
+/// `wardrobe` is who there can be, `variants` for each of its buckets the bodies that fit, and `legs` how long each body's legs are.
+pub fn Mob.new(seed: i64, wardrobe: [Wardrobe], variants: [Vec<u32>], legs: [f32]) -> Mob {
+    Mob { agents: [], decided: 0, live: 0, grid: Grid.build([]), ids: [], dice: be.core.Random.seeded(seed), wardrobe: wardrobe.to_vec(), variants: variants.to_vec(), legs: legs.to_vec(), tick: 0, seen: [0; 4], memo_keys: Vec.filled(MEMO, -1), memo_kinds: Vec.filled(MEMO, 0), looked: 0, held: 0.0, ahead_hold: false }
+}
+
+pub fn Mob.count(m: Mob) -> u64 { m.live }
+
+priv fn mob_way(h: f32) -> be.core.Vec3 { be.core.Vec3.new(be.core.sin(h), 0.0, be.core.cos(h)) }
+
+/// What the ground is at a place, asked of `ground` once for each metre square for a while.
+priv fn Mob.kind(mut m: Mob, ground: (f32, f32) -> u32, x: f32, z: f32) -> u32 {
+    let key = be.core.floor(x).to_i64() * 1000003 + be.core.floor(z).to_i64()
+    let at = (key * 2654435761).to_u64() & (MEMO - 1)
+    if m.memo_keys[at] == key { return m.memo_kinds[at].to_u32() }
+    let k = ground(be.core.floor(x) + 0.5, be.core.floor(z) + 0.5)
+    m.memo_keys[at] = key
+    m.memo_kinds[at] = k.to_u8()
+    k
+}
+
+/// Whether someone can go `far` metres this way over ground that is not blocked.
+priv fn Mob.free(mut m: Mob, ground: (f32, f32) -> u32, at: be.core.Vec3, h: f32, far: f32) -> bool {
+    let d = mob_way(h)
+    let gone: f32 = 0.8
+    while gone <= far + 0.01 {
+        let q = at.add(d.scale(gone))
+        if m.kind(ground, q.x, q.z) == GROUND_BLOCKED { return false }
+        gone += 0.8
+    }
+    true
+}
+
+/// The turn nearest to the way wanted that is free.
+priv fn Mob.steer(mut m: Mob, ground: (f32, f32) -> u32, at: be.core.Vec3, h: f32) -> Option<f32> {
+    for far in [2.4f32, 0.8] {
+        for off in [0.0f32, -0.2, 0.2, -0.45, 0.45, -0.8, 0.8, -1.2, 1.2, -1.6, 1.6, -2.2, 2.2, 3.14] {
+            if m.free(ground, at, h + off, far) { return .Some(h + off) }
+        }
+    }
+    .None
+}
+
+/// Which cycle someone is in now.
+pub fn Agent.cycle(a: Agent) -> u32 {
+    match a.doing {
+        .Stand => CYCLE_STAND
+        .Talk => CYCLE_TALK
+        .Sit => if a.look.bucket % 2 == 0 { CYCLE_CROUCH } else { CYCLE_SIT }
+        .Lie => CYCLE_LIE
+        .Play => if a.pace > 2.0 { CYCLE_JOG } else { CYCLE_DANCE }
+        .Walk => if a.speed < 0.12 { CYCLE_STAND } else if a.speed < 2.3 { CYCLE_WALK } else if a.speed < 4.2 { CYCLE_JOG } else { CYCLE_RUN }
+    }
+}
+
+/// Puts someone on the ground at `at`, of this look and body, doing what they do there.
+priv fn Mob.person(mut m: Mob, at: be.core.Vec3, ground_kind: u32, height: f32) -> Agent {
+    let w = m.wardrobe[(m.dice.next() % m.wardrobe.len().to_u32()).to_u64()]
+    let options = m.variants[w.bucket.to_u64()].clone()
+    let variant = options[(m.dice.next() % options.len().to_u32()).to_u64()]
+    let a = Agent { on: true, at: be.core.Vec3.new(at.x, height, at.z), heading: m.dice.next_float() * be.core.TAU, variant, look: w }
+    a.wish = a.heading
+    a.scale = 0.95 + 0.1 * m.dice.next_float()
+    a.pace = 1.05 + 0.5 * m.dice.next_float()
+    a.phase = m.dice.next_float()
+    if m.dice.next_float() < 0.06 { a.pace = 2.7 }
+    a.speed = a.pace
+    let roll = m.dice.next_float()
+    if ground_kind == GROUND_SAND {
+        // The beach: some lie out, some sit, some play, some stand about, the rest stroll.
+        if roll < 0.28 { a.doing = .Lie; a.rest = 600.0 + 1200.0 * m.dice.next_float(); a.speed = 0.0 }
+        else if roll < 0.46 { a.doing = .Sit; a.rest = 300.0 + 900.0 * m.dice.next_float(); a.speed = 0.0 }
+        else if roll < 0.58 { a.doing = .Stand; a.rest = 30.0 + 200.0 * m.dice.next_float(); a.speed = 0.0 }
+        else if roll < 0.70 {
+            a.doing = .Play
+            a.rest = 60.0 + 200.0 * m.dice.next_float()
+            if m.dice.next_float() < 0.4 { a.pace = 3.0; a.speed = 3.0 } else { a.pace = 1.0; a.speed = 0.0 }
+        }
+    } else if roll < 0.06 {
+        a.doing = .Stand
+        a.rest = 8.0 + 30.0 * m.dice.next_float()
+        a.speed = 0.0
+    }
+    a.was_at = a.at
+    a.was_heading = a.heading
+    a.was_phase = a.phase
+    a
+}
+
+priv fn Mob.free_slot(mut m: Mob) -> u64 {
+    for i in 0..m.agents.len() { if !m.agents[i].on && m.agents[i].slot == NO_AGENT { return i } }
+    m.agents.push(Agent {})
+    m.agents.len() - 1
+}
+
+/// Adds one person where they may stand: returns whether it was done.
+priv fn Mob.arrive(mut m: Mob, eye: be.core.Vec3, ahead: be.core.Vec3, ground: (f32, f32) -> u32, height: (f32, f32) -> f32, anywhere: bool) -> bool {
+    let a = m.dice.next_float() * be.core.TAU
+    let outer = GONE - 30.0
+    let r = std.f32.sqrt(SPAWN_NEAR * SPAWN_NEAR + (outer * outer - SPAWN_NEAR * SPAWN_NEAR) * m.dice.next_float())
+    let off = mob_way(a).scale(r)
+    let at = eye.add(off)
+    let kind = m.kind(ground, at.x, at.z)
+    if kind == GROUND_BLOCKED { return false }
+    if kind == GROUND_GRASS && m.dice.next_float() > m.open_share { return false }
+    if !anywhere && r < SPAWN_FRONT && off.dot(ahead) > 0.0 { return false }
+    // Not on top of somebody.
+    for j in m.grid.near(at, 0.6) { if m.agents[m.ids[j]].on { return false } }
+    let p = m.person(at, kind, height(at.x, at.z))
+    let i = m.free_slot()
+    m.agents[i] = p
+    m.live += 1
+    // On a pavement, one in three has somebody along; and two people stop to talk.
+    if kind == GROUND_PAVEMENT && p.doing == .Walk && m.dice.next_float() < 0.34 {
+        let side = mob_way(p.heading + 1.57).scale(0.7)
+        let at2 = at.add(side)
+        if m.kind(ground, at2.x, at2.z) != GROUND_BLOCKED {
+            let q = m.person(at2, kind, height(at2.x, at2.z))
+            q.heading = p.heading
+            q.wish = p.heading
+            q.pace = p.pace
+            q.speed = p.speed
+            q.doing = .Walk
+            q.rest = 0.0
+            let k = m.free_slot()
+            q.with = i
+            m.agents[k] = q
+            m.live += 1
+        }
+    } else if p.doing == .Stand && kind != GROUND_PAVEMENT || p.doing == .Stand && m.dice.next_float() < 0.5 {
+        let face = mob_way(p.heading)
+        let at2 = at.add(face.scale(1.0))
+        if m.kind(ground, at2.x, at2.z) != GROUND_BLOCKED {
+            let q = m.person(at2, kind, height(at2.x, at2.z))
+            q.heading = p.heading + be.core.PI
+            q.wish = q.heading
+            q.doing = .Talk
+            q.speed = 0.0
+            q.rest = p.rest
+            let k = m.free_slot()
+            q.with = i
+            m.agents[k] = q
+            m.agents[i].with = k
+            m.agents[i].doing = .Talk
+            m.live += 1
+        }
+    }
+    true
+}
+
+/// Looks at where a person is going and who is round them, and decides how to turn and how fast to go. `dt` is the time since the last time.
+priv fn Mob.decide(mut m: Mob, i: u64, dt: f32, near: bool, ground: (f32, f32) -> u32, height: (f32, f32) -> f32) {
+    let w = m.agents[i]
+    m.decided += 1
+    if w.doing != .Walk {
+        w.rest -= dt
+        if w.rest <= 0.0 {
+            w.doing = .Walk
+            w.speed = 0.0
+            w.pace = 1.05 + 0.5 * m.dice.next_float()
+            w.wish = m.dice.next_float() * be.core.TAU
+            w.with = NO_AGENT
+        } else if w.doing == .Play && w.pace > 2.0 {
+            // Running about: turn now and then.
+            if m.dice.next_float() < 0.25 * dt { w.wish += (m.dice.next_float() - 0.5) * 3.0 }
+        } else {
+            m.agents[i] = w
+            return
+        }
+    }
+    let want = w.wish
+    let friend = w.with != NO_AGENT && m.agents[w.with].on && m.agents[w.with].doing == .Walk
+    if friend {
+        // At their friend's side, a little behind where the way is narrow.
+        let f = m.agents[w.with]
+        let d = mob_way(f.heading)
+        let spot = f.at.add(be.core.Vec3.new(-d.z, 0.0, d.x).scale(0.68))
+        if m.kind(ground, spot.x, spot.z) == GROUND_BLOCKED { spot = f.at.sub(d.scale(0.95)) }
+        let to = spot.add(d.scale(1.6)).sub(w.at)
+        want = be.core.atan2(to.x, to.z)
+        let behind = spot.sub(w.at).dot(d)
+        w.pace = be.core.clamp(f.speed + behind * 0.8, 0.0, 2.2)
+    } else if w.with != NO_AGENT && w.doing == .Walk { w.with = NO_AGENT }
+    // Stopping now and then, to stand about.
+    if !friend && w.doing == .Walk && w.pace < 2.0 && m.dice.next_float() < 0.01 * dt && w.with == NO_AGENT {
+        w.doing = .Stand
+        w.rest = 4.0 + 12.0 * m.dice.next_float()
+    }
+    let dir = mob_way(want)
+    let room: f32 = 1.0
+    if near {
+        let push = be.core.Vec3.ZERO
+        let reach: f32 = 1.7
+        for j in m.grid.near(w.at, reach) {
+            let k = m.ids[j]
+            if k == i || k == w.with || m.agents[k].with == i { continue }
+            let off = m.agents[k].at.sub(w.at)
+            off.y = 0.0
+            let d = off.length()
+            if d < 0.01 { push = push.add(be.core.Vec3.new(m.dice.next_float() - 0.5, 0.0, m.dice.next_float() - 0.5)); continue }
+            let front = off.dot(dir) / d
+            // Behind them is nobody's business; ahead and to a side is given room to, on the right as two who meet do.
+            if front < -0.3 { continue }
+            let weight = (reach - d) / reach
+            push = push.sub(off.scale(1.0 / d).scale(weight * 1.4)).add(be.core.Vec3.new(dir.z, 0.0, -dir.x).scale(weight * 0.5 * front))
+            if front > 0.5 && d < 1.0 { room = be.core.min(room, 0.3 + 0.7 * d) }
+        }
+        let go = dir.add(push)
+        if go.length() > 0.05 { want = be.core.atan2(go.x, go.z) }
+    }
+    // Not into a wall: the way nearest to this that is free.
+    if m.steer(ground, w.at, want) is .Some(a) { want = a } else if w.doing == .Walk {
+        w.doing = .Stand
+        w.rest = 0.8
+        w.wish = w.heading + 3.0
+    }
+    // How the ground rises along the way they are going, for the frames before they look again.
+    let ahead_at = w.at.add(mob_way(want).scale(1.5))
+    w.rise = be.core.clamp((height(ahead_at.x, ahead_at.z) - height(w.at.x, w.at.z)) / 1.5, -0.5, 0.5)
+    w.wish = want
+    w.room = room
+    m.agents[i] = w
+}
+
+/// A frame of the throng: moves everyone, thinks for the ones whose turn it is, brings people in and sends them off. `eye` is the viewer
+/// and `ahead` the way they look (only its direction on the ground counts); `want` is how many people there should be.
+pub fn Mob.step(mut m: Mob, dt: f32, eye: be.core.Vec3, ahead: be.core.Vec3, want: u64, ground: (f32, f32) -> u32, height: (f32, f32) -> f32) {
+    m.tick += 1
+    m.decided = 0
+    // The grid: everyone who is about, by where they are.
+    m.ids = []
+    let points: Vec<be.core.Vec3> = []
+    for i in 0..m.agents.len() {
+        if m.agents[i].on { m.ids.push(i); points.push(m.agents[i].at) }
+    }
+    m.grid = Grid.build(points)
+    let n = m.agents.len()
+    let flat_ahead = be.core.Vec3.new(ahead.x, 0.0, ahead.z)
+    for i in 0..n {
+        let a = m.agents[i]
+        if !a.on { continue }
+        let off = a.at.sub(eye)
+        off.y = 0.0
+        let d2 = off.lengthsq()
+        if d2 > GONE * GONE { m.agents[i].on = false; m.live -= 1; continue }
+        let ring: u64 = if d2 < NEAR_RING * NEAR_RING { 1 } else if d2 < MID_RING * MID_RING { 4 } else { 16 }
+        // Moving: every frame, at the pace and way they are going.
+        a.was_at = a.at
+        a.was_heading = a.heading
+        a.was_phase = a.phase
+        let turn = be.core.deltaangle(a.heading, a.wish)
+        let moving = a.doing == .Walk || a.doing == .Play && a.pace > 2.0
+        if a.doing == .Walk || a.doing == .Play { a.heading += be.core.clamp(turn, -2.8 * dt, 2.8 * dt) }
+        let goal: f32 = if moving { a.pace * a.room * be.core.clamp(1.3 - be.core.abs(turn), 0.1, 1.0) } else { 0.0 }
+        a.speed += be.core.clamp(goal - a.speed, -2.5 * dt, 2.0 * dt)
+        if a.speed > 0.0 {
+            let step = a.speed * dt
+            let next = a.at.add(mob_way(a.heading).scale(step))
+            if m.kind(ground, next.x, next.z) != GROUND_BLOCKED {
+                a.at = be.core.Vec3.new(next.x, a.at.y + a.rise * step, next.z)
+                a.phase = advance_phase(a.phase, step, a.speed, a.scale * m.legs[a.variant.to_u64()])
+            } else {
+                a.speed = 0.0
+                a.wish = a.heading + 2.0
+            }
+        }
+        m.agents[i] = a
+        if (m.tick + i) % ring == 0 { m.decide(i, dt * ring.to_f32(), ring < 16, ground, height) }
+    }
+    // Who is wanted: arrivals, a few a frame, or many at the start; and, when there are too many, those who won't be missed leave.
+    let tries: u64 = if m.live < want { std.num.min(400, 20 + (want - m.live) * 12) } else { 0 }
+    let first = m.tick <= 2
+    if first { tries = std.num.min(4000, 200 + want * 30) }
+    for _ in 0..tries {
+        if m.live >= want { break }
+        m.arrive(eye, flat_ahead, ground, height, first)
+    }
+    if m.live > want + want / 20 + 2 {
+        let removed: u64 = 0
+        for i in 0..n {
+            if removed >= 3 { break }
+            if !m.agents[i].on { continue }
+            let off = m.agents[i].at.sub(eye)
+            off.y = 0.0
+            let d = off.length()
+            if d > 60.0 || d > SPAWN_NEAR && off.dot(flat_ahead) < 0.0 { m.agents[i].on = false; m.live -= 1; removed += 1 }
+        }
+    }
+}
+
+/// How many people the place holds, from what has been looked at round `eye`: points on the ground at random within 200 m, counted by
+/// what they are, and what each kind holds at the busiest, by the hour. Call a frame, with `looks` points; the estimate settles in seconds.
+pub fn Mob.census(mut m: Mob, hour: f32, eye: be.core.Vec3, ground: (f32, f32) -> u32, looks: u64) -> u64 {
+    for _ in 0..looks {
+        let a = m.dice.next_float() * be.core.TAU
+        let r = 200.0 * std.f32.sqrt(m.dice.next_float())
+        m.seen[ground(eye.x + be.core.sin(a) * r, eye.z + be.core.cos(a) * r).to_u64()] += 1
+        m.looked += 1
+    }
+    if m.looked > 6000 { for k in 0..4u64 { m.seen[k] = m.seen[k] / 2 }; m.looked = m.looked / 2 }
+    if m.looked == 0 { return 0 }
+    let area = be.core.PI * 200.0 * 200.0
+    let total: f32 = 0.0
+    for k in 1..4u32 {
+        let share = m.seen[k.to_u64()].to_f32() / m.looked.to_f32()
+        total += share * area / mob_room(k) * density(hour, k)
+    }
+    total.to_u64()
+}

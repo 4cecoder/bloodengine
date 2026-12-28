@@ -1,0 +1,450 @@
+/// A throng: many small people drawn by instancing. A few baked bodies in their clothes (`ThrongKind`), each with joint matrices for
+/// a handful of cycles (stand, walk, run, sit and so on) written once at start-up into one buffer; a person is then 80 bytes (where
+/// they are, which cycle and how far through it, and their colours), and each kind of body is one draw however many are in it. The
+/// vertex shader picks the frame from the phase and blends the two nearest. Written for this engine; the method is the usual one
+/// for crowds on the card, baked animation read from a buffer by instance.
+namespace be.render
+
+/// Frames baked for each cycle.
+pub const THRONG_FRAMES: u64 = 32
+/// The most places in one frame's buffer, all lists together.
+pub const THRONG_PLACES: u64 = 4096
+/// A vertex is 12 words (48 bytes), a place 20 words (80 bytes).
+priv const VERTEX_WORDS: u64 = 12
+priv const PLACE_WORDS: u64 = 20
+/// Regions of the places' buffer start a multiple of 256 bytes in: 16 places.
+priv const ALIGN: u64 = 16
+
+/// What a vertex is, for its colour: the skin, the hair, the top, the trousers, the shoes, the soles, the underwear, a coat, the teeth.
+pub const PART_SKIN: u32 = 0
+pub const PART_HAIR: u32 = 1
+pub const PART_TOP: u32 = 2
+pub const PART_BOTTOM: u32 = 3
+pub const PART_SHOES: u32 = 4
+pub const PART_SOLES: u32 = 5
+pub const PART_UNDER: u32 = 6
+pub const PART_COAT: u32 = 7
+pub const PART_WHITE: u32 = 8
+
+/// The lists a place can be put in, for each kind: drawn with the body, drawn with the simple body (far), drawn with the body
+/// dithered over a nearer one that takes its place (or leaves it), and cast into the shadow map.
+pub const LIST_NEAR: u64 = 0
+pub const LIST_FAR: u64 = 1
+pub const LIST_FADE: u64 = 2
+pub const LIST_SHADOW: u64 = 3
+priv const LISTS: u64 = 4
+
+/// A baked body, in words: for each vertex its place, its part, its normal, its joints (a byte each) and weights (a byte each).
+pub struct ThrongMesh {
+    pub vertices: Vec<u32>
+    pub indices: Vec<u32>
+}
+
+pub fn ThrongMesh.new() -> ThrongMesh { ThrongMesh { vertices: [], indices: [] } }
+
+pub fn ThrongMesh.len(m: ThrongMesh) -> u64 { m.vertices.len() / VERTEX_WORDS }
+
+/// Four weights as bytes that add up to 255, the biggest taking what rounding leaves.
+pub fn pack_weights(w: [f32; 4]) -> u32 {
+    let sum: f32 = w[0] + w[1] + w[2] + w[3]
+    let bytes: [u32; 4] = [0; 4]
+    let total: u32 = 0
+    let top: u64 = 0
+    for k in 0..4u64 {
+        bytes[k] = if sum > 0.0 { (w[k] / sum * 255.0 + 0.5).to_u32() } else { 0 }
+        total += bytes[k]
+        if w[k] > w[top] { top = k }
+    }
+    if sum > 0.0 {
+        if total > 255 { bytes[top] -= total - 255 } else { bytes[top] += 255 - total }
+    }
+    bytes[0] | bytes[1] << 8 | bytes[2] << 16 | bytes[3] << 24
+}
+
+/// Adds a vertex. `joints` are indices into the kind's own list of joints (under 256).
+pub fn ThrongMesh.push(mut m: ThrongMesh, at: be.core.Vec3, part: u32, normal: be.core.Vec3, joints: [u64; 4], weights: [f32; 4]) {
+    for x in [at.x, at.y, at.z, part.to_f32(), normal.x, normal.y, normal.z, 0.0f32] { m.vertices.push(x.to_bits()) }
+    m.vertices.push(joints[0].to_u32() | joints[1].to_u32() << 8 | joints[2].to_u32() << 16 | joints[3].to_u32() << 24)
+    m.vertices.push(pack_weights(weights))
+    m.vertices.push(0)
+    m.vertices.push(0)
+}
+
+/// Where vertex `v` of the mesh is, and its normal, when it is posed by `matrices` (as `skinned` has them: 12 numbers a joint) of a
+/// frame that starts at `first` joint: the sum the shader does for one frame.
+pub fn ThrongMesh.posed(m: ThrongMesh, v: u64, matrices: [f32], first: u64) -> (be.core.Vec3, be.core.Vec3) {
+    let at = v * VERTEX_WORDS
+    let rest = be.core.Vec3 { x: std.f32.from_bits(m.vertices[at]), y: std.f32.from_bits(m.vertices[at + 1]), z: std.f32.from_bits(m.vertices[at + 2]) }
+    let nrm = be.core.Vec3 { x: std.f32.from_bits(m.vertices[at + 4]), y: std.f32.from_bits(m.vertices[at + 5]), z: std.f32.from_bits(m.vertices[at + 6]) }
+    let j = m.vertices[at + 8]
+    let w = m.vertices[at + 9]
+    let p = be.core.Vec3.ZERO
+    let n = be.core.Vec3.ZERO
+    for k in 0..4u64 {
+        let weight = ((w >> (k.to_u32() * 8)) & 255).to_f32() / 255.0
+        if weight == 0.0 { continue }
+        let o = (first + ((j >> (k.to_u32() * 8)) & 255).to_u64()) * 12
+        p = p.add(be.core.Vec3 {
+            x: matrices[o] * rest.x + matrices[o + 1] * rest.y + matrices[o + 2] * rest.z + matrices[o + 3]
+            y: matrices[o + 4] * rest.x + matrices[o + 5] * rest.y + matrices[o + 6] * rest.z + matrices[o + 7]
+            z: matrices[o + 8] * rest.x + matrices[o + 9] * rest.y + matrices[o + 10] * rest.z + matrices[o + 11]
+        }.scale(weight))
+        n = n.add(be.core.Vec3 {
+            x: matrices[o] * nrm.x + matrices[o + 1] * nrm.y + matrices[o + 2] * nrm.z
+            y: matrices[o + 4] * nrm.x + matrices[o + 5] * nrm.y + matrices[o + 6] * nrm.z
+            z: matrices[o + 8] * nrm.x + matrices[o + 9] * nrm.y + matrices[o + 10] * nrm.z
+        }.scale(weight))
+    }
+    (p, n)
+}
+
+/// One kind of body on the card: the body and the simpler one for far off, and the matrices of every frame of every cycle.
+@derive(Copy)
+pub struct ThrongKind {
+    near_vertices: be.gfx.Buffer
+    near_indices: be.gfx.Buffer
+    pub near_count: u32
+    far_vertices: be.gfx.Buffer
+    far_indices: be.gfx.Buffer
+    pub far_count: u32
+    matrices: be.gfx.Buffer
+    pub joints: u32
+    pub cycles: u32
+}
+
+/// `matrices` hold `cycles` cycles of `THRONG_FRAMES` frames of `joints` joints, 12 numbers each (`Palette.write`'s).
+pub fn ThrongKind.new(near: ThrongMesh, far: ThrongMesh, joints: u64, cycles: u64, matrices: [f32]) -> ThrongKind needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if matrices.len() != cycles * THRONG_FRAMES * joints * 12 || joints == 0 || joints > 255 {
+        fail be.gfx.GpuError { why: "a kind needs 12 numbers for each joint of each frame of each cycle" }
+    }
+    if near.len() == 0 || far.len() == 0 || near.indices.len() % 3 != 0 || far.indices.len() % 3 != 0 || near.indices.len() == 0 || far.indices.len() == 0 {
+        fail be.gfx.GpuError { why: "a kind needs a body and a simple body of whole triangles" }
+    }
+    let nv = be.gfx.Gpu.buffer(near.vertices.len() * 4, false)?
+    be.gfx.Gpu.write_u32(nv, 0, near.vertices)?
+    let ni = be.gfx.Gpu.buffer(near.indices.len() * 4, false)?
+    be.gfx.Gpu.write_u32(ni, 0, near.indices)?
+    let fv = be.gfx.Gpu.buffer(far.vertices.len() * 4, false)?
+    be.gfx.Gpu.write_u32(fv, 0, far.vertices)?
+    let fi = be.gfx.Gpu.buffer(far.indices.len() * 4, false)?
+    be.gfx.Gpu.write_u32(fi, 0, far.indices)?
+    let mb = be.gfx.Gpu.buffer(matrices.len() * 4, false)?
+    be.gfx.Gpu.write_f32(mb, 0, matrices)?
+    ThrongKind { near_vertices: nv, near_indices: ni, near_count: near.indices.len().to_u32(), far_vertices: fv, far_indices: fi, far_count: far.indices.len().to_u32(), matrices: mb, joints: joints.to_u32(), cycles: cycles.to_u32() }
+}
+
+pub fn ThrongKind.free(k: ThrongKind) needs { be.gfx.Gpu } {
+    for b in [k.near_vertices, k.near_indices, k.far_vertices, k.far_indices, k.matrices] { be.gfx.Gpu.free_buffer(b) }
+}
+
+/// A person of the throng, as the card has them. Colours are 0xRRGGBB. `was_*` say where they were and how far through their cycle
+/// in the last picture, for what moves to be seen to move.
+@derive(Copy)
+pub struct ThrongPlace {
+    pub at: be.core.Vec3
+    pub heading: f32
+    pub scale: f32 = 1.0
+    pub cycle: u32 = 0
+    /// How far through the cycle, 0 to 1 (and round again).
+    pub phase: f32 = 0.0
+    /// 1 drawn whole; less is dithered away.
+    pub fade: f32 = 1.0
+    pub skin: u32
+    pub hair: u32
+    pub top: u32
+    pub bottom: u32
+    pub shoes: u32
+    /// What is printed on the top, in what colour: `design` is 0 for nothing (see `Print`'s order).
+    pub edge: u32 = 0
+    pub design: u32 = 0
+    pub was_at: be.core.Vec3 = be.core.Vec3.ZERO
+    pub was_heading: f32 = 0.0
+    pub was_phase: f32 = 0.0
+}
+
+priv fn ThrongPlace.push(p: ThrongPlace, mut out: Vec<f32>) {
+    for x in [p.at.x, p.at.y, p.at.z, p.heading, p.scale, p.cycle.to_f32(), p.phase, p.fade, p.skin.to_f32(), p.hair.to_f32(), p.top.to_f32(), p.bottom.to_f32(),
+              p.shoes.to_f32(), p.edge.to_f32(), p.design.to_f32(), p.was_phase, p.at.x - p.was_at.x, p.at.y - p.was_at.y, p.at.z - p.was_at.z, p.heading - p.was_heading] {
+        out.push(x)
+    }
+}
+
+/// The throng in a scene: the kinds, and this frame's places in lists. Put the places in with `add` after `clear`, then `flush`.
+pub struct Throng {
+    pub kinds: Vec<ThrongKind>
+    priv places: be.gfx.Buffer
+    priv lists: Vec<Vec<ThrongPlace>>
+    /// For each kind and list: where its places start in the buffer (in places) and how many.
+    priv regions: Vec<(u64, u64)>
+    /// What the last `flush` sent: for each list, places in all kinds; and places that didn't fit.
+    pub counts: [u64; 4]
+    pub dropped: u64
+}
+
+pub fn Throng.new(kinds: [ThrongKind]) -> Throng needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let lists: Vec<Vec<ThrongPlace>> = []
+    let regions: Vec<(u64, u64)> = []
+    for _ in 0..kinds.len() * LISTS { lists.push([]); regions.push((0u64, 0u64)) }
+    Throng { kinds: kinds.to_vec(), places: be.gfx.Gpu.buffer((THRONG_PLACES + ALIGN * kinds.len() * LISTS) * PLACE_WORDS * 4, true)?, lists, regions, counts: [0; 4], dropped: 0 }
+}
+
+pub fn Throng.free(t: Throng) needs { be.gfx.Gpu } {
+    for k in t.kinds { k.free() }
+    be.gfx.Gpu.free_buffer(t.places)
+}
+
+pub fn Throng.clear(mut t: Throng) {
+    for i in 0..t.lists.len() { t.lists[i].clear() }
+}
+
+pub fn Throng.add(mut t: Throng, kind: u64, list: u64, p: ThrongPlace) { t.lists[kind * LISTS + list].push(p) }
+
+/// How many places are waiting in a kind's list.
+pub fn Throng.waiting(t: Throng, kind: u64, list: u64) -> u64 { t.lists[kind * LISTS + list].len() }
+
+/// Writes this frame's places to the card. Whatever doesn't fit in `THRONG_PLACES` is left out, the last first.
+pub fn Throng.flush(mut t: Throng) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let words: Vec<f32> = []
+    let at: u64 = 0
+    t.counts = [0; 4]
+    t.dropped = 0
+    for i in 0..t.lists.len() {
+        let room = if at < THRONG_PLACES { THRONG_PLACES - at } else { 0 }
+        let n = std.num.min(t.lists[i].len(), room)
+        t.dropped += t.lists[i].len() - n
+        t.regions[i] = (at, n)
+        t.counts[i % LISTS] += n
+        for k in 0..n { t.lists[i][k].push(mut words) }
+        at += n
+        // The next region starts on a multiple of 256 bytes.
+        let pad = (ALIGN - at % ALIGN) % ALIGN
+        for _ in 0..pad * PLACE_WORDS { words.push(0.0) }
+        at += pad
+    }
+    if !words.is_empty() { be.gfx.Gpu.write_f32(t.places, 0, words)? }
+}
+
+/// The pipelines that draw a throng: with the body's own light, dithered over a nearer body, into the shadow map, and into the
+/// picture of how far things moved.
+@derive(Copy)
+pub struct ThrongPipes { lit: be.gfx.Pipeline, fade: be.gfx.Pipeline, shadow: be.gfx.Pipeline, moved: be.gfx.Pipeline }
+
+/// `color`, `depth_format` and `samples` are the main picture's.
+pub fn ThrongPipes.new(color: Option<be.gfx.Format>, depth_format: Option<be.gfx.Format>, samples: u32) -> ThrongPipes needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let source = "$MSL$THRONG_MSL"
+    let lit = be.gfx.PipelineDesc.new(source, "vs_throng", "fs_throng")
+    lit.color = color
+    lit.depth_format = depth_format
+    lit.samples = samples
+    lit.depth = .Less
+    lit.depth_write = true
+    lit.cull = .Back
+    let fade = be.gfx.PipelineDesc.new(source, "vs_throng", "fs_throng_fade")
+    fade.color = color
+    fade.depth_format = depth_format
+    fade.samples = samples
+    fade.depth = .LessEqual
+    fade.depth_write = true
+    fade.cull = .Back
+    let shadow = be.gfx.PipelineDesc.new(source, "vs_throng_shadow", "")
+    shadow.depth_format = .Some(.Depth32f)
+    shadow.depth = .Less
+    shadow.depth_write = true
+    shadow.cull = .Back
+    let moved = be.gfx.PipelineDesc.new(source, "vs_throng_moved", "fs_moved")
+    moved.color = .Some(.Rg16f)
+    moved.depth_format = .Some(.Depth32f)
+    moved.depth = .LessEqual
+    ThrongPipes { lit: be.gfx.Gpu.pipeline(lit)?, fade: be.gfx.Gpu.pipeline(fade)?, shadow: be.gfx.Gpu.pipeline(shadow)?, moved: be.gfx.Gpu.pipeline(moved)? }
+}
+
+priv fn Throng.region(t: Throng, kind: u64, list: u64, far: bool) needs { be.gfx.Gpu } {
+    let (first, count) = t.regions[kind * LISTS + list]
+    if count == 0 { return }
+    let k = t.kinds[kind]
+    be.gfx.Gpu.set_vertices(0, if far { k.far_vertices } else { k.near_vertices }, 0)
+    be.gfx.Gpu.set_vertices(1, t.places, (first * PLACE_WORDS * 4).to_u32())
+    be.gfx.Gpu.set_vertices(2, k.matrices, 0)
+    be.gfx.Gpu.vertex_constants(1, [THRONG_FRAMES.to_f32(), k.joints.to_f32(), 0.0, 0.0])
+    if far { be.gfx.Gpu.instances(k.far_indices, k.far_count, count.to_u32()) } else { be.gfx.Gpu.instances(k.near_indices, k.near_count, count.to_u32()) }
+}
+
+/// Into the shadow map (the pass is begun, with the frame's constants), by the simple body.
+pub fn Throng.draw_shadows(t: Throng, p: ThrongPipes, consts: [f32]) needs { be.gfx.Gpu } {
+    if t.counts[LIST_SHADOW] == 0 { return }
+    be.gfx.Gpu.set_pipeline(p.shadow)
+    be.gfx.Gpu.vertex_constants(0, consts)
+    for k in 0..t.kinds.len() { t.region(k, LIST_SHADOW, true) }
+}
+
+/// Into the picture, with its textures bound as for objects.
+pub fn Throng.draw_lit(t: Throng, p: ThrongPipes, consts: [f32]) needs { be.gfx.Gpu } {
+    if t.counts[LIST_NEAR] + t.counts[LIST_FAR] > 0 {
+        be.gfx.Gpu.set_pipeline(p.lit)
+        be.gfx.Gpu.vertex_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        for k in 0..t.kinds.len() { t.region(k, LIST_NEAR, false); t.region(k, LIST_FAR, true) }
+    }
+    if t.counts[LIST_FADE] > 0 {
+        be.gfx.Gpu.set_pipeline(p.fade)
+        be.gfx.Gpu.vertex_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        // Pulled a little towards the eye, so that the body that is fading wins over the one it is changing into, where it stays.
+        be.gfx.Gpu.set_bias(-40.0, -2.0)
+        for k in 0..t.kinds.len() { t.region(k, LIST_FADE, false) }
+        be.gfx.Gpu.set_bias(0.0, 0.0)
+    }
+}
+
+/// Into the picture of how far things have moved. `past` is as `Renderer.movers` has it.
+pub fn Throng.draw_moved(t: Throng, p: ThrongPipes, consts: [f32], past: [f32]) needs { be.gfx.Gpu } {
+    if t.counts[LIST_NEAR] + t.counts[LIST_FAR] == 0 { return }
+    be.gfx.Gpu.set_pipeline(p.moved)
+    be.gfx.Gpu.set_bias(-4.0, -1.0)
+    be.gfx.Gpu.vertex_constants(0, consts)
+    be.gfx.Gpu.fragment_constants(0, consts)
+    let c: Vec<f32> = []
+    push_matrix(mut c, be.core.Float4x4.IDENTITY)
+    for x in past { c.push(x) }
+    be.gfx.Gpu.vertex_constants(2, c)
+    for k in 0..t.kinds.len() { t.region(k, LIST_NEAR, false); t.region(k, LIST_FAR, true) }
+}
+
+/// A person's cycle and phase: the frame before the blend, the frame after, and how far between (for tests of the shader's sum).
+pub fn frame_blend(phase: f32) -> (u64, u64, f32) {
+    let p = phase - be.core.floor(phase)
+    let at = p * THRONG_FRAMES.to_f32()
+    let first = std.num.min(at.to_u64(), THRONG_FRAMES - 1)
+    (first, (first + 1) % THRONG_FRAMES, at - first.to_f32())
+}
+
+const THRONG_MSL: str = """
+// A baked vertex: place and part, normal, joints and weights as bytes.
+struct TVert { float4 a; float4 b; uint j; uint w; float2 pad; };
+// A person: at and heading, scale cycle phase fade, four colours, shoes and print edge and design and the phase before, and the move since the picture before.
+struct TPlace { float4 at; float4 look; float4 c0; float4 c1; float4 was; };
+
+float3 th_hex(float c) {
+    uint u = uint(c + 0.5);
+    float3 s = float3(float((u >> 16) & 255u), float((u >> 8) & 255u), float(u & 255u)) / 255.0;
+    return pow(s, float3(2.2));
+}
+
+// A vertex in the frames of a cycle at a phase, blended, and its normal: in the body's own place.
+void th_pose(TVert v, device const float4* mats, uint cycle, float phase, float2 tp, thread float3& p, thread float3& n) {
+    uint N = uint(tp.x), J = uint(tp.y);
+    float at = fract(phase) * float(N);
+    uint f0 = min(uint(at), N - 1u), f1 = (f0 + 1u) % N;
+    float t = at - float(f0);
+    uint b0 = (cycle * N + f0) * J, b1 = (cycle * N + f1) * J;
+    float4 q = float4(v.a.xyz, 1.0);
+    p = float3(0.0); n = float3(0.0);
+    for (uint k = 0u; k < 4u; k++) {
+        float w = float((v.w >> (8u * k)) & 255u) * (1.0 / 255.0);
+        if (w == 0.0) continue;
+        uint j = (v.j >> (8u * k)) & 255u;
+        device const float4* a = mats + (b0 + j) * 3u;
+        device const float4* b = mats + (b1 + j) * 3u;
+        float4 r0 = mix(a[0], b[0], t), r1 = mix(a[1], b[1], t), r2 = mix(a[2], b[2], t);
+        p += w * float3(dot(r0, q), dot(r1, q), dot(r2, q));
+        n += w * float3(dot(r0.xyz, v.b.xyz), dot(r1.xyz, v.b.xyz), dot(r2.xyz, v.b.xyz));
+    }
+}
+
+// Where it is in the world, turned about y by the heading and scaled.
+void th_place(TVert v, TPlace pl, device const float4* mats, float2 tp, float phase, float3 at, float heading, thread float3& world, thread float3& n) {
+    float3 p, q;
+    th_pose(v, mats, uint(pl.look.y + 0.5), phase, tp, p, q);
+    float c = cos(heading), s = sin(heading);
+    p *= pl.look.x;
+    world = at + float3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
+    n = float3(c * q.x + s * q.z, q.y, -s * q.x + c * q.z);
+}
+
+struct TOut {
+    float4 clip [[position]];
+    float3 world; float3 n; float3 local;
+    float part; float3 base; float rough;
+    float3 edge; float design [[flat]]; float fade [[flat]];
+};
+
+vertex TOut vs_throng(uint vid [[vertex_id]], uint iid [[instance_id]], device const TVert* verts [[buffer(0)]], device const TPlace* places [[buffer(1)]],
+                      device const float4* mats [[buffer(2)]], constant Frame& f [[buffer(4)]], constant float4& tp [[buffer(5)]]) {
+    TVert v = verts[vid];
+    TPlace pl = places[iid];
+    float3 world, n;
+    th_place(v, pl, mats, tp.xy, pl.look.z, pl.at.xyz, pl.at.w, world, n);
+    TOut o;
+    o.clip = on_screen(f, world);
+    o.world = world; o.n = n; o.local = v.a.xyz;
+    int part = int(v.a.w + 0.5);
+    o.part = v.a.w;
+    float3 base = th_hex(pl.c0.x); float rough = 0.55;
+    if (part == 1) { base = th_hex(pl.c0.y); rough = 0.6; }
+    else if (part == 2) { base = th_hex(pl.c0.z); rough = 0.9; }
+    else if (part == 3) { base = th_hex(pl.c0.w); rough = 0.9; }
+    else if (part == 4) { base = th_hex(pl.c1.x); rough = 0.62; }
+    else if (part == 5) { base = th_hex(13220263.0); rough = 0.75; }
+    else if (part == 6) { base = th_hex(14465998.0); rough = 0.9; }
+    else if (part == 7) { base = th_hex(pl.c0.z) * 0.85; rough = 0.9; }
+    else if (part == 8) { base = float3(0.72); rough = 0.3; }
+    o.base = base; o.rough = rough;
+    o.edge = th_hex(pl.c1.y); o.design = pl.c1.z; o.fade = pl.look.w;
+    return o;
+}
+
+vertex float4 vs_throng_shadow(uint vid [[vertex_id]], uint iid [[instance_id]], device const TVert* verts [[buffer(0)]], device const TPlace* places [[buffer(1)]],
+                               device const float4* mats [[buffer(2)]], constant Frame& f [[buffer(4)]], constant float4& tp [[buffer(5)]]) {
+    TPlace pl = places[iid];
+    float3 world, n;
+    th_place(verts[vid], pl, mats, tp.xy, pl.look.z, pl.at.xyz, pl.at.w, world, n);
+    return f.light_view_proj * float4(world, 1.0);
+}
+
+vertex MovedOut vs_throng_moved(uint vid [[vertex_id]], uint iid [[instance_id]], device const TVert* verts [[buffer(0)]], device const TPlace* places [[buffer(1)]],
+                                device const float4* mats [[buffer(2)]], constant Frame& f [[buffer(4)]], constant float4& tp [[buffer(5)]], constant Moved& m [[buffer(6)]]) {
+    TVert v = verts[vid];
+    TPlace pl = places[iid];
+    float3 now, before, n;
+    th_place(v, pl, mats, tp.xy, pl.look.z, pl.at.xyz, pl.at.w, now, n);
+    th_place(v, pl, mats, tp.xy, pl.c1.w, pl.at.xyz - pl.was.xyz, pl.at.w - pl.was.w, before, n);
+    return moved(float4(now, 1.0), float4(before, 1.0), f, m);
+}
+
+// What is printed on a top: the pattern as `Summer.ink` has it, over the body's rest coordinates.
+bool th_ink(float design, float3 p) {
+    float x = fract(p.x * 11.0) - 0.5, y = fract(p.y * 11.0) - 0.5;
+    if (design < 1.5) return x < -0.29;
+    if (design < 2.5) return y > 0.29;
+    if (design < 3.5) return x * x + y * y < 0.021;
+    if (design < 4.5) return x * x + 4.0 * (y - x * 0.65) * (y - x * 0.65) < 0.067;
+    return fract((p.x + 0.34 * p.y) * 7.4) < 0.31;
+}
+
+float4 th_colour(TOut in, constant Frame& f, depth2d<float> map, texture2d<float> shades, texture2d<float> heaven, texture2d<float> past, depth2d<float> hdepth, texture2d<float> cube) {
+    float3 base = in.base;
+    bool cloth = in.part > 1.5 && in.part < 3.5;
+    if (in.part > 1.5 && in.part < 2.5 && in.design > 0.5 && th_ink(in.design, in.local)) base = in.edge;
+    Look lk = no_look();
+    if (cloth || in.part > 5.5) lk.sheen = 0.35;
+    float ao = soft_shade(in.clip.xy, shades, f);
+    Maps mp = { past, hdepth, cube, heaven };
+    float3 c = shade(in.world, in.n, base, in.rough, 0.0, ao, f, map, in.clip.xy, mp, lk);
+    c = fog(c, in.world, f, heaven);
+    if (f.refl.y > 0.5) return float4(c, 1.0);
+    return float4(finish(c, in.clip.xy, f), 1.0);
+}
+
+fragment float4 fs_throng(TOut in [[stage_in]], constant Frame& f [[buffer(0)]], depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]], texture2d<float> heaven [[texture(3)]],
+                          texture2d<float> past [[texture(4)]], depth2d<float> hdepth [[texture(5)]], texture2d<float> cube [[texture(6)]]) {
+    return th_colour(in, f, map, shades, heaven, past, hdepth, cube);
+}
+
+// The one fragment function that cuts: a share of the pixels, by a dither that stays put on the screen, are left to what is behind.
+fragment float4 fs_throng_fade(TOut in [[stage_in]], constant Frame& f [[buffer(0)]], depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]], texture2d<float> heaven [[texture(3)]],
+                               texture2d<float> past [[texture(4)]], depth2d<float> hdepth [[texture(5)]], texture2d<float> cube [[texture(6)]]) {
+    float threshold = fract(52.982 * fract(dot(floor(in.clip.xy) + f.still.x, float2(0.06711056, 0.00583715))));
+    if (threshold >= in.fade) discard_fragment();
+    return th_colour(in, f, map, shades, heaven, past, hdepth, cube);
+}
+"""
