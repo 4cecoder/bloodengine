@@ -9,7 +9,7 @@ priv fn lot(style:Style,seed:u64,levels:u64,w:f32,d:f32) -> Parcel {
 priv fn decode(tone:f32) -> (u64,u64) {
     let x=(tone-1.0)*128.0
     let s=be.core.floor(x+0.0004)
-    let code=be.core.floor((x-s-0.002)/0.996*1024.0)
+    let code=be.core.floor((x-s-0.002)/0.996*2048.0)
     (s.to_u64(),code.to_u64())
 }
 
@@ -22,8 +22,12 @@ test "a wall's bay grid, floor phase and tint come back from the length of its n
                 assert s==8*p.family()+p.variant() && s<48
                 assert code%8==grid && (code/8)%31==p.floor_phase() && code/8/31<4
             }
+            // A plain wall says so with the top bit, and still carries its floor phase and tint, so that what the shader draws from the
+            // height in a storey (damp, the foot, the line under a slab) is where it is on the bays beside it.
             let (s,code)=decode(wall_code(p,0,true))
-            assert s==8*p.family()+p.variant() && code>=992 && code<996
+            let (_,bays)=decode(wall_code(p,3,false))
+            assert s==8*p.family()+p.variant() && code>=1024 && code<2048
+            assert (code%1024)/8==bays/8
         }
     }
 }
@@ -138,4 +142,171 @@ test "canopy posts stand in gaps between openings, 25 cm clear of each, and neve
             for op in ops { assert s<op.s-op.w*0.5-0.2 || s>op.s+op.w*0.5+0.2 }
         }
     }
+}
+
+test "a wall's outer and inner corners are in the y of its normals: distance from the end, to 60 cm, signed by the kind of corner" {
+    let p=lot(.House,5,2,23.7,12.0)
+    let m=be.land.Mesh {}
+    p.field_e(mut m,p.ring[0],p.ring[1],0.0,6.0,1.0,-1.0,true)
+    let near_start=false
+    let seen_start=false
+    let seen_end=false
+    let total=m.positions.len()
+    assert total>12
+    for k in 0..total {
+        let pos=m.positions[k]
+        let along=be.core.abs(pos.x-p.ring[0].x)
+        let e=edge_of(m.normals[k].y)
+        assert e is .Some(_)
+        let none:(f32,bool)=(0.0,false)
+        let (d,outer)=match e { .Some(v) => v, .None => none }
+        let want=be.core.min(be.core.min(along,23.7-along),EDGE_CAP)
+        assert be.core.abs(d-want)<0.002
+        // The kind follows the nearer end, and the length of the normal gives the code back once the y is taken out.
+        assert outer==(along<11.85) || be.core.abs(along-11.85)<0.01
+        let flat=be.core.Vec3.new(m.normals[k].x,0.0,m.normals[k].z)
+        let (s,code)=decode(flat.length())
+        assert s==8*p.family()+p.variant() && code<2048
+        if along<0.001 { seen_start=true }
+        if along>23.699 { seen_end=true }
+    }
+    assert seen_start && seen_end
+    // A wall made without its corners says nothing, and a straight continuation says "far from any edge".
+    let plain=be.land.Mesh {}
+    p.field(mut plain,p.ring[0],p.ring[1],0.0,6.0)
+    for k in 0..plain.normals.len() { assert be.core.abs(plain.normals[k].y)<0.0001 && edge_of(plain.normals[k].y) is .None }
+    let straight=be.land.Mesh {}
+    p.field_e(mut straight,p.ring[0],p.ring[1],0.0,6.0,0.0,0.0,true)
+    for k in 0..straight.normals.len() { let e=edge_of(straight.normals[k].y); assert e is .Some(_) }
+}
+
+test "the corners of a ring are outer where the walls turn away and inner where they turn back" {
+    let ring=[be.shape.xyz(0.0,0.0,0.0),be.shape.xyz(10.0,0.0,0.0),be.shape.xyz(10.0,0.0,10.0),be.shape.xyz(5.0,0.0,10.0),be.shape.xyz(5.0,0.0,5.0),be.shape.xyz(0.0,0.0,5.0)]
+    // An L: five corners are outer, the one at (5,5) is inner. The sign at each end of every wall, seen from that wall.
+    let outers=0u64
+    let inners=0u64
+    for i in 0..6u64 {
+        let a=ring[i]
+        let b=ring[(i+1)%6]
+        let out=be.shape.left(a.sub(b)).normalize()
+        for sg in [corner_sign(a,ring[(i+5)%6],out),corner_sign(b,ring[(i+2)%6],out)] {
+            if sg>0.0 { outers+=1 } else if sg<0.0 { inners+=1 }
+        }
+    }
+    assert outers==10 && inners==2
+}
+
+test "an upright slab front is cut into strips that know the distance to their top and bottom edges, turned the way a plain panel is" {
+    let c=be.shape.xyz(3.0,5.0,2.0)
+    let plain=be.land.Mesh {}
+    panel(mut plain,c,be.shape.up(0.07),be.shape.xyz(2.0,0.0,0.0),1.08)
+    let cut=be.land.Mesh {}
+    panel_edged(mut cut,c,be.shape.up(0.07),be.shape.xyz(2.0,0.0,0.0),1.08)
+    assert plain.positions.len()==4 && cut.positions.len()==12
+    for k in 0..12u64 {
+        let e=edge_of(cut.normals[k].y)
+        assert e is .Some(_)
+        let flat=be.core.Vec3.new(cut.normals[k].x,0.0,cut.normals[k].z)
+        assert be.core.abs(flat.x-plain.normals[0].x)<0.0001 && be.core.abs(flat.z-plain.normals[0].z)<0.0001
+        assert cut.positions[k].y>=4.929 && cut.positions[k].y<=5.071
+    }
+    // Every strip turns the way the plain panel does: its triangle's normal points the same side.
+    for t in 0..6u64 {
+        let i=cut.indices[3*t].to_u64()
+        let j=cut.indices[3*t+1].to_u64()
+        let l=cut.indices[3*t+2].to_u64()
+        let nrm=cut.positions[j].sub(cut.positions[i]).cross(cut.positions[l].sub(cut.positions[i]))
+        let pj=plain.positions[1].sub(plain.positions[0]).cross(plain.positions[2].sub(plain.positions[0]))
+        assert nrm.dot(pj)>0.0
+    }
+    // A face that looks up knows its distance to the nearest edge too, in the x of its normals: 0 on the border, 5 cm and more inside.
+    let top=be.land.Mesh {}
+    panel_edged(mut top,c,be.shape.xyz(1.0,0.0,0.0),be.shape.xyz(0.0,0.0,1.0),1.08)
+    assert top.positions.len()==16 && top.indices.len()==54
+    for k in 0..16u64 {
+        let pos=top.positions[k]
+        let e=edge_of(top.normals[k].x)
+        assert e is .Some(_)
+        let none:(f32,bool)=(99.0,false)
+        let (d,_)=match e { .Some(v) => v, .None => none }
+        let want=be.core.min(be.core.min(1.0-be.core.abs(pos.x-3.0),1.0-be.core.abs(pos.z-2.0)),0.05)
+        assert be.core.abs(d-want)<0.002
+        assert be.core.abs(be.core.abs(top.normals[k].y)-1.08)<0.0001
+    }
+    // Every cell turns the way the plain panel does (looking down from above, the same side of each triangle).
+    let flat=be.land.Mesh {}
+    panel(mut flat,c,be.shape.xyz(1.0,0.0,0.0),be.shape.xyz(0.0,0.0,1.0),1.08)
+    let pj=flat.positions[1].sub(flat.positions[0]).cross(flat.positions[2].sub(flat.positions[0]))
+    for t in 0..18u64 {
+        let i=top.indices[3*t].to_u64()
+        let j=top.indices[3*t+1].to_u64()
+        let l=top.indices[3*t+2].to_u64()
+        let nrm=top.positions[j].sub(top.positions[i]).cross(top.positions[l].sub(top.positions[i]))
+        assert nrm.dot(pj)>0.0
+    }
+}
+
+/// The distance the shader would read at `s` metres along the wall: the quad that holds it, its two vertices' y, interpolated by position.
+priv fn read_at(m:be.land.Mesh,x0:f32,s:f32) -> f32 {
+    let best=99.0f32
+    for q in 0..m.positions.len()/4 {
+        let a=m.positions[4*q]
+        let b=m.positions[4*q+3]
+        let lo=be.core.min(be.core.abs(a.x-x0),be.core.abs(b.x-x0))
+        let hi=be.core.max(be.core.abs(a.x-x0),be.core.abs(b.x-x0))
+        if s<lo-0.0001 || s>hi+0.0001 { continue }
+        let t=if hi-lo<0.0001 { 0.0 } else { (s-lo)/(hi-lo) }
+        let ya=m.normals[4*q].y
+        let yb=m.normals[4*q+3].y
+        // The quad's low end is the one nearer the wall's start.
+        let y_lo=if be.core.abs(a.x-x0)<be.core.abs(b.x-x0) { ya } else { yb }
+        let y_hi=if be.core.abs(a.x-x0)<be.core.abs(b.x-x0) { yb } else { ya }
+        let y=y_lo+(y_hi-y_lo)*t
+        let e=edge_of(y)
+        let none:(f32,bool)=(99.0,false)
+        let (d,_)=match e { .Some(v) => v, .None => none }
+        best=d
+        break
+    }
+    best
+}
+
+test "the distance in the normals is the true distance at the corner, 0.2, 0.4, 1 m and the middle, and has no step across any cut" {
+    for (len,sa,sb) in [(23.7f32,1.0f32,-1.0f32),(9.0,1.0,1.0),(2.4,-1.0,1.0),(0.9,1.0,1.0)] {
+        let p=lot(.House,5,2,len,12.0)
+        let m=be.land.Mesh {}
+        p.field_e(mut m,p.ring[0],p.ring[1],0.0,6.0,sa,sb,true)
+        let x0=p.ring[0].x
+        let here:Vec<f32> = [0.0,0.2,0.4,1.0,len*0.5,len-1.0,len-0.4,len-0.2,len]
+        for s in here {
+            if s<0.0 || s>len { continue }
+            let want=be.core.min(be.core.min(s,len-s),EDGE_CAP)
+            let got=read_at(m,x0,s)
+            assert be.core.abs(got-want)<0.003
+        }
+        // Across every cut the value from both sides is the same, to a millimetre.
+        let step=0.01f32
+        let prev=read_at(m,x0,0.0)
+        let s=step
+        while s<=len {
+            let d=read_at(m,x0,s)
+            assert be.core.abs(d-prev)<=step*1.01+0.002
+            prev=d
+            s+=step
+        }
+    }
+}
+
+test "a garden wall's quad knows its distance down from the top, to 60 cm, and keeps its tone" {
+    let m=be.land.Mesh {}
+    wall_top(mut m,be.shape.xyz(0.0,0.0,0.0),be.shape.xyz(4.0,0.0,0.0),0.0,1.9,1.5)
+    assert m.positions.len()==8
+    for k in 0..8u64 {
+        let none:(f32,bool)=(99.0,false)
+        let (d,_)=match edge_of(m.normals[k].y) { .Some(v) => v, .None => none }
+        assert be.core.abs(d-be.core.min(1.9-m.positions[k].y,EDGE_CAP))<0.002
+    }
+    let low=be.land.Mesh {}
+    wall_top(mut low,be.shape.xyz(0.0,0.0,0.0),be.shape.xyz(4.0,0.0,0.0),0.0,0.3,1.5)
+    assert low.positions.len()==4
 }

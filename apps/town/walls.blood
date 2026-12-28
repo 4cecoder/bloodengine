@@ -25,13 +25,13 @@ fn Parcel.floor_phase(p:Parcel) -> u64 {
     be.core.min(30.0,be.core.floor(r*31.0)).to_u64()
 }
 
-/// The tone of a wall face: family and variant whole, then ten bits after them (grid origin in eighths of a bay, floor phase in 31sts, a tint), which the shader reads back. `grid` is the bay grid's
-/// origin across the wall in eighths of a bay; 992 and the tint is a wall without windows.
+/// The tone of a wall face: family and variant whole, then eleven bits after them (grid origin in eighths of a bay, floor phase in 31sts, a tint), which the shader reads back. `grid` is the bay grid's
+/// origin across the wall in eighths of a bay; 1024 added says a plain wall, which keeps its floor phase and tint.
 fn wall_code(p:Parcel,grid:u64,blank:bool) -> f32 {
     let tint=(be.core.hash_end(p.seed*2654435761+7)/4096)%4
-    let code=if blank { 992+tint } else { (tint*31+p.floor_phase())*8+grid }
+    let code=(tint*31+p.floor_phase())*8+grid+if blank { 1024 } else { 0 }
     let s=8*p.family()+p.variant()
-    1.0+(s.to_f32()+0.002+0.996*(code.to_f32()+0.5)/1024.0)/128.0
+    1.0+(s.to_f32()+0.002+0.996*(code.to_f32()+0.5)/2048.0)/128.0
 }
 
 /// One upright quad with an outward normal of this length.
@@ -44,14 +44,99 @@ fn wall_quad(mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3,y0:f32,y1:f32,tone
     m.triangle(i,i+2,i+3)
 }
 
+/// A wall's vertical corners reach the shader in the y of its normals, which a wall otherwise leaves at 0: the distance to the nearest end of
+/// the wall, in 1/64ths of a metre to EDGE_CAP, after an offset EDGE_OFF; positive where that end is an outer corner, negative where it is an
+/// inner one. A y of 0 says nothing is known (far quads, trims). The shader takes the y back out of the length of the normal.
+const EDGE_K: f32 = 0.015625
+const EDGE_OFF: f32 = 0.002
+const EDGE_CAP: f32 = 0.6
+
+fn edge_y(d: f32, sign: f32) -> f32 { sign * (EDGE_OFF + EDGE_K * be.core.min(d, EDGE_CAP)) }
+
+/// What the shader reads back: the distance and whether the corner is an outer one; `None` for a y that carries no edge.
+fn edge_of(y: f32) -> Option<(f32, bool)> {
+    let a = be.core.abs(y)
+    if a < EDGE_OFF - 0.0005 || a > EDGE_OFF + EDGE_K * EDGE_CAP + 0.0005 { return .None }
+    .Some(((a - EDGE_OFF) / EDGE_K, y > 0.0))
+}
+
+/// A wall quad from `a` to `b`, which lie `s0` and `s0+|b-a|` along a wall `len` long whose ends are outer (+1), inner (-1) or straight (0)
+/// corners. It is cut where the distance stops changing (EDGE_CAP from either end) and in the middle, so that every piece is linear in its
+/// distance and has one sign.
+fn wall_run(mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3,y0:f32,y1:f32,tone:f32,s0:f32,len:f32,sa:f32,sb:f32) {
+    let span=level_at(b.sub(a),0.0).length()
+    if span<0.001 { return }
+    let n=be.shape.left(a.sub(b)).normalize().scale(tone)
+    if n.lengthsq()<0.5 { return }
+    let s1=s0+span
+    let cuts:Vec<f32> = []
+    cuts.push(s0)
+    for c in [EDGE_CAP,len*0.5,len-EDGE_CAP] { if c>s0+0.01 && c<s1-0.01 { cuts.push(c) } }
+    cuts.sort_by_key({ c => (c*1000.0).to_i64() })
+    cuts.push(s1)
+    for k in 0..cuts.len()-1 {
+        let p=cuts[k]
+        let q=cuts[k+1]
+        let near_a=(p+q)*0.5<len*0.5
+        let sg=if near_a { sa } else { sb }
+        let i=m.positions.len().to_u32()
+        let tp=[p,q]
+        for e in 0..2u64 {
+            let t=tp[e]
+            let d=if sg==0.0 { EDGE_CAP } else { be.core.min(t,len-t) }
+            let v=be.shape.mix(a,b,(t-s0)/span)
+            let nn=be.core.Vec3.new(n.x,n.y+edge_y(d,if sg==0.0 { 1.0 } else { sg }),n.z)
+            if e==0 { m.positions.push(level_at(v,y0)); m.normals.push(nn); m.positions.push(level_at(v,y1)); m.normals.push(nn) }
+            else { m.positions.push(level_at(v,y1)); m.normals.push(nn); m.positions.push(level_at(v,y0)); m.normals.push(nn) }
+        }
+        m.triangle(i,i+1,i+2)
+        m.triangle(i,i+2,i+3)
+    }
+}
+
+/// A garden wall's quad from `a` to `b`, cut across under its top so that the shader knows the distance down from the top edge (in the y of the normals,
+/// like `wall_run`): the coping's streaks and rounding start there.
+fn wall_top(mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3,y0:f32,y1:f32,tone:f32) {
+    let n=be.shape.left(a.sub(b)).normalize().scale(tone)
+    if n.lengthsq()<0.5 { return }
+    let c=be.core.min(EDGE_CAP,y1-y0)
+    let marks:Vec<f32> = []
+    marks.push(y0)
+    if y1-y0>c+0.001 { marks.push(y1-c) }
+    marks.push(y1)
+    for k in 0..marks.len()-1 {
+        let lo=marks[k]
+        let hi=marks[k+1]
+        let i=m.positions.len().to_u32()
+        let ys=[lo,hi,hi,lo]
+        for j in 0..4u64 {
+            let v=if j<2 { a } else { b }
+            m.positions.push(level_at(v,ys[j]))
+            m.normals.push(be.core.Vec3.new(n.x,n.y+edge_y(y1-ys[j],1.0),n.z))
+        }
+        m.triangle(i,i+1,i+2)
+        m.triangle(i,i+2,i+3)
+    }
+}
+
+/// +1 where the corner at `at` between the wall that runs from `to` is an outer one (the other wall runs back behind this wall's plane), -1 an inner
+/// one, 0 where the two walls are one line.
+fn corner_sign(at:be.core.Vec3,other:be.core.Vec3,out:be.core.Vec3) -> f32 {
+    let d=level_at(other.sub(at),0.0).dot(out)
+    if d< -0.05 { 1.0 } else if d>0.05 { -1.0 } else { 0.0 }
+}
+
 /// The wall from `a` to `b` between two heights: a plain end, whole bays centred on the wall, a plain end.
-fn Parcel.field(p:Parcel,mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3,y0:f32,y1:f32) {
+fn Parcel.field(p:Parcel,mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3,y0:f32,y1:f32) { p.field_e(mut m,a,b,y0,y1,0.0,0.0,false) }
+
+/// `field` with its two ends' corner kinds (+1 outer, -1 inner, 0 straight) written into the normals' y, for the shader's rounded corners.
+fn Parcel.field_e(p:Parcel,mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3,y0:f32,y1:f32,sa:f32,sb:f32,edged:bool) {
     let d=b.sub(level_at(a,b.y))
     let len=level_at(d,0.0).length()
     let w=p.bay()
     let count=be.core.floor((len-0.9)/w)
     if count<1.0 || p.style==.Church {
-        wall_quad(mut m,a,b,y0,y1,wall_code(p,0,true))
+        if edged { wall_run(mut m,a,b,y0,y1,wall_code(p,0,true),0.0,len,sa,sb) } else { wall_quad(mut m,a,b,y0,y1,wall_code(p,0,true)) }
         return
     }
     let dir=level_at(d,0.0).scale(1.0/len)
@@ -63,14 +148,29 @@ fn Parcel.field(p:Parcel,mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3,y0:f32
     let grid=be.core.min(7.0,be.core.floor((cells-be.core.floor(cells))*8.0)).to_u64()
     let mid0=be.shape.mix(a,b,margin/len)
     let mid1=be.shape.mix(a,b,(margin+count*w)/len)
-    wall_quad(mut m,a,mid0,y0,y1,wall_code(p,0,true))
-    wall_quad(mut m,mid0,mid1,y0,y1,wall_code(p,grid,false))
-    wall_quad(mut m,mid1,b,y0,y1,wall_code(p,0,true))
+    if edged {
+        wall_run(mut m,a,mid0,y0,y1,wall_code(p,0,true),0.0,len,sa,sb)
+        wall_run(mut m,mid0,mid1,y0,y1,wall_code(p,grid,false),margin,len,sa,sb)
+        wall_run(mut m,mid1,b,y0,y1,wall_code(p,0,true),margin+count*w,len,sa,sb)
+    } else {
+        wall_quad(mut m,a,mid0,y0,y1,wall_code(p,0,true))
+        wall_quad(mut m,mid0,mid1,y0,y1,wall_code(p,grid,false))
+        wall_quad(mut m,mid1,b,y0,y1,wall_code(p,0,true))
+    }
     if p.balconies_on() { p.balconies(mut m,level_at(a,0.0).add(dir.scale(margin)),dir,out,count.to_u64(),w,y0,y1) }
 }
 
 fn Parcel.fields(p:Parcel,mut m:be.land.Mesh,ring:[be.core.Vec3],y0:f32,y1:f32) {
-    for i in 0..ring.len() { p.field(mut m,ring[i],ring[(i+1)%ring.len()],y0,y1) }
+    for i in 0..ring.len() { p.field_ring(mut m,ring,i,y0,y1) }
+}
+
+/// The wall from `ring[i]` to the next corner, knowing which corners at its two ends are outer and which inner.
+fn Parcel.field_ring(p:Parcel,mut m:be.land.Mesh,ring:[be.core.Vec3],i:u64,y0:f32,y1:f32) {
+    let n=ring.len()
+    let a=ring[i]
+    let b=ring[(i+1)%n]
+    let out=be.shape.left(a.sub(b)).normalize()
+    p.field_e(mut m,a,b,y0,y1,corner_sign(a,ring[(i+n-1)%n],out),corner_sign(b,ring[(i+2)%n],out),true)
 }
 
 /// Far off a wall is one quad: the grid starts at its first corner, and a bay may be cut at the other.
