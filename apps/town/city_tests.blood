@@ -1,0 +1,152 @@
+namespace town
+
+test "each skyline lot has one owner and an upward roof clear of water, streets and permanent sites" {
+    provide { std.sys.Host } {
+        let t=Town.read(Files { place:std.sys.Fs.read_text("assets/world/hospital.txt")?,grounds:std.sys.Fs.read_text("assets/world/grounds.txt")?,front:"",materials:"" },"1")?
+        t.connect()?
+        let l=t.land[0]
+        let city=l.city
+        assert city.lots.len()>10000 && city.blocks.len()>300
+        let seen=Vec.filled(city.lots.len(),false)
+        let total:u64=0
+        let tall:u64=0
+        for ids in city.blocks {
+            assert !ids.is_empty()
+            let m=be.land.Mesh {}
+            city.skyline(ids,mut m)
+            assert m.positions.len()==m.normals.len() && m.indices.len()%3==0
+            total+=m.indices.len()/3
+            for i in ids {
+                assert !seen[i]
+                seen[i]=true
+                let p=city.lots[i]
+                if p.style==.Tower && p.levels>=10 { tall+=1 }
+                assert p.top>p.base && p.cap.len()>=3
+                for q in p.ring {
+                    let w=l.world(q.x,q.z)
+                    assert !l.map.on_site(w.x,w.z)
+                    assert w.x< -4065.0 || w.x> -3475.0 || w.z< -1730.0 || w.z> -1440.0
+                    assert l.map.height(w.x,w.z)>0.0 && l.map.ground(w.x,w.z)!=.Road
+                }
+            }
+            for j in 0..m.indices.len()/3 {
+                let i=m.indices[j*3].to_u64()
+                let p=m.positions[i]
+                let a=m.positions[m.indices[j*3+1].to_u64()].sub(p)
+                let b=m.positions[m.indices[j*3+2].to_u64()].sub(p)
+                assert a.cross(b).dot(m.normals[i])>0.0
+                assert m.normals[i].y>=0.0
+            }
+        }
+        assert !seen.contains(false) && tall>500
+        assert total>120000 && total<400000
+        assert city.batches.len()<=120
+        let assigned=Vec.filled(city.blocks.len(),false)
+        for i in 0..city.batches.len() {
+            assert city.batches[i].len()<=9
+            for id in city.batches[i] {
+                assert !assigned[id] && city.owner[id]==i
+                assigned[id]=true
+            }
+        }
+        assert !assigned.contains(false)
+        let biggest:u64=0
+        for i in 0..city.blocks.len() {
+            if city.blocks[i].len()>city.blocks[biggest].len() { biggest=i }
+        }
+        let job=FitTile { index:biggest }
+        assert !job.build(l) && job.done>0 && job.done<=16
+        while !job.build(l) { assert job.done<city.blocks[biggest].len() }
+        assert job.done==city.blocks[biggest].len()
+        let transition=city.middle(city.blocks[biggest])
+        assert job.mesh.indices.len()>transition.indices.len()
+        let far=be.land.Mesh {}
+        city.skyline(city.blocks[biggest],mut far)
+        let first=transition.normals.len()-far.normals.len()
+        for i in 0..first { assert transition.normals[i].lengthsq()<3.0 }
+        for i in 0..far.normals.len() {
+            assert transition.normals[first+i].lengthsq()>3.0
+            assert transition.positions[first+i].sub(far.positions[i]).lengthsq()==0.0
+        }
+        let trims:u64=0
+        for j in 0..job.mesh.indices.len()/3 {
+            let i=job.mesh.indices[j*3].to_u64()
+            let a=job.mesh.positions[i]
+            let b=job.mesh.positions[job.mesh.indices[j*3+1].to_u64()]
+            let c=job.mesh.positions[job.mesh.indices[j*3+2].to_u64()]
+            let n=job.mesh.normals[i]
+            assert b.sub(a).cross(c.sub(a)).dot(n)>0.0
+            if n.lengthsq()>1.88 { trims+=1 }
+        }
+        assert trims>100
+        let data=std.sys.Fs.read("assets/world/city.bin")?
+        assert (try l.parcels(data[0..24])).is_err()
+    }
+}
+
+test "Bloodshot corner offsets and strips keep balconies inside a sloping tower lot" {
+    let p=Parcel { seed:5,style:.Tower,levels:8,base:0.0,top:25.0,cap:[],
+        ring:[be.shape.xyz(0.0,0.0,0.0),be.shape.xyz(20.0,0.5,0.0),be.shape.xyz(20.0,0.5,12.0),be.shape.xyz(0.0,0.0,12.0)] }
+    let inner=p.inset(1.0)
+    assert inner.len()==4
+    assert inner[0].sub(be.shape.xyz(1.0,0.0,1.0)).length()<0.00001
+    assert inner[2].sub(be.shape.xyz(19.0,0.0,11.0)).length()<0.00001
+    let m=be.land.Mesh {}
+    p.middle(mut m)
+    // Four podium strips, one facade, five slabs of three strips and two eave strips.
+    assert m.indices.len()==22*4*6
+    for q in m.positions {
+        assert q.x>=0.0 && q.x<=20.0 && q.z>=0.0 && q.z<=12.0 && q.y<=25.0
+    }
+    assert m.normals[0].z< -0.99 && m.normals[16].y< -0.99 && m.normals[48].y>0.99 && m.normals[80].y< -0.99
+    assert p.inset(7.0).is_empty()
+}
+
+test "the closest tile upgrades first and the overlap band prevents churn" {
+    let city=City { blocks:[[],[]], centres:[be.shape.point(400.0,0.0),be.shape.point(144.0,0.0)] }
+    let v=CityView { detailed:[false,false] }
+    assert v.next(city,be.core.Vec3.ZERO)==1
+    v.detailed[1]=true
+    assert v.next(city,be.core.Vec3.ZERO)==0
+    v.detailed[0]=true
+    assert v.next(city,be.shape.point(-250.0,0.0))==2
+    assert v.next(city,be.shape.point(-300.0,0.0))==0
+}
+
+test "street tiles place both surfaces on the local grade and reject truncated records" {
+    provide { std.sys.Host } {
+        let t=Town.read(Files { place:std.sys.Fs.read_text("assets/world/hospital.txt")?,grounds:std.sys.Fs.read_text("assets/world/grounds.txt")?,front:"",materials:"" },"1")?
+        t.connect()?
+        let l=t.land[0]
+        assert l.paving.tiles.len()>750
+        let count:u64=0
+        for tile in l.paving.tiles {
+            if tile.range(be.shape.point(2450.35,-2390.09))>80000.0 { continue }
+            let m=tile.mesh(l)
+            assert m.indices.len()==(tile.road+tile.walk)*3
+            for i in 0..m.indices.len() {
+                let k=m.indices[i].to_u64()
+                let a=m.positions[k]
+                let h=if i<3*tile.road { 0.045f32 } else { 0.135 }
+                assert be.core.abs(a.y-l.height(a.x,a.z)-h)<0.001
+                assert m.normals[k].y>0.0
+                count+=1
+            }
+        }
+        assert count>500
+        assert (try street_plan(l.paving.data[0..16].to_vec())).is_err()
+    }
+}
+
+test "a streamed block removes exactly its range from the shared skyline" {
+    let v=CityView { ends:[30,120,180,213,300],detailed:[false,true,true,false,false] }
+    let tiles=[0u64,1,2,3,4]
+    let parts=v.ranges(tiles)
+    assert parts.len()==2
+    assert parts[0].first==0 && parts[0].count==30
+    assert parts[1].first==180 && parts[1].count==120
+    v.detailed=Vec.filled(5,true)
+    assert v.ranges(tiles).is_empty()
+    v.detailed=Vec.filled(5,false)
+    assert v.ranges(tiles).len()==1 && v.ranges(tiles)[0].count==300
+}

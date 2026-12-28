@@ -1,0 +1,306 @@
+/// OSM outlines and inferred street lots in the active place's frame.
+namespace town
+
+@derive(Copy,Eq)
+enum Style { Tower, House, Shop, Hillside, Shed, Church }
+
+struct Parcel {
+    seed:u64
+    style:Style
+    levels:u64
+    ring:Vec<be.core.Vec3>
+    cap:Vec<be.core.Vec3>
+    base:f32
+    top:f32
+}
+
+struct City {
+    lots:Vec<Parcel> = []
+    batches:Vec<Vec<u64>> = []
+    owner:Vec<u64> = []
+    centres:Vec<be.core.Vec3> = []
+    blocks:Vec<Vec<u64>> = []
+}
+
+fn short_city(b:[u8],i:u64) -> u64 { b[i].to_u64()+256*b[i+1].to_u64() }
+fn city_word(b:[u8],i:u64) -> u64 { short_city(b,i)+65536*short_city(b,i+2) }
+priv fn metres(b:[u8],i:u64) -> f32 {
+    let v = city_word(b,i).to_i64()
+    (if v>=2147483648 { v-4294967296 } else { v }).to_f32()*0.01
+}
+
+priv fn Landscape.survey(l:Landscape,b:[u8],i:u64) -> be.core.Vec3 fails { be.land.BadMap } {
+    let x = metres(b,i)
+    let z = metres(b,i+4)
+    if be.core.abs(x)>6000.0 || be.core.abs(z)>6000.0 { fail be.land.BadMap {} }
+    l.local(be.core.Vec3.new(x,l.map.height(x,z),z))
+}
+
+fn level_at(p:be.core.Vec3,y:f32) -> be.core.Vec3 { be.core.Vec3.new(p.x,y,p.z) }
+
+fn Landscape.parcels(l:Landscape,b:[u8]) -> City fails { be.land.BadMap } {
+    if b.len()<14 || city_word(b,0)!=0x334f4952 { fail be.land.BadMap {} }
+    let city = City {}
+    let batch:Map<u64,u64> = Map.new()
+    let groups:Map<u64,u64> = Map.new()
+    let i:u64 = 4
+    while i<b.len() {
+        if b.len()-i<9 { fail be.land.BadMap {} }
+        let seed = city_word(b,i)
+        let style:Style = match b[i+4] {
+            0 => .Tower
+            1 => .House
+            2 => .Shop
+            3 => .Hillside
+            4 => .Shed
+            5 => .Church
+            _ => fail be.land.BadMap {}
+        }
+        let levels = b[i+5].to_u64()
+        let n = b[i+6].to_u64()
+        let count = short_city(b,i+7)
+        i+=9
+        if levels==0 || levels>38 || n<3 || count==0 || count%3!=0 || b.len()-i<n*8+count*10 { fail be.land.BadMap {} }
+        let ring:Vec<be.core.Vec3> = []
+        let base:f32 = 1.0e6
+        let high:f32 = -1.0e6
+        let x:f32 = 0.0
+        let z:f32 = 0.0
+        for _ in 0..n {
+            let p = l.survey(b,i)?
+            base=be.core.min(base,p.y)
+            high=be.core.max(high,p.y)
+            x+=metres(b,i)
+            z+=metres(b,i+4)
+            ring.push(p)
+            i+=8
+        }
+        let storey:f32 = match style { .Church => 8.5, .Shed => 7.5, .Shop => 3.85, .Hillside => 2.85, _ => 3.1 }
+        let top=high+storey*levels.to_f32()
+        let cap:Vec<be.core.Vec3> = []
+        for _ in 0..count {
+            cap.push(level_at(l.survey(b,i)?,top+short_city(b,i+8).to_f32()*0.01))
+            i+=10
+        }
+        // Ownership uses world metres so that both places load the same tiles.
+        let key=((x/n.to_f32()/256.0).floor()+32.0).to_u64()*64+((z/n.to_f32()/256.0).floor()+32.0).to_u64()
+        let k=groups.get(key) ?? city.blocks.len()
+        if k==city.blocks.len() { groups.insert(key,k); city.blocks.push([])
+            let cell=((key/64-8)/3)*16+(key%64-8)/3
+            let id=batch.get(cell) ?? city.batches.len()
+            if id==city.batches.len() { batch.insert(cell,id); city.batches.push([]) }
+            city.batches[id].push(k)
+            city.owner.push(id)
+            city.centres.push(l.local(be.core.Vec3.new(((key/64).to_f32()-31.5)*256.0,0.0,((key%64).to_f32()-31.5)*256.0)))
+        }
+        city.blocks[k].push(city.lots.len())
+        city.lots.push(Parcel { seed,style,levels,ring,cap,base:base-4.0,top })
+    }
+    city
+}
+
+fn Parcel.tone(p:Parcel) -> f32 {
+    let family:u64 = match p.style { .Tower => 0, .House => 1, .Shop => 2, .Hillside => 3, .Shed => 4, .Church => 5 }
+    let variant = be.core.hash_end(p.seed)%8
+    1.0+(8*family+variant).to_f32()/128.0
+}
+
+/// The skyline material unpacks a constant per face from the normal length.
+/// Lighting uses its unit direction. No extra streams or material runs.
+priv fn wall_face(mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3,top:f32,tone:f32) {
+    let n=be.shape.left(a.sub(b)).normalize().scale(tone)
+    if n.lengthsq()<0.5 { return }
+    let i=m.positions.len().to_u32()
+    for p in [a,level_at(a,top),level_at(b,top),b] {
+        m.positions.push(p)
+        m.normals.push(n)
+    }
+    m.triangle(i,i+1,i+2)
+    m.triangle(i,i+2,i+3)
+}
+
+fn Parcel.volume(p:Parcel,mut m:be.land.Mesh) {
+    let tone=p.tone()
+    for i in 0..p.ring.len() {
+        wall_face(mut m,level_at(p.ring[i],p.base),level_at(p.ring[(i+1)%p.ring.len()],p.base),p.top,tone)
+    }
+    p.roof(mut m,tone)
+}
+
+fn Parcel.roof(p:Parcel,mut m:be.land.Mesh,tone:f32) {
+    for j in 0..p.cap.len()/3 {
+        let a=p.cap[3*j]
+        let b=p.cap[3*j+1]
+        let c=p.cap[3*j+2]
+        let n=b.sub(a).cross(c.sub(a))
+        if be.core.abs(n.y)<0.00001 { continue }
+        let i=m.positions.len().to_u32()
+        let normal=n.normalize().scale(if n.y>0.0 { tone } else { -tone })
+        for q in [a,b,c] { m.positions.push(q); m.normals.push(normal) }
+        if n.y>0.0 { m.triangle(i,i+1,i+2) } else { m.triangle(i,i+2,i+1) }
+    }
+}
+
+fn City.skyline(city:City,ids:[u64],mut mesh:be.land.Mesh) {
+    for i in ids { city.lots[i].volume(mut mesh) }
+}
+
+priv fn facade() -> be.render.Material {
+    be.render.Material.srgb(1.0,0.82,0.76,0.78,0.0).with(.Skyline)
+}
+
+fn city_mesh(m:be.land.Mesh) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let part=be.render.Part { first:0,count:m.indices.len().to_u32(),material:facade() }
+    be.render.Mesh.new(m.positions,m.normals,m.indices,[part],false)?
+}
+
+struct CityView {
+    first:u64 = 0
+    ends:Vec<u32> = []
+    slot:Vec<u64> = []
+    spare:Vec<u64> = []
+    detailed:Vec<bool> = []
+    close:Vec<bool> = []
+    work:Vec<FitTile> = []
+}
+
+fn City.show(city:City,mut scene:be.render.Scene) -> CityView needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let view=CityView { first:scene.objects.len(), close:Vec.filled(city.blocks.len(),false), detailed:Vec.filled(city.blocks.len(),false) }
+    view.ends=Vec.filled(city.blocks.len(),0)
+    view.slot=Vec.filled(city.blocks.len(),0)
+    for batch in city.batches {
+        let m=be.land.Mesh {}
+        for tile in batch {
+            city.skyline(city.blocks[tile],mut m)
+            view.ends[tile]=m.indices.len().to_u32()
+        }
+        scene.objects.push(be.render.Object { mesh:city_mesh(m)?,
+            model:be.core.Float4x4.IDENTITY,casts_shadow:false,floor:false })
+    }
+    view
+}
+
+/// Retire distant tiles first after changing sites. Keep a band of overlap so
+/// pacing across a boundary does not repeatedly rebuild the same block.
+fn CityView.next(v:CityView,city:City,at:be.core.Vec3) -> u64 {
+    let best=city.blocks.len()
+    let limit:f32=600.0*600.0
+    for i in 0..city.centres.len() {
+        let d=level_at(city.centres[i],at.y).sub(at).lengthsq()
+        if v.detailed[i] {
+            if d>690.0*690.0 { return i }
+        } else if d<limit { best=i; limit=d }
+    }
+    best
+}
+
+struct FitTile {
+    index:u64
+    done:u64 = 0
+    mesh:be.land.Mesh = be.land.Mesh {}
+}
+
+fn CityView.fit(v:CityView,city:City,at:be.core.Vec3) -> u64 {
+    let best=city.blocks.len()
+    let limit:f32=380.0*380.0
+    for i in 0..city.centres.len() {
+        let d=level_at(city.centres[i],at.y).sub(at).lengthsq()
+        if v.close[i] {
+            if d>435.0*435.0 { return i }
+        } else if d<limit { best=i; limit=d }
+    }
+    best
+}
+
+/// Stop between lots. Keep the current GPU mesh live until the replacement
+/// has uploaded successfully, even after a jump to another viewpoint.
+fn FitTile.build(mut job:FitTile,l:Landscape) -> bool {
+    let ids=l.city.blocks[job.index]
+    let start=job.mesh.indices.len()
+    let first=job.done
+    while job.done<ids.len() && job.done-first<16 && job.mesh.indices.len()-start<18000 {
+        let p=l.city.lots[ids[job.done]]
+        p.middle(mut job.mesh)
+        p.trim(l,mut job.mesh)
+        job.done+=1
+    }
+    job.done==ids.len()
+}
+
+/// Adjacent 256 m meshes share far buffers. Split the index ranges only
+/// where a detailed tile has taken over. The far buffers never move.
+fn CityView.ranges(v:CityView,tiles:[u64]) -> Vec<be.render.Part> {
+    let parts:Vec<be.render.Part> = []
+    let first:u32=0
+    let end:u32=0
+    for i in tiles {
+        if v.detailed[i] {
+            if first<end { parts.push(be.render.Part { first,count:end-first,material:facade() }) }
+            first=v.ends[i]
+        }
+        end=v.ends[i]
+    }
+    if first<end { parts.push(be.render.Part { first,count:end-first,material:facade() }) }
+    parts
+}
+
+fn CityView.replace(mut v:CityView,city:City,i:u64,m:be.land.Mesh,mut scene:be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let active=!m.indices.is_empty()
+    if active {
+        let fresh=city_mesh(m)?
+        if !v.detailed[i] { v.slot[i]=v.spare.pop() ?? scene.objects.len() }
+        let k=v.slot[i]
+        if k==scene.objects.len() {
+            scene.objects.push(be.render.Object { mesh:fresh,model:be.core.Float4x4.IDENTITY,casts_shadow:false,floor:false })
+        } else {
+            scene.objects[k].mesh.free()
+            scene.objects[k].mesh=fresh
+            scene.objects[k].visible=true
+        }
+    } else if v.detailed[i] {
+        scene.objects[v.slot[i]].visible=false
+        v.spare.push(v.slot[i])
+    }
+    if active!=v.detailed[i] {
+        v.detailed[i]=active
+        let id=city.owner[i]
+        let parts=v.ranges(city.batches[id])
+        scene.objects[v.first+id].visible=!parts.is_empty()
+        scene.objects[v.first+id].mesh.parts=parts
+    }
+}
+
+priv fn CityView.advance(mut v:CityView,l:Landscape,at:be.core.Vec3,mut scene:be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let city=l.city
+    if v.work.is_empty() {
+        let k=v.fit(city,at)
+        if k<city.blocks.len() && !v.close[k] { v.work.push(FitTile { index:k }) }
+        else {
+            let i=if k<city.blocks.len() { k } else { v.next(city,at) }
+            if i==city.blocks.len() { return }
+            let ids=city.blocks[i]
+            let middle=level_at(city.centres[i],at.y).sub(at).lengthsq()<690.0*690.0
+            v.replace(city,i,if middle { city.middle(ids) } else { be.land.Mesh {} },mut scene)?
+            v.close[i]=false
+            return
+        }
+    }
+    let i=v.work[0].index
+    if level_at(city.centres[i],at.y).sub(at).lengthsq()>435.0*435.0 { v.work=[]; return }
+    if v.work[0].build(l) {
+        v.replace(city,i,v.work[0].mesh,mut scene)?
+        v.close[i]=true
+        v.work=[]
+    }
+}
+
+/// Skyline supplies its own colours. The first material channel carries the
+/// fraction of pixels owned by the detailed profile in this tile.
+fn CityView.follow(mut v:CityView,l:Landscape,at:be.core.Vec3,mut scene:be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    v.advance(l,at,mut scene)?
+    for i in 0..v.detailed.len() {
+        if !v.detailed[i] { continue }
+        let d=level_at(l.city.centres[i],at.y).sub(at).length()
+        scene.objects[v.slot[i]].mesh.parts[0].material.base.x=if v.close[i] { 1.0 } else { 1.0-be.core.smoothstep(510.0,600.0,d) }
+    }
+}

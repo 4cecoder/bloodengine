@@ -408,6 +408,11 @@ void bg_set_viewport(int x, int y, int w, int h) {
     [enc setScissorRect:(MTLScissorRect){ x, y, w, h }];
 }
 // index buffer 0 draws `count` vertices without indices.
+void bg_instances(int index, int count, int copies) {
+    if (!enc || !getbuf(index) || copies <= 0 || count <= 0) return;
+    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32
+                   indexBuffer:slot(index) indexBufferOffset:0 instanceCount:copies];
+}
 void bg_draw(int index, int first, int count) {
     if (!enc) return;
     if (index) [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32 indexBuffer:slot(index) indexBufferOffset:first * 4];

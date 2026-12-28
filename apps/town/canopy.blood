@@ -1,0 +1,87 @@
+namespace town
+
+/// The bit at a trunk's world position includes the verge across tile edges.
+fn Landscape.reserved(l:Landscape,p:be.core.Vec3) -> bool {
+    if l.clearance.is_empty() { return false }
+    if p.x< -6000.0 || p.x>=6000.0 || p.z< -6000.0 || p.z>=6000.0 { return true }
+    let i=((p.z+6000.0)*0.5).to_u64()*6000+((p.x+6000.0)*0.5).to_u64()
+    (l.clearance[i/8] & (1u8<<(i%8).to_u8()))!=0
+}
+
+struct Canopy {
+    slots:Map<u64,u64> = Map.new()
+}
+
+fn leaves(lod:be.plants.Lod) -> Vec<f32> {
+    let points=Vec.with_capacity<f32>(lod.corners()*12)
+    let height:f32=0.01
+    for i in 0..lod.corners() { height=be.core.max(height,lod.positions[3*i+1]) }
+    for i in 0..lod.corners() {
+        for j in 0..3 { points.push(lod.positions[3*i+j]) }
+        points.push(lod.bend[i])
+        for j in 0..3 { points.push(lod.normals[3*i+j]) }
+        points.push(lod.phase[i])
+        for j in 0..3 { points.push(lod.colours[3*i+j]) }
+        points.push(be.core.clamp(lod.positions[i*3+1]/height,0.0,1.0))
+    }
+    points
+}
+
+@derive(Copy)
+struct Shoot {
+    at:be.core.Vec3
+    angle:f32
+    size:f32
+    key:u64
+    distance:f32
+}
+
+fn shoots(tiles:[Grove],eye:be.core.Vec3) -> Vec<Shoot> {
+    let list:Vec<Shoot> = []
+    for t in tiles {
+        let b=t.batch
+        for i in 0..b.position.len() {
+            let d=b.position[i].sub(eye).length()
+            if d>150.0 { continue }
+            list.push(Shoot { at:b.position[i],angle:b.turn[i],size:b.size[i],key:b.plant[i]*be.plants.LEVELS+b.level[i],distance:d })
+        }
+    }
+    list.sort_by_key({ p => (p.distance*10.0).to_u64() })
+    list
+}
+
+fn Shoot.place(p:Shoot,mut out:Vec<f32>) {
+    let c=be.core.cos(p.angle)
+    let s=be.core.sin(p.angle)
+    for v in [p.at.x,p.at.y,p.at.z,p.size,c,s,p.angle,0.94+0.06*c] { out.push(v) }
+}
+
+/// Start with the closest instance. Grow at most one missing prototype in a
+/// frame. All copies of that species and level then share its index buffer.
+fn Canopy.follow(mut v:Canopy,tiles:[Grove],eye:be.core.Vec3,mut scene:be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let list=shoots(tiles,eye)
+    let added=false
+    let poses=Vec.filled<Vec<f32>>(scene.foliage.len(),[])
+    let remaining:u64=360000
+    let draws:u64=0
+    for p in list {
+        let k=v.slots.get(p.key) ?? scene.foliage.len()
+        if k==scene.foliage.len() {
+            if added { continue }
+            let model=be.plants.grow(p.key/be.plants.LEVELS,7,p.key%be.plants.LEVELS)
+            scene.foliage.push(be.render.Foliage.new(leaves(model),model.index)?)
+            v.slots.insert(p.key,k)
+            poses.push([])
+            added=true
+        }
+        let tris=scene.foliage[k].count.to_u64()/3
+        if tris>remaining || poses[k].len()>=be.render.MAX_STEMS*8 { continue }
+        if poses[k].is_empty() {
+            if draws>=48 { continue }
+            draws+=1
+        }
+        p.place(mut poses[k])
+        remaining-=tris
+    }
+    for i in 0..scene.foliage.len() { scene.foliage[i].place(poses[i])? }
+}

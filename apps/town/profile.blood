@@ -1,0 +1,92 @@
+/// adapted from Bloodshot, MIT, src/geometry/mesh/mesh3d_bevel.blood
+/// adapted from Bloodshot, MIT, src/geometry/mesh/mesh3d_extrude.blood
+namespace town
+
+/// Bloodshot's bevel_sector_corner in the horizontal plane. Reject an inset
+/// reaching across another edge instead of splitting a surveyed footprint.
+fn Parcel.inset(p:Parcel,width:f32) -> Vec<be.core.Vec3> {
+    let out:Vec<be.core.Vec3> = []
+    let n=p.ring.len()
+    for i in 0..n {
+        let v=level_at(p.ring[i],0.0)
+        let a=v.sub(level_at(p.ring[(i+n-1)%n],0.0))
+        let b=level_at(p.ring[(i+1)%n],0.0).sub(v)
+        if a.cross(b).y>=0.0 { return [] }
+        let inward=be.shape.left(a).normalize()
+        let bis=inward.add(be.shape.left(b).normalize()).normalize()
+        let shift=width/be.core.max(bis.dot(inward),0.25)
+        if shift>0.42*be.core.min(a.length(),b.length()) { return [] }
+        out.push(v.add(bis.scale(shift)))
+    }
+    for i in 0..n {
+        let a=level_at(p.ring[i],0.0)
+        let b=level_at(p.ring[(i+1)%n],0.0)
+        let normal=be.shape.left(b.sub(a)).normalize()
+        for q in out {
+            if q.sub(a).dot(normal)<width-0.005 { return [] }
+        }
+    }
+    out
+}
+
+/// push_ring_strip with Y up and a face palette in place of UVs.
+fn profile_strip(mut m:be.land.Mesh,lo:[be.core.Vec3],y:f32,hi:[be.core.Vec3],top:f32,tone:f32) {
+    for i in 0..lo.len() {
+        let j=(i+1)%lo.len()
+        let a=level_at(lo[i],y)
+        let b=level_at(hi[i],top)
+        let c=level_at(hi[j],top)
+        let d=level_at(lo[j],y)
+        let normal=b.sub(a).cross(c.sub(a)).normalize().scale(tone)
+        let k=m.positions.len().to_u32()
+        for q in [a,b,c,d] { m.positions.push(q); m.normals.push(normal) }
+        m.triangle(k,k+1,k+2)
+        m.triangle(k,k+2,k+3)
+    }
+}
+
+fn Parcel.recess(p:Parcel) -> f32 {
+    if p.style==.Tower { 0.85+(p.seed%5).to_f32()*0.12 } else if p.style==.Shop { 0.68 } else { 0.32 }
+}
+
+fn Parcel.middle(p:Parcel,mut m:be.land.Mesh) {
+    let tower=p.style==.Tower
+    let core=p.inset(p.recess())
+    if core.is_empty() { p.volume(mut m); return }
+    let tone=p.tone()
+    // The footprint is the outer edge of the slabs. Recess the facade so
+    // projecting concrete never takes space from a neighbouring street.
+    let plain:f32=1.0+35.0/128.0
+    let shoulder=if tower && p.levels>3 { p.top-(p.levels-2).to_f32()*3.1 } else { p.base }
+    if shoulder>p.base {
+        let lobby=shoulder-3.1
+        profile_strip(mut m,core,p.base,core,lobby,tone)
+        profile_strip(mut m,core,lobby,p.ring,lobby,plain)
+        profile_strip(mut m,p.ring,lobby,p.ring,shoulder,tone)
+        profile_strip(mut m,p.ring,shoulder,core,shoulder,plain)
+    }
+    profile_strip(mut m,core,shoulder,core,p.top-0.24,tone)
+    if tower {
+        for floor in 1..p.levels {
+            let y=p.top-floor.to_f32()*3.1
+            if y<shoulder+0.5 { continue }
+            profile_strip(mut m,core,y-0.21,p.ring,y-0.21,plain)
+            profile_strip(mut m,p.ring,y-0.21,p.ring,y,plain)
+            profile_strip(mut m,p.ring,y,core,y,plain)
+        }
+    }
+    profile_strip(mut m,core,p.top-0.24,p.ring,p.top-0.24,plain)
+    profile_strip(mut m,p.ring,p.top-0.24,p.ring,p.top,plain)
+    p.roof(mut m,tone)
+}
+
+fn City.middle(city:City,ids:[u64]) -> be.land.Mesh {
+    let m=be.land.Mesh {}
+    for i in ids { city.lots[i].middle(mut m) }
+    // Only middle tiles need a second silhouette. The extra factor of two
+    // marks these faces for the complementary dither in the same draw.
+    let first=m.normals.len()
+    city.skyline(ids,mut m)
+    for i in first..m.normals.len() { m.normals[i]=m.normals[i].scale(2.0) }
+    m
+}

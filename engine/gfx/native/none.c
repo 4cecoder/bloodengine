@@ -32,6 +32,7 @@ void bg_set_uniforms(int stage, int idx, const void *data, int n) { (void)stage;
 void bg_set_texture(int idx, int ix) { (void)idx; (void)ix; }
 void bg_set_bias(float constant, float slope) { (void)constant; (void)slope; }
 void bg_set_viewport(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
+void bg_instances(int index, int count, int copies) { (void)index; (void)count; (void)copies; }
 void bg_draw(int index, int first, int count) { (void)index; (void)first; (void)count; }
 void bg_pass_end(void) { }
 void bg_present(void) { }
