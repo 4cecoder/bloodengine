@@ -1,0 +1,187 @@
+namespace be.cloth
+
+@derive(Copy)
+priv struct Tie { a:u32,b:u32,rest:f32,compliance:f32,limit:f32,wa:f32,wb:f32 }
+
+/// Positions are in the actor's frame. Attachments follow skinned targets.
+/// Edges constrain stretch and diagonal shear. Opposite hinge vertices give
+/// a cheap resistance to folding, weaker than the in-plane springs.
+pub struct Quick {
+    pub points:Vec<be.core.Vec3>
+    pub velocity:Vec<be.core.Vec3>
+    pub thickness:f32 = 0.006
+    pub damping:f32 = 0.95
+    priv previous:Vec<be.core.Vec3>
+    priv weights:Vec<f32>
+    priv ties:Vec<Tie>
+    priv anchors:Vec<(u64,f32)>
+    priv heads:Vec<u32>
+    priv next:Vec<u32>
+}
+
+pub fn Quick.new(c:Cloth) -> Quick {
+    let weights:Vec<f32> = []
+    let ties:Vec<Tie> = []
+    for fixed in c.pinned { weights.push(if fixed { 0.0 } else { 1.0 }) }
+    let anchors:Vec<(u64,f32)> = []
+    for i in 0..c.rest.len() {
+        let best = i
+        let distance:f32 = 1.0e9
+        for k in c.pins {
+            let l = len_sq(sub(c.rest[i],c.rest[k.to_u64()]))
+            if l<distance { best=k.to_u64(); distance=l }
+        }
+        anchors.push((best,1.022*sqrt(distance)))
+    }
+    // Distribute bending over one hinge in four on dense meshes.
+    for i in 0..c.hinge_count() {
+        if c.rest.len()>900 && i%4!=0 { continue }
+        let a = c.hinges[i*4].to_u64()
+        let b = c.hinges[i*4+1].to_u64()
+        let l = len(sub(c.rest[a],c.rest[b]))
+        if l>0.00001 { ties.push(Tie {a:a.to_u32(),b:b.to_u32(),wa:weights[a],wb:weights[b],rest:l,compliance:0.002,limit:1.0}) }
+    }
+    let shortest:Vec<f32> = Vec.filled(c.rest.len(),1.0e8)
+    for i in 0..c.edge_count() {
+        let a=c.edges[2*i].to_u64()
+        let b=c.edges[2*i+1].to_u64()
+        let d=len(sub(c.rest[a],c.rest[b]))
+        shortest[a]=lo(shortest[a],d)
+        shortest[b]=lo(shortest[b],d)
+    }
+    let warp:Vec<Tie> = []
+    for i in 0..c.edge_count() {
+        let a = c.edges[2*i].to_u64()
+        let b = c.edges[2*i+1].to_u64()
+        let rest=len(sub(c.rest[a],c.rest[b]))
+        let shear=rest>1.28*hi(shortest[a],shortest[b])
+        let t=Tie {a:a.to_u32(),b:b.to_u32(),wa:weights[a],wb:weights[b],rest,compliance:if shear { 0.00001 } else { 0.000001 },limit:0.065}
+        if shear { ties.push(t) } else { warp.push(t) }
+    }
+    for t in warp { ties.push(t) }
+    Quick {points:c.rest.clone(),velocity:Vec.filled(c.rest.len(),ZERO),previous:c.rest.clone(),weights,ties,anchors,
+        heads:Vec.filled(8192,0),next:Vec.filled(c.rest.len(),0)}
+}
+
+/// Macklin et al., XPBD (2016), eqs. 18–19, and Small Steps (2019).
+/// One solve per constraint per substep, hence lambda starts at zero.
+priv fn Quick.project(mut s:Quick,h:f32) {
+    let inv = 1.0/(h*h)
+    for t in s.ties {
+        let a = s.points[t.a.to_u64()]
+        let b = s.points[t.b.to_u64()]
+        let d = sub(b,a)
+        let l = len(d)
+        let wa = t.wa
+        let wb = t.wb
+        if l<0.000001 || wa+wb==0.0 { continue }
+        let c = l-t.rest
+        let dl = c/(wa+wb+t.compliance*inv)
+        if c>t.rest*t.limit { dl=hi(dl,(c-t.rest*t.limit)/(wa+wb)) }
+        let dp = mul(d,dl/l)
+        s.points[t.a.to_u64()]=mad(a,dp,wa)
+        s.points[t.b.to_u64()]=mad(b,dp,-wb)
+    }
+}
+
+priv fn Quick.contact(mut s:Quick,body:[Shape]) {
+    for b in body {
+        let r = b.radius+s.thickness
+        let margin = be.core.Vec3.splat(r)
+        let low = sub(vmin(b.a,b.b),margin)
+        let high = add(vmax(b.a,b.b),margin)
+        for i in 0..s.points.len() {
+            let p = s.points[i]
+            if s.weights[i]==0.0 { continue }
+            if b.floor { if p.y<b.a.y+s.thickness { s.points[i].y=b.a.y+s.thickness }; continue }
+            if p.x<low.x || p.x>high.x || p.y<low.y || p.y>high.y || p.z<low.z || p.z>high.z { continue }
+            let q = mad(b.a,sub(b.b,b.a),b.along(p))
+            let v = sub(p,q)
+            let l2 = len_sq(v)
+            if l2<r*r { s.points[i]=add(q,if l2<1.0e-14 { v3(0.0,0.0,r) } else { mul(v,r/sqrt(l2)) }) }
+        }
+    }
+}
+
+@inline
+priv fn bucket(x:i64,y:i64,z:i64) -> u64 { ((x*73856093) ^ (y*19349663) ^ (z*83492791)).to_u64() & 8191 }
+
+/// Each point is filed at its nearest lattice site. At spacing twice the
+/// contact distance, only the eight corners of the containing cell can hit.
+priv fn Quick.separate(mut s:Quick) {
+    let gap = s.thickness*2.0
+    if gap<=0.0 { return }
+    let inv = 0.5/gap
+    for k in 0..s.heads.len() { s.heads[k]=0 }
+    for i in 0..s.points.len() {
+        let p = s.points[i]
+        let u = mul(p,inv)
+        let x = u.x.floor().to_i64()
+        let y = u.y.floor().to_i64()
+        let z = u.z.floor().to_i64()
+        for k in 0..8u64 {
+            let key = bucket(x+(k&1).to_i64(),y+((k>>1)&1).to_i64(),z+(k>>2).to_i64())
+            let cursor = s.heads[key]
+            while cursor!=0 {
+                let j = cursor.to_u64()-1
+                cursor=s.next[j]
+                let d = sub(p,s.points[j])
+                let l2 = len_sq(d)
+                if l2>=gap*gap { continue }
+                let w = s.weights[i]+s.weights[j]
+                if w==0.0 { continue }
+                let dp = if l2<1.0e-14 { v3(gap/w,0.0,0.0) } else { mul(d,(gap/sqrt(l2)-1.0)/w) }
+                p=mad(p,dp,s.weights[i])
+                s.points[j]=mad(s.points[j],dp,-s.weights[j])
+            }
+        }
+        let key = bucket((u.x+0.5).floor().to_i64(),(u.y+0.5).floor().to_i64(),(u.z+0.5).floor().to_i64())
+        s.next[i]=s.heads[key]
+        s.heads[key]=(i+1).to_u32()
+        s.points[i]=p
+    }
+}
+
+pub fn Quick.advance(mut s:Quick,target:[be.core.Vec3],body:[Shape],wind:be.core.Vec3,dt:f32) {
+    if dt<=0.0 { return }
+    assert target.len()==s.points.len()
+    let h = lo(dt,1.0/30.0)*0.5
+    let force = mul(add(wind,v3(0.0,-9.81,0.0)),h*h)
+    for step in 0..2u64 {
+        for i in 0..s.points.len() {
+            let p = s.points[i]
+            s.previous[i]=p
+            if s.weights[i]==0.0 { s.points[i]=if step==0 { mul(add(p,target[i]),0.5) } else { target[i] } }
+            else { s.points[i]=mad(add(mad(p,s.velocity[i],h*s.damping),force),sub(target[i],p),h*h*490.0) }
+        }
+        s.project(h)
+        if step==1 {
+            for i in 0..s.points.len() {
+                let (j,r) = s.anchors[i]
+                let d = sub(s.points[i],s.points[j])
+                if len_sq(d)>r*r { s.points[i]=mad(s.points[j],d,r/len(d)) }
+                let offset = sub(s.points[i],target[i])
+                if len_sq(offset)>0.0064 { s.points[i]=mad(target[i],offset,0.08/len(offset)) }
+            }
+            s.separate()
+        }
+        if step==1 { s.contact(body) }
+        for i in 0..s.points.len() { s.velocity[i]=mul(sub(s.points[i],s.previous[i]),1.0/h) }
+    }
+}
+
+/// A lower level stores indices into the same pattern, so there is one history.
+pub fn Quick.offsets(s:Quick,target:[be.core.Vec3],keep:[u32]) -> Vec<be.core.Vec3> {
+    let out:Vec<be.core.Vec3> = []
+    for v in keep { let i=v.to_u64(); out.push(sub(s.points[i],target[i])) }
+    out
+}
+
+test "quick panel keeps waist fixed and shares offsets with coarse mesh" {
+    let p=[v3(0.0,0.0,0.0),v3(0.1,0.0,0.0),v3(0.0,-0.1,0.0),v3(0.1,-0.1,0.0)]
+    let s=Quick.new(Cloth.new(Settings {},p,[0,1,2,1,3,2],[0,1])?)
+    for i in 0..10 { s.advance(p,[],v3(0.0,0.0,4.0),0.016) }
+    let d=s.offsets(p,[3,0])
+    assert d[1].length()==0.0
+    assert d[0].length()>0.0 && d[0].length()<0.081
+}

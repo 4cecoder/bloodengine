@@ -1,0 +1,128 @@
+namespace be.human
+
+/// IBGE 2022, municipality 3304557, SIDRA 9514. The last bucket is 100+.
+priv const AGES:[u32;21] = [310648,367196,354457,371931,439660,454428,460448,479813,504195,426864,402001,386411,360818,304598,233160,151529,102752,61497,29295,8132,1390]
+
+/// SIDRA 9605 records self-declaration. These categories are not a face
+/// classifier. Ancestry blends stay continuous and overlap across groups.
+@derive(Copy,Eq)
+pub enum Census { Branca, Preta, Amarela, Parda, Indigena, Unspecified }
+
+pub struct Resident {
+    pub age:u32
+    pub census:Census
+    pub feminine:bool
+    pub tone:f32
+    pub grey:f32
+    pub weight:f32
+    pub asymmetry:f32
+    pub freckles:u32
+    pub mole:bool
+    pub scar:bool
+    pub makeup:bool
+    pub glasses:bool
+    pub identity:Vec<f32>
+}
+
+priv fn census(n:u32) -> Census {
+    if n<2821619 { .Branca } else if n<3790047 { .Preta } else if n<3800561 { .Amarela }
+    else if n<6204456 { .Parda } else if n<6210987 { .Indigena } else { .Unspecified }
+}
+
+pub fn resident(m:Model,seed:u32,id:u32,household:u32) -> Resident {
+    let r=be.core.Random.place(seed,0,be.core.Entity {birth:id.to_u64(),lineage:1},781)
+    let kin=be.core.Random.place(seed,0,be.core.Entity {birth:household.to_u64(),lineage:2},781)
+    let n=r.next()%6211223
+    let age:u32=0
+    for c in AGES { if n<c { break }; age+=5; n-=c }
+    age+=r.next()%5
+    let group=census(kin.next()%6211223)
+    let feminine=r.next()%6211223<3328644
+    let tone=be.core.clamp(0.12+kin.next_float()*0.74+normal(mut r)*0.085,0.045,0.97)
+    let grey=be.core.saturate((age.to_f32()-42.0+normal(mut r)*7.5)*0.023)
+    let weight=be.core.clamp(normal(mut r)*0.44,-0.84,0.9)
+    let identity=m.random_identity(mut r,0.59)
+    let family=m.random_identity(mut kin,0.55)
+    for i in 0..identity.len() {
+        let bound:f32=if m.identity_names[i].starts_with("skel_") { 0.135 } else { 2.2 }
+        identity[i]=be.core.clamp(identity[i]+family[i],-bound,bound)
+    }
+    Resident {age,census:group,feminine,tone,grey,weight,identity,asymmetry:normal(mut r)*0.00072,
+        freckles:if r.next()%4==0 { 6+r.next()%32 } else { 0 },mole:r.next()%3==0,scar:r.next()%13==0,
+        makeup:age>=18 && r.next()%5==0,glasses:r.next()%100<13+age/3}
+}
+
+/// The body and standalone head use different bases. transfer.py fits the
+/// 100 shared face modes over matching vertices, without changing the skeleton.
+pub struct Decoder { priv net:Net, priv rows:Vec<f32>, priv slots:Vec<u64> }
+
+pub fn Decoder.new(m:Model,move net:Net,map:[u8]) -> Decoder fails { BadModel } {
+    let slots:Vec<u64> = []
+    for i in 0..m.identity_names.len() { if m.identity_names[i].starts_with("face_") { slots.push(i) } }
+    let n=net.output_names.len()
+    if n!=253 || slots.len()!=100 || map.len()!=n*slots.len()*4 || net.input_names.len()!=6 {
+        fail BadModel {why:"expected GNM body, people.benet and matching face_map.bin"}
+    }
+    let rows:Vec<f32> = []
+    for i in 0..map.len()/4 {
+        let v=std.f32.from_bits(std.bytes.load_u32_le(map,i*4))
+        if !be.core.is_finite(v) { fail BadModel {why:"invalid face projection"} }
+        rows.push(v)
+    }
+    Decoder {net,rows,slots}
+}
+
+pub fn Decoder.refine(d:Decoder,mut p:Resident,seed:u32,id:u32,household:u32) {
+    let r=be.core.Random.place(seed,0,be.core.Entity {birth:id.to_u64(),lineage:3},19)
+    let kin=be.core.Random.place(seed,0,be.core.Entity {birth:household.to_u64(),lineage:4},19)
+    let inputs:Vec<f32> = []
+    for _ in 0..d.net.noise { inputs.push(be.core.clamp(0.69*normal(mut kin)+0.64*normal(mut r),-2.4,2.4)) }
+    let sex:f32=if p.feminine { 0.91 } else { 0.09 }
+    inputs.push(sex)
+    inputs.push(1.0-sex)
+    let a=kin.next_float()*0.21
+    let b=kin.next_float()*0.18
+    let c=kin.next_float()*(1.0-a-b)
+    for v in [a,b,c,1.0-a-b-c] { inputs.push(v) }
+    let out=d.net.run(inputs)
+    let power:f32=0.0
+    for i in 0..d.slots.len() {
+        let v:f32=0.0
+        let norm:f32=0.0
+        for j in 0..out.len() {
+            let w=d.rows[i*out.len()+j]
+            v+=w*out[j]
+            norm+=w*w
+        }
+        let k=d.slots[i]
+        let value=be.core.clamp(0.54*p.identity[k]+0.86*v/std.f32.sqrt(0.01+norm),-2.35,2.35)
+        p.identity[k]=value
+        power+=value*value
+    }
+    if power>91.0 {
+        let scale=std.f32.sqrt(91.0/power)
+        for k in d.slots { p.identity[k]*=scale }
+    }
+}
+
+pub fn Resident.shape(p:Resident,m:Model) -> Shape {
+    let s=m.shape(p.identity)
+    let head=m.joint("head") ?? return s
+    let hips=m.joint("hips") ?? return s
+    let age=be.core.saturate((p.age.to_f32()-29.0)/54.0)
+    let face=s.joints[head]
+    let waist=s.joints[hips]
+    let skin=m.group("skin") ?? return s
+    for i in 0..s.vertices.len() {
+        if !m.in_group(i,skin) { continue }
+        let q=s.vertices[i]
+        let v=q.sub(face)
+        let side=be.core.saturate((be.core.abs(v.x)-0.008)/0.03)
+        let cheek=be.core.saturate(1.0-be.core.abs(v.y-0.025)*21.0)*be.core.saturate(v.z*17.0)*side
+        let middle=be.core.saturate(1.0-be.core.abs(q.y-waist.y-0.13)*2.9)*be.core.saturate((0.24-be.core.abs(q.x))*13.0)
+        s.vertices[i].x+=middle*q.x*p.weight*0.165+cheek*(p.asymmetry+v.x*p.weight*0.07)
+        s.vertices[i].z+=middle*(q.z-waist.z)*p.weight*0.21
+        s.vertices[i].y-=cheek*0.0045*age
+    }
+    s
+}

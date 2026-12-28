@@ -1,0 +1,173 @@
+namespace be.human
+
+@derive(Copy,Eq)
+pub enum Cut { Straight,Wavy,Curly,Coily,Afro,Braids,Locs,Buzz,Fade,Bald,Ponytail,Bun,Long }
+pub const CUTS:[Cut;13] = [.Straight,.Wavy,.Curly,.Coily,.Afro,.Braids,.Locs,.Buzz,.Fade,.Bald,.Ponytail,.Bun,.Long]
+
+@derive(Copy)
+pub struct Fibre { pub tangent:be.core.Vec3,pub along:f32,pub id:u32,pub free:f32 }
+pub struct Groom {
+    pub points:Vec<be.core.Vec3> = []
+    pub fibres:Vec<Fibre> = []
+    pub indices:Vec<u32> = []
+    /// One colour per triangle, sRGB.
+    pub colours:Vec<u32> = []
+}
+
+priv fn vec(x:f32,y:f32,z:f32) -> be.core.Vec3 { be.core.Vec3.new(x,y,z) }
+
+priv fn Groom.strip(mut g:Groom,p:be.core.Vec3,half:be.core.Vec3,tangent:be.core.Vec3,t:f32,id:u32,free:f32,col:u32) {
+    let k=g.points.len().to_u32()
+    g.points.push(p.sub(half))
+    g.points.push(p.add(half))
+    for _ in 0..2u64 { g.fibres.push(Fibre {tangent:tangent.normalize(),along:t,id,free}) }
+    if t>0.0 {
+        for v in [k-2,k-1,k,k,k-1,k+1] { g.indices.push(v) }
+        for _ in 0..2u64 { g.colours.push(col) }
+    }
+}
+
+priv fn Groom.line(mut g:Groom,a:be.core.Vec3,b:be.core.Vec3,w:f32,col:u32) {
+    let v=b.sub(a)
+    let side=vec(-v.y,v.x,0.0).normalize().scale(w)
+    let id=g.points.len().to_u32()
+    g.strip(a,side,v,0.0,id,0.0,col)
+    g.strip(b,side,v,1.0,id,0.0,col)
+}
+
+priv fn Groom.details(mut g:Groom,m:Model,s:Shape,p:Resident,seed:u32,lod:u64,base:u32) {
+    let rng=be.core.Random.seeded(seed.to_i64())
+    for name in ["left_eye","right_eye"] {
+        let .Some(joint)=m.joint(name) else { return }
+        let eye=s.joints[joint]
+        let sign:f32=if eye.x>0.0 { 1.0 } else { -1.0 }
+        let n:u64=if lod==2 { 3 } else { 10 }
+        for i in 0..=n {
+            let t=i.to_f32()/n.to_f32()
+            let arc=be.core.sin(t*be.core.PI)
+            let x=(t-0.5)*0.043*sign
+            let side=vec(0.0,0.0029-0.0018*t,0.0)
+            g.strip(eye.add(vec(x,0.017+arc*0.005,0.024-0.02*t*t)),side,vec(sign,0.0,0.0),t,seed,0.0,base)
+        }
+        if lod<2 {
+            for i in 0..=n {
+                let t=i.to_f32()/n.to_f32()
+                let arc=be.core.sin(t*be.core.PI)
+                let x=(t-0.5)*0.043*sign
+                let lash=eye.add(vec(x*0.65,0.004*arc,0.014-0.005*(t-0.5)*(t-0.5)))
+                g.strip(lash,vec(0.0,if p.makeup { 0.0011 } else { 0.00055 },0.0),vec(sign,0.0,0.0),t,seed+1,0.0,0x291c1a)
+            }
+        }
+        if p.glasses {
+            let count:u64=if lod==2 { 8 } else { 22 }
+            for i in 0..=count {
+                let t=i.to_f32()/count.to_f32()
+                let a=t*be.core.TAU
+                let v=vec(be.core.cos(a),be.core.sin(a),0.0)
+                g.strip(eye.add(vec(v.x*0.026,0.018*v.y,0.035)),v.scale(0.00155),vec(-v.y,v.x,0.0),t,seed,0.0,0x392e2a)
+            }
+            g.line(eye.add(vec(sign*0.026,0.004,0.035)),eye.add(vec(sign*0.051,0.0,-0.064)),0.0015,0x392e2a)
+            g.line(eye.add(vec(-sign*0.026,0.004,0.035)),vec(0.0,eye.y+0.006,eye.z+0.036),0.0014,0x392e2a)
+        }
+    }
+    if lod==2 { return }
+    let .Some(chin)=m.group("chin_region") else { return }
+    let .Some(lip)=m.group("lower_lip_region") else { return }
+    let .Some(cheek)=m.group(if seed%2==0 { "left_cheek_region" } else { "right_cheek_region" }) else { return }
+    let .Some(other)=m.group(if seed%2!=0 { "left_cheek_region" } else { "right_cheek_region" }) else { return }
+    let beard = !p.feminine && p.age>18 && seed%3!=0
+    let count:u32=0
+    let whiskers:u32=0
+    for i in 0..s.vertices.len() {
+        let v=s.vertices[i]
+        if beard && m.in_group(i,chin) && whiskers<140 && rng.next_float()<0.48 {
+            let end=v.add(vec(0.0006,-(if seed%2==0 { 0.003 } else { 0.011+rng.next_float()*0.009 }),0.003))
+            g.line(v,end,0.0011,if rng.next_float()<p.grey { 0xb6aaa1 } else { base })
+            whiskers+=1
+        }
+        if p.makeup && m.in_group(i,lip) && rng.next_float()<0.19 && whiskers<200 {
+            g.line(v,v.add(vec(0.001,0.001,0.001)),0.001,0x9c4145)
+            whiskers+=1
+        }
+        if count>=p.freckles+2 || !(m.in_group(i,cheek) || m.in_group(i,other)) || rng.next_float()>0.14 { continue }
+        let a=v.add(vec(0.0,0.0,0.0009))
+        if count==0 {
+            if p.scar { g.line(a,a.add(vec(0.008,-0.012,0.002)),0.00065,0xab7464) }
+        } else if count==1 {
+            if p.mole { g.line(a,a.add(vec(0.0,0.0028,0.0)),0.00135,0x45271f) }
+        } else { g.line(a,a.add(vec(0.0,0.0012,0.0)),0.00058,0x87523c) }
+        count+=1
+    }
+}
+
+/// Sample the person's crown rather than placing a fixed shell at world height.
+/// The outer ribbons follow a swept part and peel away below the occiput.
+pub fn groom(m:Model,s:Shape,p:Resident,cut:Cut,lod:u64,seed:u32) -> Groom {
+    let g=Groom {}
+    let eye=s.joints[m.joint("left_eye") ?? return g]
+    let skull=s.joints[m.joint("head") ?? return g]
+    let centre=vec(skull.x,eye.y-0.006,eye.z-0.076)
+    let height:f32=0.09
+    let wide:f32=0.077
+    for v in s.vertices {
+        height=be.core.max(height,v.y-centre.y)
+        if v.y>eye.y+0.006 { wide=be.core.max(wide,be.core.abs(v.x-centre.x)) }
+    }
+    let rng=be.core.Random.seeded(seed.to_i64())
+    let base=[0x211916u32,0x19161a,0x31201b,0x412b20,0x231d1b,0x573726,0x181719,0x926740][rng.next().to_u64()%8]
+    g.details(m,s,p,seed,lod,base)
+    if cut==.Bald { return g }
+    let close=cut==.Buzz || cut==.Fade
+    let tied=cut==.Ponytail || cut==.Bun
+    let rope=cut==.Locs || cut==.Braids
+    let volume:f32=match cut { .Afro=>0.072, .Curly=>0.034, .Coily=>0.024, .Buzz=>0.003, .Fade=>0.008, _=>0.014 }
+    let length:f32=match cut { .Long=>0.31,.Braids=>0.26,.Locs=>0.19,.Wavy=>0.145,.Straight=>0.086,_=>0.0 }
+    let freq:f32=match cut { .Coily=>57.0,.Curly=>35.0,.Wavy=>13.0,.Afro=>49.0,.Braids=>62.0,_=>0.0 }
+    let locks:u64=if lod==2 { 16 } else if lod==1 { 44 } else { 96 }
+    let steps:u64=if lod==2 { 5 } else if lod==1 { 13 } else { 23 }
+    let part=if seed%2==0 { 0.26f32 } else { -0.26 }
+    let recess=be.core.saturate((p.age.to_f32()-32.0)/47.0)
+    for i in 0..locks {
+        let a=be.core.TAU*i.to_f32()/locks.to_f32()
+        let front=be.core.cos(a)
+        let phase=rng.next_float()*be.core.TAU
+        let end=1.78-0.82*front-0.14*recess+(if cut==.Fade { -0.3 } else { 0.0 })
+        let tail=length*be.core.saturate((0.84-front)*4.0)*(0.86+0.24*rng.next_float())
+        let tint=if rng.next_float()<p.grey { 0xb4aea5 } else if i%4==0 { ((base>>1)&0x7f7f7f)+0x080706 } else { base }
+        let prev=centre
+        for j in 0..=steps {
+            let t=j.to_f32()/steps.to_f32()
+            let u=be.core.min(1.0,t*(if tail>0.0 { 1.65 } else { 1.0 }))
+            let free=be.core.saturate((t-0.606)*2.54)
+            let angle=a+part*(1.0-u)
+            let outward=vec(be.core.sin(angle),0.0,be.core.cos(angle))
+            let around=vec(outward.z,0.0,-outward.x)
+            let phi=u*end
+            let wave=if freq>0.0 { be.core.sin(phase+t*freq)*0.005*u } else { 0.0 }
+            let size=volume*(1.0+0.14*be.core.sin(phase))*if cut==.Fade { 1.0-u } else { 1.0 }
+            let radius=be.core.sin(phi)*(wide+size+0.003)+wave
+            let v=centre.add(vec(outward.x*radius,be.core.cos(phi)*(height+size+0.004)-tail*free,outward.z*(radius+0.012*be.core.sin(phi))-0.024*free*tail))
+            v.x+=part*(1.0-u)*0.06
+            if tail>0.0 { v=v.add(outward.scale(free*0.025)).add(around.scale(wave)) }
+            let w=be.core.max(0.0007,radius*3.85/locks.to_f32())*(if rope && free>0.0 { 0.84 } else { 1.0 })
+            let tangent=if j==0 { outward } else { v.sub(prev) }
+            g.strip(v,around.scale(w),tangent,t,i.to_u32(),if close { 0.0 } else { free*tail*3.0 },tint)
+            prev=v
+        }
+    }
+    if tied {
+        let n:u64=if lod==2 { 6 } else { 13 }
+        let sections:u64=if lod==2 { 4 } else { 11 }
+        for i in 0..n {
+            let a=be.core.TAU*i.to_f32()/n.to_f32()
+            for j in 0..=sections {
+                let t=j.to_f32()/sections.to_f32()
+                let bun=cut==.Bun
+                let r:f32=if bun { 0.044*be.core.sin(t*be.core.PI) } else { 0.026-0.016*t }
+                let v=centre.add(vec(r*be.core.cos(a),0.088-(if bun { 0.09 } else { 0.31 })*t,r*be.core.sin(a)-0.088-0.041*t))
+                g.strip(v,vec(-be.core.sin(a),0.0,be.core.cos(a)).scale(3.6*r/n.to_f32()),vec(0.0,-1.0,-0.14),t,500+i.to_u32(),if bun { 0.0 } else { t*t },base)
+            }
+        }
+    }
+    g
+}

@@ -1,0 +1,99 @@
+namespace be.human
+
+test "a thousand residents stay inside the prior and have different facial geometry" {
+    provide { std.sys.Host } {
+        let root="assets/human"
+        let real=std.sys.Fs.exists("$root/body.behuman")?
+        let m=Model.load(std.sys.Fs.read(if real { "$root/body.behuman" } else { "engine/human/fixtures/body.behuman" })?)?
+        let decoders:Vec<Decoder> = []
+        if real && std.sys.Fs.exists("$root/face_map.bin")? && std.sys.Fs.exists("$root/people.benet")? {
+            decoders.push(Decoder.new(m,Net.load(std.sys.Fs.read("$root/people.benet")?)?,std.sys.Fs.read("$root/face_map.bin")?)?)
+        }
+        let nose=m.group("nose_region")
+        let temple=m.group("left_cheek_region")
+        let ids:Vec<u64> = []
+        if real {
+            for i in 0..m.vertex_count() {
+                if (m.in_group(i,nose ?? 0) || m.in_group(i,temple ?? 0)) && i%23==0 { ids.push(i) }
+            }
+            assert ids.len()>10
+        }
+        // Evaluate the linear GNM shape at the probes only. Precompute unit
+        // responses once so a thousand samples do not decode 37M vertices.
+        let basis:Vec<Vec<be.core.Vec3>> = []
+        let neutral=m.shape([])
+        let left=m.joint("left_eye") ?? 0
+        let right=m.joint("right_eye") ?? 0
+        if real {
+            for j in 0..m.identity_names.len() {
+                let one=Vec.filled<f32>(m.identity_names.len(),0.0)
+                one[j]=1.0
+                let response=m.shape(one)
+                let row:Vec<be.core.Vec3> = []
+                let change=response.joints[left].sub(neutral.joints[left]).add(response.joints[right].sub(neutral.joints[right])).scale(0.5)
+                for k in ids { row.push(response.vertices[k].sub(neutral.vertices[k]).sub(change)) }
+                basis.push(row)
+            }
+        }
+        let records:Vec<Vec<be.core.Vec3>> = []
+        let min:f32=1000.0
+        let related:f32=0.0
+        let others:f32=0.0
+        for i in 0..1000u64 {
+            let id=i.to_u32()
+            let p=resident(m,72,id,id/4)
+            let q=resident(m,72,id,id/4)
+            for d in decoders { d.refine(mut p,72,id,id/4); if i<3 { d.refine(mut q,72,id,id/4) } }
+            assert (i>=3 || p.identity==q.identity) && p.tone>0.0 && p.tone<1.0
+            let power:f32=0.0
+            for j in 0..p.identity.len() {
+                let v=p.identity[j]
+                assert be.core.abs(v)<=2.351
+                if m.identity_names[j].starts_with("face_") { power+=v*v }
+            }
+            assert power<91.01 || decoders.is_empty()
+            if !real { continue }
+            let eye=neutral.joints[m.joint("left_eye") ?? 0].add(neutral.joints[m.joint("right_eye") ?? 0]).scale(0.5)
+            let sample:Vec<be.core.Vec3> = []
+            for t in 0..ids.len() {
+                let v=neutral.vertices[ids[t]].sub(eye)
+                for k in 0..basis.len() { v=v.add(basis[k][t].scale(p.identity[k])) }
+                assert v.length()<0.185
+                sample.push(v)
+            }
+            for j in 0..i {
+                let sum:f32=0.0
+                for k in 0..sample.len() { sum+=sample[k].sub(records[j][k]).lengthsq() }
+                let mm=1000.0*std.f32.sqrt(sum/sample.len().to_f32())
+                min=be.core.min(min,mm)
+                if i%4==1 && j+1==i { related+=mm }
+                if i%4==1 && j+3==i { others+=mm }
+            }
+            records.push(sample)
+        }
+        if real {
+            assert min>0.12 && related<others
+            let _ = dbg(min)
+            let _ = dbg(related/250.0)
+            let _ = dbg(others/249.0)
+        }
+    }
+}
+
+test "each haircut fits the near and distant triangle budgets" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("assets/human/body.behuman")? { return }
+        let m=Model.load(std.sys.Fs.read("assets/human/body.behuman")?)?
+        let p=resident(m,123,1,0)
+        p.glasses=true
+        let s=p.shape(m)
+        for cut in CUTS {
+            for lod in 0..3u64 {
+                let g=groom(m,s,p,cut,lod,123)
+                assert g.indices.len()>0
+                assert g.indices.len()/3 < (if lod==2 { 300 } else { 6000 })
+                for i in g.indices { assert i.to_u64()<g.points.len() }
+            }
+        }
+    }
+}
