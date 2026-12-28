@@ -187,7 +187,7 @@ float4 big_lift(constant Waves& b, float2 p, float t, float depth, float size, t
 
 // Same sums as be.water.Swell.at.
 struct SwellAt { float eta; float breaking; float foam; float swash; };
-SwellAt swell_at(constant Waves& b, float2 p, float t, float depth, float arrival) {
+SwellAt swell_at(constant Waves& b, float2 p, float t, float depth, float arrival, float sharp) {
     SwellAt r; r.eta = 0; r.breaking = 0; r.foam = 0; r.swash = 0;
     float amp = b.i0.z, w = b.i0.w;
     // Bilinear sampling mixes reachable cells with sheltered ones (1e9): the share of the latter fades the swell out smoothly.
@@ -197,19 +197,23 @@ SwellAt swell_at(constant Waves& b, float2 p, float t, float depth, float arriva
     amp *= reach;
     float d = max(depth, 0.02);
     float shoal = sqrt((0.5 * phase_speed(w, 200.0)) / (group_ratio(w, d) * phase_speed(w, d)));
-    float wobble = 0.3 * (0.6 * sin(0.0061 * p.x + 0.0043 * p.y + b.i1.x) + 0.4 * sin(-0.0037 * p.x + 0.0071 * p.y + b.i1.y));
+    float wobble = 0.35 * (0.6 * sin(0.0061 * p.x + 0.0043 * p.y + b.i1.x) + 0.4 * sin(-0.0037 * p.x + 0.0071 * p.y + b.i1.y))
+                 + 0.12 * (0.5 * sin(0.031 * p.x + 0.047 * p.y + b.i1.z) + 0.5 * sin(-0.052 * p.x + 0.021 * p.y + b.i1.w));
     float cycle = (t - arrival) * w / 6.2831853 + wobble;
     float set = 0.72 + 0.28 * sin((t - arrival) * w / 6.0 + 6.0 * (0.6 * sin(0.0021 * p.x + 0.0017 * p.y + b.i1.z) + 0.4 * sin(-0.0013 * p.x + 0.0023 * p.y + b.i1.w)));
     float a0 = amp * set * shoal;
-    float limit = 0.4 * d;
+    // Sand bars: the break comes a little earlier here and later there, so the fronts are uneven.
+    float limit = 0.4 * d * (1.0 + 0.3 * (0.5 * sin(0.037 * p.x + 0.011 * p.y + b.i1.x) + 0.5 * sin(-0.023 * p.x + 0.043 * p.y + b.i1.y)));
     float breaking = smoothstep(0.55, 1.0, a0 / max(limit, 0.02)) * smoothstep(0.0, 0.1, depth);
     float a = min(a0, limit) * smoothstep(0.0, 0.15, depth);
     float u = fract(cycle);
-    float front = mix(0.5, 0.12, breaking);
+    // The mesh can't show a face steeper than a few of its squares, so the vertices get a softer front and the pixels the sharp one.
+    float front = mix(0.5, mix(0.3, 0.1, sharp), breaking);
     float v = u < 1.0 - front ? 1.0 - smoothstep(0.0, 1.0, u / (1.0 - front)) : smoothstep(0.0, 1.0, (u - (1.0 - front)) / front);
     r.eta = a * (2.0 * v - 1.0);
     r.breaking = breaking;
-    r.foam = breaking * exp(-u * 5.0);
+    // White on the crest and behind it, and on the face as it rises to the crest: 1 at both ends of the cycle, so no seam.
+    r.foam = breaking * (u < 0.5 ? max(exp(-u * 5.0) - 0.082, 0.0) / 0.918 : smoothstep(1.0 - 2.0 * mix(0.3, 0.1, sharp), 1.0, u));
     float run = (0.18 + 0.5 * a0) * smoothstep(1.4, 0.25, depth);
     float tongue = u < 0.92 ? (1.0 - u / 0.92) * (1.0 - u / 0.92) : smoothstep(0.92, 1.0, u);
     r.swash = run * tongue;
@@ -228,7 +232,7 @@ float arrival_at(texture2d<float> tau, constant Waves& b, float2 p) {
 }
 
 float swell_eta(constant Waves& b, texture2d<float> field, texture2d<float> tau, constant SeaP& s, float2 p, float t) {
-    SwellAt q = swell_at(b, p, t, depth_at(field, s, p), arrival_at(tau, b, p));
+    SwellAt q = swell_at(b, p, t, depth_at(field, s, p), arrival_at(tau, b, p), 0.0);
     return q.eta + q.swash;
 }
 
@@ -269,8 +273,8 @@ vertex SOut vs_sea(uint vid [[vertex_id]], constant Frame& f [[buffer(4)]], cons
     }
     float arr = arrival_at(tau, b, p);
     // Out where it's deep the swell has no shore to show itself against: one wave of it, no slopes to take.
-    SwellAt sw = swell_at(b, p, t, depth, arr);
-    bool near_shore = depth < 40.0;
+    SwellAt sw = swell_at(b, p, t, depth, arr, 0.0);
+    bool near_shore = depth >= 8.0 && depth < 40.0;   // closer in, the pixels take the swell's slope
     float e = max(size, 1.0);
     float e0 = sw.eta + sw.swash;
     float ex = near_shore ? swell_eta(b, field, tau, s, p + float2(e, 0), t) - e0 : 0.0;
@@ -343,12 +347,23 @@ fragment float4 fs_sea(SOut in [[stage_in]], constant Frame& f [[buffer(0)]], co
     float wet = (film <= 0.0 && b.i0.z > 0.0) ? smoothstep(swell_hi, swell_hi * 0.35, bed) * smoothstep(-0.02, 0.0, film + 0.02) : 0.0;
     wet = (film <= 0.0 && b.i0.z > 0.0) ? smoothstep(swell_hi, swell_hi * 0.35, bed) : 0.0;
     if (film <= 0.0 && wet <= 0.01) discard_fragment();
+    // The swell's foam and slope per pixel, so that its edges and its steep face aren't the mesh's.
+    SwellAt sq; sq.eta = 0; sq.breaking = 0; sq.foam = 0; sq.swash = 0;
+    float2 sslope = float2(0);
+    if ((int(b.i3.y) & 16) == 0 && depth < 8.0) {
+        sq = swell_at(b, in.wxz, t, depth, arrival_at(tauf, b, in.wxz), 1.0);
+        // The sharp face of a breaking wave, as a slope per pixel.
+        float2 qx = in.wxz + float2(1.0, 0), qz = in.wxz + float2(0, 1.0);
+        SwellAt ax = swell_at(b, qx, t, depth_at(field, s, qx), arrival_at(tauf, b, qx), 1.0);
+        SwellAt az = swell_at(b, qz, t, depth_at(field, s, qz), arrival_at(tauf, b, qz), 1.0);
+        sslope = float2(ax.eta + ax.swash - sq.eta - sq.swash, az.eta + az.swash - sq.eta - sq.swash);
+    }
     float away = distance(in.world, f.cam.xyz);
     float foot = length(fwidth(in.wxz));
     float lost;
     float2 sm = float2(0); lost = 0.0;
     if ((int(b.i3.y) & 8) == 0 && away < 400.0) sm = small_slope(b, in.wxz, t, foot, lost);
-    float2 sl = in.slope + sm * (1.0 - smoothstep(80.0, 700.0, away) * 0.6);
+    float2 sl = in.slope + sslope + sm * (1.0 - smoothstep(80.0, 700.0, away) * 0.6);
     float3 nw = normalize(float3(-sl.x, 1.0, -sl.y));
     float3 n = normalize(float3(s.c.x * nw.x + s.c.y * nw.z, nw.y, s.c.z * nw.x + s.c.w * nw.z));
     float3 v = normalize(f.cam.xyz - in.world);
@@ -358,16 +373,14 @@ fragment float4 fs_sea(SOut in [[stage_in]], constant Frame& f [[buffer(0)]], co
     Maps mp = { past, hdepth, cube, heaven };
     float3 mirrored = water_mirror(in.world, n, v, rough, in.clip.xy, f, mp, b);
 
-    float3 shallow = float3(0.035, 0.30, 0.26), deep = float3(0.008, 0.075, 0.15);
+    float3 shallow = float3(0.02, 0.42, 0.40), deep = float3(0.006, 0.10, 0.22);
     float3 body = mix(shallow, deep, smoothstep(0.5, 16.0, depth));
     float3 amb = ambient_light(float3(0, 1, 0), f);
     float3 lit = amb * 0.9 + f.sun_color.rgb * 0.10 * saturate(f.sun_dir.y);
     float edge = smoothstep(0.0, 0.06, film);
-    float a_body = (1.0 - exp(-film * 0.55)) * edge;
+    float a_body = (1.0 - exp(-film * 0.85)) * edge;
     // Foam: whitecaps, the surf's bore and trail, a lace of froth in the thin water at the shore.
     // The swell's foam per pixel, so that its edges aren't the mesh's.
-    SwellAt sq; sq.eta = 0; sq.breaking = 0; sq.foam = 0; sq.swash = 0;
-    if ((int(b.i3.y) & 16) == 0 && depth < 8.0) sq = swell_at(b, in.wxz, t, depth, arrival_at(tauf, b, in.wxz));
     float surf = max(in.foam.x, sq.foam);
     float thin = (1.0 - smoothstep(0.02, 0.16, film)) * smoothstep(0.0, 0.3, sq.swash + sq.foam + 0.1 * in.shape.w);
     float foam = 0.0;
