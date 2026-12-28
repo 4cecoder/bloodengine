@@ -8,3 +8,4 @@ Real surfaces and plants, made into engine files by `tools/scan`. Only sources w
 | damp_beach_sand_02.pic, damp_beach_sand_02_n.pic | Poly Haven, "Damp Beach Sand 02" (Diffuse and nor_gl, 1k), 512 | CC0 |
 | aerial_beach_01.pic | Poly Haven, "Aerial Beach 01" (Diffuse, 1k), 256 | CC0 |
 | island_tree_02.plant, island_tree_02_{leaf,leaf_n,leaf_r,trunk,trunk_n,trunk_r,twig,twig_n,twig_r}.pic | Poly Haven, "Island Tree 02" (glTF and the diffuse, nor_gl and arm pictures, 1k), made with tools/scan/plant.py (three levels, about 40 thousand, 10 thousand and 2 thousand triangles; leaf cut-outs from the leaf photograph's dark background) and picture.py (1024 for colour, 512 for normals and roughness) | CC0 |
+| hair.bpic | Drawn by `tools/scan/hair_atlas.py` (our own script, no outside pictures): eight tiles of strands, alpha, strand number, height in the lock and direction | Ours, MIT like the rest of the engine |

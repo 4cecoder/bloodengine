@@ -4,11 +4,16 @@ namespace be.human
 pub enum Cut { Straight,Wavy,Curly,Coily,Afro,Braids,Locs,Buzz,Fade,Bald,Ponytail,Bun,Long }
 pub const CUTS:[Cut;13] = [.Straight,.Wavy,.Curly,.Coily,.Afro,.Braids,.Locs,.Buzz,.Fade,.Bald,.Ponytail,.Bun,.Long]
 
+/// What a vertex knows about the strand it belongs to. `tangent`, `along`, `id` and `free` are what the movement of hair reads;
+/// the rest is for the shader (see `be.render.HAIR_FLOATS`): `across` is -1 or 1 at the two edges of a ribbon, `depth` 0 against the
+/// scalp to 1 outermost, `kind` 0 a card, 1 the scalp's shell, 2 a loose fibre, 3 stubble, 4 a rope, 5 a brow or lash.
 @derive(Copy)
-pub struct Fibre { pub tangent:be.core.Vec3,pub along:f32,pub id:u32,pub free:f32 }
+pub struct Fibre { pub tangent:be.core.Vec3,pub along:f32,pub id:u32,pub free:f32,pub across:f32,pub depth:f32,pub kind:f32,pub width:f32,pub length:f32 }
 pub struct Groom {
     pub points:Vec<be.core.Vec3> = []
     pub fibres:Vec<Fibre> = []
+    /// The way the hair as a whole faces at each vertex (out from the head), for light that wraps round it.
+    pub normals:Vec<be.core.Vec3> = []
     pub indices:Vec<u32> = []
     /// One colour per triangle, sRGB.
     pub colours:Vec<u32> = []
@@ -16,42 +21,182 @@ pub struct Groom {
 
 priv fn vec(x:f32,y:f32,z:f32) -> be.core.Vec3 { be.core.Vec3.new(x,y,z) }
 
-priv fn Groom.strip(mut g:Groom,p:be.core.Vec3,half:be.core.Vec3,tangent:be.core.Vec3,t:f32,id:u32,free:f32,col:u32) {
-    let k=g.points.len().to_u32()
-    g.points.push(p.sub(half))
-    g.points.push(p.add(half))
-    for _ in 0..2u64 { g.fibres.push(Fibre {tangent:tangent.normalize(),along:t,id,free}) }
+/// What a strip of vertices is: its strand number, depth, kind, width and length in metres, and colour.
+@derive(Copy)
+priv struct Ink { id:u32,depth:f32,kind:f32,width:f32,length:f32,col:u32 }
+priv fn ink(id:u32,depth:f32,kind:f32,width:f32,length:f32,col:u32) -> Ink { Ink {id,depth,kind,width,length,col} }
+
+priv fn Groom.vert(mut g:Groom,p:be.core.Vec3,n:be.core.Vec3,tangent:be.core.Vec3,t:f32,free:f32,across:f32,k:Ink) {
+    g.points.push(p)
+    g.normals.push(n.normalize())
+    g.fibres.push(Fibre {tangent:tangent.normalize(),along:t,id:k.id,free,across,depth:k.depth,kind:k.kind,width:k.width,length:k.length})
+}
+
+/// Two vertices across a ribbon at one place along it. The ribbon's triangles join each pair to the pair before it.
+priv fn Groom.strip(mut g:Groom,p:be.core.Vec3,half:be.core.Vec3,n:be.core.Vec3,tangent:be.core.Vec3,t:f32,free:f32,k:Ink) {
+    let first=g.points.len().to_u32()
+    g.vert(p.sub(half),n,tangent,t,free,-1.0,k)
+    g.vert(p.add(half),n,tangent,t,free,1.0,k)
     if t>0.0 {
-        for v in [k-2,k-1,k,k,k-1,k+1] { g.indices.push(v) }
-        for _ in 0..2u64 { g.colours.push(col) }
+        for v in [first-2,first-1,first,first,first-1,first+1] { g.indices.push(v) }
+        for _ in 0..2u64 { g.colours.push(k.col) }
     }
 }
 
 priv fn Groom.line(mut g:Groom,a:be.core.Vec3,b:be.core.Vec3,w:f32,col:u32) {
     let v=b.sub(a)
     let side=vec(v.y,-v.x,0.0).normalize().scale(w)
-    let id=g.points.len().to_u32()
-    g.strip(a,side,v,0.0,id,0.0,col)
-    g.strip(b,side,v,1.0,id,0.0,col)
+    let k=ink(g.points.len().to_u32(),1.0,4.0,w*2.0,0.0,col)
+    g.strip(a,side,vec(0.0,0.0,1.0),v,0.0,0.0,k)
+    g.strip(b,side,vec(0.0,0.0,1.0),v,1.0,0.0,k)
+}
+
+/// The skull the hair grows on: a centre, half-height, half-width and half-depth, where the parting and the whorl lie.
+@derive(Copy)
+priv struct Skull { c:be.core.Vec3,h:f32,w:f32,d:f32,part:f32,recess:f32 }
+
+/// A point on the skull at azimuth `a` (0 is the front, +z) and `phi` from the crown, lifted `off` metres.
+priv fn Skull.at(k:Skull,a:f32,phi:f32,off:f32) -> be.core.Vec3 {
+    let r=be.core.sin(phi)
+    k.c.add(vec(be.core.sin(a)*r*(k.w+off),be.core.cos(phi)*(k.h+off),be.core.cos(a)*r*(k.d+off)))
+}
+
+/// Where the hairline is at azimuth `a`, as `phi`: low at the nape and the sides, high on the forehead, receding with age.
+priv fn Skull.end(k:Skull,a:f32) -> f32 {
+    1.82-0.69*be.core.cos(a)-0.105*k.recess+0.026*be.core.sin(5.0*a+k.part)+0.017*be.core.sin(9.0*a)
+}
+
+priv fn Skull.normal(k:Skull,p:be.core.Vec3) -> be.core.Vec3 {
+    let q=p.sub(k.c)
+    vec(q.x/(k.w*k.w),be.core.clamp(q.y,-0.7*k.h,k.h)/(k.h*k.h),q.z/(k.d*k.d)).normalize()
+}
+
+/// Where one lock lies: its root, how thick it is, how far it hangs past the hairline, and how it waves.
+@derive(Copy)
+priv struct Lock { a:f32,phi0:f32,depth:f32,w:f32,hang:f32,phase:f32,roll:f32,id:u32 }
+
+/// How a cut grows: lift off the skull, waves (amplitude in metres, then radians a metre), and the whorl at the crown.
+@derive(Copy)
+priv struct Style { volume:f32,amp:f32,freq:f32,whorl:f32 }
+
+priv struct Path { at:Vec<be.core.Vec3>,out:Vec<be.core.Vec3>,free:Vec<f32>,length:f32 }
+
+/// A lock's course: down the skull from its root to the hairline, following the part and the whorl, then hanging.
+priv fn path(k:Skull,c:Lock,st:Style,hn:u64,tn:u64,base:f32) -> Path {
+    let p=Path {at:[],out:[],free:[],length:0.0}
+    let front=be.core.cos(c.a)
+    let end=k.end(c.a)
+    let span=be.core.max(0.05,end-c.phi0)
+    let hang=c.hang*be.core.saturate((0.84-front)*4.0)
+    let off=base+c.depth*(0.007+st.volume)
+    let walked:f32=0.0
+    let prev=vec(0.0,0.0,0.0)
+    let last_a=c.a
+    let last_out=vec(0.0,0.0,1.0)
+    for j in 0..=hn {
+        let u=j.to_f32()/hn.to_f32()
+        let phi=c.phi0+span*u
+        let g=phi/end
+        let a=c.a+k.part*(1.0-g)+st.whorl*(1.0-g)*(1.0-g)*be.core.sin(c.a)
+        let out=vec(be.core.sin(a),0.0,be.core.cos(a))
+        let around=vec(out.z,0.0,-out.x)
+        let wave=if st.freq>0.0 { be.core.sin(c.phase+walked*st.freq)*st.amp*(0.3+0.7*u) } else { 0.0 }
+        let lift=if st.freq>0.0 { 0.55*be.core.cos(c.phase+walked*st.freq)*st.amp*u } else { 0.0 }
+        let v=k.at(a,phi,off+lift).add(around.scale(wave))
+        if j>0 { walked+=v.sub(prev).length() }
+        prev=v
+        p.at.push(v)
+        p.out.push(k.normal(v))
+        p.free.push(0.0)
+        last_a=a
+        last_out=out
+    }
+    let root=prev
+    let side=be.core.abs(be.core.sin(last_a))
+    for j in 1..=tn {
+        let s=hang*j.to_f32()/tn.to_f32()
+        let bulge=(0.010+0.016*c.depth+0.012*st.volume*10.0)*(1.0-be.core.exp(-s/0.045))
+        // Over the shoulders at the sides, and behind them at the back.
+        let drape=side*be.core.min(0.07,0.5*be.core.max(0.0,s-0.10))
+        let back=be.core.saturate(-front)*0.05*(s/be.core.max(hang,0.01))
+        let around=vec(last_out.z,0.0,-last_out.x)
+        let wave=if st.freq>0.0 { be.core.sin(c.phase+(walked+s)*st.freq)*st.amp } else { 0.0 }
+        let v=root.add(last_out.scale(bulge+drape)).add(vec(0.0,-s,-back*(1.0-side))).add(around.scale(wave))
+        p.at.push(v)
+        p.out.push(vec(last_out.x,-0.15,last_out.z).normalize())
+        p.free.push(s*3.0)
+    }
+    for j in 1..p.at.len() { p.length+=p.at[j].sub(p.at[j-1]).length() }
+    p
+}
+
+/// A lock as a ribbon down `p`, as wide as `w` at its root, tapering a little towards the tip.
+priv fn Groom.card(mut g:Groom,p:Path,w:f32,roll:f32,depth:f32,id:u32,kind:f32,col:u32) {
+    let n=p.at.len()
+    let k=ink(id,depth,kind,w,p.length,col)
+    let run:f32=0.0
+    for j in 0..n {
+        let t=run/be.core.max(p.length,0.001)
+        if j>0 { run+=p.at[j].sub(p.at[j-1]).length() }
+        let ahead=if j+1<n { p.at[j+1].sub(p.at[j]) } else { p.at[j].sub(p.at[j-1]) }
+        let o=p.out[j]
+        let cr=o.cross(ahead)
+        let around=if cr.length()>0.0001 { cr.normalize() } else { vec(o.z,0.0,-o.x).normalize() }
+        let dir=around.scale(be.core.cos(roll)).add(o.scale(be.core.sin(roll)))
+        let wide=0.5*w*(1.0-0.3*t*t*t)
+        g.strip(p.at[j],dir.scale(wide),o,ahead,t,p.free[j],k)
+    }
+}
+
+/// A rope of hair (a loc, a braid): a tube down `p`, `sides` round.
+priv fn Groom.rope(mut g:Groom,p:Path,radius:f32,sides:u64,id:u32,col:u32) {
+    let n=p.at.len()
+    let k=ink(id,0.7,4.0,radius*2.0,p.length,col)
+    let run:f32=0.0
+    for j in 0..n {
+        let t=run/be.core.max(p.length,0.001)
+        if j>0 { run+=p.at[j].sub(p.at[j-1]).length() }
+        let ahead=(if j+1<n { p.at[j+1].sub(p.at[j]) } else { p.at[j].sub(p.at[j-1]) }).normalize()
+        let o=p.out[j]
+        let side=ahead.cross(o).normalize()
+        let up=side.cross(ahead).normalize()
+        let r=radius*(if t>0.9 { 1.0-(t-0.9)*7.0 } else { 1.0 })
+        for i in 0..=sides {
+            let a=be.core.TAU*i.to_f32()/sides.to_f32()
+            let d=side.scale(be.core.cos(a)).add(up.scale(be.core.sin(a)))
+            let first=g.points.len().to_u32()
+            g.vert(p.at[j].add(d.scale(r)),d,ahead,t,p.free[j],a/be.core.PI-1.0,k)
+            if j>0 && i>0 {
+                let m=sides.to_u32()+1
+                for v in [first-m-1,first-m,first-1,first-1,first-m,first] { g.indices.push(v) }
+                for _ in 0..2u64 { g.colours.push(col) }
+            }
+        }
+    }
 }
 
 priv fn Groom.details(mut g:Groom,m:Model,s:Shape,p:Resident,seed:u32,lod:u64,base:u32) {
     let rng=be.core.Random.seeded(seed.to_i64())
-    // Real brows and lashes, as the viewer grows them: on the triangles of this person's face, so they go where it goes.
+    let dark=((base>>1)&0x7f7f7f)+0x0a0806
     if lod<2 {
+        // Real brows and lashes, as the viewer grows them: on the triangles of this person's face, so they go where it goes.
         let look=BrowLook { thickness:if lod==0 { 0.10+0.05*rng.next_float() } else { 0.05 },length:0.85+0.3*rng.next_float(),lift:0.0,lashes:if lod==0 { 0.14 } else { 0.07 } }
         let strands=m.brows_and_lashes(look,mut rng)
         let .Some(hj)=m.joint("head") else { return }
-        let top=s.joints[hj]
-        let (at,_)=strands.ribbons(s.vertices,m.normals(s.vertices),top.add(vec(0.0,0.0,1.2)),if lod==0 { 0.0020 } else { 0.0028 })
-        let brow=((base>>1)&0x7f7f7f)+0x0a0806
-        for h in 0..strands.count() {
+        let skullj=s.joints[hj]
+        let (at,out)=strands.ribbons(s.vertices,m.normals(s.vertices),skullj.add(vec(0.0,0.0,1.2)),if lod==0 { 0.0020 } else { 0.0028 })
+        let count=strands.count()
+        let brow=dark
+        for h in 0..count {
             let id=(h+4000).to_u32()
+            let k=ink(id,1.0,5.0,0.0012,0.012,brow)
             for q in [0u64,2,3] {
                 let i=(h*4+q)*2
-                let mid=at[i].add(at[i+1]).scale(0.5)
-                let ahead=if q==0 { at[i+4].add(at[i+5]).scale(0.5).sub(mid) } else if q==2 { at[i+2].add(at[i+3]).scale(0.5).sub(mid) } else { mid.sub(at[i-2].add(at[i-1]).scale(0.5)) }
-                g.strip(mid,at[i+1].sub(at[i]).scale(0.5),ahead,q.to_f32()/3.0,id,0.0,brow)
+                let a=at[i]
+                let b=at[i+1]
+                let mid=a.add(b).scale(0.5)
+                let nxt=if q==0 { at[i+4].add(at[i+5]).scale(0.5).sub(mid) } else if q==2 { at[i+2].add(at[i+3]).scale(0.5).sub(mid) } else { mid.sub(at[i-2].add(at[i-1]).scale(0.5)) }
+                g.strip(mid,b.sub(a).scale(0.5),out[i],nxt,q.to_f32()/3.0,0.0,k)
             }
         }
     }
@@ -65,7 +210,7 @@ priv fn Groom.details(mut g:Groom,m:Model,s:Shape,p:Resident,seed:u32,lod:u64,ba
                 let t=i.to_f32()/count.to_f32()
                 let a=t*be.core.TAU
                 let v=vec(be.core.cos(a),be.core.sin(a),0.0)
-                g.strip(eye.add(vec(v.x*0.026,0.018*v.y,0.035)),v.scale(0.00155),vec(-v.y,v.x,0.0),t,seed,0.0,0x392e2a)
+                g.strip(eye.add(vec(v.x*0.026,0.018*v.y,0.035)),v.scale(0.00155),vec(0.0,0.0,1.0),vec(-v.y,v.x,0.0),t,0.0,ink(seed,1.0,4.0,0.003,0.0,0x392e2a))
             }
             g.line(eye.add(vec(sign*0.026,0.004,0.035)),eye.add(vec(sign*0.051,0.0,-0.064)),0.0015,0x392e2a)
             g.line(eye.add(vec(-sign*0.026,0.004,0.035)),vec(0.0,eye.y+0.006,eye.z+0.036),0.0014,0x392e2a)
@@ -75,24 +220,59 @@ priv fn Groom.details(mut g:Groom,m:Model,s:Shape,p:Resident,seed:u32,lod:u64,ba
     let .Some(chin)=m.group("chin_region") else { return }
     let beard = !p.feminine && p.age>18 && seed%3!=0
     if !beard { return }
-    for i in 0..s.vertices.len() {
-        let v=s.vertices[i]
-        if m.in_group(i,chin) && rng.next_float()<0.48 && g.points.len()<4000 {
-            let end=v.add(vec(0.0006,-(if seed%2==0 { 0.003 } else { 0.007+rng.next_float()*0.006 }),0.003))
-            g.line(v,end,0.0011,base)
+    // A beard: short whiskers lying down the chin, jaw and cheek, as long as this man keeps them.
+    let long:f32=match seed%4 { 0=>0.004, 1=>0.008, 2=>0.014, _=>0.021 }
+    let .Some(left)=m.group("left_cheek_region") else { return }
+    let .Some(right)=m.group("right_cheek_region") else { return }
+    let .Some(lj)=m.joint("left_eye") else { return }
+    let eye=s.joints[lj]
+    let skin=m.normals(s.vertices)
+    let density:f32=if lod==0 { 21000.0 } else { 9000.0 }
+    let whiskers:u32=0
+    for t in m.skin_triangles() {
+        let ia=t[0].to_u64()
+        let ib=t[1].to_u64()
+        let ic=t[2].to_u64()
+        let in_chin=m.in_group(ia,chin) && m.in_group(ib,chin) && m.in_group(ic,chin)
+        let in_cheek=(m.in_group(ia,left) || m.in_group(ia,right)) && s.vertices[ia].y<eye.y-0.05
+        if !in_chin && !in_cheek { continue }
+        let a=s.vertices[ia]
+        let e=s.vertices[ib].sub(a)
+        let f=s.vertices[ic].sub(a)
+        let tries=0.5*e.cross(f).length()*density
+        let n=be.core.floor(tries+rng.next_float()).to_u64()
+        for _ in 0..n {
+            let u=rng.next_float()
+            let v=rng.next_float()
+            if u+v>1.0 { u=1.0-u; v=1.0-v }
+            let root=a.add(e.scale(u)).add(f.scale(v))
+            let nrm=skin[ia]
+            let way=vec(0.25*(rng.next_float()-0.5),-1.0,0.3).normalize()
+            let flat=way.sub(nrm.scale(way.dot(nrm))).normalize().add(nrm.scale(0.35)).normalize()
+            let len=long*0.7*(0.6+0.5*rng.next_float())
+            let side=nrm.cross(flat).normalize().scale(0.0007)
+            let id=3000+whiskers
+            let k=ink(id,1.0,2.0,0.0014,len,base)
+            g.strip(root,side,nrm,flat,0.0,0.0,k)
+            g.strip(root.add(flat.scale(len)).add(nrm.scale(len*0.15)),side.scale(0.2),nrm,flat,1.0,0.0,k)
+            whiskers+=1
         }
     }
 }
 
-/// The colour of the hair someone grows, before any grey.
+/// The colour of the hair someone grows, before any grey: mostly dark, as in the town.
 pub fn hair_colour(seed:u32) -> u32 {
     let rng=be.core.Random.seeded(seed.to_i64())
     [0x211916u32,0x19161a,0x31201b,0x412b20,0x231d1b,0x573726,0x181719,0x926740][rng.next().to_u64()%8]
 }
 
-/// Sample the person's crown rather than placing a fixed shell at world height.
-/// The outer ribbons follow a swept part and peel away below the occiput.
-pub fn groom(m:Model,s:Shape,p:Resident,cut:Cut,lod:u64,seed:u32) -> Groom {
+/// Sample the person's crown rather than placing a fixed shell at world height. Locks are overlapping cards that start at
+/// the scalp in rings and follow the part and whorl to the hairline, then hang; a dark shell beneath hides the scalp where they
+/// part. The strands within a card are made by the shader. Short cuts are stubble, curls have loose sprigs, ropes are tubes.
+pub fn groom(m:Model,s:Shape,p:Resident,cut:Cut,lod:u64,seed:u32) -> Groom { groom_coloured(m,s,p,cut,lod,seed,hair_colour(seed)) }
+
+/// The same with the hair's colour given.
+pub fn groom_coloured(m:Model,s:Shape,p:Resident,cut:Cut,lod:u64,seed:u32,base:u32) -> Groom {
     let g=Groom {}
     let eye=s.joints[m.joint("left_eye") ?? return g]
     let skull=s.joints[m.joint("head") ?? return g]
@@ -104,126 +284,231 @@ pub fn groom(m:Model,s:Shape,p:Resident,cut:Cut,lod:u64,seed:u32) -> Groom {
         if v.y>eye.y+0.006 { wide=be.core.max(wide,be.core.abs(v.x-centre.x)) }
     }
     let rng=be.core.Random.seeded(seed.to_i64())
-    let base=hair_colour(seed)
     g.details(m,s,p,seed,lod,base)
     if cut==.Bald { return g }
     let close=cut==.Buzz || cut==.Fade
     let tied=cut==.Ponytail || cut==.Bun
     let rope=cut==.Locs || cut==.Braids
-    let volume:f32=match cut { .Afro=>0.072, .Curly=>0.034, .Coily=>0.024, .Buzz=>0.003, .Fade=>0.008, _=>0.014 }
+    let volume:f32=match cut { .Afro=>0.060, .Curly=>0.030, .Coily=>0.022, .Buzz=>0.0, .Fade=>0.0, _=>0.004 }
     let length:f32=match cut { .Long=>0.31,.Braids=>0.26,.Locs=>0.19,.Wavy=>0.145,.Straight=>0.086,_=>0.0 }
-    let freq:f32=match cut { .Coily=>57.0,.Curly=>35.0,.Wavy=>13.0,.Afro=>49.0,.Braids=>62.0,_=>0.0 }
-    let locks:u64=if lod==2 { 12 } else if lod==1 { 44 } else { 88 }
-    let steps:u64=if lod==2 { 4 } else if lod==1 { 13 } else { 23 }
+    let amp:f32=match cut { .Wavy=>0.006,.Curly=>0.009,.Coily=>0.006,.Afro=>0.009,.Braids=>0.0,.Long=>0.003,_=>0.0 }
+    let freq:f32=match cut { .Wavy=>55.0,.Curly=>150.0,.Coily=>300.0,.Afro=>200.0,.Long=>26.0,_=>0.0 }
     let part=if seed%2==0 { 0.26f32 } else { -0.26 }
     let recess=be.core.saturate((p.age.to_f32()-32.0)/47.0)
-    // A closed underlayer turns down to the actual hairline. Even a large
-    // afro meets the temples, and distant cards cannot expose a bare scalp.
-    let rings:u64=if lod==2 { 4 } else { 10 }
-    let sides:u64=if lod==2 { 12 } else { 32 }
-    let start=g.points.len().to_u32()
-    let under=if p.grey>0.6 { 0x89847d } else { base }
-    for j in 0..=rings {
-        let u=j.to_f32()/rings.to_f32()
-        for i in 0..sides {
-            let a=be.core.TAU*i.to_f32()/sides.to_f32()
-            let x=be.core.sin(a)
-            let z=be.core.cos(a)
-            let end=1.82-0.69*z-0.105*recess+0.026*be.core.sin(5.0*a+part)+0.017*be.core.sin(9.0*a)
-            let phi=u*end
-            let swell=volume*(0.88-0.85*u*u*u*u*u)
-            let r=be.core.sin(phi)
-            let h=be.core.cos(phi)
-            let point=vec(x*r*(wide+0.009+swell),h*(height+0.006+swell),z*r*(0.115+swell))
-            g.points.push(centre.add(point))
-            g.fibres.push(Fibre {tangent:vec(x*h,-r,z*h),along:u,id:i.to_u32(),free:0.0})
-            if j==0 { continue }
-            let b=start+((j-1)*sides+i).to_u32()
-            let c=start+((j-1)*sides+(i+1)%sides).to_u32()
-            let n=sides.to_u32()
-            for v in [b,b+n,c,c,b+n,c+n] { g.indices.push(v) }
-            g.colours.push(under)
-            g.colours.push(under)
+    let k=Skull {c:centre,h:height,w:wide,d:0.115,part,recess}
+    let st=Style {volume,amp,freq,whorl:0.9*(if seed%3==0 { -1.0 } else { 1.0 })}
+    // The shell under it all: dark roots, and the soft hairline of single strands where it ends.
+    let rings:u64=if lod==2 { 2 } else if lod==1 { 6 } else { 8 }
+    let sides:u64=if lod==2 { 8 } else if lod==1 { 20 } else { 28 }
+    // The scalp: the head's own triangles inside the hairline, lifted 1.5 mm along their normals and painted in the hair's colour, so
+    // that no gap between cards or stubble can show skin. Short cuts have a layer of stubble over it at the near level.
+    let skin=m.normals(s.vertices)
+    // Only the nearest level can afford the head's own triangles; the others use a few rings of an ellipsoid.
+    let near_layers:u64=1
+    let cover:u64=if volume>0.01 || lod>0 || tied || rope { 0 } else { 1 }
+    for layer in 0..near_layers {
+        if cover==0 { break }
+        for t in m.skin_triangles() {
+            let ids=[t[0].to_u64(),t[1].to_u64(),t[2].to_u64()]
+            let inside=true
+            let us:[f32;3]=[0.0,0.0,0.0]
+            for q in 0..3u64 {
+                let r=s.vertices[ids[q]].sub(centre)
+                let az=be.core.atan2(r.x,r.z)
+                let flat=std.f32.sqrt(r.x*r.x+r.z*r.z)
+                let phi=be.core.atan2(flat,r.y)
+                let e=k.end(az)
+                us[q]=phi/e
+                if us[q]>=1.0 || r.y<0.0 { inside=false }
+            }
+            if !inside { continue }
+            let first=g.points.len().to_u32()
+            for q in 0..3u64 {
+                let u=us[q]
+                let dens=if cut==.Fade { 0.95-0.85*be.core.smoothstep(0.35,0.97,u) } else { 0.97 }
+                let paint=if cut==.Fade { 1.0-0.8*be.core.smoothstep(0.20,0.92,u) } else { 1.0 }
+                let tag=if layer>0 { ink(977,dens,3.0,0.0,0.0,base) } else { ink(ids[q].to_u32(),paint,1.0,0.0,0.0,base) }
+                let at=s.vertices[ids[q]].add(skin[ids[q]].scale(0.0015+0.0010*layer.to_f32()))
+                g.vert(at,skin[ids[q]],vec(0.0,-1.0,0.0),u,0.0,0.0,tag)
+                g.indices.push(first+q.to_u32())
+            }
+            g.colours.push(base)
         }
     }
-    if lod==0 { g.fuzz(start.to_u64(),sides,rings,seed,under) }
-    // A card stands for a lock. Sparse greys share it with pigmented hairs.
-    let silver=if p.grey>0.55 { 0xb4aea5 } else { ((base>>1)&0x7f7f7f)+0x413d39 }
-    for i in 0..locks {
-        let a=be.core.TAU*i.to_f32()/locks.to_f32()
-        let front=be.core.cos(a)
-        let phase=rng.next_float()*be.core.TAU
-        let end=1.78-0.82*front-0.14*recess+(if cut==.Fade { -0.3 } else { 0.0 })
-        let tail=length*be.core.saturate((0.84-front)*4.0)*(0.86+0.24*rng.next_float())
-        let tint=if rng.next_float()<p.grey && (lod!=2 || p.grey>0.55) { silver } else if i%4==0 { ((base>>1)&0x7f7f7f)+0x080706 } else { base }
-        let prev=centre
-        for j in 0..=steps {
-            let t=j.to_f32()/steps.to_f32()
-            let u=be.core.min(1.0,t*(if tail>0.0 { 1.65 } else { 1.0 }))
-            let free=be.core.saturate((t-0.606)*2.54)
-            let angle=a+part*(1.0-u)
-            let outward=vec(be.core.sin(angle),0.0,be.core.cos(angle))
-            let around=vec(outward.z,0.0,-outward.x)
-            let phi=u*end
-            let wave=if freq>0.0 { be.core.sin(phase+t*freq)*0.005*u } else { 0.0 }
-            let size=volume*(1.0+0.14*be.core.sin(phase))*if cut==.Fade { 1.0-u } else if cut==.Afro { 1.0-0.78*u*u*u*u*u } else { 1.0 }
-            let radius=be.core.sin(phi)*(wide+size+0.003)+wave
-            let v=centre.add(vec(outward.x*radius,be.core.cos(phi)*(height+size+0.004)-tail*free,outward.z*(radius+0.029*be.core.sin(phi))-0.024*free*tail))
-            v.x+=part*(1.0-u)*0.06
-            if tail>0.0 { v=v.add(outward.scale(free*0.025)).add(around.scale(wave)) }
-            let w=be.core.max(0.0007,radius*3.85/locks.to_f32())*(if rope && free>0.0 { 0.84 } else { 1.0 })
-            let tangent=if j==0 { outward } else { v.sub(prev) }
-            g.strip(v,around.scale(-w),tangent,t,i.to_u32(),if close { 0.0 } else { free*tail*3.0 },tint)
-            prev=v
-        }
-    }
-    if tied {
-        let n:u64=if lod==2 { 6 } else { 13 }
-        let sections:u64=if lod==2 { 4 } else { 11 }
-        for i in 0..n {
-            let a=be.core.TAU*i.to_f32()/n.to_f32()
-            for j in 0..=sections {
-                let t=j.to_f32()/sections.to_f32()
-                let bun=cut==.Bun
-                let r:f32=if bun { 0.044*be.core.sin(t*be.core.PI) } else { 0.026-0.016*t }
-                let v=centre.add(vec(r*be.core.cos(a),0.088-(if bun { 0.09 } else { 0.31 })*t,r*be.core.sin(a)-0.088-0.041*t))
-                g.strip(v,vec(-be.core.sin(a),0.0,be.core.cos(a)).scale(3.6*r/n.to_f32()),vec(0.0,-1.0,-0.14),t,500+i.to_u32(),if bun { 0.0 } else { t*t },base)
+    // For voluminous cuts (an afro stands well off the head) the shell is still an ellipsoid.
+    if cover==0 {
+        let rings:u64=if lod==2 { 2 } else { 6 }
+        let sides:u64=if lod==2 { 8 } else { 20 }
+        let start=g.points.len().to_u32()
+        for j in 0..=rings {
+            let u=j.to_f32()/rings.to_f32()
+            for i in 0..sides {
+                let a=be.core.TAU*i.to_f32()/sides.to_f32()
+                let end=k.end(a)
+                let v=k.at(a,u*end,0.0065+0.25*volume*(1.0-0.85*u*u*u*u*u))
+                let n=k.normal(v)
+                g.vert(v,n,vec(be.core.sin(a)*be.core.cos(u*end),-be.core.sin(u*end),be.core.cos(a)*be.core.cos(u*end)),u,0.0,0.0,ink(i.to_u32(),1.0,1.0,0.0,0.0,base))
+                if j==0 { continue }
+                let b=start+((j-1)*sides+i).to_u32()
+                let c=start+((j-1)*sides+(i+1)%sides).to_u32()
+                let row=sides.to_u32()
+                for v in [b,b+row,c,c,b+row,c+row] { g.indices.push(v) }
+                g.colours.push(base)
+                g.colours.push(base)
             }
         }
     }
+    if close { return g }
+    let rows:u64=(if lod==0 { 4 } else if lod==1 { 4 } else { 3 })
+    let hn:u64=if lod==0 { 3 } else if lod==1 { 4 } else { 2 }
+    let tn:u64=if length>0.0 { if lod==0 { 3 } else if lod==1 { 3 } else { 1 } } else { 0 }
+    let wc:f32=(if lod==0 { 0.032 } else if lod==1 { 0.044 } else { 0.10 })*(1.0+volume*6.0)
+    let id:u32=0
+    let tie_a=be.core.PI
+    let tie_phi:f32=if cut==.Bun { 0.95 } else { 1.05 }
+    for r in 0..rows {
+        let kf=r.to_f32()/rows.to_f32()
+        let n=be.core.ceil(be.core.TAU*be.core.sin(kf*1.25+0.4)*0.1*(1.0+0.6*volume*10.0)/(wc*(if tied { 0.4 } else { 0.52 }))).to_u64()
+        for i in 0..n {
+            let a=be.core.TAU*(i.to_f32()+0.8*rng.next_float())/n.to_f32()
+            let end=k.end(a)
+            let phi0=if tied { end*(0.15+0.75*kf) } else { kf*1.25 }
+            if phi0>end-0.18 { continue }
+            let depth=be.core.saturate(1.0-kf*0.65+0.35*(rng.next_float()-0.5))
+            let lock=Lock {a,phi0,depth,w:wc*(0.8+0.5*rng.next_float()),hang:length*(0.82+0.3*rng.next_float()),phase:rng.next_float()*be.core.TAU,roll:(rng.next_float()-0.5)*0.9,id}
+            let pth=if tied { tied_path(k,lock,tie_a,tie_phi,hn,cut==.Bun) } else { path(k,lock,st,hn,tn,0.004) }
+            g.card(pth,lock.w,lock.roll,depth,id,0.0,base)
+            id+=1
+        }
+    }
+    if rope {
+        let count:u64=match cut { .Braids=>if lod==0 { 6 } else if lod==1 { 18 } else { 4 }, _=>if lod==0 { 8 } else if lod==1 { 14 } else { 3 } }
+        let radius:f32=if cut==.Braids { 0.0043 } else { 0.0058 }
+        let tube:u64=if lod==0 { 4 } else { 3 }
+        for i in 0..count {
+            let a=be.core.TAU*(i.to_f32()+0.7*rng.next_float())/count.to_f32()
+            if be.core.cos(a)>0.62 { continue }
+            let end=k.end(a)
+            let lock=Lock {a,phi0:end*(0.45+0.4*rng.next_float()),depth:0.65,w:radius*2.0,hang:length*(0.9+0.2*rng.next_float()),phase:rng.next_float()*be.core.TAU,roll:0.0,id}
+            let pth=path(k,lock,st,hn,tn+2,0.007+radius)
+            g.rope(pth,radius,tube,id,base)
+            id+=1
+        }
+    }
+    if volume>=0.02 {
+        // Sprigs: loose curls standing out of the shell, which break up an outline that would otherwise be a smooth ball.
+        let count:u64=match cut { .Afro=>if lod==0 { 380 } else if lod==1 { 150 } else { 18 }, .Curly=>if lod==0 { 260 } else if lod==1 { 100 } else { 10 }, _=>if lod==0 { 320 } else if lod==1 { 120 } else { 12 } }
+        for i in 0..count {
+            let a=be.core.TAU*rng.next_float()
+            let end=k.end(a)
+            let phi=rng.next_float()*(end-0.1)
+            let root=k.at(a,phi,0.012+volume*0.9)
+            let out=k.normal(root)
+            let t1=out.cross(vec(0.0,1.0,0.0)).normalize()
+            let t2=out.cross(t1).normalize()
+            let lean=t1.scale(rng.next_float()-0.5).add(t2.scale(rng.next_float()-0.5)).scale(1.1)
+            let dir=out.add(lean).normalize()
+            // A puff: a wide, short, soft-edged card standing out and curling over, which the shader breaks into a cloud.
+            let len=0.026+0.026*rng.next_float()+volume*0.4
+            let bend=t1.scale(rng.next_float()-0.5).add(t2.scale(rng.next_float()-0.5)).scale(0.9)
+            let pth=Path {at:[],out:[],free:[],length:0.0}
+            let steps:u64=if lod==2 { 1 } else { 2 }
+            for j in 0..=steps {
+                let t=j.to_f32()/steps.to_f32()
+                pth.at.push(root.add(dir.scale(len*t)).add(bend.scale(len*t*t*0.8)))
+                pth.out.push(out)
+                pth.free.push(t*len*3.0)
+            }
+            for j in 1..pth.at.len() { pth.length+=pth.at[j].sub(pth.at[j-1]).length() }
+            g.card(pth,0.022+0.016*rng.next_float(),(rng.next_float()-0.5)*1.2,1.0,id,0.0,base)
+            id+=1
+        }
+    }
+    if tied {
+        let bun=cut==.Bun
+        let n:u64=if bun { if lod==0 { 30 } else if lod==1 { 18 } else { 8 } } else if lod==0 { 46 } else if lod==1 { 26 } else { 10 }
+        let sections:u64=if lod==2 { 4 } else if lod==0 { 11 } else { 7 }
+        let top=k.at(tie_a,tie_phi,0.006)
+        let radius:f32=if bun { 0.042 } else { 0.026 }
+        for i in 0..n {
+            let a=be.core.TAU*(i.to_f32()+rng.next_float()*0.7)/n.to_f32()
+            let pth=Path {at:[],out:[],free:[],length:0.0}
+            let swing=0.5+0.5*rng.next_float()
+            for j in 0..=sections {
+                let t=j.to_f32()/sections.to_f32()
+                let (v,o)=if bun {
+                    // A ball wound round an axis tilted back, with each lock a little twisted.
+                    let th=a+0.7*t
+                    let r=radius*be.core.sin(t*be.core.PI)
+                    let o=vec(be.core.cos(th),0.0,be.core.sin(th)*0.9)
+                    (top.add(vec(0.0,0.7*radius,-0.55*radius)).add(vec(r*o.x,radius*0.95*be.core.cos(t*be.core.PI),r*o.z-0.2*radius)),o)
+                } else {
+                    let r=(0.03-0.019*t)*(0.85+0.3*swing)
+                    let o=vec(be.core.cos(a),0.0,be.core.sin(a))
+                    (top.add(vec(r*o.x,-0.31*t*(0.88+0.18*swing),r*o.z-0.04*t-0.05*t*t)),o)
+                }
+                pth.at.push(v)
+                pth.out.push(o)
+                pth.free.push(if bun { 0.0 } else { t*t*0.9 })
+            }
+            for j in 1..pth.at.len() { pth.length+=pth.at[j].sub(pth.at[j-1]).length() }
+            let w=if bun { 0.013 } else { 0.019 }
+            g.card(pth,w,(rng.next_float()-0.5)*0.5,1.0,500+i.to_u32(),0.0,base)
+        }
+    }
+    if lod==0 { g.fuzz(rows,seed,base) }
     g
 }
 
+/// A lock that is drawn up over the head to a tie at the back: from its root, a straight way over the skull's surface.
+priv fn tied_path(k:Skull,c:Lock,tie_a:f32,tie_phi:f32,hn:u64,bun:bool) -> Path {
+    let p=Path {at:[],out:[],free:[],length:0.0}
+    let off=0.004+c.depth*0.008
+    let from=vec(be.core.sin(c.phi0)*be.core.sin(c.a),be.core.cos(c.phi0),be.core.sin(c.phi0)*be.core.cos(c.a))
+    let to=vec(be.core.sin(tie_phi)*be.core.sin(tie_a),be.core.cos(tie_phi),be.core.sin(tie_phi)*be.core.cos(tie_a))
+    let ang=be.core.acos(be.core.clamp(from.dot(to),-0.999,0.999))
+    for j in 0..=hn {
+        let u=j.to_f32()/hn.to_f32()
+        let s0=be.core.sin((1.0-u)*ang)/be.core.sin(ang)
+        let s1=be.core.sin(u*ang)/be.core.sin(ang)
+        let d=from.scale(s0).add(to.scale(s1)).normalize()
+        let v=k.c.add(vec(d.x*(k.w+off),d.y*(k.h+off),d.z*(k.d+off)))
+        p.at.push(v)
+        p.out.push(k.normal(v))
+        p.free.push(0.0)
+    }
+    for j in 1..p.at.len() { p.length+=p.at[j].sub(p.at[j-1]).length() }
+    p
+}
+
 /// adapted from Bloodshot, MIT, src/sim/organic/groom_fuzz.blood and src/sim/organic/groom3d.blood
-/// Bake three knots per flyaway into the near ribbon mesh. Keep the seed
-/// stream separate so the part and the large locks agree between levels.
-priv fn Groom.fuzz(mut g:Groom,start:u64,sides:u64,rings:u64,seed:u32,col:u32) {
+/// Loose flyaways, each three knots long, standing a little off the hair. Keep the seed stream separate so the part and the large
+/// locks agree between levels.
+priv fn Groom.fuzz(mut g:Groom,rows:u64,seed:u32,col:u32) {
     let rng=be.core.Random.seeded(seed.to_i64()+7241)
-    for i in 0..48u64 {
-        let j=1+(i*7)%(rings-1)
-        let a=(i*13)%sides
-        let p=g.points[start+j*sides+a]
-        let q=g.points[start+(j+1)*sides+a]
-        let r=g.points[start+j*sides+(a+1)%sides]
-        let su=std.f32.sqrt(rng.next_float())
-        let w=rng.next_float()*su
-        let root=p.scale(1.0-su).add(q.scale(w)).add(r.scale(su-w))
-        let n=q.sub(p).cross(r.sub(p)).normalize()
+    let cards=g.points.len()
+    for i in 0..40u64 {
+        // A knot's root is on a random card's first point.
+        let f=rng.next().to_u64()%cards
+        let p=g.points[f]
+        let n=g.normals[f]
+        if g.fibres[f].kind>0.5 { continue }
         let (tx,bx)=fuzz_frame(n)
         let az=be.core.TAU*rng.next_float()
         let tilt=0.95*std.f32.sqrt(rng.next_float())
         let curl=0.6*(2.0*rng.next_float()-1.0)
-        let half=0.0015+0.003*rng.next_float()
+        let half=0.004+0.006*rng.next_float()
         let tang=tx.scale(be.core.cos(az)).add(bx.scale(be.core.sin(az)))
         let d=n.scale(be.core.cos(tilt)).add(tang.scale(be.core.sin(tilt))).normalize()
         let tip=d.scale(be.core.cos(curl)).add(tang.scale(be.core.sin(curl))).normalize()
-        let mid=root.add(d.scale(half))
-        let side=n.cross(tang).scale(0.00048)
+        let mid=p.add(d.scale(half))
+        let side=n.cross(tang).scale(0.0005)
         if !std.f32.is_finite(mid.length()+side.length()+tip.length()+half) { continue }
         let id=800+i.to_u32()
-        g.strip(root,side,d,0.0,id,0.0,col)
-        g.strip(mid,side.scale(0.65),d,0.5,id,0.0,col)
-        g.strip(mid.add(tip.scale(half)),side.scale(0.12),tip,1.0,id,0.0,col)
+        let k=ink(id,1.0,2.0,0.001,half*2.0,col)
+        g.strip(p,side,n,d,0.0,0.0,k)
+        g.strip(mid,side.scale(0.65),n,d,0.5,0.0,k)
+        g.strip(mid.add(tip.scale(half)),side.scale(0.12),n,tip,1.0,0.0,k)
     }
 }
 

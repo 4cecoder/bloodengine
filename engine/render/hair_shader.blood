@@ -1,0 +1,199 @@
+/// Hair in Metal Shading Language: it goes after `MSL`, whose sky, shadows and tone curve it uses. Original code, from the papers:
+/// Marschner et al., "Light Scattering from Human Hair Fibers" (2003): the R, TT and TRT lobes, each with its own tilt and width;
+/// Karis, "Physically Based Hair Shading in Unreal" (SIGGRAPH 2016): the fitted azimuth terms used below; Kajiya and Kay (1989) for the
+/// diffuse. The strands themselves are not geometry: a card or shell holds many, and which of them cover a pixel is worked out here
+/// from the strand's number and how far across and along the ribbon the pixel lies (alpha to coverage, by writing the sample mask).
+namespace be.render
+
+pub const HAIR_MSL: str = """
+struct HairIn {
+    float3 pos [[attribute(0)]]; float3 nrm [[attribute(1)]];
+    float4 dir [[attribute(2)]]; float4 info [[attribute(3)]]; float4 size [[attribute(4)]];
+};
+struct HairVOut { float4 clip [[position]]; float3 world; float3 n; float3 t; float3 local; float4 info; float4 size; float along; };
+struct HairMat { float4 base; float4 look; };   // look: shine, grey, curl, seed
+struct HairOut { float4 colour [[color(0)]]; uint mask [[sample_mask]]; };
+
+vertex HairVOut vs_hair(HairIn v [[stage_in]], constant Frame& f [[buffer(4)]], constant float4x4& model [[buffer(5)]]) {
+    HairVOut o;
+    float4 w = model * float4(v.pos, 1.0);
+    o.world = w.xyz;
+    o.n = (model * float4(v.nrm, 0.0)).xyz;
+    o.t = (model * float4(v.dir.xyz, 0.0)).xyz;
+    o.local = v.pos;
+    o.info = v.info;
+    o.size = v.size;
+    o.along = v.dir.w;
+    o.clip = f.view_proj * w;
+    return o;
+}
+
+float hair_g(float x, float a, float b) { float d = x - a; return exp(-d * d / (2.0 * b * b)) / (b * 2.5066283); }
+
+// Fresnel for a hair fibre of index 1.55: 0.0465 straight on (Karis 2016).
+float hair_fresnel(float x) { return 0.0465 + 0.9535 * pow(1.0 - saturate(x), 5.0); }
+
+// The lobes of a strand along `t` (towards its tip), for light `l` and eye `v`. `front` is R, the white glint off the cuticle, and TRT,
+// the second, coloured glint, both of which need light on the near side; `through` is TT, the light that passes through, which
+// is what a lit strand shows from the shade side. Each is a share of the light, to be times the light's colour and a gain:
+// R has the Fresnel factor F, TT (1-F)^2 and the pigment's absorption, TRT (1-F)^2 F and twice the absorption. Absorption is
+// the strand's own colour to a power (Marschner 2003; Karis 2016), so black hair passes next to nothing and blond a lot.
+struct Lobes { float3 front; float3 through; };
+Lobes hair_lobes(float3 t, float3 l, float3 v, float3 col, float beta, float shift) {
+    float si = clamp(dot(t, l), -1.0, 1.0), sr = clamp(dot(t, v), -1.0, 1.0);
+    float ti = asin(si), tr = asin(sr);
+    float th = 0.5 * (ti + tr), cd = max(cos(0.5 * (tr - ti)), 0.05);
+    float3 lp = l - t * si, vp = v - t * sr;
+    float cphi = dot(lp, vp) * rsqrt(max(dot(lp, lp) * dot(vp, vp), 1e-8));
+    float half_c = sqrt(saturate(0.5 + 0.5 * cphi));
+    float fr = hair_fresnel(cd * sqrt(saturate(0.5 + 0.5 * dot(v, l))));
+    float a = -0.07 + shift;   // the cuticle's tilt, about 4 degrees
+    float r = hair_g(th, a, beta) * 0.25 * half_c * fr;
+    float tt = hair_g(th, -0.5 * a, 0.5 * beta) * exp(-3.65 * cphi - 3.98) * (1.0 - fr) * (1.0 - fr);
+    float trt = hair_g(th, -1.5 * a, 2.0 * beta) * exp(17.0 * cphi - 16.78) * (1.0 - fr) * (1.0 - fr) * fr;
+    float3 c = max(col, float3(0.002));
+    Lobes o;
+    o.front = float3(r) + trt * pow(c, float3(0.8 / cd));
+    o.through = tt * pow(c, float3(0.47 / cd));
+    return o;
+}
+
+// Whether a strand (cell `i` of card `id`) lies at `x` across its cell, as 0 to 1, with a width of its own.
+constexpr sampler hair_s(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(4));
+
+float strand_edge(float x, float i, float id) {
+    float w = 0.52 + 0.4 * hash21(float2(i, id + 3.1));
+    float d = abs(fract(x) - 0.5) * 2.0;
+    return 1.0 - smoothstep(w - 0.28, w + 0.05, d);
+}
+
+fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant HairMat& m [[buffer(1)]],
+                         depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]], texture2d<float> heaven [[texture(3)]], texture2d<float> hair_atlas [[texture(1)]]) {
+    float kind = in.info.w, id = in.info.x, across = in.info.y, depth = in.info.z, along = in.along;
+    float wid = in.size.x, span = max(in.size.y, 0.01);
+    float shine = m.look.x, grey = m.look.y, curl = m.look.z, seed = m.look.w;
+    float3 v = normalize(f.cam.xyz - in.world);
+    float3 nh = normalize(in.n);
+    float3 t = normalize(in.t);
+    float far = length(f.cam.xyz - in.world);
+    float cov = 1.0, strand = id, cell = 0.0, edge = 0.5;
+    float ago = along;
+    if (kind < 0.5) {
+        // A card is a picture of a lock of hair (the atlas, drawn by tools/scan/hair_atlas.py): thousands of strands, dense at the root and
+        // thinning to the tip, so that the picture's own smaller sizes fade the strands out as they get under a pixel. Eight locks sit in
+        // the atlas; curlier hair and shorter cards pick their own, and each card a different place along the picture's width.
+        float pick = hash21(float2(id, 31.0));
+        float tile;
+        if (span < 0.10) tile = pick < 0.5 ? 4.0 : 7.0;
+        else if (curl > 0.6) tile = pick < 0.7 ? 3.0 : 2.0;
+        else if (curl > 0.2) tile = pick < 0.5 ? 2.0 : 1.0;
+        else tile = pick < 0.34 ? 0.0 : (pick < 0.67 ? 1.0 : 6.0);
+        // Across, the picture repeats every 5 cm (3 cm for coils), so that its strands keep their size on wide and narrow cards.
+        float rep = max(wid / (0.05 - 0.02 * saturate(curl * 1.5)), 0.4);
+        float xr = fract((across * 0.5 + 0.5) * rep + hash21(float2(id, 7.0)));
+        float px = 8.0 + xr * 112.0;
+        float py = 8.0 + saturate(along) * 368.0;
+        float2 uv = float2((fmod(tile, 4.0) * 128.0 + px) / 512.0, (floor(tile / 4.0) * 384.0 + py) / 768.0);
+        float4 a = hair_atlas.sample(hair_s, uv);
+        cov = a.a;
+        // A few card edges are cut soft so that the stack of cards does not show its seams, and the root is lost in the scalp's paint.
+        cov *= 1.0 - smoothstep(0.88, 1.0, abs(across)) * 0.8;
+        cov *= smoothstep(0.0, 0.12, along);
+        strand = floor(a.r * 255.0) * 1.37 + id * 7.1;
+        cell = a.r * 255.0;
+        ago = along;
+        depth = mix(depth, a.g, 0.6);
+        // A coil's whole outline breaks up into a soft cloud.
+        if (curl > 0.5) cov *= 0.55 + 0.45 * smoothstep(0.25, 0.75, noise2(in.local.xy * 150.0 + in.local.z * 110.0 + id * 0.37));
+    } else if (kind < 1.5) {
+        // The shell under the hair, painted in its colour: it ends at a soft hairline of single strands, and `depth` says how much paint.
+        float k = noise2(in.local.xy * 230.0 + in.local.z * 170.0) * 0.6 + noise2(in.local.xz * 520.0) * 0.4;
+        float fade = smoothstep(0.80, 1.0, along + 0.16 * (k - 0.5));
+        // Where the paint thins (the fade, the hairline) it breaks into the grain of cropped hair, not a clean edge.
+        float grain = noise2(in.local.xz * 900.0 + in.local.y * 700.0);
+        cov = saturate(depth) * (1.0 - fade * (0.35 + 0.65 * k));
+        cov *= mix(0.45 + 1.1 * grain, 1.0, smoothstep(0.55, 1.0, depth));
+        strand = floor(in.local.x * 400.0) * 3.7 + floor(in.local.z * 400.0);
+        ago = 0.2;
+    } else if (kind < 2.5 || kind > 4.5) {
+        float k = abs(across);
+        cov = (1.0 - k * k) * (1.0 - 0.85 * along * along) * (kind > 4.5 ? 0.6 : 1.0);
+        cov = mix(cov, 0.8, smoothstep(0.2, 0.8, fwidth(across)));
+        strand = id;
+    } else if (kind < 3.5) {
+        // Stubble: dots of hair 1.4 mm apart, as dense as `depth` says, over what's under them.
+        float2 q = in.local.xy * 720.0 + in.local.z * 310.0;
+        float k = hash21(floor(q)), near = max(1.0 - far * 0.4, 0.0);
+        float dens = saturate(depth + 0.06);
+        float sub = fwidth(q.x) + fwidth(q.y);
+        cov = dens * (0.8 + 0.2 * k);
+        cov *= 1.0 - smoothstep(0.82, 1.0, along + 0.3 * (k - 0.5));
+        strand = floor(q.x) + floor(q.y) * 13.0;
+        ago = 0.6;
+    } else {
+        cov = 1.0;
+        strand = id + floor(along * 40.0) * 0.31;
+    }
+    // Greyed strands carry no pigment. Dark ones have a little less colour than their neighbours.
+    float h1 = hash21(float2(strand, seed * 91.0 + 5.0)), h2 = hash21(float2(strand + 0.5, seed * 53.0 + 9.0));
+    float3 col = m.base.rgb * (0.62 + 0.76 * h1) * (kind > 4.5 ? 0.7 : 1.0);
+    // Even black hair is not black: its albedo is a few per cent, which is what lets the strands and the waves show.
+    col = max(col, float3(0.022, 0.021, 0.020) * (0.6 + 0.8 * h1));
+    col = col * mix(float3(1.0), float3(1.08, 0.98, 0.88), h2 * (1.0 - saturate(dot(col, float3(0.3, 0.6, 0.1)) * 4.0)));
+    float silver = (kind < 3.5 || kind > 4.5) ? step(h2, grey * (kind == 1.0 ? 0.85 : (kind == 2.0 ? 0.6 : 1.0))) : 0.0;
+    if (kind == 3.0) silver = step(h2, grey);
+    if (kind > 4.5) silver = step(h2, grey * 0.4);
+    col = mix(col, float3(0.34, 0.33, 0.31) * (0.7 + 0.5 * h1), silver);
+    // Tips are lighter, where the sun and washing have been; roots are in the scalp's shade.
+    col = mix(col, col * float3(1.3, 1.15, 1.0) + 0.006, smoothstep(0.6, 1.0, ago) * 0.35 * (1.0 - silver));
+    float root = mix(0.5, 1.0, smoothstep(0.0, 0.30, along));
+    if (kind > 1.5 && kind < 2.5) root = mix(0.55, 1.0, along);
+    if (kind > 0.5 && kind < 1.5) root = 0.42;
+    if (kind > 2.5 && kind < 3.5) root = 0.55;
+    // The inner layers lie in the shade of the outer ones.
+    float inner = mix(0.40, 1.0, smoothstep(0.0, 0.85, depth));
+    if (kind > 0.5 && kind < 1.5) inner = 0.7;
+    if (kind == 4.0) {
+        // A rope: bands where the strands twist, and a dip between its turns.
+        float band = 0.5 + 0.5 * sin(along * span / 0.0125 * 6.2831853 + across * 1.2);
+        col *= 0.66 + 0.34 * band;
+        inner = mix(0.55, 1.0, band);
+        root = 1.0;
+    }
+    // Lobes along the strand, over a sky that comes from every side.
+    float beta = clamp(m.base.w * (0.25 + 0.30 * (1.0 - shine)) + 0.12 * curl, 0.07, 0.45);
+    // The card's own normal wraps the light round the head's roundness: hair is a volume, not a surface.
+    float3 l = f.sun_dir.xyz;
+    float ndl = dot(nh, l);
+    float wrap = saturate((ndl + 0.55) / 1.55);
+    float sh = shadow_term(in.world, nh, max(ndl, 0.05), map, f, in.clip.xy);
+    float3 sun = f.sun_color.rgb * PI * sh;
+    float st = sqrt(saturate(1.0 - dot(t, l) * dot(t, l)));
+
+    // Light that isn't absorbed is the diffuse of a pile of strands: a little brighter than one, since light bounces among them.
+    float3 diff = col * (0.2 + 0.8 * st) * wrap * 0.9 / PI;
+    Lobes lb = hair_lobes(t, l, v, col, beta, 0.04 * (h1 - 0.5));
+    float gain = 0.5 * (0.6 + 0.4 * shine) * (1.0 - 0.5 * curl);
+    // Behind the hair the sun gets through only as TT, and less where the hair is thick.
+    float3 spec = (lb.front * wrap + lb.through * mix(0.35, 1.0, saturate(1.0 - depth * 0.5))) * gain / PI;
+    float ao = soft_shade(in.clip.xy, shades, f);
+    float3 amb = ambient_at(in.world, nh, f) * col * mix(0.55, 1.0, ao) * 1.15;
+    // Sky mirrored faintly off the cuticle, widest at grazing angles.
+    float gl = pow(1.0 - saturate(dot(nh, v)), 3.0);
+    float3 sky = ambient_at(in.world, reflect(-v, nh), f) * (0.02 + 0.10 * shine) * gl;
+    float3 c = ((diff + spec) * sun + amb * (0.8 + 0.2 * saturate(ndl)) + sky) * root * inner;
+    c = fog(c, in.world, f, heaven);
+    float4 shown = f.refl.y > 0.5 ? float4(c, 1.0) : float4(finish(c, in.clip.xy, f), 1.0);
+    // An alpha test, sharpened by how fast the alpha changes across the screen so that strands keep crisp edges and a distant lock keeps
+    // the share of cover its smaller mip sizes hold; only the last pixel of an edge is left to the four samples. The same samples
+    // for every pixel, so that nothing can make a dotted pattern.
+    float soft = fwidth(cov) + 0.12;
+    // (Paint, shell and stubble are smooth already, and their share of cover is the share of samples.)
+    if (kind < 0.5 || kind > 1.5 && kind < 2.5 || kind > 4.5) cov = saturate((cov - 0.42) / soft + 0.5);
+    uint mask = 0;
+    for (int s = 0; s < 4; s++) if (cov > (float(s) + 0.5) * 0.25) mask |= (1u << s);
+    if (cov >= 0.98) mask = 15u;
+    HairOut o; o.colour = shown; o.mask = mask;
+    return o;
+}
+"""
