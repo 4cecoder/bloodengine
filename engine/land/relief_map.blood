@@ -1,0 +1,89 @@
+/// The land's shape as a picture for the card: which way every survey cell faces and how far it lies in a hollow. Light worked out
+/// from it doesn't depend on how coarsely the land is drawn, so that far hills need few triangles. Original code.
+namespace be.land
+
+/// Cells along one side of the picture.
+pub const RELIEF_SIDE: u64 = SIDE
+
+/// How far round a place its hollow is judged from: this many cells a block, and blocks each way.
+priv const BLOCK: u64 = 8
+priv const ROUND: u64 = 4
+priv const BLOCKS: u64 = SIDE / BLOCK + 1
+
+/// Four bytes a cell, rows from north to south: the normal's x and z about 127.5, how open to the sky (255 on a crest, less in a
+/// gully), and 255 unless a building site is near, whose ground has its own normals.
+pub fn Terrain.relief_map(t: Terrain) -> Vec<u8> {
+    let high: Vec<f32> = Vec.with_capacity(CELLS)
+    let sums: Vec<f32> = Vec.filled(BLOCKS * BLOCKS, 0.0)
+    let counts: Vec<f32> = Vec.filled(BLOCKS * BLOCKS, 0.0)
+    for j in 0..SIDE {
+        let z = (j.to_f32() - 1333.0) * STEP
+        for i in 0..SIDE {
+            let h = t.height((i.to_f32() - 1333.0) * STEP, z)
+            high.push(h)
+            let b = (j / BLOCK) * BLOCKS + i / BLOCK
+            sums[b] += h
+            counts[b] += 1.0
+        }
+    }
+    // The mean height round each block, along x and then along z.
+    for b in 0..sums.len() { sums[b] /= be.core.max(counts[b], 1.0) }
+    let across = blur(sums, 1)
+    let mean = blur(across, BLOCKS)
+    let out: Vec<u8> = Vec.with_capacity(CELLS * 4)
+    for j in 0..SIDE {
+        let up = if j == 0 { 0 } else { j - 1 }
+        let down = std.num.min(j + 1, SIDE - 1)
+        let v = be.core.clamp((j.to_f32() + 0.5) / BLOCK.to_f32() - 0.5, 0.0, BLOCKS.to_f32() - 1.001)
+        for i in 0..SIDE {
+            let left = if i == 0 { 0 } else { i - 1 }
+            let right = std.num.min(i + 1, SIDE - 1)
+            let n = be.core.Vec3.new(high[j * SIDE + left] - high[j * SIDE + right], 2.0 * STEP, high[up * SIDE + i] - high[down * SIDE + i]).normalize()
+            let u = be.core.clamp((i.to_f32() + 0.5) / BLOCK.to_f32() - 0.5, 0.0, BLOCKS.to_f32() - 1.001)
+            let k = v.to_u64() * BLOCKS + u.to_u64()
+            let f = u - u.to_u64().to_f32()
+            let g = v - v.to_u64().to_f32()
+            let about = be.core.lerp(be.core.lerp(mean[k], mean[k + 1], f), be.core.lerp(mean[k + BLOCKS], mean[k + BLOCKS + 1], f), g)
+            out.push(byte(0.5 + 0.5 * n.x))
+            out.push(byte(0.5 + 0.5 * n.z))
+            out.push(byte(0.72 + (high[j * SIDE + i] - about) / 90.0))
+            out.push(255)
+        }
+    }
+    for s in t.sites { s.leave_out(mut out) }
+    out
+}
+
+priv fn byte(x: f32) -> u8 { (be.core.saturate(x) * 255.0 + 0.5).to_u8() }
+
+/// Each number's mean with its `ROUND` neighbours each way, `step` apart, those over the edge left out.
+priv fn blur(a: Vec<f32>, step: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(a.len())
+    for k in 0..a.len() {
+        let at = if step == 1 { k % BLOCKS } else { k / BLOCKS }
+        let first = if at < ROUND { 0 } else { at - ROUND }
+        let last = std.num.min(at + ROUND, BLOCKS - 1)
+        let sum: f32 = 0.0
+        for q in first..(last + 1) { sum += a[k + q * step - at * step] }
+        out.push(sum / (last + 1 - first).to_f32())
+    }
+    out
+}
+
+/// Marks the cells on a site and two round it, where the site's own normals hold.
+priv fn Site.leave_out(g: Site, mut map: Vec<u8>) {
+    let a = g.project(be.core.Float2.new(0.0, 0.0), 0.0)
+    let reach: i64 = 420
+    let ci = ((a.x / STEP) + 1333.0).to_i64()
+    let cj = ((a.z / STEP) + 1333.0).to_i64()
+    for j in (cj - reach)..(cj + reach) { for i in (ci - reach)..(ci + reach) {
+        if i < 0 || j < 0 || i >= SIDE.to_i64() || j >= SIDE.to_i64() { continue }
+        let x = (i.to_f32() - 1333.0) * STEP
+        let z = (j.to_f32() - 1333.0) * STEP
+        let near = false
+        for (u, v) in [(0.0f32, 0.0f32), (9.0, 0.0), (-9.0, 0.0), (0.0, 9.0), (0.0, -9.0)] {
+            if g.contains(g.local(x + u, z + v)) { near = true }
+        }
+        if near { map[(j.to_u64() * SIDE + i.to_u64()) * 4 + 3] = 0 }
+    } }
+}

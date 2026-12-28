@@ -66,6 +66,7 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | NeDO | Cloth, and the weights of its network | [Apache 2.0](licenses/NeDO-Apache-2.0.txt) |
 | Warp | Two routines in the cloth | [Apache 2.0](licenses/Warp-Apache-2.0.txt) |
 | Box3D | Physics | [MIT](licenses/Box3D-MIT.txt) |
+| [Bloodshot](https://github.com/anomalyco/bloodshot) | Parts of simulation, materials and shapes, as each file says | [MIT](licenses/Bloodshot-MIT.txt) |
 | NASA HEASARC BSC5P | 300 brightest stars | [Public-domain catalogue facts](licenses/BSC5P.txt) |
 | OpenStreetMap | The outline of the hospital and what stands round it, in `assets/world` | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/), © OpenStreetMap contributors |
 | OpenStreetMap | Barra's coast, water and roads in `assets/world/land.*` | © OpenStreetMap contributors, [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |

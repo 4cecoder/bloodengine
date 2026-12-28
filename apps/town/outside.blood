@@ -98,6 +98,9 @@ priv fn Landscape.rim(l: Landscape,x: f32,z: f32) -> f32 {
     if u<0.0 && v<0.0 { -be.core.max(u,v) } else { distance(be.core.max(0.0,u),be.core.max(0.0,v)) }
 }
 
+/// An edge is halved from this many times its length away: it's what sets the land's detail at a distance.
+priv const FINE: f32 = 5.0
+
 /// Longest-edge bisection (Duchaineau et al., ROAM). Both incident faces
 /// decide from the same midpoint. Each radius grows by sqrt(2) per parent,
 /// enough to cover the half-edge shift. New vertices start on the old chord.
@@ -112,7 +115,7 @@ priv fn Sheet.divide(mut s: Sheet,l: Landscape,t: Triangle) -> bool {
     let beach = d>=48.0 && distance(be.core.max(0.0,be.core.abs(w.x+1800.0)-3400.0),w.z-90.0)<130.0+2.0*d
     let fixed = edge<1.32*d || cliff || beach
     let f = if fixed { 1.0 } else if d<6.0 { 0.0 } else {
-        1.0-be.core.smoothstep(4.5*d,5.8*d,distance(m.x-s.eye.x,m.z-s.eye.z))
+        1.0-be.core.smoothstep(FINE*d,1.29*FINE*d,distance(m.x-s.eye.x,m.z-s.eye.z))
     }
     if f<=0.0 { return false }
     let target = l.height(m.x,m.z)
@@ -124,45 +127,27 @@ priv fn Sheet.divide(mut s: Sheet,l: Landscape,t: Triangle) -> bool {
 
 /// All smooth faces sharing a corner sample one height gradient, even
 /// across a material or block boundary. Match the grade at the join.
-fn Landscape.normal(l: Landscape,q: be.core.Vec3) -> be.core.Vec3 {
+fn Landscape.normal(l: Landscape,q: be.core.Vec3,eye: be.core.Vec3) -> be.core.Vec3 {
     if l.inside(q.x,q.z) { return l.grade.normal(q.x,q.z) }
     let w = l.world(q.x,q.z)
-    let n = l.turned(l.map.normal(w.x,w.z))
+    // Over the span that a face has there, so that far crags shade as they're drawn.
+    let n = l.turned(l.map.normal_over(w.x,w.z,be.core.max(2.0,0.5*distance(q.x-eye.x,q.z-eye.z)/FINE)))
     let gap = l.rim(q.x,q.z)
     if gap>=be.land.STEP { return n }
     let edge = l.grade.normal(be.core.clamp(q.x,l.grade.x,l.high.x),be.core.clamp(q.z,l.grade.z,l.high.y))
     edge.lerp(n,be.core.Vec3.splat(gap/be.land.STEP)).normalize()
 }
 
-priv fn Sheet.facet(mut s: Sheet,l: Landscape,id: u64,t: Triangle,hard: bool) {
-    let n = t.b.sub(t.a).cross(t.c.sub(t.a)).normalize()
-    if n.y<=0.0 { return }
-    for q in [t.a,t.b,t.c] {
-        s.groups[id].push(s.mesh.positions.len().to_u32())
-        s.mesh.positions.push(q)
-        s.mesh.normals.push(if hard { n } else { l.normal(q) })
-    }
-}
-
 priv fn Sheet.face(mut s: Sheet,l: Landscape,a: be.core.Vec3,b: be.core.Vec3,c: be.core.Vec3) {
     let center = a.add(b).add(c).scale(1.0/3.0)
-    if l.inside(center.x,center.z) { return }
+    if l.inside(center.x,center.z) || b.sub(a).cross(c.sub(a)).y<=0.0 { return }
     let p = l.world(center.x,center.z)
-    let ground = l.map.ground(p.x,p.z)
-    let id = soil_id(ground)
-    let (kind,bend) = l.map.relief(p.x,p.z,ground)
-    // Insert only an interior point. Neighbours keep exactly the same edge.
-    // Broken bedrock resolves smaller changes of slope than loose debris.
-    let threshold: f32 = match kind { .Outcrop => 0.65, .Scree => 1.2, .Gully => 1.5, .Smooth => 0.0 }
-    if threshold>0.0 && be.core.abs(bend)>threshold {
-        let y = l.height(center.x,center.z)
-        if be.core.abs(y-center.y)>0.15 {
-            center.y=y
-            for (u,v) in [(a,b),(b,c),(c,a)] { s.facet(l,id,Triangle { a: u,b: v,c: center },true) }
-            return
-        }
+    let id = soil_id(l.map.ground(p.x,p.z))
+    for q in [a,b,c] {
+        s.groups[id].push(s.mesh.positions.len().to_u32())
+        s.mesh.positions.push(q)
+        s.mesh.normals.push(l.normal(q,s.eye))
     }
-    s.facet(l,id,Triangle { a,b,c },kind!=.Smooth)
 }
 
 priv fn Sheet.emit(mut s: Sheet,l: Landscape,t: Triangle) {
@@ -333,6 +318,14 @@ fn Outside.free(mut o: Outside) needs { be.gfx.Gpu } {
     for i in 0..o.ready.len() { o.ready[i].1.mesh.free() }
 }
 
+priv fn Landscape.relief(l: Landscape) -> be.render.Relief needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let side = be.land.RELIEF_SIDE
+    let map = be.gfx.Gpu.texture(side.to_u32(),side.to_u32(),.Rgba8,true,false,1)?
+    be.gfx.Gpu.write_texture(map,l.map.relief_map())?
+    let o = l.world(0.0,0.0)
+    be.render.Relief { map,turn: l.turn,x: o.x,z: o.z,cell: be.land.STEP,side: side.to_f32() }
+}
+
 /// Load the complete survey before the first picture, including a one-cell
 /// halo for clipping the rotated edges. Only blocks in the two detail discs
 /// need replacing on a move. Commit the set together so neighbours agree.
@@ -361,13 +354,14 @@ priv fn Outside.load(mut o: Outside,l: Landscape,p: be.core.Vec3,mut scene: be.r
 
 priv fn Tile.near(t: Tile,p: be.core.Vec3) -> bool {
     let half = t.side.to_f32()*32.0
-    distance(be.core.max(0.0,be.core.abs(t.x+half-p.x)-half),be.core.max(0.0,be.core.abs(t.z+half-p.z)-half))<526.0
+    distance(be.core.max(0.0,be.core.abs(t.x+half-p.x)-half),be.core.max(0.0,be.core.abs(t.z+half-p.z)-half))<91.0*1.29*FINE
 }
 
 fn Outside.follow(mut o: Outside,l: Landscape,p: be.core.Vec3,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let first = o.tiles.is_empty()
     if first {
         o.load(l,p,mut scene)?
+        scene.relief = .Some(l.relief()?)
         o.streets.push(l.runoff())
     }
     let hour = (scene.time/3600.0).to_u64()
@@ -376,7 +370,7 @@ fn Outside.follow(mut o: Outside,l: Landscape,p: be.core.Vec3,mut scene: be.rend
         o.hour+=1
     }
     let start = std.perf.now_ns()
-    if o.jobs.is_empty() && distance(o.eye.x-p.x,o.eye.z-p.z)>2.0 {
+    if o.jobs.is_empty() && distance(o.eye.x-p.x,o.eye.z-p.z)>8.0 {
         for i in 0..o.tiles.len() {
             if o.tiles[i].near(p) || o.tiles[i].near(o.eye) { o.jobs.push(i) }
         }

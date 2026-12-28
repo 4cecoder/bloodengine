@@ -129,6 +129,8 @@ fetch ardy nv-tlabs/ardy e706e27acc88070918308a10922b8f7174d0825e --no-cone '/LI
 fetch unirig VAST-AI-Research/UniRig 6793c6640ff01c8fb389f3993434124bb43d2933 src configs
 fetch open-cloth-sim ig-shadow-walker/openClothSim 129885ee89d7b9cbfde94f5983d709034e8798ca --no-cone '/LICENSE*' '/README.md' '**/*.cs' '**/*.js' '**/*.ts' '**/*.compute' '**/*.wgsl' '**/*.hlsl'
 
+fetch bloodshot anomalyco/bloodshot bb6c29a50643bf8378e94b7d0ce74047ca7d8063 src docs skills
+
 # Worlds
 fetch fast-noise Auburn/FastNoiseLite 785f37a9ad76e283586a379675085f2063ae03f7 C GLSL HLSL
 fetch wfc mxgmn/WaveFunctionCollapse de7d22e705e816b62b4d613199d0463820fcaef3 samples

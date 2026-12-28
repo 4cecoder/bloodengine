@@ -282,6 +282,10 @@ priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, h
         push_vec4(mut out, be.core.Vec3.new(be.core.cos(r.turn), be.core.sin(r.turn), 0.0), 0.0)
     }
     push_vec4(mut out, be.core.Vec3.new(1.0 / width.to_f32(), 1.0 / height.to_f32(), if scene.soft_shade { 1.0 } else { 0.0 }), if scene.air is .Some(_) { be.core.max(scene.altitude, 1.0) } else { 0.0 })
+    if scene.relief is .Some(l) {
+        push_vec4(mut out, be.core.Vec3.new(be.core.cos(l.turn), be.core.sin(l.turn), l.x), l.z)
+        push_vec4(mut out, be.core.Vec3.new(1.0 / (l.cell * l.side), 0.5, 1.0), 0.0)
+    } else { for _ in 0..8u64 { out.push(0.0) } }
     out
 }
 
@@ -310,6 +314,23 @@ priv fn ball_in_view(p: be.core.Vec3, r: f32, consts: [f32], at: u64, level: boo
     true
 }
 
+/// What a picture would draw, the most triangles first: how many, which object, and how far its nearest side is.
+pub fn Renderer.weigh(r: Renderer, scene: Scene, camera: Camera) -> Vec<(u64, u64, f32)> {
+    let consts = frame_constants(scene, camera, r.width.to_f32() / std.num.max(r.height, 1).to_f32(), r.width, r.height)
+    let out: Vec<(u64, u64, f32)> = []
+    for i in 0..scene.objects.len() {
+        let o = scene.objects[i]
+        if !o.visible || !in_view(o, consts, 0, false) { continue }
+        let n: u64 = 0
+        let level = o.level(viewer(camera))
+        for p in (if level == 0 { o.mesh.parts.clone() } else { o.coarse[level - 1].1.parts.clone() }) { n += p.count.to_u64() / 3 }
+        let far: f32 = if o.mesh.ball is .Some(b) { be.core.Vec3.new(o.model.c3.x, o.model.c3.y, o.model.c3.z).add(b.0).sub(camera.position()).length() - b.1 } else { -1.0 }
+        out.push((n, i, far))
+    }
+    out.sort_by_key({ k => 1000000000 - k.0 })
+    out
+}
+
 priv fn model_constants(o: Object) -> Vec<f32> {
     let out: Vec<f32> = []
     push_matrix(mut out, o.model)
@@ -317,7 +338,7 @@ priv fn model_constants(o: Object) -> Vec<f32> {
 }
 
 /// Draws the depth of what's in view, small, and finds from it how open each place is to the light all around.
-priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>, from_: Viewer) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let first = be.gfx.Pass.new()
     first.depth = r.half_depth
     first.clear_depth = .Some(1.0)
@@ -337,7 +358,7 @@ priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>) needs {
             set = want
         }
         be.gfx.Gpu.vertex_constants(1, model_constants(o))
-        o.mesh.draw(.Shadow)
+        o.draw(from_, .Shadow)
     }
     be.gfx.Gpu.end_pass()
     for step in 0..2u64 {
@@ -357,6 +378,7 @@ priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>) needs {
 pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let aspect = r.width.to_f32() / std.num.max(r.height, 1).to_f32()
     let consts = frame_constants(scene, camera, aspect, r.width, r.height)
+    let from_ = viewer(camera)
 
     if scene.air is .Some(a) { r.heaven.draw(a, camera.position().add(be.core.Vec3.new(0.0, scene.altitude, 0.0)))? }
 
@@ -379,12 +401,12 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
                 shadow_set = want
             }
             be.gfx.Gpu.vertex_constants(1, model_constants(o))
-            if o.shadow is .Some(sm) { sm.draw(.Shadow) } else { o.mesh.draw(.Shadow) }
+            if o.shadow is .Some(sm) { sm.draw(.Shadow) } else { o.draw(from_, .Shadow) }
         }
     }
     be.gfx.Gpu.end_pass()
 
-    if scene.soft_shade { r.soft_shade(scene, consts)? }
+    if scene.soft_shade { r.soft_shade(scene, consts, from_)? }
 
     let pass = be.gfx.Pass.new()
     pass.color = r.colour
@@ -399,6 +421,7 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
     be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
     be.gfx.Gpu.set_texture(0, r.shadow_map)
     be.gfx.Gpu.set_texture(2, r.shades)
+    be.gfx.Gpu.set_texture(4, if scene.relief is .Some(l) { l.map } else { r.grain })
     // Nearest first, so that the card needn't colour what turns out to be behind something.
     let order: Vec<(i64, u64)> = []
     let eye = camera.position()
@@ -417,7 +440,7 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
         be.gfx.Gpu.fragment_constants(0, consts)
         be.gfx.Gpu.vertex_constants(1, model_constants(o))
         if o.floor { be.gfx.Gpu.set_bias(0.0, 0.0) }
-        o.mesh.draw(.Lit)
+        o.draw(from_, .Lit)
         if o.mesh.has(.Eyes) {
             be.gfx.Gpu.set_pipeline(if posed { r.eye_posed } else { r.eye })
             o.mesh.draw(.Eyes)
@@ -454,7 +477,7 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
         let o = scene.objects[order[order.len() - 1 - j].1]
         if o.mesh.is_posed() || !o.mesh.has(.Glass) { continue }
         be.gfx.Gpu.vertex_constants(1, model_constants(o))
-        o.mesh.draw(.Glass)
+        o.draw(from_, .Glass)
     }
     be.gfx.Gpu.end_pass()
     if r.offscreen { be.gfx.Gpu.finish() } else { be.gfx.Gpu.present() }

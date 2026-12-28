@@ -26,6 +26,8 @@ struct Frame {
     float4 room_light;  // and how many rooms there are
     float4 rooms[24];   // three each: middle and softness, half its size and brightness, its turn
     float4 screen;      // one over its width and height, whether there's soft shade to read, and whether there's a sky map
+    float4 lie;         // the land's turn, and where the scene's zero is on it
+    float4 lie_map;     // one over how wide its picture is, where its zero is there, and whether there's one
 };
 
 struct Material { float4 base; float4 pbr; };   // pbr: roughness, metalness, surface
@@ -65,6 +67,7 @@ float3 sky_color(float3 d, constant Frame& f) {
     return c;
 }
 
+constexpr sampler land_s(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(4));
 constexpr sampler sky_s(filter::linear, address::clamp_to_edge);
 
 // The map of the sky (air.blood): its colour, and how much of what's beyond the clouds comes through.
@@ -261,13 +264,26 @@ pub const MSL: str = "$LIGHT_MSL$SURFACE_MSL$DRAW_MSL"
 
 const DRAW_MSL: str = """
 fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant Material& m [[buffer(1)]],
-                        depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]], texture2d<float> heaven [[texture(3)]]) {
+                        depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]], texture2d<float> heaven [[texture(3)]], texture2d<float> lies [[texture(4)]]) {
     float3 base = m.base.rgb, n = in.n;
     float rough = m.pbr.x;
     if (int(m.pbr.z) == 23) return float4(finish(fog(base * 1.9 / max(f.params.x, 0.01), in.world, f, heaven), in.clip.xy, f), 1.0);
-    if (int(m.pbr.z) == 24) wild(in.world, in.world.y + f.screen.w, length(f.cam.xyz - in.world), base, rough, n);
-    else dress(int(m.pbr.z), in.local, in.ln, in.world, base, rough, n);
-    float3 c = shade(in.world, n, base, rough, m.pbr.y, soft_shade(in.clip.xy, shades, f), f, map, in.clip.xy);
+    float far = length(f.cam.xyz - in.world), ao = soft_shade(in.clip.xy, shades, f);
+    if (int(m.pbr.z) == 24) {
+        float open = 1.0;
+        if (f.lie_map.z > 0.0) {
+            float2 at = float2(f.lie.x * in.world.x - f.lie.y * in.world.z, f.lie.y * in.world.x + f.lie.x * in.world.z) + f.lie.zw;
+            float4 t = lies.sample(land_s, at * f.lie_map.x + f.lie_map.y);
+            float2 q = t.xy * 2.0 - 1.0;
+            float3 g = float3(f.lie.x * q.x + f.lie.y * q.y, sqrt(max(0.01, 1.0 - dot(q, q))), f.lie.x * q.y - f.lie.y * q.x);
+            n = mix(normalize(n), g, t.w);
+            open = mix(1.0, 0.45 + 0.55 * smoothstep(0.25, 0.80, t.z), t.w);
+        }
+        wild(in.world, (f.cam.xyz - in.world) / max(far, 0.01), in.world.y + f.screen.w, far, base, rough, n);
+        // The soft shade looks a metre or so about, which on a far hill is less than its own depth's grain.
+        ao = mix(ao, 1.0, smoothstep(40.0, 160.0, far)) * open;
+    } else dress(int(m.pbr.z), in.local, in.ln, in.world, base, rough, n);
+    float3 c = shade(in.world, n, base, rough, m.pbr.y, ao, f, map, in.clip.xy);
     c = fog(c, in.world, f, heaven);
     return float4(finish(c, in.clip.xy, f), 1.0);
 }

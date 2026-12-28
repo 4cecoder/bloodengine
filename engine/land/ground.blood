@@ -10,6 +10,7 @@ priv const RECORDS: u64 = 12 + 3 * CELLS
 pub struct Terrain {
     pub sites: Vec<Site> = []
     priv bytes: Vec<u8>
+    priv crags: Vec<u8> = []
     pub reaches: u64
     pub spans: u64
     /// The rivers cut into the ground: see river.blood.
@@ -31,6 +32,7 @@ pub fn load(move bytes: Vec<u8>) -> Terrain fails { BadMap } {
         if i < reaches && (word(bytes,p+12) >= CELLS || word(bytes,p+8) == 0) { fail BadMap {} }
     }
     let t = Terrain { bytes, reaches, spans }
+    t.crags = t.crags_of()
     t.rivers = t.channels()
     t
 }
@@ -58,7 +60,7 @@ pub fn Terrain.height(t: Terrain, x: f32, z: f32) -> f32 {
     h
 }
 
-/// The survey's own height, before any river is cut into it.
+/// The land's height before any river is cut into it: the survey's, and on steep ground the ribs and gullies that it's too coarse for.
 pub fn Terrain.raw(t: Terrain, x: f32, z: f32) -> f32 {
     let u = axis(x)
     let v = axis(z)
@@ -66,13 +68,88 @@ pub fn Terrain.raw(t: Terrain, x: f32, z: f32) -> f32 {
     let b = std.num.min(v.to_u64(),2665)
     let i = b*SIDE+a
     let f = u-a.to_f32()
-    be.core.lerp(be.core.lerp(elevation(t,i),elevation(t,i+1),f),
-        be.core.lerp(elevation(t,i+SIDE),elevation(t,i+SIDE+1),f),v-b.to_f32())
+    let g = v-b.to_f32()
+    let h = be.core.lerp(be.core.lerp(elevation(t,i),elevation(t,i+1),f),
+        be.core.lerp(elevation(t,i+SIDE),elevation(t,i+SIDE+1),f),g)
+    // Four cells share an amount, so that it changes evenly.
+    let j = (b/4)*ROUGH+a/4
+    let c = t.crags[j].to_u64()+t.crags[j+1].to_u64()+t.crags[j+ROUGH].to_u64()+t.crags[j+ROUGH+1].to_u64()
+    if c==0 { return h }
+    let p = (a%4).to_f32()*0.25+f*0.25
+    let q = (b%4).to_f32()*0.25+g*0.25
+    let much = be.core.lerp(be.core.lerp(t.crags[j].to_f32(),t.crags[j+1].to_f32(),p),be.core.lerp(t.crags[j+ROUGH].to_f32(),t.crags[j+ROUGH+1].to_f32(),p),q)/255.0
+    h+much*crag(x,z)
 }
 
-pub fn Terrain.normal(t: Terrain, x: f32, z: f32) -> be.core.Vec3 {
-    be.core.Vec3 { x: t.height(x-STEP,z)-t.height(x+STEP,z), y: 2.0*STEP,
-        z: t.height(x,z-STEP)-t.height(x,z+STEP) }.normalize()
+priv const ROUGH: u64 = SIDE/4+2
+
+/// How craggy each block of four cells by four is, by its slope over 36 m: none under 20 degrees, all from 45. None by roads,
+/// buildings and the sea.
+priv fn Terrain.crags_of(t: Terrain) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(ROUGH*ROUGH,0)
+    for j in 1..(SIDE/4) { for i in 1..(SIDE/4) {
+        let k = 4*j*SIDE+4*i
+        if elevation(t,k)<12.0 { continue }
+        let dx = elevation(t,std.num.min(k+4,CELLS-1))-elevation(t,k-4)
+        let dz = elevation(t,std.num.min(k+4*SIDE,CELLS-1))-elevation(t,k-4*SIDE)
+        let slope = std.f32.sqrt(dx*dx+dz*dz)/(8.0*STEP)
+        if slope<0.36 { continue }
+        let made = false
+        for b in 0..5u64 { for a in 0..5u64 {
+            let n = k+(2*a)+(2*b)*SIDE-4-4*SIDE
+            if n<CELLS && (flags(t,n)&(1|32))!=0 { made = true }
+        } }
+        if !made { out[j*ROUGH+i] = (255.0*be.core.smoothstep(0.36,1.0,slope)).to_u8() }
+    } }
+    out
+}
+
+@overflow(wrap)
+priv fn knot(x: i32, z: i32) -> f32 {
+    let h: u32 = x.to_u32()*0x9E3779B1+z.to_u32()*0x85EBCA77
+    h = (h^(h>>15))*0x2C1B3C6D
+    h = (h^(h>>12))*0x297A2D39
+    ((h^(h>>15))>>8).to_f32()/16777216.0
+}
+
+priv fn noise(x: f32, z: f32) -> f32 {
+    let a = be.core.floor(x)
+    let b = be.core.floor(z)
+    let u = x-a
+    let v = z-b
+    u = u*u*(3.0-2.0*u)
+    v = v*v*(3.0-2.0*v)
+    let i = a.to_i32()
+    let j = b.to_i32()
+    be.core.lerp(be.core.lerp(knot(i,j),knot(i+1,j),u),be.core.lerp(knot(i,j+1),knot(i+1,j+1),u),v)
+}
+
+/// Ribs with sharp crests, each size turned from the last, and rough where the greater one stands out (Musgrave's ridged
+/// multifractal, in Ebert et al., Texturing and Modeling). Metres, about nought.
+priv fn crag(x: f32, z: f32) -> f32 {
+    let p = x*0.0125
+    let q = z*0.0125
+    let sum: f32 = 0.0
+    let high: f32 = 11.0
+    let keep: f32 = 1.0
+    for _ in 0..5u64 {
+        let r = 1.0-be.core.abs(2.0*noise(p,q)-1.0)
+        r = r*r*keep
+        sum += (r-0.33)*high
+        keep = be.core.saturate(r*1.7+0.25)
+        high *= 0.46
+        let s = 1.62*p-1.21*q+17.3
+        q = 1.21*p+1.62*q-9.1
+        p = s
+    }
+    sum
+}
+
+pub fn Terrain.normal(t: Terrain, x: f32, z: f32) -> be.core.Vec3 { t.normal_over(x,z,STEP) }
+
+/// The normal of the slope over `r` metres either way.
+pub fn Terrain.normal_over(t: Terrain, x: f32, z: f32, r: f32) -> be.core.Vec3 {
+    be.core.Vec3 { x: t.height(x-r,z)-t.height(x+r,z), y: 2.0*r, z: t.height(x,z-r)-t.height(x,z+r) }.normalize()
 }
 
 @derive(Copy, Eq)
