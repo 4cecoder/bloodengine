@@ -6,6 +6,8 @@ Unknown commands stop the run. The five plots need no GPU.
 ```sh
 blood run --release drive_demo.main -- --script apps/drive_demo/runs.txt /tmp/drive
 python3 tools/world/traffic.py "$HOME/blood-map/rio_roads.json" /tmp/traffic.bin
+python3 tools/world/network.py
+python3 tools/world/controls.py /tmp/traffic.bin
 cmp /tmp/traffic.bin assets/world/traffic.bin
 ```
 
@@ -70,7 +72,9 @@ Coordinates stand in for absent node IDs. A grade separation can be mistaken for
 [Treiber et al. IDM](https://traffic-simulation.de/info/info_IDM.html) and
 [Kesting et al. simplified MOBIL](https://traffic-simulation.de/info/info_MOBIL) use patience and caution in [0,1].
 [Brazilian traffic code](https://planalto.gov.br/ccivil_03/leis/l9503compilado.htm) conventions include keeping right,
-passing on the left, yielding to sirens and holding for crossings. Signals, walkers and bus stops are inferred.
+passing on the left, yielding to sirens and holding for crossings. [Street controls](STREETS.md) supply mapped
+signals and lane counts. RIO1 flag 8 marks signal approaches and 16 marks a matched directed way.
+Unmatched junctions keep inferred lights. Phases, walkers and bus stops are inferred.
 No turn restrictions, real timetables or return commute. Breakdown is an explicit flag. Parking moves to a curb
 at the destination without searching for a free bay. Hail requires a stopped taxi and a route sharing its current
 edge. Pay once parked in integer centavos. Fares are fictional.

@@ -1,0 +1,165 @@
+/// The whole thing in one call: a plan and a ground in, meshes in tiles and steps to walk on out.
+namespace be.roads
+
+/// Roads are meshed in pieces this long, and pieces are gathered into tiles this wide.
+pub const PIECE: f32 = 40.0
+pub const TILE: f32 = 64.0
+
+/// A slab to walk on: its foot centre `at` (y is the foot), `along`, `up` and `across` in metres, the way it faces, and what it is.
+@derive(Copy)
+pub struct Step { pub at: be.core.Vec3, pub along: f32, pub up: f32, pub across: f32, pub turn: f32, pub mat: Mat }
+
+pub struct Tile { pub x: f32, pub z: f32, pub mesh: Mesh }
+
+pub struct Built {
+    pub tiles: Vec<Tile> = []
+    pub steps: Vec<Step> = []
+    pub net: Network
+}
+
+priv fn tile_of(mut b: Built, x: f32, z: f32) -> u64 {
+    let tx = (x / TILE).floor() * TILE
+    let tz = (z / TILE).floor() * TILE
+    for i in 0..b.tiles.len() { if b.tiles[i].x == tx && b.tiles[i].z == tz { return i } }
+    b.tiles.push(Tile { x: tx, z: tz, mesh: Mesh.new() })
+    b.tiles.len() - 1
+}
+
+/// Marks along [s0, s1] with `gaps` (s ranges) left out.
+priv fn mark_runs(r: Road, s0: f32, s1: f32, gaps: [(f32, f32)], l0: f32, l1: f32, mat: Mat, on: f32, off: f32, mut out: Vec<Mark>) {
+    let from = s0
+    let gs: Vec<(f32, f32)> = []
+    for gp in gaps { gs.push(gp) }
+    for i in 1..gs.len() {
+        let j = i
+        while j > 0 && gs[j - 1].0 > gs[j].0 { let t = gs[j]; gs[j] = gs[j - 1]; gs[j - 1] = t; j -= 1 }
+    }
+    for (a, b) in gs {
+        if b <= from || a >= s1 { continue }
+        if a - from > 2.0 { out.push(Mark { s0: from, s1: a, l0, l1, mat, on, off, stripe: 0.0 }) }
+        from = be.core.max(from, b)
+    }
+    if s1 - from > 2.0 { out.push(Mark { s0: from, s1, l0, l1, mat, on, off, stripe: 0.0 }) }
+}
+
+/// Paint and gullies for one road, from what it is and what is at each end. Centre lines stop clear of junctions, crossings and
+/// road ends; service roads, car parks and driveways get no centre line; a road to a dead end gets none at all near it.
+pub fn Road.paint(mut r: Road, plan: Plan) {
+    let w = r.half()
+    let kind = r.spec.kind
+    let a = r.from()
+    let b = r.to()
+    // Where something sits in the way of long lines.
+    let gaps: Vec<(f32, f32)> = []
+    for f in r.feats { if f.item == .Crossing { gaps.push((f.s - f.long * 0.5 - 2.0, f.s + f.long * 0.5 + 2.0)) } }
+    let clear_a: f32 = if r.end_a == .Join { 5.0 } else { 7.0 }
+    let clear_b: f32 = if r.end_b == .Join { 5.0 } else { 7.0 }
+    let s0 = a + clear_a
+    let s1 = b - clear_b
+    let marks: Vec<Mark> = []
+    let line = kind == .Street || kind == .Avenue || kind == .Hill
+    if line && !r.spec.one && s1 - s0 > 6.0 {
+        let n = r.spec.lanes
+        if kind == .Hill || n < 3 {
+            if kind == .Hill { mark_runs(r, s0, s1, gaps, -0.06, 0.06, .Yellow, 0.0, 0.0, mut marks) }
+            else { mark_runs(r, s0, s1, gaps, -0.17, -0.07, .Yellow, 0.0, 0.0, mut marks); mark_runs(r, s0, s1, gaps, 0.07, 0.17, .Yellow, 0.0, 0.0, mut marks) }
+        } else {
+            mark_runs(r, s0, s1, gaps, -0.17, -0.07, .Yellow, 0.0, 0.0, mut marks); mark_runs(r, s0, s1, gaps, 0.07, 0.17, .Yellow, 0.0, 0.0, mut marks)
+        }
+        let lw = r.spec.width / n.to_f32()
+        if n >= 4 {
+            for i in 1..n {
+                let c = -w + i.to_f32() * lw
+                if be.core.abs(c) > 0.5 { mark_runs(r, s0, s1, gaps, c - 0.05, c + 0.05, .Line, 3.0, 6.0, mut marks) }
+            }
+        }
+    }
+    if (kind == .Avenue || kind == .Hill) && s1 - s0 > 6.0 {
+        mark_runs(r, s0, s1, gaps, -w + 0.20, -w + 0.30, .Line, 0.0, 0.0, mut marks)
+        mark_runs(r, s0, s1, gaps, w - 0.30, w - 0.20, .Line, 0.0, 0.0, mut marks)
+    }
+    // Stop lines where a street meets a junction, on the lane that comes in.
+    if line {
+        if r.end_a == .Join && b - a > 14.0 { marks.push(Mark { s0: a + 0.6, s1: a + 1.0, l0: if r.spec.one { -w } else { -w }, l1: if r.spec.one { w } else { 0.0 }, mat: .Line, on: 0.0, off: 0.0, stripe: 0.0 }) }
+        if r.end_b == .Join && b - a > 14.0 { marks.push(Mark { s0: b - 1.0, s1: b - 0.6, l0: if r.spec.one { -w } else { 0.0 }, l1: w, mat: .Line, on: 0.0, off: 0.0, stripe: 0.0 }) }
+    }
+    for f in r.feats {
+        if f.item == .Crossing { marks.push(Mark { s0: f.s - f.long * 0.5, s1: f.s + f.long * 0.5, l0: -w + 0.3, l1: w - 0.3, mat: .Line, on: 0.0, off: 0.0, stripe: 0.5 }) }
+    }
+    r.marks = marks
+    // Gullies in the gutter every 25 m, and one at the low end of a fall.
+    let gu: Vec<Gully> = []
+    if kind != .Hill && kind != .Cycle {
+        let s = a + 4.0
+        while s < b - 2.0 {
+            if r.spec.walk_m > 0.0 { gu.push(Gully { s, side: -1.0 }) }
+            if r.spec.walk_p > 0.0 { gu.push(Gully { s: s + 12.0, side: 1.0 }) }
+            s += 25.0
+        }
+    }
+    r.gullies = gu
+}
+
+priv fn put_steps(r: Road, g: Ground, mut out: Vec<Step>) {
+    let s = r.from() + 1.0
+    let b = r.to()
+    while s < b - 0.9 {
+        let st = r.state(s)
+        let ring = r.ring(g, s, 2, false)
+        for side in [-1.0f32, 1.0] {
+            let lo: f32 = 1.0e9
+            let hi: f32 = -1.0e9
+            let top: f32 = -1.0e9
+            let n: u64 = 0
+            for c in ring.cols {
+                if c.kind != 3 || c.v * side < 0.0 { continue }
+                lo = be.core.min(lo, c.v); hi = be.core.max(hi, c.v)
+                top = be.core.max(top, c.pos.y)
+                n += 1
+            }
+            if n < 2 || hi - lo < 0.3 { continue }
+            let mid = (lo + hi) * 0.5
+            let pos = st.c.add(st.side.scale(mid))
+            out.push(Step { at: be.core.Vec3.new(pos.x, top - 0.6, pos.z), along: 2.0 + 0.04, up: 0.6, across: hi - lo, turn: st.f.heading(), mat: .Sidewalk })
+        }
+        s += 2.0
+    }
+}
+
+/// Everything: solve the plan on the ground, mesh it all into tiles, and lay down the steps.
+pub fn build(plan: Plan, g: Ground, lod: u8) -> Built {
+    let out = Built { net: solve(plan, g) }
+    // Features: put crossings and driveways on the road nearest them.
+    for (item, at, long, side, wide) in plan.feats {
+        let best: f32 = 1.0e9
+        let bi: u64 = 0
+        let bs: f32 = 0.0
+        for i in 0..out.net.roads.len() {
+            let (s, _l, d) = out.net.roads[i].align.project(at)
+            if d < best && s > out.net.roads[i].from() + long && s < out.net.roads[i].to() - long { best = d; bi = i; bs = s }
+        }
+        if best < 12.0 && out.net.roads.len() > 0 { out.net.roads[bi].feats.push(Feature { item, s: bs, long, side, wide }) }
+    }
+    for i in 0..out.net.roads.len() { out.net.roads[i].paint(plan) }
+    for i in 0..out.net.roads.len() {
+        let r = out.net.roads[i].clone()
+        let a = r.from()
+        let b = r.to()
+        if b - a < 1.0 { continue }
+        let n = be.core.max(1.0, ((b - a) / PIECE).ceil()).to_u64()
+        for k in 0..n {
+            let s0 = a + (b - a) * k.to_f32() / n.to_f32()
+            let s1 = a + (b - a) * (k + 1).to_f32() / n.to_f32()
+            let mid = r.align.at((s0 + s1) * 0.5).at
+            let t = tile_of(mut out, mid.x, mid.z)
+            r.chunk(g, s0, s1, lod, mut out.tiles[t].mesh)
+        }
+        put_steps(r, g, mut out.steps)
+    }
+    for j in out.net.joins.clone() {
+        let t = tile_of(mut out, j.centre.x, j.centre.z)
+        let rs = out.net.roads.clone()
+        j.mesh(rs, g, lod, mut out.tiles[t].mesh)
+    }
+    out
+}

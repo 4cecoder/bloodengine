@@ -239,6 +239,9 @@ For ten pedestrian views and three aerial views, run the town script
 `assets/scripts/city_views.txt` with an `out` directory. CPU views use flat
 material colours and tree proxies. They omit shader windows and forest scatter.
 
+Far building tiles share 112 sets of GPU buffers in groups of up to nine. Index ranges skip
+a tile while its replacement is live.
+
 ## Street surfaces
 
 `python3 tools/world/streets.py out/rio.pbf assets/world/streets.bin` uses the same
@@ -266,6 +269,11 @@ for city streaming and yard placement. Peak submissions before view culling were
 generation and no Metal. Skyline and roadside mesh preparation took 20–30 ms.
 A headless town launch took 1.67–1.86 s and peaked around 192 MiB RSS for the
 whole process. Mac uploads, transition quality and GPU time remain unmeasured.
+See [Streets](STREETS.md) for the bake and the CPU checks. Town applies
+`streets.grade` to a private copy of the survey before loading terrain.
+The terrain and street meshes now rebuild and swap together. Street triangles
+are clipped against the drawn terrain so that they follow its changing detail.
+The old 330 m streaming and combined triangle estimates no longer apply.
 
 ## Near vegetation
 

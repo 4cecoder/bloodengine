@@ -1,0 +1,545 @@
+/// From a plan to a network: nodes where centre lines meet, roads fitted and laid on the ground, junctions and turning heads,
+/// and every road end given a kind. Ends that point at a building are trimmed back, or turned into a head, so no road runs
+/// into a wall.
+namespace be.roads
+
+pub struct Network {
+    pub roads: Vec<Road> = []
+    pub joins: Vec<Join> = []
+    pub ground: Ground
+    pub prints: Vec<Vec<P>> = []
+    /// Every road end: where, which road, whether it is the start, what it is.
+    pub ends: Vec<(P, u64, bool, End)> = []
+    /// Posts to set where a road points at an entrance.
+    pub bollards: Vec<P> = []
+    /// Metres of survey given up to keep clear of buildings, and how many pieces that cut.
+    pub trimmed: f32 = 0.0
+    pub cuts: u64 = 0
+}
+
+priv fn clamp_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// How far from the centre line a road's built edge reaches, kerb included, pavement not.
+pub fn Spec.reach(s: Spec) -> f32 { s.width * 0.5 + 0.30 + 0.19 + 0.3 }
+
+priv fn polyline_len(pts: [P]) -> f32 {
+    let t: f32 = 0.0
+    for i in 1..pts.len() { t += pts[i].dist(pts[i - 1]) }
+    t
+}
+
+/// The point `d` along the polyline, and the direction there.
+priv fn along_pts(pts: [P], d: f32) -> (P, P) {
+    let t: f32 = 0.0
+    for i in 1..pts.len() {
+        let l = pts[i].dist(pts[i - 1])
+        if t + l >= d || i + 1 == pts.len() {
+            let f = if l < 1.0e-6 { 0.0 } else { be.core.clamp((d - t) / l, 0.0, 1.0) }
+            return (pts[i - 1].mix(pts[i], f), pts[i].sub(pts[i - 1]).unit())
+        }
+        t += l
+    }
+    (pts[0], p(1.0, 0.0))
+}
+
+/// The polyline between two distances along it.
+priv fn cut_pts(pts: [P], a: f32, b: f32) -> Vec<P> {
+    let out: Vec<P> = [along_pts(pts, a).0]
+    let t: f32 = 0.0
+    for i in 1..pts.len() {
+        t += pts[i].dist(pts[i - 1])
+        if t > a + 0.2 && t < b - 0.2 { out.push(pts[i]) }
+    }
+    out.push(along_pts(pts, b).0)
+    out
+}
+
+priv fn blocked(prints: [Vec<P>], q: P) -> bool {
+    for ring in prints { if inside(ring, q) { return true } }
+    false
+}
+
+/// Is the road's built edge over a building at `d` along the polyline?
+priv fn over_building(prints: [Vec<P>], pts: [P], d: f32, reach: f32) -> bool {
+    let (c, w) = along_pts(pts, d)
+    let sd = w.side()
+    for k in -2..3i64 {
+        if blocked(prints, c.add(sd.scale(reach * 0.5 * k.to_f32()))) { return true }
+    }
+    false
+}
+
+/// The road's pieces that stand clear of buildings, each shortened by `setback` where it meets one. A survey that crosses a
+/// building is cut in two; one that ends in a wall loses its last metres.
+pub fn clear_pieces(pts: [P], spec: Spec, prints: [Vec<P>], setback: f32) -> (Vec<(Vec<P>, bool, bool)>, f32) {
+    let len = polyline_len(pts)
+    let reach = spec.reach()
+    let step: f32 = 1.0
+    let n = (len / step).ceil().to_u64() + 1
+    let bad: Vec<bool> = []
+    let any = false
+    for i in 0..n {
+        let b = over_building(prints, pts, be.core.min(len, i.to_f32() * step), reach)
+        bad.push(b)
+        if b { any = true }
+    }
+    let out: Vec<(Vec<P>, bool, bool)> = []
+    if !any { out.push((pts.to_vec(), false, false)); return (shorten(out, prints, reach, setback), 0.0) }
+    let i: u64 = 0
+    while i < n {
+        if bad[i] { i += 1; continue }
+        let j = i
+        while j + 1 < n && !bad[j + 1] { j += 1 }
+        // A run of clear stations from i to j; it is cut short at either end where a building follows or precedes.
+        let a = i.to_f32() * step + (if i > 0 { setback } else { 0.0 })
+        let b = be.core.min(len, j.to_f32() * step) - (if j + 1 < n { setback } else { 0.0 })
+        if b - a >= 5.0 { out.push((cut_pts(pts, a, b), i > 0, j + 1 < n)) }
+        i = j + 1
+    }
+    let kept: f32 = 0.0
+    for (q, _, _) in out { kept += polyline_len(q) }
+    (shorten(out, prints, reach, setback), len - kept)
+}
+
+/// Is `q` in a building or hard against its wall?
+priv fn at_wall(prints: [Vec<P>], q: P) -> bool {
+    for ring in prints {
+        if inside(ring, q) { return true }
+        for i in 0..ring.len() { if seg_dist(q, ring[i], ring[(i + 1) % ring.len()]).0 < 0.8 { return true } }
+    }
+    false
+}
+
+/// A piece that still ends within sight of a wall loses `setback` metres there: no kerb comes closer than that to a building.
+priv fn shorten(pieces: Vec<(Vec<P>, bool, bool)>, prints: [Vec<P>], reach: f32, setback: f32) -> Vec<(Vec<P>, bool, bool)> {
+    let out: Vec<(Vec<P>, bool, bool)> = []
+    for (pts, c0, c1) in pieces {
+        let len = polyline_len(pts.view_of())
+        let a: f32 = 0.0
+        let b = len
+        if !c0 {
+            let (c, w) = along_pts(pts.view_of(), 0.0)
+            for k in -1..2i64 { if at_wall(prints, c.sub(w.scale(setback)).add(w.side().scale(reach * 0.5 * k.to_f32()))) { a = setback } }
+        }
+        if !c1 {
+            let (c, w) = along_pts(pts.view_of(), len)
+            for k in -1..2i64 { if at_wall(prints, c.add(w.scale(setback)).add(w.side().scale(reach * 0.5 * k.to_f32()))) { b = len - setback } }
+        }
+        if a == 0.0 && b == len { out.push((pts.clone(), c0, c1)) }
+        else if b - a >= 5.0 { out.push((cut_pts(pts.view_of(), a, b), c0 || a > 0.0, c1 || b < len)) }
+    }
+    out
+}
+
+priv fn near_node(nodes: [P], q: P) -> Option<u64> {
+    for i in 0..nodes.len() { if nodes[i].dist(q) < 0.45 { return .Some(i) } }
+    .None
+}
+
+/// Does `spec` carry the same road on and on, so two roads of it may be one?
+priv fn same_kind(a: Spec, b: Spec) -> bool {
+    a.kind == b.kind && a.lanes == b.lanes && be.core.abs(a.width - b.width) < 0.01 && a.one == b.one && a.walk_m == b.walk_m && a.walk_p == b.walk_p && a.granite == b.granite && a.mosaic == b.mosaic
+}
+
+/// Nearest point on the roads of `pts` to `q`, other than road `skip`: where, which road, how far along it.
+priv fn nearest_on(roads: [Raw], skip: u64, q: P) -> (f32, u64, f32, P) {
+    let best: f32 = 1.0e9
+    let bi: u64 = 0
+    let bs: f32 = 0.0
+    let bp = q
+    for k in 0..roads.len() {
+        if k == skip { continue }
+        let t: f32 = 0.0
+        for i in 1..roads[k].pts.len() {
+            let (d, f) = seg_dist(q, roads[k].pts[i - 1], roads[k].pts[i])
+            if d < best { best = d; bi = k; bs = t + f * roads[k].pts[i].dist(roads[k].pts[i - 1]); bp = roads[k].pts[i - 1].mix(roads[k].pts[i], f) }
+            t += roads[k].pts[i].dist(roads[k].pts[i - 1])
+        }
+    }
+    (best, bi, bs, bp)
+}
+
+/// The network from a plan on a ground. `bounds` is the ground's own box, where a road may just leave the map.
+pub fn solve(plan: Plan, g: Ground) -> Network {
+    let net = Network { ground: g.clone() }
+    for q in plan.prints { net.prints.push(q.clone()) }
+    // Pieces of road clear of buildings.
+    let raws: Vec<Raw> = []
+    let cut_ends: Vec<(P, bool)> = []
+    for r in plan.roads {
+        let (pieces, lost) = clear_pieces(r.pts, r.spec, plan.prints, 3.0)
+        net.trimmed += lost
+        if pieces.len() != 1 || lost > 0.0 { net.cuts += 1 }
+        for (pts, c0, c1) in pieces {
+            if c0 { cut_ends.push((pts[0], true)) }
+            if c1 { cut_ends.push((pts[pts.len() - 1], true)) }
+            raws.push(Raw { spec: r.spec, pts: pts.clone(), line: r.line, name: r.name.clone() })
+        }
+    }
+    merge_parallel(mut raws)
+    meet_bodies(mut raws)
+    // Free ends that are not a map edge or a hinted end are joined to a road within 22 m ahead, if there is one.
+    let lo = p(g.x + 8.0, g.z + 8.0)
+    let hi = p(g.x + (g.nx.to_f32() - 1.0) * g.step - 8.0, g.z + (g.nz.to_f32() - 1.0) * g.step - 8.0)
+    let k: u64 = 0
+    while k < raws.len() {
+        for side in 0..2u64 {
+            let r = raws[k]
+            let e = if side == 0 { r.pts[0] } else { r.pts[r.pts.len() - 1] }
+            // Partnered already, hinted, or at the edge?
+            let partnered = false
+            for m in 0..raws.len() {
+                if m == k { continue }
+                if raws[m].pts[0].dist(e) < 0.45 || raws[m].pts[raws[m].pts.len() - 1].dist(e) < 0.45 { partnered = true }
+                for i in 1..raws[m].pts.len() - 1 { if raws[m].pts[i].dist(e) < 0.45 { partnered = true } }
+            }
+            if partnered { continue }
+            let hinted = false
+            for (q, _) in plan.hints { if q.dist(e) < 2.0 { hinted = true } }
+            for (q, _) in cut_ends { if q.dist(e) < 0.5 { hinted = true } }
+            if hinted || (g.nx > 1 && (e.x < lo.x || e.z < lo.z || e.x > hi.x || e.z > hi.z)) { continue }
+            let w = if side == 0 { r.pts[0].sub(r.pts[1]).unit() } else { r.pts[r.pts.len() - 1].sub(r.pts[r.pts.len() - 2]).unit() }
+            let (d, mi, ms, bp) = nearest_on(raws.view_of(), k, e)
+            if d > 22.0 || d < 0.5 { continue }
+            if bp.sub(e).unit().dot(w) < 0.8 { continue }
+            // Close to the other road's own end, join that; else split it.
+            let other = raws[mi].clone()
+            let ol = polyline_len(other.pts)
+            let target = bp
+            if ms < 3.0 { target = other.pts[0] } else if ol - ms < 3.0 { target = other.pts[other.pts.len() - 1] }
+            if blocked(plan.prints, target) { continue }
+            let walled = false
+            for q in 1..10u64 { if blocked(plan.prints, e.mix(target, q.to_f32() / 10.0)) { walled = true } }
+            if walled { continue }
+            if side == 0 { let np: Vec<P> = [target]; for q in raws[k].pts { np.push(q) }; raws[k].pts = np } else { raws[k].pts.push(target) }
+            if target.dist(other.pts[0]) > 0.45 && target.dist(other.pts[other.pts.len() - 1]) > 0.45 && ms >= 3.0 && ol - ms >= 3.0 {
+                let a = cut_pts(other.pts, 0.0, ms)
+                let b = cut_pts(other.pts, ms, ol)
+                a[a.len() - 1] = target
+                b[0] = target
+                raws[mi].pts = a
+                raws.push(Raw { spec: other.spec, pts: b, line: other.line, name: other.name.clone() })
+            }
+        }
+        k += 1
+    }
+    split_shared(mut raws)
+    // Lay them down. Nodes are numbered by where roads' ends are.
+    let nodes: Vec<P> = []
+    let ra: Vec<u64> = []
+    let rb: Vec<u64> = []
+    for r in raws {
+        for side in 0..2u64 {
+            let e = if side == 0 { r.pts[0] } else { r.pts[r.pts.len() - 1] }
+            let id = match near_node(nodes.view_of(), e) { .Some(i) => i, .None => { nodes.push(e); nodes.len() - 1 } }
+            if side == 0 { ra.push(id) } else { rb.push(id) }
+        }
+    }
+    // Nodes closer than the widest road there are one junction.
+    let width: Vec<f32> = []
+    for _ in 0..nodes.len() { width.push(0.0) }
+    for i in 0..raws.len() { width[ra[i]] = be.core.max(width[ra[i]], raws[i].spec.width); width[rb[i]] = be.core.max(width[rb[i]], raws[i].spec.width) }
+    let root: Vec<u64> = []
+    for i in 0..nodes.len() { root.push(i) }
+    for i in 0..nodes.len() {
+        for j in (i + 1)..nodes.len() {
+            if nodes[i].dist(nodes[j]) < be.core.max(width[i], width[j]) {
+                let a = i
+                while root[a] != a { a = root[a] }
+                let b = j
+                while root[b] != b { b = root[b] }
+                if a != b { if a < b { root[b] = a } else { root[a] = b } }
+            }
+        }
+    }
+    for i in 0..nodes.len() { let a = i; while root[a] != a { a = root[a] }; root[i] = a }
+    let sum: Vec<P> = []
+    let cnt: Vec<f32> = []
+    for _ in 0..nodes.len() { sum.push(p(0.0, 0.0)); cnt.push(0.0) }
+    for i in 0..nodes.len() { sum[root[i]] = sum[root[i]].add(nodes[i]); cnt[root[i]] += 1.0 }
+    let keep: Vec<Raw> = []
+    let kra: Vec<u64> = []
+    let krb: Vec<u64> = []
+    for i in 0..raws.len() {
+        let a = root[ra[i]]
+        let b = root[rb[i]]
+        if a == b { continue }
+        let r = raws[i].clone()
+        if cnt[a] > 1.5 { r.pts[0] = sum[a].scale(1.0 / cnt[a]) }
+        if cnt[b] > 1.5 { let l = r.pts.len(); r.pts[l - 1] = sum[b].scale(1.0 / cnt[b]) }
+        keep.push(r)
+        kra.push(a)
+        krb.push(b)
+    }
+    for i in 0..nodes.len() { if cnt[i] > 1.5 && root[i] == i { nodes[i] = sum[i].scale(1.0 / cnt[i]) } }
+    raws = keep
+    ra = kra
+    rb = krb
+    for i in 0..raws.len() {
+        let r = lay(raws[i].pts.view_of(), raws[i].spec, g, ra[i], rb[i], 0.6)
+        r.id = i
+        net.roads.push(r)
+    }
+    // Arms at each node.
+    let arms: Vec<Vec<Arm>> = []
+    for _ in 0..nodes.len() { arms.push([]) }
+    for i in 0..net.roads.len() {
+        arms[ra[i]].push(Arm { road: i, start: true, d: 0.0 })
+        arms[rb[i]].push(Arm { road: i, start: false, d: 0.0 })
+    }
+    for ni in 0..nodes.len() {
+        let at = nodes[ni]
+        if arms[ni].len() >= 2 {
+            let j = Join.solve(net.roads.view_of(), at, arms[ni].view_of())
+            for a in j.arms { if a.start { net.roads[a.road].t0 = a.d } else { net.roads[a.road].t1 = a.d } }
+            for a in j.arms { net.ends.push((at, a.road, a.start, End.Join)) }
+            net.joins.push(j)
+        } else if arms[ni].len() == 1 {
+            let a = arms[ni][0]
+            let kind = end_kind(plan, g, net.roads[a.road].spec, at, net.roads[a.road].align.at(if a.start { 0.0 } else { net.roads[a.road].len() }).h, a.start, lo, hi, mut net.bollards)
+            net.ends.push((at, a.road, a.start, kind))
+            if a.start { net.roads[a.road].end_a = kind } else { net.roads[a.road].end_b = kind }
+            let rs = net.roads[a.road].spec
+            let cl = rs.kind.class()
+            if kind == .Turn || kind == .Loop || kind == .Hammer || kind == .Bay {
+                let rb2: f32 = if kind == .Loop { 12.0 } else if kind == .Bay { 0.0 } else if rs.kind == .Service { 7.5 } else if rs.kind == .Avenue { 11.0 } else { 9.0 }
+                let rf: f32 = if rs.kind == .Service { 5.0 } else { 6.0 }
+                let j = Join.head(net.roads.view_of(), at, a, rb2, rf + cl.corner * 0.0)
+                // A head that would reach a building is a plain end instead.
+                let ok = true
+                let c = j.centre
+                for ring in plan.prints { if inside(ring, c) || ring_near(ring, c, rb2 + 1.5) { ok = false } }
+                if ok {
+                    for a2 in j.arms { if a2.start { net.roads[a2.road].t0 = a2.d } else { net.roads[a2.road].t1 = a2.d } }
+                    net.joins.push(j)
+                }
+            }
+        }
+    }
+    // Which end is which, for roads with a join at one end.
+    for i in 0..net.roads.len() {
+        net.roads[i].set_joints()
+    }
+    net
+}
+
+
+priv fn seg_cross(a: P, b: P, c: P, d: P) -> Option<(f32, f32, P)> {
+    let r = b.sub(a)
+    let q = d.sub(c)
+    let den = r.cross(q)
+    if be.core.abs(den) < 1.0e-6 { return .None }
+    let t = c.sub(a).cross(q) / den
+    let u = c.sub(a).cross(r) / den
+    if t > 0.001 && t < 0.999 && u > 0.001 && u < 0.999 { return .Some((t, u, a.add(r.scale(t)))) }
+    .None
+}
+
+priv fn near_vertex(pts: [P], q: P) -> Option<P> {
+    for v in pts { if v.dist(q) < 0.45 { return .Some(v) } }
+    .None
+}
+
+/// Puts the points of `ins` (segment, how far along it, where) into a polyline, in order.
+priv fn insert_all(pts: [P], ins: [(u64, f32, P)]) -> Vec<P> {
+    let out: Vec<P> = []
+    for i in 0..pts.len() {
+        out.push(pts[i])
+        if i + 1 == pts.len() { break }
+        let here: Vec<(f32, P)> = []
+        for (sg, t, q) in ins { if sg == i { here.push((t, q)) } }
+        for a in 1..here.len() {
+            let b = a
+            while b > 0 && here[b - 1].0 > here[b].0 { let x = here[b]; here[b] = here[b - 1]; here[b - 1] = x; b -= 1 }
+        }
+        for (_, q) in here { out.push(q) }
+    }
+    out
+}
+
+/// Where `q` is nearest on a polyline, how far, and which way the line runs there.
+priv fn nearest_line(pts: [P], q: P) -> (f32, P) {
+    let best: f32 = 1.0e9
+    let dirn = p(1.0, 0.0)
+    for i in 1..pts.len() {
+        let (d, _) = seg_dist(q, pts[i - 1], pts[i])
+        if d < best { best = d; dirn = pts[i].sub(pts[i - 1]).unit() }
+    }
+    (best, dirn)
+}
+
+/// Two roads that lie along each other, closer than half their widths together for more than 8 m, are one road: the narrower
+/// gives up that stretch.
+priv fn merge_parallel(mut raws: Vec<Raw>) {
+    let k: u64 = 0
+    while k < raws.len() {
+        let m: u64 = 0
+        while m < raws.len() {
+            if m == k { m += 1; continue }
+            // Cut the narrower one (the later one if they are the same).
+            let a = raws[k].clone()
+            let b = raws[m].clone()
+            let a_is_cut = a.spec.width < b.spec.width || (a.spec.width == b.spec.width && k > m)
+            if !a_is_cut { m += 1; continue }
+            let limit = (a.spec.width + b.spec.width) * 0.5
+            let len = polyline_len(a.pts.view_of())
+            let runs: Vec<(f32, f32)> = []
+            let d: f32 = 0.0
+            let start: f32 = -1.0
+            while d <= len + 0.01 {
+                let (c, w) = along_pts(a.pts.view_of(), be.core.min(d, len))
+                let (dist, dirn) = nearest_line(b.pts.view_of(), c)
+                let close = dist < limit && be.core.abs(dirn.dot(w)) > 0.85
+                if close && start < 0.0 { start = d }
+                if !close && start >= 0.0 { if d - start > 8.0 { runs.push((start, d)) }; start = -1.0 }
+                d += 2.0
+            }
+            if start >= 0.0 && len - start > 8.0 { runs.push((start, len)) }
+            if runs.is_empty() { m += 1; continue }
+            // What is left of `a` between the runs.
+            let pieces: Vec<Vec<P>> = []
+            let at: f32 = 0.0
+            for (r0, r1) in runs {
+                if r0 - at > 5.0 { pieces.push(cut_pts(a.pts.view_of(), at, r0)) }
+                at = r1
+            }
+            if len - at > 5.0 { pieces.push(cut_pts(a.pts.view_of(), at, len)) }
+            if pieces.is_empty() {
+                raws[k].pts = [a.pts[0], a.pts[0]]
+                raws[k].spec.width = 0.0
+            } else {
+                raws[k].pts = pieces[0].clone()
+                for i in 1..pieces.len() { raws.push(Raw { spec: a.spec, pts: pieces[i].clone(), line: a.line, name: a.name.clone() }) }
+            }
+            m += 1
+        }
+        k += 1
+    }
+    // Roads that were swallowed whole.
+    let kept: Vec<Raw> = []
+    for r in raws { if r.spec.width > 0.0 && polyline_len(r.pts.view_of()) > 1.0 { kept.push(r.clone()) } }
+    raws = kept
+}
+
+/// Roads that cross get a shared point where they cross; an end that touches another road's side gets one on that road.
+priv fn meet_bodies(mut raws: Vec<Raw>) {
+    let n = raws.len()
+    let ins: Vec<Vec<(u64, f32, P)>> = []
+    for _ in 0..n { ins.push([]) }
+    let ends: Vec<(u64, u64, P)> = []
+    for k in 0..n {
+        let ak = raws[k].pts.clone()
+        for m in (k + 1)..n {
+            let bm = raws[m].pts.clone()
+            // A quick box test first.
+            let lo = p(1.0e9, 1.0e9)
+            let hi = p(-1.0e9, -1.0e9)
+            for q in ak { lo = p(be.core.min(lo.x, q.x), be.core.min(lo.z, q.z)); hi = p(be.core.max(hi.x, q.x), be.core.max(hi.z, q.z)) }
+            let lo2 = p(1.0e9, 1.0e9)
+            let hi2 = p(-1.0e9, -1.0e9)
+            for q in bm { lo2 = p(be.core.min(lo2.x, q.x), be.core.min(lo2.z, q.z)); hi2 = p(be.core.max(hi2.x, q.x), be.core.max(hi2.z, q.z)) }
+            if lo.x > hi2.x + 1.0 || lo2.x > hi.x + 1.0 || lo.z > hi2.z + 1.0 || lo2.z > hi.z + 1.0 { continue }
+            for i in 1..ak.len() {
+                for j in 1..bm.len() {
+                    match seg_cross(ak[i - 1], ak[i], bm[j - 1], bm[j]) {
+                        .None => {}
+                        .Some((t, u, x)) => {
+                            let pk = near_vertex(ak.view_of(), x)
+                            let pm = near_vertex(bm.view_of(), x)
+                            let at = match pk { .Some(v) => v, .None => match pm { .Some(v) => v, .None => x } }
+                            if pk is .None { ins[k].push((i - 1, t, at)) }
+                            if pm is .None { ins[m].push((j - 1, u, at)) }
+                        }
+                    }
+                }
+            }
+            // An end resting on the other's side.
+            for (a, b, ka, kb) in [(k, m, ak.clone(), bm.clone()), (m, k, bm.clone(), ak.clone())] {
+                for side in 0..2u64 {
+                    let e = if side == 0 { ka[0] } else { ka[ka.len() - 1] }
+                    if near_vertex(kb.view_of(), e) is .Some(_) { continue }
+                    for j in 1..kb.len() {
+                        let (d, f) = seg_dist(e, kb[j - 1], kb[j])
+                        if d < 0.6 && f > 0.01 && f < 0.99 {
+                            let q = kb[j - 1].mix(kb[j], f)
+                            ins[b].push((j - 1, f, q))
+                            ends.push((a, side, q))
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for k in 0..n { if !ins[k].is_empty() { raws[k].pts = insert_all(raws[k].pts.view_of(), ins[k].view_of()) } }
+    for (a, side, q) in ends {
+        if side == 0 { raws[a].pts[0] = q } else { let l = raws[a].pts.len(); raws[a].pts[l - 1] = q }
+    }
+}
+
+/// A road is cut where another has a point of its own, so that every meeting is at the end of roads.
+priv fn split_shared(mut raws: Vec<Raw>) {
+    let n = raws.len()
+    let all: Vec<(P, u64)> = []
+    for k in 0..n { for q in raws[k].pts { all.push((q, k)) } }
+    for k in 0..n {
+        let cuts: Vec<u64> = []
+        let pts = raws[k].pts.clone()
+        for i in 1..pts.len() - 1 {
+            for (q, o) in all { if o != k && q.dist(pts[i]) < 0.45 { cuts.push(i); break } }
+        }
+        if cuts.is_empty() { continue }
+        let from: u64 = 0
+        let first = true
+        for c in cuts {
+            let part: Vec<P> = []
+            for q in from..=c { part.push(pts[q]) }
+            if first { raws[k].pts = part; first = false } else { raws.push(Raw { spec: raws[k].spec, pts: part, line: raws[k].line, name: raws[k].name.clone() }) }
+            from = c
+        }
+        let last: Vec<P> = []
+        for q in from..pts.len() { last.push(pts[q]) }
+        raws.push(Raw { spec: raws[k].spec, pts: last, line: raws[k].line, name: raws[k].name.clone() })
+    }
+}
+
+priv fn ring_near(ring: [P], c: P, r: f32) -> bool {
+    for i in 0..ring.len() {
+        let (d, _) = seg_dist(c, ring[i], ring[(i + 1) % ring.len()])
+        if d < r { return true }
+    }
+    false
+}
+
+/// What a road end that goes nowhere is, from the data. `bollards` get posts where it points at an entrance.
+priv fn end_kind(plan: Plan, g: Ground, spec: Spec, at: P, heading: f32, start: bool, lo: P, hi: P, mut bollards: Vec<P>) -> End {
+    for (q, k) in plan.hints { if q.dist(at) < 2.0 { return k } }
+    if g.nx > 1 && (at.x < lo.x || at.z < lo.z || at.x > hi.x || at.z > hi.z) { return .Edge }
+    // Outward from the road: away along the road.
+    let out = if start { dir(heading).scale(-1.0) } else { dir(heading) }
+    for ga in plan.garages {
+        let ring = rect(ga.at, ga.turn, ga.long, ga.wide)
+        for i in 0..4u64 {
+            let a = ring[i]
+            let b = ring[(i + 1) % 4]
+            let (d, _) = seg_dist(at, a, b)
+            if d < 7.0 && b.sub(a).length() < ga.long * 0.9 && be.core.abs(b.sub(a).unit().dot(out)) < 0.35 {
+                for k in -1..2i64 { bollards.push(at.add(out.scale(1.0)).add(out.side().scale(1.5 * k.to_f32()))) }
+                return .Entrance
+            }
+        }
+    }
+    if spec.kind == .Hill { return .Turn }
+    .Turn
+}
+
+test "a road that ends in a wall is cut short, and one that runs through a building is cut in two" {
+    let wall = [p(60.0, -10.0), p(80.0, -10.0), p(80.0, 10.0), p(60.0, 10.0)]
+    let spec = Spec { kind: .Service, width: 6.0, walk_m: 0.0, walk_p: 0.0 }
+    let (a, lost) = clear_pieces([p(0.0, 0.0), p(70.0, 0.0)], spec, [wall.to_vec()], 3.0)
+    assert a.len() == 1 && lost > 12.0
+    let q = polyline_len(a[0].0.view_of())
+    assert q > 40.0 && q < 58.0 && !a[0].1 && a[0].2
+    let (b, _) = clear_pieces([p(0.0, 0.0), p(150.0, 0.0)], spec, [wall.to_vec()], 3.0)
+    assert b.len() == 2 && b[0].2 && b[1].1
+}

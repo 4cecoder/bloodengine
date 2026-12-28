@@ -1,0 +1,80 @@
+/// Dump the actual terrain and paving triangles relative to the observer,
+/// in world axes. The camera and its detail rings are the only inputs.
+namespace town
+
+priv fn write_faces(l:Landscape,eye:be.core.Vec3,m:be.land.Mesh,indices:[u32],kind:u8,mut bytes:std.bytes.Bytes) {
+    let origin=l.world(eye.x,eye.z)
+    for i in 0..indices.len() {
+        if i%3==0 { bytes.push_byte(kind) }
+        let q=m.positions[indices[i].to_u64()]
+        let p=l.world(q.x,q.z).sub(origin)
+        bytes.push_u32_le(p.x.to_bits())
+        bytes.push_u32_le((q.y-eye.y).to_bits())
+        bytes.push_u32_le(p.z.to_bits())
+    }
+}
+
+fn street_capture(l:Landscape,eye:be.core.Vec3,path:str) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes=std.bytes.Bytes.new()
+    let count:u64=0
+    let start=std.perf.now_ns()
+    let x0=(eye.x/64.0).floor()*64.0
+    let z0=(eye.z/64.0).floor()*64.0
+    for i in 0..3 { for j in 0..3 {
+        let s=sheet(x0+(i.to_f32()-1.0)*512.0-256.0,z0+(j.to_f32()-1.0)*512.0-256.0,eye)
+        while !s.advance(l,32) {}
+        for k in 0..s.groups.len() { write_faces(l,eye,s.mesh,s.groups[k],8+k.to_u8(),mut bytes) }
+        for k in 0..s.paved.len() {
+            let m=s.paved[k]
+            count+=m.indices.len()/3
+            write_faces(l,eye,m,m.indices,k.to_u8(),mut bytes)
+        }
+    } }
+    let elapsed=std.perf.now_ns()-start
+    std.sys.Stdio.eprintln("$path $count street triangles, build and encode ${elapsed/1000} us")
+    std.sys.Fs.write(path,std.bytes.Bytes.into_vec(move bytes))?
+}
+
+/// Replay terrain subdivision and street clipping at 70 m/s. Excludes GPU
+/// upload and the final scene swap. Timers only govern this diagnostic.
+fn street_drive(l:Landscape,start:be.core.Vec3) needs { std.sys.Stdio } {
+    let p=start
+    let last=start
+    let queue:Vec<Sheet> = []
+    let completed:u64=0
+    let total:u64=0
+    let peak:u64=0
+    let excess:u64=0
+    let worst:f32=0.0
+    let triangles:u64=0
+    let largest:u64=0
+    for _ in 0..600 {
+        let before=std.perf.now_ns()
+        p=p.add(l.turned(be.shape.point(70.0/60.0,0.0)))
+        if queue.is_empty() && p.sub(last).length()>8.0 {
+            last=p
+            let x=(p.x/512.0).floor()*512.0
+            let z=(p.z/512.0).floor()*512.0
+            triangles=0
+            for i in 0..5 { for j in 0..5 {
+                let tile=Tile { x:x+512.0*(i.to_f32()-2.0),z:z+512.0*(j.to_f32()-2.0),side:8,slot:0 }
+                if tile.near(p) { queue.push(sheet(tile.x,tile.z,p)) }
+            } }
+        }
+        while !queue.is_empty() && std.perf.now_ns()-before<700000 {
+            if !queue[queue.len()-1].advance(l,32) { continue }
+            let s=queue.pop() ?? break
+            for m in s.paved { triangles+=m.indices.len()/3 }
+            if queue.is_empty() {
+                largest=std.num.max(largest,triangles)
+                completed+=1
+            }
+        }
+        worst=be.core.max(worst,p.sub(last).length())
+        let cost=std.perf.now_ns()-before
+        total+=cost
+        peak=std.num.max(peak,cost)
+        if cost>1000000 { excess+=1 }
+    }
+    std.sys.Stdio.eprintln("600 frames at 70 m/s, ${total/600000} us mean, ${peak/1000} us peak, $excess over 1 ms, $completed updates, $worst m maximum eye drift, $largest triangles")
+}
