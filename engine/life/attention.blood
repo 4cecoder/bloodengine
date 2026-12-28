@@ -1,0 +1,140 @@
+/// What someone out of doors looks at: mostly where they are going, now and then a window, the ground or somebody, and strangers' eyes
+/// only for a moment.
+namespace be.life
+
+/// Something that may be looked at. `eyes` for a person, and `back` if they are looking at whoever this is for.
+@derive(Copy)
+pub struct Sight { pub at: be.core.Vec3, pub eyes: bool = false, pub back: bool = false }
+
+@derive(Copy)
+pub struct Attention {
+    random: be.core.Random
+    /// The point looked at, if any, and the seconds left of that.
+    on: bool = false
+    at: be.core.Vec3 = be.core.Vec3.ZERO
+    left: f32 = 1.0
+    /// It is a person, how long they have been looked back at, and how long before anyone's eyes are sought again.
+    eyes: bool = false
+    met: f32 = 0.0
+    shy: f32 = 0.0
+}
+
+pub fn Attention.born(move random: be.core.Random) -> Attention { let a = Attention { random }; a.left = 3.0 * a.random.next_float(); a }
+
+/// Strangers on a street glance at each other from about 4 m to 9 m off and then look away (Goffman's civil inattention), and
+/// a gaze returned for more than about 3 s is uncomfortable (Binetti 2016, 3.3 s on average, among those who expect it).
+priv const NEAR: f32 = 1.2
+priv const FAR: f32 = 9.0
+priv const MET: f32 = 0.9
+
+/// Whether `p` is within what can be seen without turning round: `wide` is the cosine of the half angle.
+priv fn ahead(eye: be.core.Vec3, heading: f32, p: be.core.Vec3, wide: f32) -> bool {
+    let d = p.sub(eye)
+    let flat = std.f32.sqrt(d.x * d.x + d.z * d.z)
+    flat > 0.01 && (d.x * be.core.sin(heading) + d.z * be.core.cos(heading)) / flat > wide
+}
+
+/// Goes on `dt` seconds for someone whose eyes are at `eye`, who faces `heading`, with these about them. Gives what they look at;
+/// none is straight ahead.
+pub fn Attention.step(mut a: Attention, dt: f32, eye: be.core.Vec3, heading: f32, about: [Sight]) -> Option<be.core.Vec3> {
+    a.left -= dt
+    a.shy = std.f32.max(a.shy - dt, 0.0)
+    if a.on && a.eyes {
+        // Follows them as they walk, and looks away soon after their eyes meet, down as often as aside.
+        let best = 1.5f32
+        let found: Option<Sight> = .None
+        for s in about { if s.eyes && s.at.sub(a.at).length() < best { best = s.at.sub(a.at).length(); found = .Some(s) } }
+        if found is .Some(s) {
+            a.at = s.at
+            if s.back { a.met += dt }
+            if a.met > MET || !ahead(eye, heading, s.at, 0.1) || s.at.sub(eye).length() < NEAR { a.away(eye, heading) }
+        } else { a.left = 0.0 }
+    }
+    if a.left <= 0.0 { a.choose(eye, heading, about) }
+    if a.on { .Some(a.at) } else { .None }
+}
+
+/// Eyes elsewhere for a while, after somebody's.
+priv fn Attention.away(mut a: Attention, eye: be.core.Vec3, heading: f32) {
+    a.eyes = false
+    a.met = 0.0
+    a.shy = 5.0 + 9.0 * a.random.next_float()
+    a.left = 0.7 + 1.6 * a.random.next_float()
+    let side: f32 = if a.random.next_float() < 0.5 { -1.0 } else { 1.0 }
+    let down = a.random.next_float() < 0.5
+    a.at = a.spot(eye, heading + side * (if down { 0.15 } else { 0.5 }), 5.0, if down { -1.5 } else { 0.2 })
+    a.on = true
+}
+
+priv fn Attention.spot(a: Attention, eye: be.core.Vec3, turn: f32, far: f32, up: f32) -> be.core.Vec3 {
+    eye.add(be.core.Vec3.new(far * be.core.sin(turn), up, far * be.core.cos(turn)))
+}
+
+priv fn Attention.choose(mut a: Attention, eye: be.core.Vec3, heading: f32, about: [Sight]) {
+    if a.eyes { a.away(eye, heading); return }
+    a.met = 0.0
+    let r = a.random.next_float()
+    if r < 0.45 && a.shy <= 0.0 {
+        for s in about {
+            let far = s.at.sub(eye).length()
+            if !s.eyes || far < NEAR + 0.6 || far > FAR || !ahead(eye, heading, s.at, 0.3) || a.random.next_float() < 0.35 { continue }
+            a.on = true
+            a.eyes = true
+            a.at = s.at
+            a.left = 0.5 + 1.5 * a.random.next_float()
+            return
+        }
+    }
+    if a.on && r < 0.8 {
+        // Back to the way ahead between one thing and the next.
+        a.on = false
+        a.left = 1.2 + 4.0 * a.random.next_float()
+        return
+    }
+    let side: f32 = if a.random.next_float() < 0.5 { -1.0 } else { 1.0 }
+    a.on = true
+    a.left = 0.6 + 2.0 * a.random.next_float()
+    let x = a.random.next_float()
+    a.at = if x < 0.25 { a.spot(eye, heading + side * 0.12, 3.5, -1.5) } else if x < 0.9 { a.spot(eye, heading + side * (0.35 + 0.7 * a.random.next_float()), 9.0, -0.5 + 1.8 * a.random.next_float()) } else { a.spot(eye, heading + side * 0.4, 20.0, 9.0) }
+}
+
+test "eyes wander, meet a stranger's now and then, and never stay on them" {
+    let met: u64 = 0
+    let longest: f32 = 0.0
+    let looked: u64 = 0
+    let forward: u64 = 0
+    let places: Vec<be.core.Vec3> = []
+    for seed in 0..40i64 {
+        let a = Attention.born(be.core.Random.seeded(seed))
+        let run: f32 = 0.0
+        for k in 0..1800u64 {
+            // Someone 6 m ahead who stares.
+            let them = be.core.Vec3.new(0.5, 1.6, 6.0)
+            let at = a.step(1.0 / 60.0, be.core.Vec3.new(0.0, 1.6, 0.0), 0.0, [Sight { at: them, eyes: true, back: true }])
+            if at is .Some(p) {
+                looked += 1
+                if p.sub(them).length() < 0.01 { run += 1.0 / 60.0; longest = std.f32.max(longest, run); if run < 0.017 { met += 1 } } else {
+                    run = 0.0
+                    if k % 200 == 0 { places.push(p) }
+                }
+            } else { forward += 1; run = 0.0 }
+        }
+    }
+    // Forty people, half a minute each: most meet the eyes once or twice.
+    assert met > 40 && met < 160
+    assert longest < 1.2
+    assert forward > 40 * 1800 / 4 && looked > 40 * 1800 / 5
+    let sides = (0u64, 0u64)
+    for p in places { if p.x > 0.0 { sides.0 += 1 } else { sides.1 += 1 } }
+    assert sides.0 > places.len() / 4 && sides.1 > places.len() / 4
+}
+
+test "nobody seeks the eyes of someone behind them or right beside them" {
+    for (x, z) in [(0.0f32, -5.0f32), (0.4, 0.5), (0.0, 30.0)] {
+        let them = be.core.Vec3.new(x, 1.6, z)
+        let a = Attention.born(be.core.Random.seeded(5))
+        for _ in 0..3600u64 {
+            if a.step(1.0 / 60.0, be.core.Vec3.new(0.0, 1.6, 0.0), 0.0, [Sight { at: them, eyes: true, back: true }]) is .Some(p) { assert p.sub(them).length() > 0.01 }
+        }
+    }
+}

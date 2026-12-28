@@ -4,8 +4,8 @@
 
 Strips laid along straight lines meet at points: a kerb would turn a corner in no distance. A real one turns on an arc, so that a car can
 follow it: about 5 m at a crossing, tens of metres where a road bends. Each corner is filled up to such an arc (a closing: grown and shrunk
-again), and points that stick out are cut to one (an opening). Only what is as small as a corner's own sliver changes, so narrow
-medians, slits between carriageways and dead ends stay as they are. The tile's neighbours are looked at too, so both sides of a
+again), and points of the pavement that stick out are cut to one (an opening). Only what is as small as a corner's own sliver changes, so narrow
+medians, slits between carriageways and dead ends stay as they are. The road itself is never cut: lanes run over its tips. The tile's neighbours are looked at too, so both sides of a
 seam get the same arc."""
 import struct
 import sys
@@ -21,7 +21,6 @@ from streets import encode
 
 # Radius of the arc, and the largest sliver it may fill, in m2: a right angle takes 0.215 r2, a sharp one more.
 FILLS = [(24.0, 9.0), (10.0, 10.0), (5.0, 14.0)]
-CUTS = [(1.6, 1.6), (0.8, 0.6)]
 MARGIN = 56.0
 STATE = {}
 
@@ -93,8 +92,6 @@ def tile(key):
     new = road
     for radius, most in FILLS:
         new = new.union(fill(new, radius, most).difference(blocked))
-    for radius, most in CUTS:
-        new = new.difference(cut(new, radius, most))
     turned = new.difference(road)
     # The pavement keeps its width round the new corner, and has rounded corners of its own.
     outer = whole.union(new)
