@@ -3,6 +3,13 @@
 namespace be.render
 
 priv const SHADOW_SIZE: u32 = 2048
+/// The environment cube's faces, in pixels.
+priv const CUBE_FACE: u32 = 128
+/// The ball that stands for the surroundings when a reflection is looked up in the cube, in metres.
+priv const CUBE_RADIUS: f32 = 70.0
+/// Where the frame's constants hold what (in floats).
+priv const AT_SCREEN: u64 = 188
+priv const AT_REFL: u64 = 304
 
 @derive(Copy)
 pub struct Renderer {
@@ -20,7 +27,27 @@ pub struct Renderer {
     priv shades: be.gfx.Texture
     priv shade_pass: be.gfx.Pipeline
     priv smooth_pass: be.gfx.Pipeline
-    priv target: be.gfx.Texture
+    /// The picture each frame resolves into, two taking turns: the one not being drawn is what reflections read. `cur` is the next to draw.
+    priv hist_a: be.gfx.Texture
+    priv hist_b: be.gfx.Texture
+    /// Half the size of the picture, with its smaller sizes: what reflections read.
+    priv small: be.gfx.Texture
+    priv down: be.gfx.Pipeline
+    priv cur: u64
+    /// Frames drawn so far, and where the last one looked from, to tell a cut (a teleport, a turn) from steady movement.
+    priv frames: u64
+    priv last_vp: be.core.Float4x4
+    priv last_at: be.core.Vec3
+    priv last_dir: be.core.Vec3
+    /// The environment cube: six faces in a map three across, and its depth. `face` is the next one to draw.
+    priv cube: be.gfx.Texture
+    priv cube_depth: be.gfx.Texture
+    priv face: u64
+    priv env_sky: be.gfx.Pipeline
+    priv env_lit: be.gfx.Pipeline
+    priv env_floor: be.gfx.Pipeline
+    priv env_glass: be.gfx.Pipeline
+    priv present: be.gfx.Pipeline
     priv sky: be.gfx.Pipeline
     priv shadow: be.gfx.Pipeline
     priv lit: be.gfx.Pipeline
@@ -44,16 +71,21 @@ pub struct Renderer {
 priv fn Renderer.fit(mut r: Renderer, width: u32, height: u32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let colour = be.gfx.Gpu.texture(width, height, .Rgba8Srgb, false, true, r.samples)?
     let depth = be.gfx.Gpu.texture(width, height, .Depth32f, false, true, r.samples)?
-    let target = if r.offscreen { be.gfx.Gpu.texture(width, height, .Rgba8Srgb, true, true, 1)? } else { be.gfx.NONE_TEXTURE }
+    let hist_a = be.gfx.Gpu.texture(width, height, .Rgba8Srgb, true, true, 1)?
+    let hist_b = be.gfx.Gpu.texture(width, height, .Rgba8Srgb, true, true, 1)?
+    let small = be.gfx.Gpu.texture_mipped(std.num.max(width / 2, 1), std.num.max(height / 2, 1), .Rgba8Srgb)?
     let w = std.num.max(width / 2, 1)
     let h = std.num.max(height / 2, 1)
     let half_depth = be.gfx.Gpu.texture(w, h, .Depth32f, true, true, 1)?
     let shade_raw = be.gfx.Gpu.texture(w, h, .Rgba16f, true, true, 1)?
     let shades = be.gfx.Gpu.texture(w, h, .Rgba16f, true, true, 1)?
-    if r.colour.id != be.gfx.NONE_TEXTURE.id { for t in [r.colour, r.depth, r.target, r.half_depth, r.shade_raw, r.shades] { be.gfx.Gpu.free_texture(t) } }
+    if r.colour.id != be.gfx.NONE_TEXTURE.id { for t in [r.colour, r.depth, r.hist_a, r.hist_b, r.small, r.half_depth, r.shade_raw, r.shades] { be.gfx.Gpu.free_texture(t) } }
     r.colour = colour
     r.depth = depth
-    r.target = target
+    r.hist_a = hist_a
+    r.hist_b = hist_b
+    r.small = small
+    r.frames = 0
     r.half_depth = half_depth
     r.shade_raw = shade_raw
     r.shades = shades
@@ -89,7 +121,7 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
     glass.samples = samples
     glass.depth = .Less
     glass.cull = .Back
-    glass.blend = true
+    glass.tint = true
     glass.strides = [12, 12]
     glass.attributes = attrs.clone()
     let river = be.gfx.PipelineDesc.new("$MSL$RIVER_MSL", "vs_river", "fs_river")
@@ -137,7 +169,39 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
     floor.depth_write = true
     floor.cull = .None
     floor.strides = [12, 12]
-    floor.attributes = attrs
+    floor.attributes = attrs.clone()
+    // The environment cube is drawn like the picture but into light (no tone), once over, and with its own glass.
+    let env_sky = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_sky")
+    env_sky.color = .Some(.Rgba16f)
+    env_sky.depth_format = .Some(.Depth32f)
+    let env_lit = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_main")
+    env_lit.color = .Some(.Rgba16f)
+    env_lit.depth_format = .Some(.Depth32f)
+    env_lit.depth = .Less
+    env_lit.depth_write = true
+    env_lit.cull = .Back
+    env_lit.strides = [12, 12]
+    env_lit.attributes = attrs.clone()
+    let env_floor = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_ground")
+    env_floor.color = env_lit.color
+    env_floor.depth_format = env_lit.depth_format
+    env_floor.depth = .Less
+    env_floor.depth_write = true
+    env_floor.strides = [12, 12]
+    env_floor.attributes = attrs.clone()
+    let env_glass = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_env_glass")
+    env_glass.color = env_lit.color
+    env_glass.depth_format = env_lit.depth_format
+    env_glass.depth = .Less
+    env_glass.depth_write = true
+    env_glass.cull = .None
+    env_glass.strides = [12, 12]
+    env_glass.attributes = attrs.clone()
+    let down = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_down")
+    down.color = .Some(.Rgba8Srgb)
+    // Puts the finished picture in the window.
+    let present = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_present")
+    present.color = .Some(.Bgra8Srgb)
     let shade_pass = be.gfx.PipelineDesc.new("$MSL$SHADE_MSL", "vs_sky", "fs_shade")
     shade_pass.color = .Some(.Rgba16f)
     let smooth_pass = be.gfx.PipelineDesc.new("$MSL$SHADE_MSL", "vs_sky", "fs_shade_smooth")
@@ -213,7 +277,10 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
     let r = Renderer {
         width, height, samples, offscreen
         shadow_map: be.gfx.Gpu.texture(SHADOW_SIZE, SHADOW_SIZE, .Depth32f, true, true, 1)?
-        colour: be.gfx.NONE_TEXTURE, depth: be.gfx.NONE_TEXTURE, target: be.gfx.NONE_TEXTURE
+        colour: be.gfx.NONE_TEXTURE, depth: be.gfx.NONE_TEXTURE, hist_a: be.gfx.NONE_TEXTURE, hist_b: be.gfx.NONE_TEXTURE, small: be.gfx.NONE_TEXTURE, down: be.gfx.Gpu.pipeline(down)?, cur: 0, frames: 0
+        last_vp: be.core.Float4x4.IDENTITY, last_at: be.core.Vec3.ZERO, last_dir: be.core.Vec3.ZERO, face: 0
+        cube: be.gfx.Gpu.texture_mipped(CUBE_FACE * 3, CUBE_FACE * 2, .Rgba16f)?, cube_depth: be.gfx.Gpu.texture(CUBE_FACE * 3, CUBE_FACE * 2, .Depth32f, false, true, 1)?
+        env_sky: be.gfx.Gpu.pipeline(env_sky)?, env_lit: be.gfx.Gpu.pipeline(env_lit)?, env_floor: be.gfx.Gpu.pipeline(env_floor)?, env_glass: be.gfx.Gpu.pipeline(env_glass)?, present: be.gfx.Gpu.pipeline(present)?
         half_depth: be.gfx.NONE_TEXTURE, shade_raw: be.gfx.NONE_TEXTURE, shades: be.gfx.NONE_TEXTURE
         shade_pass: be.gfx.Gpu.pipeline(shade_pass)?, smooth_pass: be.gfx.Gpu.pipeline(smooth_pass)?
         sky: be.gfx.Gpu.pipeline(sky)?, shadow: be.gfx.Gpu.pipeline(shadow)?
@@ -244,7 +311,23 @@ pub fn light_matrix(scene: Scene) -> be.core.Float4x4 {
 /// How far the light's depth range reaches, in metres.
 pub fn light_range(scene: Scene) -> f32 { 2.0 * scene.shadow_radius + 2.0 }
 
-priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, height: u32) -> Vec<f32> {
+/// The six faces of the environment cube, looking from `at`: +x, -x, +y, -y, +z, -z.
+priv fn cube_faces(at: be.core.Vec3) -> Vec<be.core.Float4x4> {
+    let out: Vec<be.core.Float4x4> = []
+    let dirs = [be.core.Vec3.new(1.0, 0.0, 0.0), be.core.Vec3.new(-1.0, 0.0, 0.0), be.core.Vec3.new(0.0, 1.0, 0.0), be.core.Vec3.new(0.0, -1.0, 0.0), be.core.Vec3.new(0.0, 0.0, 1.0), be.core.Vec3.new(0.0, 0.0, -1.0)]
+    for i in 0..6u64 {
+        let up = if i == 2 { be.core.Vec3.new(0.0, 0.0, -1.0) } else if i == 3 { be.core.Vec3.new(0.0, 0.0, 1.0) } else { be.core.Vec3.new(0.0, 1.0, 0.0) }
+        out.push(perspective(be.core.PI * 0.5, 1.0, 0.3, 2000.0).mul(look_at(at, at.add(dirs[i]), up)))
+    }
+    out
+}
+
+/// What a frame's constants say of reflections: `on` for them at all, `past` when the last picture can be read, `cube` when the cube
+/// has been drawn.
+@derive(Copy)
+priv struct Mirrors { on: bool, past: bool, cube: bool }
+
+priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, height: u32, prev_vp: be.core.Float4x4, mirrors: Mirrors) -> Vec<f32> {
     let vp = camera.projection(aspect).mul(camera.view())
     let out: Vec<f32> = []
     push_matrix(mut out, vp)
@@ -282,6 +365,11 @@ priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, h
         push_vec4(mut out, be.core.Vec3.new(be.core.cos(r.turn), be.core.sin(r.turn), 0.0), 0.0)
     }
     push_vec4(mut out, be.core.Vec3.new(1.0 / width.to_f32(), 1.0 / height.to_f32(), if scene.soft_shade { 1.0 } else { 0.0 }), if scene.air is .Some(_) { be.core.max(scene.altitude, 1.0) } else { 0.0 })
+    push_matrix(mut out, prev_vp)
+    for m in cube_faces(camera.position()) { push_matrix(mut out, m) }
+    push_vec4(mut out, be.core.Vec3.new(if mirrors.on { 1.0 } else { 0.0 }, 0.0, if mirrors.past { 1.0 } else { 0.0 }), CUBE_RADIUS)
+    push_vec4(mut out, camera.position(), if mirrors.cube { 1.0 } else { 0.0 })
+    push_vec4(mut out, be.core.Vec3.new(camera.near, camera.far, 0.0), 0.0)
     if scene.relief is .Some(l) {
         push_vec4(mut out, be.core.Vec3.new(be.core.cos(l.turn), be.core.sin(l.turn), l.x), l.z)
         push_vec4(mut out, be.core.Vec3.new(1.0 / (l.cell * l.side), 0.5, 1.0), 0.0)
@@ -316,7 +404,7 @@ priv fn ball_in_view(p: be.core.Vec3, r: f32, consts: [f32], at: u64, level: boo
 
 /// What a picture would draw, the most triangles first: how many, which object, and how far its nearest side is.
 pub fn Renderer.weigh(r: Renderer, scene: Scene, camera: Camera) -> Vec<(u64, u64, f32)> {
-    let consts = frame_constants(scene, camera, r.width.to_f32() / std.num.max(r.height, 1).to_f32(), r.width, r.height)
+    let consts = frame_constants(scene, camera, r.width.to_f32() / std.num.max(r.height, 1).to_f32(), r.width, r.height, r.last_vp, Mirrors { on: false, past: false, cube: false })
     let out: Vec<(u64, u64, f32)> = []
     for i in 0..scene.objects.len() {
         let o = scene.objects[i]
@@ -338,7 +426,7 @@ priv fn model_constants(o: Object) -> Vec<f32> {
 }
 
 /// Draws the depth of what's in view, small, and finds from it how open each place is to the light all around.
-priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>, from_: Viewer) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>, from_: Viewer, shading: bool) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let first = be.gfx.Pass.new()
     first.depth = r.half_depth
     first.clear_depth = .Some(1.0)
@@ -361,6 +449,7 @@ priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>, from_: 
         o.draw(from_, .Shadow)
     }
     be.gfx.Gpu.end_pass()
+    if !shading { return }
     for step in 0..2u64 {
         let p = be.gfx.Pass.new()
         p.color = if step == 0 { r.shade_raw } else { r.shades }
@@ -375,12 +464,86 @@ priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>, from_: 
 }
 
 /// Draws one frame and shows it (in the window) or finishes it (offscreen).
-pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+pub fn Renderer.frame(mut r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let at = camera.position()
+    let dir = camera.target.sub(at).normalize()
+    // After a cut (the first frame, a teleport, a quick turn) the last picture shows somewhere else: draw twice, so the second has one
+    // to read, and make the whole environment cube.
+    let cut = r.frames == 0 || at.sub(r.last_at).length() > 2.0 || dir.dot(r.last_dir) < 0.9
+    let twice = cut && scene.reflections
+    if scene.air is .Some(a) { r.heaven.draw(a, at.add(be.core.Vec3.new(0.0, scene.altitude, 0.0)))? }
+    if twice { r.draw(scene, camera, true, false, false)? }
+    r.draw(scene, camera, cut, !cut || twice, true)?
+    r.last_at = at
+    r.last_dir = dir
+    r.frames += 1
+}
+
+/// Draws the cube's faces `first` and the `count` after it, from the camera's place.
+priv fn Renderer.cube_pass(r: Renderer, scene: Scene, consts: Vec<f32>, first: u64, count: u64) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let pass = be.gfx.Pass.new()
+    pass.color = r.cube
+    pass.depth = r.cube_depth
+    pass.clear_depth = .Some(1.0)
+    be.gfx.Gpu.begin_pass(pass)?
+    let faces = cube_faces(be.core.Vec3.new(consts[48], consts[49], consts[50]))
+    let size = CUBE_FACE
+    for k in 0..count {
+        let face = (first + k) % 6
+        let fc = consts.clone()
+        let vp = faces[face]
+        let inv = vp.inverse()
+        let at: u64 = 0
+        for m in [vp, inv] {
+            let t: Vec<f32> = []
+            push_matrix(mut t, m)
+            for i in 0..16u64 { fc[at + i] = t[i] }
+            at += 16
+        }
+        fc[AT_SCREEN + 2] = 0.0
+        fc[AT_REFL] = 0.0
+        fc[AT_REFL + 1] = 1.0
+        be.gfx.Gpu.set_viewport((face % 3).to_u32() * size, (face / 3).to_u32() * size, size, size)
+        be.gfx.Gpu.set_pipeline(r.env_sky)
+        be.gfx.Gpu.set_texture(3, r.heaven.map)
+        be.gfx.Gpu.fragment_constants(0, fc)
+        be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+        be.gfx.Gpu.set_texture(0, r.shadow_map)
+        be.gfx.Gpu.set_texture(2, r.shades)
+        be.gfx.Gpu.set_texture(4, r.grain)
+        be.gfx.Gpu.set_texture(5, r.half_depth)
+        be.gfx.Gpu.set_texture(6, r.grain)
+        be.gfx.Gpu.set_texture(7, if scene.relief is .Some(l) { l.map } else { r.grain })
+        be.gfx.Gpu.vertex_constants(0, fc)
+        be.gfx.Gpu.fragment_constants(0, fc)
+        for o in scene.objects {
+            // Coarse things only: what's big enough to show in a picture this small.
+            let (middle, radius) = o.mesh.ball ?? continue
+            let grown = be.core.max(be.core.Vec3.new(o.model.c0.x, o.model.c0.y, o.model.c0.z).length(), be.core.Vec3.new(o.model.c1.x, o.model.c1.y, o.model.c1.z).length())
+            if !o.visible || o.mesh.is_posed() || radius * grown < 2.5 || !in_view(o, fc, 0, false) { continue }
+            be.gfx.Gpu.vertex_constants(1, model_constants(o))
+            be.gfx.Gpu.set_pipeline(if o.floor { r.env_floor } else { r.env_lit })
+            // The plainest there is: a face of the cube has no pixels for more.
+            let n = o.coarse.len()
+            if n == 0 { o.mesh.draw(.Lit) } else { o.coarse[n - 1].1.draw(.Lit) }
+            if o.mesh.has(.Glass) {
+                be.gfx.Gpu.set_pipeline(r.env_glass)
+                if n == 0 { o.mesh.draw(.Glass) } else { o.coarse[n - 1].1.draw(.Glass) }
+            }
+        }
+    }
+    be.gfx.Gpu.end_pass()
+    be.gfx.Gpu.mipmaps(r.cube)?
+}
+
+/// One drawing of the scene: the picture is resolved into the next of the two pictures, and shown if `last`.
+priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: bool, past_ok: bool, last: bool) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let aspect = r.width.to_f32() / std.num.max(r.height, 1).to_f32()
-    let consts = frame_constants(scene, camera, aspect, r.width, r.height)
+    let mirrors = Mirrors { on: scene.reflections && scene.probe != 4, past: past_ok && scene.reflections, cube: scene.reflections && scene.probe != 2 }
+    let consts = frame_constants(scene, camera, aspect, r.width, r.height, r.last_vp, mirrors)
+    let writing = if r.cur == 0 { r.hist_a } else { r.hist_b }
     let from_ = viewer(camera)
 
-    if scene.air is .Some(a) { r.heaven.draw(a, camera.position().add(be.core.Vec3.new(0.0, scene.altitude, 0.0)))? }
 
     let sp = be.gfx.Pass.new()
     sp.depth = r.shadow_map
@@ -406,14 +569,18 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
     }
     be.gfx.Gpu.end_pass()
 
-    if scene.soft_shade { r.soft_shade(scene, consts, from_)? }
+    if scene.soft_shade || scene.reflections { r.soft_shade(scene, consts, from_, scene.soft_shade)? }
+    if scene.reflections && scene.probe != 2 {
+        // One face a frame, all six after a cut; they lag a few frames behind the camera, which a reflection hardly shows.
+        if all_faces { r.cube_pass(scene, consts, 0, 6)? } else if r.frames % 2 == 0 { r.cube_pass(scene, consts, r.face, 1)?; r.face = (r.face + 1) % 6 }
+    }
 
     let pass = be.gfx.Pass.new()
     pass.color = r.colour
     pass.depth = r.depth
     pass.clear_color = .Some((0.0, 0.0, 0.0, 1.0))
     pass.clear_depth = .Some(1.0)
-    if r.offscreen { pass.resolve = r.target } else { pass.resolve_window = true }
+    pass.resolve = writing
     be.gfx.Gpu.begin_pass(pass)?
     be.gfx.Gpu.set_pipeline(r.sky)
     be.gfx.Gpu.set_texture(3, r.heaven.map)
@@ -421,7 +588,11 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
     be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
     be.gfx.Gpu.set_texture(0, r.shadow_map)
     be.gfx.Gpu.set_texture(2, r.shades)
-    be.gfx.Gpu.set_texture(4, if scene.relief is .Some(l) { l.map } else { r.grain })
+    be.gfx.Gpu.set_texture(7, if scene.relief is .Some(l) { l.map } else { r.grain })
+    // What `mirror` reads: the last picture, this one's depth, the environment cube.
+    be.gfx.Gpu.set_texture(4, r.small)
+    be.gfx.Gpu.set_texture(5, r.half_depth)
+    be.gfx.Gpu.set_texture(6, r.cube)
     // Nearest first, so that the card needn't colour what turns out to be behind something.
     let order: Vec<(i64, u64)> = []
     let eye = camera.position()
@@ -480,14 +651,36 @@ pub fn Renderer.frame(r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.
         o.draw(from_, .Glass)
     }
     be.gfx.Gpu.end_pass()
-    if r.offscreen { be.gfx.Gpu.finish() } else { be.gfx.Gpu.present() }
+    if scene.reflections {
+        let dp = be.gfx.Pass.new()
+        dp.color = r.small
+        be.gfx.Gpu.begin_pass(dp)?
+        be.gfx.Gpu.set_pipeline(r.down)
+        be.gfx.Gpu.set_texture(0, writing)
+        be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+        be.gfx.Gpu.end_pass()
+        if scene.probe != 3 { be.gfx.Gpu.mipmaps(r.small)? }
+    }
+    r.last_vp = camera.projection(aspect).mul(camera.view())
+    r.cur = 1 - r.cur
+    if !last { return }
+    if r.offscreen { be.gfx.Gpu.finish() } else {
+        let show = be.gfx.Pass.new()
+        show.window = true
+        be.gfx.Gpu.begin_pass(show)?
+        be.gfx.Gpu.set_pipeline(r.present)
+        be.gfx.Gpu.set_texture(0, writing)
+        be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+        be.gfx.Gpu.end_pass()
+        be.gfx.Gpu.present()
+    }
 }
 
 /// The finished picture, offscreen: RGBA bytes, top row first, sRGB encoded.
 pub fn Renderer.pixels(r: Renderer) -> Vec<u8> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     if !r.offscreen { fail be.gfx.GpuError { why: "only an offscreen renderer can be read back" } }
     let out: Vec<u8> = Vec.filled(r.width.to_u64() * r.height.to_u64() * 4, 0)
-    be.gfx.Gpu.read_texture(r.target, mut out)?
+    be.gfx.Gpu.read_texture(if r.cur == 0 { r.hist_b } else { r.hist_a }, mut out)?
     out
 }
 

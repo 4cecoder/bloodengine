@@ -22,6 +22,7 @@ int bg_buffer_write(int ix, int offset, const void *data, int n) { (void)ix; (vo
 int bg_texture(int w, int h, int fmt, int usage, int samples) { (void)w; (void)h; (void)fmt; (void)usage; (void)samples; return 0; }
 int bg_texture_write(int ix, const void *data, int n) { (void)ix; (void)data; (void)n; return 0; }
 int bg_texture_read(int ix, void *out, int n) { (void)ix; (void)out; (void)n; return 0; }
+int bg_mipmaps(int ix) { (void)ix; return 0; }
 void bg_free(int kind, int ix) { (void)kind; (void)ix; }
 int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigned char *fs, const int *d, int nd) { (void)src; (void)vs; (void)fs; (void)d; (void)nd; return 0; }
 int bg_pass_begin(int color, int resolve, int depth, const float *clear, int flags) { (void)color; (void)resolve; (void)depth; (void)clear; (void)flags; return 0; }

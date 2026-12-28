@@ -59,12 +59,78 @@ Posing the body on the CPU is 2.5 to 3.5 ms (`Model.pose` plus normals), upload 
 - **Measured** in the town, 1440 x 900, M-series: 28 ms of the card at the lawn before the hospital, 13 ms in a corridor. Too slow
   for 60 frames a second outside: shadows are half of it.
 
+## Reflections: `mirror`
+
+One shader function says what a glossy thing shows (`shaders.blood`, in `LIGHT_MSL`):
+
+```metal
+float3 mirror(float3 world, float3 n, float3 v, float rough, float sky_vis, float2 frag, constant Frame& f, Maps mp);
+```
+
+`world` is the point, `n` the unit normal on the side the viewer is, `v` the unit vector from the point to the eye, `rough` the
+perceptual roughness (0 a mirror, 1 chalk), `sky_vis` 0 to 1 darkens only the sky and cube part for shut-in places (pass 1.0 if unsure),
+`frag` is `in.clip.xy` (it breaks up the ray-march's steps). It returns radiance before tone mapping, **without Fresnel or BRDF**: the
+caller multiplies by its own (`shade` uses `f0 * ab.x + ab.y`, glass 2F/(1+F), a lake its Fresnel of the water's surface). What it looks
+up, in order, until something is found:
+
+1. **Screen space**: the ray is marched 26 steps over the picture's depth (half size, the one soft shade uses, drawn each frame when
+   `Scene.reflections` or `soft_shade` is on), pinned by 5 halvings (McGuire & Mara 2014). At the hit it reads the **last frame's**
+   picture, read at a smaller mip level the rougher the surface and the longer the ray, found by reprojecting the
+   hit with `prev_view_proj` and undoing the tone curve. The picture has no glass in it; water drawn in the main pass is in the *next*
+   frame's picture. Fades at the screen edge and for rays pointing back at the eye.
+2. **Environment cube**: 6 faces of 128 px in a 3x2 map, centred on the camera, one face redrawn a frame (all six after a cut), only
+   meshes with a ball of 2.5 m or more (no posed or moving-vertex meshes), sun-lit and shadowed like the picture but with no reflections of
+   their own, windows as a dark mirror. Looked up through a ball of 70 m round the camera (`CUBE_RADIUS`) as a cheap parallax.
+3. **The sky map** (`sky_at`) or the plain gradient, ground below the horizon, and the room's colour indoors.
+
+Rough surfaces fade to step 3 alone between roughness 0.45 and 0.7, so only glossy pixels pay for the march.
+
+To use it in a new fragment shader declare the same textures as `fs_main` and bind them in the main pass (the renderer does):
+`texture(3)` the sky map, `texture(4)` the last picture (mipped), `texture(5)` the half-size depth, `texture(6)` the cube, and build
+`Maps mp = { past, hdepth, cube, heaven };`. A pipeline that draws in the main pass after the opaque objects gets them for free. `Scene.reflections`
+turns it all off (the picture's depth, the cube, the march): `mirror` then gives the sky, ground and room alone. Script: `reflect 0`.
+
+The renderer now resolves each frame into one of two pictures (`hist_a`, `hist_b`), and a window gets a final pass that copies the
+new one over. `Renderer.frame` takes `mut r`. After a cut (first frame, a move of more than 2 m, a turn of 25 degrees in a frame) it
+draws twice, so the picture that's kept always had a last picture to read.
+
+## Metals, paint and glass
+
+All in `shade` and `fs_glass` (`shaders.blood`) and `paint` (the same file), written from the papers; no code copied.
+
+- **Specular**: GGX (Walter et al. 2007) with height-correlated Smith visibility (Heitz 2014), Schlick Fresnel. The sun's width widens the
+  lobe (`al`, Karis 2013) so the sharpest highlights don't fall between pixels. Rough metals get their lost light back: multiple scattering
+  compensation `1 + f0 (1/E - 1)` with E from Karis's environment BRDF fit (Turquin 2019; Fdez-Aguera 2019).
+- **Metals** take their colour as the measured reflectance at normal incidence, with metalness 1 (`assets/materials.txt`: steel 0.59, aluminium
+  0.91 0.92 0.92, chromium 0.55, copper 0.955 0.638 0.538, brass 0.91 0.78 0.42; Hoffman, SIGGRAPH 2013 course; Real-Time Rendering 4th ed.
+  table 9.2). **Brushed** (`Surface.Brushed` with metalness over 0.5) is anisotropic GGX (Burley 2012; Heitz 2014), grooves along the first
+  axis of the pattern, the reflection bent along them as Filament's documentation describes.
+- **Car paint** is `Surface.Solid`, `Metallic`, `Pearl` over a base colour, `Lacquer` for painted plastic and `Lens` for lamp covers. A clear
+  coat (index 1.5, roughness 0.045) with its own sun highlight and `mirror` call lies over the base and takes its Fresnel share of the light.
+  Orange peel is a height field of 5 mm and 6 cm waves bumped by screen derivatives (Mikkelsen 2010) that fades when a pixel is wider
+  than the wave. Metallic and pearl paints have flakes: 2 mm cells of the mesh's own space, each with a normal 30 degrees at most off the
+  surface's, one flake per pixel, so a few glint in the sun and move as you do; they fade out beyond 16 to 45 m. A pearl's colour turns
+  with the angle (a cosine palette on 1 - n.v). Dust gathers low down (mesh height under 0.8 m) in streaks, and clears the coat. `metalness`
+  in the file says how much of a metallic paint's colour is flake. Cars use `CarWhite` (pearl), `CarBlack`, `CarSilver`, `CarBlue` (metallic),
+  `CarRed` (solid); rims are `Aluminium`, trim `Chrome`, rear lamps `TailLens`.
+- **Glass** is blended with a second colour (`PipelineDesc.tint`): what the pane sends (its mirror images) is added, and what comes through
+  is the glass's colour to the power 1/cos of the angle, so thick and slanting panes tint, times what the two faces don't mirror. Fresnel
+  is the exact unpolarised one for index 1.5, both faces and the bounces between them (2F/(1+F)). It mirrors with `mirror` from either
+  side: by day the sky and what stands opposite, and from indoors the room. Hand marks and a streaky film blur what's mirrored and
+  catch light faintly. `Frosted` has a blurred mirror too.
+- **Test pictures**: `props X Y Z` in a town script puts three rows of balls there (chrome by roughness, the metals, the paints) and
+  `reflect 0` turns reflections off, `time N` times it: see `docs/HARNESS.md`.
+
 ## Known flaws and what's next
 
 - The head has no hair yet, only brows and lashes. Skin, lips and fingernails work; toenails
   have their shape but are still drawn as skin.
 - Shadows cover a 3.5 m radius around the figure: one map, no cascades. Long shadows are cut off past it.
 - Materials have no textures or normal maps yet. Only skin has one, for its pores.
+- Reflections: the picture's glass and posed people are not in the depth the march reads, so a reflection never shows them (the cube
+  shows glass as a dark mirror and no people); what is behind the camera shows only through the cube (up to 70 m away, with a
+  parallax of a ball); the cube's faces lag by up to 12 frames; the march is left out beyond 30 to 70 m. Flakes shimmer by design.
+  The window path (a final pass that copies the picture over) has not been run: no window was opened.
 - Next: skinning on the card (upload bone matrices, not vertices); cascades; a real sky model (`reference/sky`);
   ambient occlusion; a depth pre-pass and cheaper shadow filtering; a Vulkan or D3D `Gpu` layer; keyboard-held camera.
 - Tests that draw live in `apps/viewer/render_tests.blood`: a library package could not provide `Gpu.Metal` in its own

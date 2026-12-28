@@ -31,6 +31,7 @@ everything held and 1 if not.
 | `plan STYLE FILE` | Save a local place file for brick, colonial, barra or shop. |
 | `street FILE` | CPU eye-height PPM of the architecture. See [SHAPES](SHAPES.md). |
 | `shot FILE` | A picture through the player's eyes, as PNG. Needs a graphics card, and no window |
+| `reflect 0` or `reflect 1` | Turns reflections off or on for the pictures that follow (on to begin with) |
 | `time N` | The graphics card's time for a frame here, over N frames |
 
 `--size WxH` sets the size of pictures. In a test, use `Script.act` and `Town.step` directly: see `apps/town/town_tests.blood`.

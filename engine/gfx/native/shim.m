@@ -18,7 +18,7 @@ static double gpu_ms_last, wait_ms_total;
 
 static double now_ms(void) { return CACurrentMediaTime() * 1000.0; }
 
-static void fail(NSString *s) { strlcpy(err, s.UTF8String, sizeof err); }
+static void fail(NSString *s) { strlcpy(err, s.UTF8String, sizeof err); if (getenv("BG_DEBUG")) fprintf(stderr, "gfx: %s\n", err); }
 
 // Resources live in tables; the id is the index.
 @interface BgBuf : NSObject
@@ -205,7 +205,7 @@ int bg_texture(int w, int h, int fmt, int usage, int samples) {
     if (!bg_init()) return 0;
     if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || pf(fmt) == MTLPixelFormatInvalid) { fail(@"bad texture size or format"); return 0; }
     // Colours that we write get smaller copies of themselves, for drawing them from afar.
-    BOOL mips = usage == 1 && samples <= 1 && fmt <= 4;
+    BOOL mips = (usage == 1 || (usage & 8)) && samples <= 1 && fmt <= 4;
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf(fmt) width:w height:h mipmapped:mips];
     d.usage = ((usage & 1) ? MTLTextureUsageShaderRead : 0) | ((usage & 2) ? MTLTextureUsageRenderTarget : 0);
     if (samples > 1) { d.textureType = MTLTextureType2DMultisample; d.sampleCount = samples; }
@@ -262,6 +262,19 @@ int bg_texture_read(int ix, void *out, int n) {
     return 1;
 }
 
+// Fills a texture's smaller sizes from its biggest. Between passes only.
+static void need_cb(void);
+int bg_mipmaps(int ix) {
+    BgTex *t = gettex(ix);
+    if (!t || t.tex.mipmapLevelCount < 2) { fail(@"no smaller sizes to make"); return 0; }
+    if (enc) { fail(@"mipmaps inside a pass"); return 0; }
+    need_cb();
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl generateMipmapsForTexture:t.tex];
+    [bl endEncoding];
+    return 1;
+}
+
 void bg_free(int kind, int ix) {
     NSMutableArray *t = kind == 0 ? bufs : kind == 1 ? texs : pipes;
     if (ix > 0 && ix < (int)t.count) t[ix] = [NSNull null];
@@ -288,7 +301,12 @@ int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigne
     p.vertexFunction = v; p.fragmentFunction = f;
     if (d[0]) {
         p.colorAttachments[0].pixelFormat = pf(d[0]);
-        if (d[6]) {
+        if (d[6] == 2) {
+            // Dual-source: the fragment sends what to add and, per colour, how much of what's behind stays (tinted glass).
+            p.colorAttachments[0].blendingEnabled = YES;
+            p.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+            p.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorSource1Color;
+        } else if (d[6]) {
             p.colorAttachments[0].blendingEnabled = YES;
             p.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
             p.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
