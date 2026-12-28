@@ -69,8 +69,10 @@ To look at one head: `crowd_demo.main --people 1 --who 14 --cut 12 --shoulders 0
   are gathered into a ring, and a second walk starts from the tie: a falling bundle that fans out, or a coil for a bun.
 What this asks of the structure: the field, the cut and the clump areas are separate parts that a style supplies; the walk, layers, binding and drawing are shared.
 
-**Limits before this is merged:** the near head at most 120,000 vertices and 6 MB, only for the nearest two or three people, with a blend to the middle
-level that does not jump; growing a head takes at most 2 ms of a frame, or is spread or kept. Measured on the Mac, one head and five at 1 to 3 m, against main.
+**Order of work.** Stage A: the look in full detail, lighting by depth included, with no limit on points, only a record of ms, MB, vertices and time to
+grow. The approved head, with its settings and cameras, becomes the reference. Stage B: smaller and faster, one change at a time, compared with the reference side by side
+and as a difference, stopping where the eye starts to see it. Targets for B: 120,000 vertices and 6 MB for a near head, the nearest two or three
+people only, a blend to the middle level that does not jump, at most 2 ms of a frame to grow one.
 
 ## 5. Physics: later, but the shape is ready for it
 
