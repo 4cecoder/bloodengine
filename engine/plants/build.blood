@@ -1,0 +1,448 @@
+/// Meshes of plants as plain arrays, and the pieces they are made of: tubes, leaf blades, lenses, stars, bells, ovoids and cards.
+///
+/// Every corner carries what a vertex shader needs to move it: `bend` (0 at the root, 1 at the tip), `phase` (one number for a whole
+/// leaf, 0 up to 1) and `stem` (the point of the plant the leaf hangs from, so a shader can turn the leaf about it).
+/// Triangles run counter-clockwise seen from outside. A leaf is one sheet: its other side is a different colour, `under`, and a
+/// renderer that culls back faces needs `Lod.two_sided` or a shader that draws both.
+namespace be.plants
+
+pub const WOOD: u64 = 0
+pub const LEAF: u64 = 1
+pub const FLOWER: u64 = 2
+
+/// One kind of surface in a level of detail: the indices `first` to `first + count`.
+@derive(Copy)
+pub struct Span { pub kind: u64, pub first: u64, pub count: u64 }
+
+/// Arrays of one level of detail. `positions`, `normals`, `colours`, `under` and `stem` have three numbers per corner,
+/// `uvs` two, `bend` and `phase` one.
+pub struct Lod {
+    pub positions: Vec<f32>
+    pub normals: Vec<f32>
+    pub colours: Vec<f32>
+    pub under: Vec<f32>
+    pub uvs: Vec<f32>
+    pub bend: Vec<f32>
+    pub phase: Vec<f32>
+    pub stem: Vec<f32>
+    pub index: Vec<u32>
+    pub spans: Vec<Span>
+}
+
+pub fn Lod.corners(l: Lod) -> u64 { l.positions.len() / 3 }
+pub fn Lod.triangles(l: Lod) -> u64 { l.index.len() / 3 }
+pub fn Lod.position(l: Lod, i: u64) -> V3 { v3(l.positions[i * 3].to_f64(), l.positions[i * 3 + 1].to_f64(), l.positions[i * 3 + 2].to_f64()) }
+pub fn Lod.normal(l: Lod, i: u64) -> V3 { v3(l.normals[i * 3].to_f64(), l.normals[i * 3 + 1].to_f64(), l.normals[i * 3 + 2].to_f64()) }
+pub fn Lod.colour(l: Lod, i: u64) -> V3 { v3(l.colours[i * 3].to_f64(), l.colours[i * 3 + 1].to_f64(), l.colours[i * 3 + 2].to_f64()) }
+pub fn Lod.stem_point(l: Lod, i: u64) -> V3 { v3(l.stem[i * 3].to_f64(), l.stem[i * 3 + 1].to_f64(), l.stem[i * 3 + 2].to_f64()) }
+/// Triangles of one kind of surface.
+pub fn Lod.triangles_of(l: Lod, kind: u64) -> u64 {
+    let n: u64 = 0
+    for s in l.spans { if s.kind == kind { n += s.count / 3 } }
+    n
+}
+
+/// A batch of corners and triangles that has not yet been joined to the others.
+pub struct Batch {
+    positions: Vec<f32>
+    normals: Vec<f32>
+    colours: Vec<f32>
+    under: Vec<f32>
+    uvs: Vec<f32>
+    bend: Vec<f32>
+    phase: Vec<f32>
+    stem: Vec<f32>
+    index: Vec<u32>
+}
+
+priv fn Batch.empty() -> Batch { Batch { positions: [], normals: [], colours: [], under: [], uvs: [], bend: [], phase: [], stem: [], index: [] } }
+
+/// What a corner carries besides where it is.
+pub struct Skin { pub colour: V3, pub under: V3, pub bend: f64, pub phase: f64, pub stem: V3 }
+
+priv fn push3(mut a: Vec<f32>, v: V3) {
+    a.push(v.x.to_f32())
+    a.push(v.y.to_f32())
+    a.push(v.z.to_f32())
+}
+
+pub fn Batch.vertex(mut b: Batch, p: V3, n: V3, s: Skin, u: f64, v: f64) -> u32 {
+    let at = (b.positions.len() / 3).to_u32()
+    push3(mut b.positions, p)
+    push3(mut b.normals, n.unit())
+    push3(mut b.colours, s.colour)
+    push3(mut b.under, s.under)
+    b.uvs.push(u.to_f32())
+    b.uvs.push(v.to_f32())
+    b.bend.push(clamp01(s.bend).to_f32())
+    b.phase.push(clamp01(s.phase).to_f32())
+    push3(mut b.stem, s.stem)
+    at
+}
+
+pub fn Batch.tri(mut b: Batch, a: u32, c: u32, d: u32) {
+    b.index.push(a)
+    b.index.push(c)
+    b.index.push(d)
+}
+
+/// The three batches a plant is made of.
+pub struct Builder { wood: Batch, leaf: Batch, flower: Batch }
+
+pub fn Builder.new() -> Builder { Builder { wood: Batch.empty(), leaf: Batch.empty(), flower: Batch.empty() } }
+
+priv fn append(mut out: Lod, b: Batch, kind: u64) {
+    let base = (out.positions.len() / 3).to_u32()
+    let first = out.index.len()
+    for x in b.positions { out.positions.push(x) }
+    for x in b.normals { out.normals.push(x) }
+    for x in b.colours { out.colours.push(x) }
+    for x in b.under { out.under.push(x) }
+    for x in b.uvs { out.uvs.push(x) }
+    for x in b.bend { out.bend.push(x) }
+    for x in b.phase { out.phase.push(x) }
+    for x in b.stem { out.stem.push(x) }
+    for i in b.index { out.index.push(i + base) }
+    if b.index.len() > 0 { out.spans.push(Span { kind, first, count: b.index.len() }) }
+}
+
+/// Joins wood, leaves and flowers into one level of detail.
+pub fn Builder.finish(b: Builder) -> Lod {
+    let out = Lod { positions: [], normals: [], colours: [], under: [], uvs: [], bend: [], phase: [], stem: [], index: [], spans: [] }
+    append(mut out, b.wood, WOOD)
+    append(mut out, b.leaf, LEAF)
+    append(mut out, b.flower, FLOWER)
+    out
+}
+
+/// The same level with the triangles of leaves and flowers drawn again facing the other way, in their `under` colour, for a
+/// renderer that culls back faces. It has more triangles, so budgets count the single sheet.
+pub fn Lod.two_sided(l: Lod) -> Lod {
+    let out = Lod { positions: l.positions.clone(), normals: l.normals.clone(), colours: l.colours.clone(), under: l.under.clone(), uvs: l.uvs.clone(), bend: l.bend.clone(), phase: l.phase.clone(), stem: l.stem.clone(), index: l.index.clone(), spans: l.spans.clone() }
+    let n = l.corners()
+    for i in 0..n {
+        for k in 0..3 { out.positions.push(l.positions[i * 3 + k]) }
+        for k in 0..3 { out.normals.push(-l.normals[i * 3 + k]) }
+        for k in 0..3 { out.colours.push(l.under[i * 3 + k]) }
+        for k in 0..3 { out.under.push(l.colours[i * 3 + k]) }
+        out.uvs.push(l.uvs[i * 2])
+        out.uvs.push(l.uvs[i * 2 + 1])
+        out.bend.push(l.bend[i])
+        out.phase.push(l.phase[i])
+        for k in 0..3 { out.stem.push(l.stem[i * 3 + k]) }
+    }
+    let spans: Vec<Span> = []
+    for s in l.spans {
+        spans.push(s)
+        if s.kind != WOOD {
+            let first = out.index.len()
+            let at = s.first
+            while at < s.first + s.count {
+                out.index.push(l.index[at] + n.to_u32())
+                out.index.push(l.index[at + 2] + n.to_u32())
+                out.index.push(l.index[at + 1] + n.to_u32())
+                at += 3
+            }
+            spans.push(Span { kind: s.kind, first, count: s.count })
+        }
+    }
+    out.spans = spans
+    out
+}
+
+// --- Tubes -----------------------------------------------------------------------
+
+/// A tube along `pts` with `radii`, `sides` round. It is open at the root and closed to a point at the tip when `point` is set.
+/// `bend0` and `bend1` are the bend weights at the two ends; the weight grows along the length by `bend0 + (bend1 - bend0) * s^curve`.
+pub struct Tube {
+    pub pts: Vec<V3>
+    pub radii: Vec<f64>
+    pub sides: u64
+    pub colour0: V3
+    pub colour1: V3
+    pub bend0: f64
+    pub bend1: f64
+    pub curve: f64 = 1.0
+    pub point: bool = false
+    pub phase: f64 = 0.0
+}
+
+pub fn Builder.tube(mut b: Builder, t: Tube) {
+    let n = t.pts.len()
+    if n < 2 { return }
+    let ring: Vec<u32> = []
+    let u = V3.any_perp(t.pts[1].sub(t.pts[0]).unit())
+    for i in 0..n {
+        let tan = if i == 0 { t.pts[1].sub(t.pts[0]) } else if i == n - 1 { t.pts[n - 1].sub(t.pts[n - 2]) } else { t.pts[i + 1].sub(t.pts[i - 1]) }
+        tan = tan.unit()
+        u = u.sub(tan.mul(u.dot(tan))).unit()
+        let w = tan.cross(u)
+        let s = i.to_f64() / (n - 1).to_f64()
+        let skin = Skin { colour: t.colour0.lerp(t.colour1, s), under: t.colour0.lerp(t.colour1, s), bend: t.bend0 + (t.bend1 - t.bend0) * pow(s, t.curve), phase: t.phase, stem: t.pts[i] }
+        for j in 0..t.sides {
+            let a = TAU * j.to_f64() / t.sides.to_f64()
+            let dir = u.mul(cos(a)).add(w.mul(sin(a)))
+            ring.push(b.wood.vertex(t.pts[i].add(dir.mul(t.radii[i])), dir, skin, j.to_f64() / t.sides.to_f64(), s))
+        }
+    }
+    let sd = t.sides
+    for i in 0..n - 1 {
+        for j in 0..sd {
+            let a = ring[i * sd + j]
+            let c = ring[i * sd + (j + 1) % sd]
+            let d = ring[(i + 1) * sd + (j + 1) % sd]
+            let e = ring[(i + 1) * sd + j]
+            b.wood.tri(a, c, d)
+            b.wood.tri(a, d, e)
+        }
+    }
+    if t.point {
+        let tan = t.pts[n - 1].sub(t.pts[n - 2]).unit()
+        let skin = Skin { colour: t.colour1, under: t.colour1, bend: t.bend1, phase: t.phase, stem: t.pts[n - 1] }
+        let apex = b.wood.vertex(t.pts[n - 1].add(tan.mul(t.radii[n - 1] * 1.2 + 0.0005)), tan, skin, 0.5, 1.0)
+        for j in 0..sd { b.wood.tri(ring[(n - 1) * sd + j], ring[(n - 1) * sd + (j + 1) % sd], apex) }
+    }
+}
+
+/// A straight tube of one radius, tapering to `r1`, from `a` to `b`.
+pub fn Builder.stick(mut b: Builder, a: V3, c: V3, r0: f64, r1: f64, sides: u64, colour: V3, bend0: f64, bend1: f64, point: bool) {
+    b.tube(Tube { pts: [a, c], radii: [r0, r1], sides, colour0: colour, colour1: colour, bend0, bend1, point })
+}
+
+// --- Leaves ----------------------------------------------------------------------
+
+/// The width of a leaf at a fraction `t` of its length, from 0 to 1, for the shapes the species use.
+/// 0 lanceolate, 1 obovate (widest past the middle), 2 elliptic, 3 strap (a long blade of even width), 4 ovate, 5 linear-pointed,
+/// 6 a taper (a stalk that thins to its tip).
+pub fn blade_width(shape: u64, t: f64) -> f64 {
+    if shape == 6 { return fmax(1.0 - 0.9 * t, 0.1) }
+    let peak = if shape == 0 { 0.38 } else if shape == 1 { 0.68 } else if shape == 2 { 0.5 } else if shape == 4 { 0.3 } else if shape == 5 { 0.35 } else { 0.4 }
+    let k = if shape == 3 { 0.35 } else if shape == 5 { 0.8 } else { 1.0 }
+    let x = if t < peak { 0.5 * t / peak } else { 0.5 + 0.5 * (t - peak) / (1.0 - peak) }
+    let w = sin(PI * x)
+    let bulge = if shape == 3 { pow(w, 0.25) } else { pow(w, k) }
+    fmax(bulge, 0.0)
+}
+
+/// How a leaf blade is made: a spine from `base`, bending down by `droop` of its length, with `rows` rows of three corners.
+pub struct Blade {
+    pub base: V3
+    /// Unit direction of the first part of the spine.
+    pub dir: V3
+    /// The side that shows up (a hint: it is made to stand at right angles to the spine).
+    pub face: V3
+    pub length: f64
+    /// Full width, at the widest.
+    pub width: f64
+    /// How far the tip falls under its own weight, as a fraction of the length.
+    pub droop: f64
+    /// Rows after the first, not counting the tip point: a blade has `4 * rows + 2` triangles.
+    pub rows: u64
+    pub shape: u64
+    /// Angle in radians that the edges are raised above the midrib, as a V.
+    pub fold: f64
+    pub colour0: V3
+    pub colour1: V3
+    pub under: V3
+    pub bend0: f64
+    pub bend1: f64
+    pub phase: f64
+    pub stem: V3
+}
+
+/// Adds a blade of `rows + 1` rows (the last is the tip point): 4 triangles a row and 2 for the tip.
+pub fn Builder.blade(mut b: Builder, l: Blade) {
+    let n = l.rows
+    let rowsL: Vec<u32> = []
+    let rowsM: Vec<u32> = []
+    let rowsR: Vec<u32> = []
+    let up = l.face
+    for i in 0..=n {
+        let t = i.to_f64() / (n + 1).to_f64()
+        let at = l.base.add(l.dir.mul(l.length * t)).add(v3(0.0, -1.0, 0.0).mul(l.length * l.droop * t * t))
+        let tan = l.dir.add(v3(0.0, -2.0 * l.droop * t, 0.0)).unit()
+        let s = up.cross(tan)
+        if s.length() < 1.0e-6 { s = tan.any_perp() }
+        s = s.unit()
+        let nrm = tan.cross(s).unit()
+        let w = l.width * 0.5 * fmax(blade_width(l.shape, t), 0.06)
+        let lift = w * sin(l.fold)
+        let flat = w * cos(l.fold)
+        let skin = Skin { colour: l.colour0.lerp(l.colour1, t), under: l.under, bend: l.bend0 + (l.bend1 - l.bend0) * t, phase: l.phase, stem: l.stem }
+        let nl = nrm.mul(cos(l.fold)).sub(s.mul(sin(l.fold)))
+        let nr = nrm.mul(cos(l.fold)).add(s.mul(sin(l.fold)))
+        rowsL.push(b.leaf.vertex(at.add(s.mul(flat)).add(nrm.mul(lift)), nl, skin, 0.0, t))
+        rowsM.push(b.leaf.vertex(at, nrm, skin, 0.5, t))
+        rowsR.push(b.leaf.vertex(at.sub(s.mul(flat)).add(nrm.mul(lift)), nr, skin, 1.0, t))
+    }
+    for i in 0..n {
+        b.leaf.tri(rowsL[i], rowsM[i], rowsM[i + 1])
+        b.leaf.tri(rowsL[i], rowsM[i + 1], rowsL[i + 1])
+        b.leaf.tri(rowsM[i], rowsR[i], rowsR[i + 1])
+        b.leaf.tri(rowsM[i], rowsR[i + 1], rowsM[i + 1])
+    }
+    let tip_at = l.base.add(l.dir.mul(l.length)).add(v3(0.0, -1.0, 0.0).mul(l.length * l.droop))
+    let tan = l.dir.add(v3(0.0, -2.0 * l.droop, 0.0)).unit()
+    let skin = Skin { colour: l.colour1, under: l.under, bend: l.bend1, phase: l.phase, stem: l.stem }
+    let nrm = tan.cross(up.cross(tan).unit()).unit()
+    let apex = b.leaf.vertex(tip_at, nrm, skin, 0.5, 1.0)
+    b.leaf.tri(rowsL[n], rowsM[n], apex)
+    b.leaf.tri(rowsM[n], rowsR[n], apex)
+}
+
+/// A leaflet of 4 triangles: a diamond with a folded midrib, from `base` along `dir`, widest 40% of the way.
+pub fn Builder.lens(mut b: Builder, base: V3, dir: V3, face: V3, length: f64, width: f64, droop: f64, fold: f64, colour: V3, tip: V3, under: V3, bend0: f64, bend1: f64, phase: f64, stem: V3) {
+    let d = dir.add(v3(0.0, -droop, 0.0)).unit()
+    let s = face.cross(d)
+    if s.length() < 1.0e-6 { s = d.any_perp() }
+    s = s.unit()
+    let nrm = d.cross(s).unit()
+    let mid = base.add(d.mul(length * 0.4))
+    let w = width * 0.5
+    let sk0 = Skin { colour, under, bend: bend0, phase, stem }
+    let sk1 = Skin { colour: colour.lerp(tip, 0.4), under, bend: bend0 + (bend1 - bend0) * 0.4, phase, stem }
+    let sk2 = Skin { colour: tip, under, bend: bend1, phase, stem }
+    let nl = nrm.mul(cos(fold)).sub(s.mul(sin(fold)))
+    let nr = nrm.mul(cos(fold)).add(s.mul(sin(fold)))
+    let vb = b.leaf.vertex(base, nrm, sk0, 0.5, 0.0)
+    let vl = b.leaf.vertex(mid.add(s.mul(w * cos(fold))).add(nrm.mul(w * sin(fold))), nl, sk1, 0.0, 0.4)
+    let vm = b.leaf.vertex(mid, nrm, sk1, 0.5, 0.4)
+    let vr = b.leaf.vertex(mid.sub(s.mul(w * cos(fold))).add(nrm.mul(w * sin(fold))), nr, sk1, 1.0, 0.4)
+    let vt = b.leaf.vertex(base.add(d.mul(length)), nrm, sk2, 0.5, 1.0)
+    b.leaf.tri(vb, vl, vm)
+    b.leaf.tri(vb, vm, vr)
+    b.leaf.tri(vl, vt, vm)
+    b.leaf.tri(vm, vt, vr)
+}
+
+/// A leaflet of 2 triangles: the same diamond with no fold, for levels that are further away.
+pub fn Builder.diamond(mut b: Builder, base: V3, dir: V3, face: V3, length: f64, width: f64, droop: f64, colour: V3, tip: V3, under: V3, bend0: f64, bend1: f64, phase: f64, stem: V3) {
+    let d = dir.add(v3(0.0, -droop, 0.0)).unit()
+    let s = face.cross(d)
+    if s.length() < 1.0e-6 { s = d.any_perp() }
+    s = s.unit()
+    let nrm = d.cross(s).unit()
+    let mid = base.add(d.mul(length * 0.4))
+    let w = width * 0.5
+    let sk0 = Skin { colour, under, bend: bend0, phase, stem }
+    let sk1 = Skin { colour: colour.lerp(tip, 0.4), under, bend: bend0 + (bend1 - bend0) * 0.4, phase, stem }
+    let sk2 = Skin { colour: tip, under, bend: bend1, phase, stem }
+    let vb = b.leaf.vertex(base, nrm, sk0, 0.5, 0.0)
+    let vl = b.leaf.vertex(mid.add(s.mul(w)), nrm, sk1, 0.0, 0.4)
+    let vr = b.leaf.vertex(mid.sub(s.mul(w)), nrm, sk1, 1.0, 0.4)
+    let vt = b.leaf.vertex(base.add(d.mul(length)), nrm, sk2, 0.5, 1.0)
+    b.leaf.tri(vb, vl, vr)
+    b.leaf.tri(vl, vt, vr)
+}
+
+/// A flat polygon facing `normal`: a card of `sides` triangles around a centre, with ellipse radii `ru` (along `u`) and `rv`.
+/// Used for the last levels, where a crown is a few cards. `skin.colour` is the colour at the centre and `edge` at the rim.
+pub fn Builder.card(mut b: Builder, c: V3, u: V3, v: V3, ru: f64, rv: f64, sides: u64, skin: Skin, edge: V3, flower: bool) {
+    let n = u.cross(v).unit()
+    let centre = if flower { b.flower.vertex(c, n, skin, 0.5, 0.5) } else { b.leaf.vertex(c, n, skin, 0.5, 0.5) }
+    let ring: Vec<u32> = []
+    for j in 0..sides {
+        let a = TAU * j.to_f64() / sides.to_f64()
+        let p = c.add(u.mul(cos(a) * ru)).add(v.mul(sin(a) * rv))
+        let sk = Skin { colour: edge, under: skin.under, bend: skin.bend, phase: skin.phase, stem: skin.stem }
+        ring.push(if flower { b.flower.vertex(p, n, sk, 0.5 + 0.5 * cos(a), 0.5 + 0.5 * sin(a)) } else { b.leaf.vertex(p, n, sk, 0.5 + 0.5 * cos(a), 0.5 + 0.5 * sin(a)) })
+    }
+    for j in 0..sides {
+        if flower { b.flower.tri(centre, ring[j], ring[(j + 1) % sides]) } else { b.leaf.tri(centre, ring[j], ring[(j + 1) % sides]) }
+    }
+}
+
+// --- Flowers and fruit --------------------------------------------------------------
+
+/// A trumpet of 5 triangles: a point at the stalk and a lip of five corners facing along `dir`.
+pub fn Builder.bell(mut b: Builder, base: V3, dir: V3, length: f64, mouth: f64, colour: V3, throat: V3, bend: f64, phase: f64, stem: V3) {
+    let d = dir.unit()
+    let u = d.any_perp()
+    let w = d.cross(u)
+    let sk0 = Skin { colour: throat, under: throat, bend, phase, stem }
+    let sk1 = Skin { colour, under: colour, bend, phase, stem }
+    let tip = base.add(d.mul(length))
+    let v0 = b.flower.vertex(base, d.mul(-1.0), sk0, 0.5, 0.0)
+    let ring: Vec<u32> = []
+    for j in 0..5 {
+        let a = TAU * j.to_f64() / 5.0
+        let r = u.mul(cos(a)).add(w.mul(sin(a)))
+        ring.push(b.flower.vertex(tip.add(r.mul(mouth * 0.5)), r.add(d.mul(0.4)), sk1, 0.5 + 0.5 * cos(a), 1.0))
+    }
+    for j in 0..5 { b.flower.tri(v0, ring[(j + 1) % 5], ring[j]) }
+}
+
+/// A flat flower of `petals` petals facing `normal`: 2 triangles a petal (a centre, a notch between petals and a tip).
+pub fn Builder.star(mut b: Builder, c: V3, normal: V3, radius: f64, petals: u64, colour: V3, centre: V3, bend: f64, phase: f64, stem: V3) {
+    let n = normal.unit()
+    let u = n.any_perp()
+    let w = n.cross(u)
+    let sk0 = Skin { colour: centre, under: colour, bend, phase, stem }
+    let sk1 = Skin { colour, under: colour, bend, phase, stem }
+    let v0 = b.flower.vertex(c, n, sk0, 0.5, 0.5)
+    let ring: Vec<u32> = []
+    for j in 0..petals * 2 {
+        let a = TAU * j.to_f64() / (petals * 2).to_f64()
+        let r = if j % 2 == 0 { radius } else { radius * 0.55 }
+        let p = c.add(u.mul(cos(a) * r)).add(w.mul(sin(a) * r)).add(n.mul(if j % 2 == 0 { radius * 0.15 } else { 0.0 }))
+        ring.push(b.flower.vertex(p, n, sk1, 0.5 + 0.5 * cos(a), 0.5 + 0.5 * sin(a)))
+    }
+    let m = petals * 2
+    for j in 0..m { b.flower.tri(v0, ring[j], ring[(j + 1) % m]) }
+}
+
+/// A rounded body: `bands` bands of `sides` quads between two poles, stretched `along` the axis by `half_len` and `radius` across.
+/// 2 * sides * bands triangles. Used for fruit and buds. `to_wood` puts it with the wood, for things that are not coloured petals.
+pub fn Builder.ovoid(mut b: Builder, c: V3, axis: V3, half_len: f64, radius: f64, sides: u64, bands: u64, colour: V3, bend: f64, phase: f64, stem: V3, to_wood: bool) {
+    let d = axis.unit()
+    let u = d.any_perp()
+    let w = d.cross(u)
+    let sk = Skin { colour, under: colour, bend, phase, stem }
+    let rings: Vec<u32> = []
+    let bot = if to_wood { b.wood.vertex(c.sub(d.mul(half_len)), d.mul(-1.0), sk, 0.5, 0.0) } else { b.flower.vertex(c.sub(d.mul(half_len)), d.mul(-1.0), sk, 0.5, 0.0) }
+    for k in 1..bands {
+        let t = k.to_f64() / bands.to_f64()
+        let ang = PI * t
+        let y = -cos(ang) * half_len
+        let r = sin(ang) * radius
+        for j in 0..sides {
+            let a = TAU * j.to_f64() / sides.to_f64()
+            let dir = u.mul(cos(a)).add(w.mul(sin(a)))
+            let p = c.add(d.mul(y)).add(dir.mul(r))
+            rings.push(if to_wood { b.wood.vertex(p, dir.add(d.mul(-cos(ang) * radius / half_len)), sk, j.to_f64() / sides.to_f64(), t) } else { b.flower.vertex(p, dir.add(d.mul(-cos(ang) * radius / half_len)), sk, j.to_f64() / sides.to_f64(), t) })
+        }
+    }
+    let top = if to_wood { b.wood.vertex(c.add(d.mul(half_len)), d, sk, 0.5, 1.0) } else { b.flower.vertex(c.add(d.mul(half_len)), d, sk, 0.5, 1.0) }
+    let m = bands - 1
+    for j in 0..sides {
+        let j1 = (j + 1) % sides
+        if to_wood { b.wood.tri(bot, rings[j1], rings[j]) } else { b.flower.tri(bot, rings[j1], rings[j]) }
+        for k in 0..m - 1 {
+            let a = rings[k * sides + j]
+            let c2 = rings[k * sides + j1]
+            let d2 = rings[(k + 1) * sides + j1]
+            let e = rings[(k + 1) * sides + j]
+            if to_wood {
+                b.wood.tri(a, c2, d2)
+                b.wood.tri(a, d2, e)
+            } else {
+                b.flower.tri(a, c2, d2)
+                b.flower.tri(a, d2, e)
+            }
+        }
+        if to_wood { b.wood.tri(rings[(m - 1) * sides + j], rings[(m - 1) * sides + j1], top) } else { b.flower.tri(rings[(m - 1) * sides + j], rings[(m - 1) * sides + j1], top) }
+    }
+}
+
+// --- Curves ------------------------------------------------------------------------
+
+/// Points of a curve that starts at `base` going along `dir` and sags under gravity: `droop` is how far the end falls, as a fraction of `length`.
+/// `lateral` pushes it sideways (a fraction of the length) so branches are not planar.
+pub fn arc(base: V3, dir: V3, length: f64, droop: f64, lateral: V3, n: u64) -> Vec<V3> {
+    let pts: Vec<V3> = []
+    for i in 0..=n {
+        let t = i.to_f64() / n.to_f64()
+        pts.push(base.add(dir.mul(length * t)).add(v3(0.0, -droop * length * t * t, 0.0)).add(lateral.mul(length * t * t)))
+    }
+    pts
+}

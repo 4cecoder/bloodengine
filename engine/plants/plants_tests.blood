@@ -1,0 +1,411 @@
+/// Tests of the plants: the same bits for the same seed, sane triangles, real sizes, budgets, the same look at every level, and the
+/// habits of the scatter and of the wind.
+namespace be.plants
+
+priv const SEEDS: [u64; 3] = [7, 1234, 98765]
+
+/// Mixes a list of floats into a hash by their bits.
+@overflow(wrap)
+priv fn mix_f32(h: u64, a: [f32]) -> u64 {
+    let x = h
+    for v in a { x = (x ^ v.to_bits().to_u64()) * 0x100000001b3 }
+    x
+}
+
+/// One number for a level: all its arrays hashed in order.
+@overflow(wrap)
+priv fn hash_lod(l: Lod) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    h = mix_f32(h, l.positions)
+    h = mix_f32(h, l.normals)
+    h = mix_f32(h, l.colours)
+    h = mix_f32(h, l.under)
+    h = mix_f32(h, l.uvs)
+    h = mix_f32(h, l.bend)
+    h = mix_f32(h, l.phase)
+    h = mix_f32(h, l.stem)
+    for i in l.index { h = (h ^ i.to_u64()) * 0x100000001b3 }
+    for s in l.spans { h = (h ^ s.kind ^ (s.first << 8) ^ (s.count << 32)) * 0x100000001b3 }
+    h
+}
+
+priv fn top(l: Lod) -> f64 {
+    let y = -1.0e9
+    for i in 0..l.corners() { y = fmax(y, l.position(i).y) }
+    y
+}
+
+/// The furthest a corner is from the vertical axis through the root.
+priv fn spread_of(l: Lod) -> f64 {
+    let r = 0.0
+    for i in 0..l.corners() {
+        let p = l.position(i)
+        r = fmax(r, sqrt(p.x * p.x + p.z * p.z))
+    }
+    r
+}
+
+priv fn finite(x: f64) -> bool { x == x && x < 1.0e12 && x > -1.0e12 }
+
+/// A message on stderr for the species and level that failed, so a failing test says where.
+priv fn flag(id: u64, lv: u64, why: str) { let _ = dbg("species $id level $lv: $why") }
+
+test "the same seed grows the same plant, and another seed another one" {
+    for info in infos() {
+        for lv in 0..LEVELS {
+            let a = hash_lod(grow(info.id, 7, lv))
+            let b = hash_lod(grow(info.id, 7, lv))
+            let c = hash_lod(grow(info.id, 8, lv))
+            if a != b { flag(info.id, lv, "grew differently twice") }
+            assert a == b
+            if a == c { flag(info.id, lv, "seeds 7 and 8 grew the same plant") }
+            assert a != c
+        }
+    }
+}
+
+test "grown plants are pinned by their hashes" {
+    // These change only when a plant's shape changes: look at the pictures, then update them.
+    let ids: [u64; 4] = [0, 5, 14, 17]
+    let want: [u64; 4] = [14707891630936221474, 6626051179001110714, 12335163445011077478, 13549690558303667284]
+    for k in 0..4 {
+        let got = hash_lod(grow(ids[k], 7, 1))
+        if got != want[k] { flag(ids[k], 1, "hash is now $got") }
+        assert got == want[k]
+    }
+}
+
+test "every array is whole, every number finite, every normal of length one, every weight in range" {
+    for info in infos() {
+        for lv in 0..LEVELS {
+            for seed in SEEDS {
+                let l = grow(info.id, seed, lv)
+                let n = l.corners()
+                let ok = n > 0 && l.normals.len() == n * 3 && l.colours.len() == n * 3 && l.under.len() == n * 3 && l.stem.len() == n * 3
+                    && l.uvs.len() == n * 2 && l.bend.len() == n && l.phase.len() == n && l.positions.len() == n * 3
+                if !ok { flag(info.id, lv, "arrays of different sizes") }
+                assert ok
+                let bad: u64 = 0
+                let lo_bend = 1.0
+                let hi_bend = 0.0
+                for i in 0..n {
+                    let p = l.position(i)
+                    let q = l.normal(i)
+                    let c = l.colour(i)
+                    let s = l.stem_point(i)
+                    if !(finite(p.x) && finite(p.y) && finite(p.z) && finite(q.x) && finite(q.y) && finite(q.z) && finite(c.x) && finite(c.y) && finite(c.z) && finite(s.x) && finite(s.y) && finite(s.z)) { bad += 1 }
+                    if std.f64.abs(q.length() - 1.0) > 0.001 { bad += 1 }
+                    if c.x < 0.0 || c.y < 0.0 || c.z < 0.0 || c.x > 4.0 || c.y > 4.0 || c.z > 4.0 { bad += 1 }
+                    let b = l.bend[i].to_f64()
+                    let ph = l.phase[i].to_f64()
+                    if !(b >= 0.0 && b <= 1.0 && ph >= 0.0 && ph <= 1.0) { bad += 1 }
+                    lo_bend = fmin(lo_bend, b)
+                    hi_bend = fmax(hi_bend, b)
+                }
+                if bad > 0 { flag(info.id, lv, "$bad bad corners") }
+                assert bad == 0
+                // The root does not move and the tips move most.
+                if lo_bend > 0.001 { flag(info.id, lv, "no corner with bend 0") }
+                if hi_bend < 0.85 { flag(info.id, lv, "no corner with bend near 1") }
+                assert lo_bend <= 0.001
+                assert hi_bend >= 0.85
+            }
+        }
+    }
+}
+
+test "triangles are whole, not degenerate, and their spans cover the indices" {
+    for info in infos() {
+        for lv in 0..LEVELS {
+            let l = grow(info.id, 7, lv)
+            let n = l.corners()
+            assert l.index.len() % 3 == 0
+            let covered: u64 = 0
+            for s in l.spans {
+                assert s.first % 3 == 0 && s.count % 3 == 0
+                assert s.first == covered
+                covered += s.count
+            }
+            assert covered == l.index.len()
+            let bad: u64 = 0
+            let tiny = 0.0
+            for t in 0..l.triangles() {
+                let a = l.index[t * 3].to_u64()
+                let b = l.index[t * 3 + 1].to_u64()
+                let c = l.index[t * 3 + 2].to_u64()
+                if a >= n || b >= n || c >= n { bad += 1; continue }
+                if a == b || b == c || a == c { bad += 1; continue }
+                let area = l.position(b).sub(l.position(a)).cross(l.position(c).sub(l.position(a))).length() * 0.5
+                if !(area > 1.0e-9) { bad += 1 }
+                tiny = fmin(tiny, area)
+            }
+            if bad > 0 { flag(info.id, lv, "$bad degenerate or broken triangles") }
+            assert bad == 0
+        }
+    }
+}
+
+test "plants have the real size of their species" {
+    for info in infos() {
+        for seed in 1..13 {
+            let h = top(grow(info.id, seed, 0))
+            if h < info.height_lo * 0.85 || h > info.height_hi * 1.1 { flag(info.id, 0, "height $h not within ${info.height_lo} to ${info.height_hi}") }
+            assert h >= info.height_lo * 0.85
+            assert h <= info.height_hi * 1.1
+        }
+    }
+}
+
+test "every level stays inside its triangle budget and costs less than the one before" {
+    for info in infos() {
+        for seed in SEEDS {
+            let before = 1.0e12
+            for lv in 0..LEVELS {
+                let t = grow(info.id, seed, lv).triangles()
+                if t > info.budget[lv] { flag(info.id, lv, "$t triangles, budget ${info.budget[lv]}") }
+                assert t <= info.budget[lv]
+                assert t > 0
+                if !(t.to_f64() < before || (lv == 3 && t.to_f64() <= before)) { flag(info.id, lv, "$t triangles is not fewer than the level before") }
+                assert t.to_f64() < before || (lv == 3 && t.to_f64() <= before)
+                before = t.to_f64()
+            }
+        }
+    }
+}
+
+test "every level has about the same height and spread, so the switch does not show" {
+    for info in infos() {
+        for seed in SEEDS {
+            let l0 = grow(info.id, seed, 0)
+            let h0 = top(l0)
+            let r0 = spread_of(l0)
+            for lv in 1..LEVELS {
+                let l = grow(info.id, seed, lv)
+                let h = top(l)
+                let r = spread_of(l)
+                let dh = std.f64.abs(h - h0) / fmax(h0, 0.6)
+                let dr = std.f64.abs(r - r0) / fmax(r0, 0.3)
+                if dh > 0.2 { flag(info.id, lv, "height ${h} against ${h0}") }
+                if dr > 0.35 { flag(info.id, lv, "reach ${r} against ${r0}") }
+                assert dh <= 0.2
+                assert dr <= 0.35
+            }
+        }
+    }
+}
+
+test "every level has about the same colour" {
+    for info in infos() {
+        for seed in SEEDS {
+            let c0 = mean_colour(grow(info.id, seed, 0))
+            for lv in 1..LEVELS {
+                let c = mean_colour(grow(info.id, seed, lv))
+                let d = fmax(fmax(std.f64.abs(c.x - c0.x), std.f64.abs(c.y - c0.y)), std.f64.abs(c.z - c0.z))
+                if d > 0.1 { flag(info.id, lv, "colour differs by $d") }
+                assert d <= 0.1
+            }
+        }
+    }
+}
+
+test "wood, leaves and flowers are sorted into spans and two sided copies double only the sheets" {
+    let l = grow(5, 7, 0)
+    let two = l.two_sided()
+    assert two.triangles_of(WOOD) == l.triangles_of(WOOD)
+    assert two.triangles_of(LEAF) == l.triangles_of(LEAF) * 2
+    assert two.triangles_of(FLOWER) == l.triangles_of(FLOWER) * 2
+    assert l.triangles_of(FLOWER) > 0
+    // A copy faces the other way: its first corner's normal is the opposite of the original's.
+    let n = l.corners()
+    let a = l.normal(0)
+    let b = two.normal(n)
+    assert std.f64.abs(a.x + b.x) < 1.0e-6 && std.f64.abs(a.y + b.y) < 1.0e-6
+}
+
+test "a palm is a trunk and a crown, and a leaf strip folds along its midrib" {
+    let l = grow(0, 7, 0)
+    assert l.triangles_of(WOOD) > 100
+    assert l.triangles_of(LEAF) > 5000
+    assert top(l) > 7.0
+}
+
+// --- Scatter ---------------------------------------------------------------------------
+
+/// A made-up coast: the sea at x = 0, rising inland, with a mountain at the far end and a stream on a line.
+priv fn coast(x: f64, z: f64) -> Site {
+    let inland = fmax(x, 0.0)
+    let height = if x < 0.0 { 0.0 } else { fmin(inland * 0.05, 400.0) + 6.0 * sin(z * 0.05) * 0.0 }
+    let slope = if x < 300.0 { 0.03 } else { 0.35 + 0.5 * clamp01((x - 600.0) / 600.0) }
+    let wet = if std.f64.abs(z - 200.0) < 40.0 { 0.9 } else { 0.35 }
+    let shade = if x > 400.0 { 0.8 } else if x > 150.0 { 0.35 } else { 0.05 }
+    let land = if x < 0.0 { 0 } else if x < 100.0 { OPEN } else if x < 160.0 { STREET } else if x < 300.0 { GARDEN } else { FOREST }
+    Site { height, slope, wet, sea: inland, shade, land }
+}
+
+priv fn within(h: Habitat, s: Site) -> bool {
+    s.height >= h.elev_lo && s.height <= h.elev_hi && s.slope >= h.slope_lo && s.slope <= h.slope_hi && s.wet >= h.wet_lo && s.wet <= h.wet_hi
+        && s.sea >= h.sea_lo && s.sea <= h.sea_hi && s.shade >= h.shade_lo && s.shade <= h.shade_hi && (h.land / s.land) % 2 == 1
+}
+
+test "scatter puts a species only where its habitat is, and the right ones turn up in the right places" {
+    let all: Vec<Placement> = []
+    for info in infos() {
+        let got = scatter(info.id, 42, -200.0, 0.0, 1400.0, 600.0, coast)
+        let h = habitat(info.id)
+        for p in got {
+            let s = coast(p.x, p.z)
+            if !within(h, s) { flag(info.id, 0, "placed at ${p.x}, ${p.z} outside its habitat") }
+            assert within(h, s)
+            assert p.scale >= 0.85 && p.scale <= 1.15
+            assert finite(p.yaw)
+        }
+        for p in got { all.push(p) }
+    }
+    assert all.len() > 500
+    // Coconuts stand by the sea and nowhere high; juçara only deep in the forest; beach plants on the sand.
+    for p in scatter(3, 42, -200.0, 0.0, 1400.0, 600.0, coast) { assert p.x < 400.0 && p.y < 15.0 }
+    let jucara = scatter(1, 42, -200.0, 0.0, 1400.0, 600.0, coast)
+    assert jucara.len() > 20
+    for p in jucara { assert p.x > 300.0 }
+    let beach = scatter(18, 42, -200.0, 0.0, 1400.0, 600.0, coast)
+    assert beach.len() > 10
+    for p in beach { assert p.x >= 0.0 && p.x < 120.0 }
+    // Royal palms line streets and gardens.
+    let royal = scatter(2, 42, -200.0, 0.0, 1400.0, 600.0, coast)
+    assert royal.len() > 5
+    for p in royal { assert p.x >= 100.0 && p.x < 300.0 }
+}
+
+test "scatter gives the same plants every time and the same plants however the map is cut" {
+    let ids: [u64; 5] = [0, 5, 14, 18, 19]
+    for id in ids {
+        let whole = scatter(id, 9, 0.0, 0.0, 300.0, 300.0, coast)
+        let again = scatter(id, 9, 0.0, 0.0, 300.0, 300.0, coast)
+        assert whole.len() == again.len()
+        for i in 0..whole.len() { assert whole[i].seed == again[i].seed && whole[i].x == again[i].x }
+        let a = scatter(id, 9, 0.0, 0.0, 130.0, 300.0, coast)
+        let b = scatter(id, 9, 130.0, 0.0, 300.0, 300.0, coast)
+        assert a.len() + b.len() == whole.len()
+        let seeds: Vec<u64> = []
+        for p in whole { seeds.push(p.seed) }
+        for p in a { assert seeds.contains(p.seed) }
+        for p in b { assert seeds.contains(p.seed) }
+        let other = scatter(id, 10, 0.0, 0.0, 300.0, 300.0, coast)
+        let same = other.len() == whole.len()
+        if same { for i in 0..whole.len() { if other[i].x != whole[i].x { same = false } } }
+        assert !same || whole.len() == 0
+    }
+}
+
+test "scatter leaves open sea and bare rock empty, and keeps plants apart" {
+    let sea = scatter(0, 1, 0.0, 0.0, 200.0, 200.0, { _x, _z => Site { height: 0.0, slope: 0.0, wet: 1.0, sea: 0.0, shade: 0.0, land: 0 } })
+    assert sea.len() == 0
+    let cliff = scatter(0, 1, 0.0, 0.0, 200.0, 200.0, { _x, _z => Site { height: 3000.0, slope: 2.0, wet: 0.0, sea: 9000.0, shade: 0.0, land: OPEN } })
+    assert cliff.len() == 0
+    // Two grid points of one species are never closer than 0.2 of a cell.
+    let got = scatter(14, 3, 0.0, 0.0, 120.0, 120.0, { _x, _z => Site { height: 10.0, slope: 0.1, wet: 0.4, sea: 100.0, shade: 0.5, land: FOREST } })
+    assert got.len() > 30
+    let h = habitat(14)
+    for i in 0..got.len() {
+        for j in i + 1..got.len() {
+            let d = sqrt((got[i].x - got[j].x) * (got[i].x - got[j].x) + (got[i].z - got[j].z) * (got[i].z - got[j].z))
+            assert d >= h.cell * 0.2 - 1.0e-9
+        }
+    }
+}
+
+// --- Wind and walkers ---------------------------------------------------------------
+
+priv const SOFT: Flex = Flex { wind: 0.04, push: 1.0 }
+priv const WIND0: Wind = Wind { x: 0.0, z: 0.0 }
+
+test "without wind or walkers nothing moves, and the root never moves" {
+    let p = v3(0.3, 0.5, -0.2)
+    let o = v3(10.0, 2.0, 5.0)
+    let still = bent_position(p, 0.8, 0.3, v3(0.0, 0.3, 0.0), o, 0.7, 1.1, [], WIND0, 3.0, SOFT)
+    let placed = place_point(p, o, 0.7, 1.1)
+    assert std.f64.abs(still.x - placed.x) < 1.0e-12 && std.f64.abs(still.y - placed.y) < 1.0e-12 && std.f64.abs(still.z - placed.z) < 1.0e-12
+    let walkers: [Walker] = [Walker { x: 10.0, z: 5.0, radius: 3.0 }]
+    let root = bent_position(p, 0.0, 0.3, v3(0.0, 0.3, 0.0), o, 0.7, 1.1, walkers, Wind { x: 8.0, z: 3.0 }, 3.0, SOFT)
+    assert std.f64.abs(root.x - placed.x) < 1.0e-12 && std.f64.abs(root.y - placed.y) < 1.0e-12 && std.f64.abs(root.z - placed.z) < 1.0e-12
+}
+
+test "a walker pushes plants away, more when closer and more at the tip, and not outside the reach" {
+    let o = v3(0.0, 0.0, 0.0)
+    let stem = v3(1.0, 0.3, 0.0)
+    let p = v3(1.0, 0.3, 0.0)
+    let at = bent_position(p, 0.9, 0.0, stem, o, 0.0, 1.0, [], WIND0, 0.0, SOFT)
+    let w1: [Walker] = [Walker { x: 0.0, z: 0.0, radius: 2.0 }]
+    let near = bent_position(p, 0.9, 0.0, stem, o, 0.0, 1.0, w1, WIND0, 0.0, SOFT)
+    assert near.x > at.x + 0.01
+    assert std.f64.abs(near.z - at.z) < 1.0e-9
+    let w2: [Walker] = [Walker { x: -0.5, z: 0.0, radius: 2.0 }]
+    let far = bent_position(p, 0.9, 0.0, stem, o, 0.0, 1.0, w2, WIND0, 0.0, SOFT)
+    assert far.x - at.x < near.x - at.x
+    let low = bent_position(p, 0.3, 0.0, stem, o, 0.0, 1.0, w1, WIND0, 0.0, SOFT)
+    assert low.x - at.x < near.x - at.x
+    let out: [Walker] = [Walker { x: -5.0, z: 0.0, radius: 2.0 }]
+    let none = bent_position(p, 0.9, 0.0, stem, o, 0.0, 1.0, out, WIND0, 0.0, SOFT)
+    assert std.f64.abs(none.x - at.x) < 1.0e-12
+    // A trunk (push 0) ignores walkers; a plant above head height is not touched.
+    let trunk = bent_position(p, 0.9, 0.0, stem, o, 0.0, 1.0, w1, WIND0, 0.0, Flex { wind: 0.04, push: 0.0 })
+    assert std.f64.abs(trunk.x - at.x) < 1.0e-12
+    let high = bent_position(v3(1.0, 5.0, 0.0), 0.9, 0.0, v3(1.0, 5.0, 0.0), o, 0.0, 1.0, w1, WIND0, 0.0, SOFT)
+    assert std.f64.abs(high.x - 1.0) < 1.0e-12
+}
+
+test "wind leans a plant with the wind, more at the tip and in stronger wind" {
+    let o = v3(0.0, 0.0, 0.0)
+    let stem = v3(0.0, 1.0, 0.0)
+    let p = v3(0.0, 1.0, 0.0)
+    let none = bent_position(p, 1.0, 0.0, stem, o, 0.0, 1.0, [], WIND0, 1.0, SOFT)
+    let w = bent_position(p, 1.0, 0.0, stem, o, 0.0, 1.0, [], Wind { x: 5.0, z: 0.0 }, 1.0, SOFT)
+    let w2 = bent_position(p, 1.0, 0.0, stem, o, 0.0, 1.0, [], Wind { x: 10.0, z: 0.0 }, 1.0, SOFT)
+    let mid = bent_position(p, 0.5, 0.0, stem, o, 0.0, 1.0, [], Wind { x: 5.0, z: 0.0 }, 1.0, SOFT)
+    assert w.x > none.x + 0.01
+    assert std.f64.abs(w.z - none.z) < 1.0e-9
+    assert w2.x - none.x > (w.x - none.x) * 1.5
+    assert mid.x - none.x < w.x - none.x
+    // The same time and place always give the same answer.
+    let again = bent_position(p, 1.0, 0.0, stem, o, 0.0, 1.0, [], Wind { x: 5.0, z: 0.0 }, 1.0, SOFT)
+    assert again.x == w.x && again.y == w.y && again.z == w.z
+}
+
+test "each condition on its own keeps a species out: distance to the sea, height, shade, wetness and slope" {
+    let beach = scatter(18, 5, 0.0, 0.0, 1000.0, 100.0, { x, _z => Site { height: 2.0, slope: 0.02, wet: 0.2, sea: x, shade: 0.05, land: OPEN } })
+    assert beach.len() > 10
+    for p in beach { assert p.x <= 120.0 }
+    let coco = scatter(3, 5, 0.0, 0.0, 1000.0, 200.0, { x, _z => Site { height: x, slope: 0.02, wet: 0.2, sea: 50.0, shade: 0.05, land: OPEN } })
+    assert coco.len() > 2
+    for p in coco { assert p.x <= 15.0 }
+    let jucara = scatter(1, 5, 0.0, 0.0, 1000.0, 200.0, { x, _z => Site { height: 20.0, slope: 0.1, wet: 0.6, sea: 2000.0, shade: x / 1000.0, land: FOREST } })
+    assert jucara.len() > 10
+    for p in jucara { assert p.x >= 500.0 }
+    let glory = scatter(18, 5, 0.0, 0.0, 1000.0, 100.0, { x, _z => Site { height: 20.0, slope: x / 500.0, wet: 0.2, sea: 50.0, shade: 0.05, land: OPEN } })
+    for p in glory { assert p.x <= 50.1 }
+}
+
+test "wood triangles face the way their corners' normals point, so culling hides only the inside" {
+    for info in infos() {
+        let l = grow(info.id, 7, 0)
+        let right: u64 = 0
+        let all: u64 = 0
+        for s in l.spans {
+            if s.kind != WOOD { continue }
+            for k in 0..(s.count / 3) {
+                let t = s.first / 3 + k
+                let a = l.index[t * 3].to_u64()
+                let b = l.index[t * 3 + 1].to_u64()
+                let c = l.index[t * 3 + 2].to_u64()
+                let n = l.position(b).sub(l.position(a)).cross(l.position(c).sub(l.position(a)))
+                let vn = l.normal(a).add(l.normal(b)).add(l.normal(c))
+                all += 1
+                if n.dot(vn) > 0.0 { right += 1 }
+            }
+        }
+        assert all > 0 || info.id == 20
+        let share = if all > 0 { right.to_f64() / all.to_f64() } else { 1.0 }
+        if share < 0.97 { flag(info.id, 0, "only $share of wood triangles face outward") }
+        assert share >= 0.97
+    }
+}

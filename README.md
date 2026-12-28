@@ -34,11 +34,12 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `engine/light` | Sun, sky and lamps in real units, light that bounces through a building's rooms, and a path tracer to check them by: see [docs/LIGHTING.md](docs/LIGHTING.md) |
 | `engine/land` | The real land of Barra da Tijuca: heights, rock, forest, streams, bridges and water pipes: see [docs/LAND.md](docs/LAND.md) |
 | `engine/trees` | 406 kinds of tree, grown from a seed exactly as TreeGen grows them: see [docs/TREES.md](docs/TREES.md) |
+| `engine/plants` | 21 plants of Rio de Janeiro (palms, trees, ferns, bromeliads, bamboo), four levels of detail each, with scatter by habitat and a wind reference: see [docs/PLANTS.md](docs/PLANTS.md) |
 | `engine/gfx` | A window and the graphics card, on Metal so far: see [docs/RENDERING.md](docs/RENDERING.md) |
 | `engine/render` | Meshes, materials, eyes, skin that sweats, sun, soft shadows and sky, on top of `gfx` |
 | `engine/raster` | Draws triangles without a graphics card, the same on every machine: see [docs/RASTER.md](docs/RASTER.md) |
 | `reference/` | The projects we port from, fetched by `reference/fetch.sh` |
-| `apps/` | Runnable demos |
+| `apps/` | Runnable demos (`apps/plants_demo` draws every plant to a picture, offscreen) |
 | `tools/golden` | Runs Cheetah's C code to generate the tests the port must pass |
 | `tools/human` | Builds the human models from Google's weights, and the tests from Google's code |
 | `tools/anim` | Fits Quaternius's CC0 clips to the body |
