@@ -133,10 +133,28 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
         if (near_ > 0.01) { float3 pn = fm.plaster_n.sample(wall_s, q / 3.4).rgb * 2.0 - 1.0; nrel = (T * pn.x + float3(0, 1, 0) * pn.y) * 0.08 * near_; }
         rough = 0.88;
     }
+    // Towers are two-tone: every fourth bay column, and the top storeys' band, in a second paint.
+    if (fam == 0 && mat != 1 && (kk - 4.0 * floor(kk / 4.0) < 0.5)) wall = mix(wall, tower_paint(fract(hb * 5.0 + 0.45)) * (mat == 2 ? 0.8 : 1.0) * (0.92 + 0.16 * lowf), 0.85);
+    if (fam == 1 || fam == 2) {
+        // Old paint and plaster: faded in broad patches, patched here and there, damp creeping up from the foot, black mould under the tops.
+        wall *= 0.95 + 0.12 * noise2(float2(us, q.y) * 0.35 + hb * 17.0);
+        float2 pc = float2(us / 1.4, q.y / 1.9);
+        float2 pi_ = floor(pc);
+        float ph = hash21(pi_ - 64.0 * floor(pi_ / 64.0) + hb * 9.0);
+        float2 pf = fract(pc);
+        if (ph < 0.10 && pf.x > 0.12 && pf.x < 0.88 && pf.y > 0.15 && pf.y < 0.7) wall *= 0.9 + 0.2 * hash21(pi_ + 4.0);
+        float topv = smoothstep(H - 0.6, H, fv);
+        wall *= 1.0 - 0.18 * topv * smoothstep(0.35, 0.8, noise2(float2(us * 2.2, 3.0 + hb * 20.0)));
+        float footv = 1.0 - smoothstep(0.0, 1.0, fv);
+        wall *= 1.0 - 0.14 * footv * (0.5 + 0.5 * noise2(float2(us * 4.0, q.y * 2.0)));
+    }
     // Rain streaks down the whole wall, heavier high up under the cornice.
     float streak = noise2(float2(us * 1.3, world.y * 0.12 + hb * 30.0)) * 0.6 + 0.4 * noise2(float2(us * 3.1 + 7.0, world.y * 0.35));
     wall *= 1.0 - (fam == 0 ? 0.05 : 0.14) * smoothstep(0.4, 0.8, streak) * (0.4 + 0.6 * near_);
     base = wall;
+    // The city's own light at night: street lamps and sky glow reach every wall a little, so a wall in shade is dim, not black.
+    float night_ = 1.0 - smoothstep(0.3, 2.5, dot(f.sun_color.rgb, float3(0.33)));
+    emit += wall * float3(0.045, 0.055, 0.075) * night_ / max(exposure, 0.02) * 0.2;
     n = normalize(normalize(n) + nrel);
     if (blank) return;
 
@@ -195,6 +213,8 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
     float3 pcell = float3(pr.x, pr.y - (bay == 1 ? 0.0 : 0.0), 0.0);
     float hr = hash21(float2(kk * 1.7 + hb * 50.0, fl * 2.3 + hb2 * 30.0));
     float3 room = room_view(pcell, dir, w, H, rd, hr, 0.3, hc, lit);
+    // Many houses and shops have a diamond lattice of steel over the glass.
+    bool lattice = (fam == 1 || fam == 2) && hb2 < 0.5 && bay != 1;
     // Curtains and blinds just behind the glass.
     float kind_ = hash21(float2(hr, 5.5));
     bool open_ = kind_ < 0.10 && bay != 1;
@@ -219,6 +239,10 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
     if (lights) radiance += room * float3(1.0, 0.72, 0.40) * night * 0.9 / max(exposure, 0.02);
     base = float3(0.008);
     rough = 0.06;
+    if (lattice) {
+        float d1 = fract((pg.x + pg.y) * 6.0), d2 = fract((pg.x - pg.y) * 6.0);
+        if (min(min(d1, 1.0 - d1), min(d2, 1.0 - d2)) < 0.05) { base = float3(0.55, 0.55, 0.52) * (hb2 < 0.25 ? 0.15 : 1.0); rough = 0.5; emit = float3(0.0); lk.coat = 0.0; return; }
+    }
     // By day a tower's glass shows the sky: the more the higher it is looked up at, and a little even straight on.
     if (fam == 0 && !open_) {
         float3 sky = mix(f.horizon.rgb, f.zenith.rgb, 0.45);
@@ -283,15 +307,69 @@ void trim_look(int id, float3 world, float3 ln, float far, float exposure, Facad
         float rib = abs(fract(world.y * 6.0) - 0.5);
         base = float3(0.30, 0.32, 0.33) * (0.7 + 0.5 * smoothstep(0.0, 0.2, rib)); rough = 0.5;
     } else if (id == 19) {
-        // A house number: three upright bars of a seven-segment digit.
-        float2 c = float2(fract(u * 14.0), fract(world.y * 26.0));
-        float h = hash21(floor(float2(world.x + world.z, 1.0)) + float2(floor(u * 14.0), 0.0));
-        float bar = step(abs(c.x - 0.5), 0.12) * step(0.15, c.y) * step(c.y, 0.85) + step(c.x, 0.3) * step(0.3, h) * step(0.15, c.y) * step(c.y, 0.5);
-        base = mix(float3(0.7, 0.7, 0.68), float3(0.03), saturate(bar)); rough = 0.4;
+        // A house number's plate: white enamel. Digits too small to read at the plate's size on screen only read as noise, so there are none.
+        base = float3(0.72, 0.72, 0.70); rough = 0.3;
     } else if (id == 20) { base = float3(0.06, 0.06, 0.065); rough = 0.35; float led = step(0.8, fract(world.y * 40.0)) * step(0.4, fract(u * 30.0)); emit = float3(0.4, 0.8, 1.0) * led * (0.02 + night * 0.4 / max(exposure, 0.02)); }
     else if (id == 23) { base = float3(0.05, 0.13, 0.09) * (0.9 + 0.2 * noise2(uv * 20.0)); rough = 0.4; }
     else if (id == 24) { base = float3(0.20, 0.12, 0.07); rough = 0.5; }
     else if (id == 25) { base = float3(0.35, 0.34, 0.32); rough = 0.9; }
+    else if (id >= 29 && id <= 31) {
+        // Ceramic tile dado, 15 cm squares with grout: green, ochre, or blue and white.
+        float2 g = floor(uv * 6.67), f2 = fract(uv * 6.67);
+        float grout = step(f2.x, 0.06) + step(f2.y, 0.06);
+        float chk = fract((g.x + g.y) * 0.5) * 2.0;
+        float3 c1 = id == 29 ? float3(0.10, 0.30, 0.16) : id == 30 ? float3(0.52, 0.36, 0.10) : float3(0.62, 0.64, 0.66);
+        float3 c2 = id == 29 ? float3(0.14, 0.38, 0.20) : id == 30 ? float3(0.45, 0.30, 0.08) : float3(0.12, 0.22, 0.45);
+        base = mix(mix(c1, c2, chk), float3(0.55, 0.54, 0.50), saturate(grout)); rough = 0.2;
+    }
+    else if (id == 32) {
+        // Ceramic blocks 19 x 19 x 39 cm laid in courses of 20 cm with grey mortar, unrendered.
+        float row = floor(uv.y / 0.2), cx = uv.x / 0.39 + 0.5 * (row - 2.0 * floor(row * 0.5));
+        float2 f2 = float2(fract(cx), fract(uv.y / 0.2));
+        float mortar = step(f2.x, 0.025) + step(f2.y, 0.05);
+        float h = hash21(float2(floor(cx), row - 64.0 * floor(row / 64.0)));
+        base = mix(float3(0.50, 0.20, 0.12) * (0.8 + 0.4 * h), float3(0.42, 0.41, 0.38), saturate(mortar)); rough = 0.95;
+    }
+    else if (id == 33) { base = float3(0.01); rough = 0.9; }
+    else if (id == 34) { base = float3(0.04, 0.16, 0.42); rough = 0.35; }
+    else if (id == 35) { base = float3(0.68, 0.68, 0.66); rough = 0.35; }
+    else if (id == 36) {
+        // A creeper: leaves in patches along the wall.
+        float2 g = floor(uv * 5.0);
+        float h = hash21(g - 64.0 * floor(g / 64.0));
+        base = mix(float3(0.06, 0.20, 0.05), float3(0.14, 0.34, 0.08), h); rough = 0.8;
+    }
+    else if (id == 37) { base = float3(0.48, 0.17, 0.08); rough = 0.7; }
+    else if (id == 39) {
+        // Washing: sheets and shirts along a line.
+        float k = floor(uv.x * 2.2);
+        float h = hash21(float2(k - 64.0 * floor(k / 64.0), 3.0));
+        base = h < 0.3 ? float3(0.65, 0.65, 0.62) : h < 0.55 ? float3(0.50, 0.14, 0.10) : h < 0.8 ? float3(0.12, 0.25, 0.45) : float3(0.55, 0.50, 0.20); rough = 0.95;
+    }
+    else if (id == 40) { base = float3(0.30, 0.13, 0.07); rough = 0.8; }
+    else if (id == 41) {
+        // Louvred shutter leaves: painted slats, one every 4 cm, in a grey-green.
+        float slat = fract(uv.y * 25.0);
+        base = float3(0.30, 0.36, 0.33) * (0.55 + 0.45 * smoothstep(0.0, 0.3, slat) * (1.0 - 0.5 * smoothstep(0.7, 1.0, slat))); rough = 0.6;
+    }
+    else if (id == 46) { base = float3(0.68, 0.70, 0.72); rough = 0.35; }
+    else if (id == 45) { base = float3(0.36, 0.35, 0.32) * (0.8 + 0.4 * noise2(uv * 6.0)); rough = 0.9; }
+    else if (id == 44) { base = float3(0.62, 0.61, 0.57); rough = 0.6; }
+    else if (id == 42) { base = float3(0.40, 0.40, 0.38); rough = 0.4; }
+    else if (id == 43) {
+        // Pantiles as they weather: brown-red clay, tile by tile, with dark grime and a green of moss.
+        float k = floor(uv.x * 5.3);
+        float h = hash21(float2(k - 64.0 * floor(k / 64.0), 2.0));
+        float3 clay = mix(float3(0.34, 0.15, 0.10), float3(0.46, 0.22, 0.14), h);
+        float g = noise2(uv * 3.0 + h * 9.0);
+        base = mix(clay, float3(0.12, 0.13, 0.07), smoothstep(0.55, 0.85, g) * 0.8) * (0.8 + 0.3 * hash21(float2(k, 5.0))); rough = 0.85;
+    }
+    else if (id == 28) {
+        // Pebble dash: grey stone chips in cement.
+        float2 g = floor(uv * 90.0);
+        float st = hash21(g - 64.0 * floor(g / 64.0));
+        base = mix(float3(0.30, 0.29, 0.28), float3(0.55, 0.53, 0.50), step(0.55, st)) * (0.8 + 0.3 * hash21(g + 17.0)); rough = 0.95;
+    }
     else if (id == 26) { base = float3(0.60, 0.60, 0.57); rough = 0.85; }
     else { base = float3(0.3); rough = 0.8; }
 }
@@ -307,6 +385,12 @@ void roof_tiles(float3 world, float3 ln, float3 eye, float far, float t, FacadeM
     float3 c1 = fm.roof.sample(wall_s, q).rgb;
     float3 c2 = fm.roof.sample(wall_s, float2(q.y, -q.x) * 0.83 + 0.21).rgb;
     float3 c = mix(c1, c2, k) * (0.85 + 0.3 * t);
+    // Measured off the photographs of Vila Isabel and Méier: weathered clay is brown-red, not orange, with dark grime and a green of moss.
+    float lum = dot(c, float3(0.3, 0.5, 0.2));
+    c = mix(float3(lum), c, 0.62) * float3(0.78, 0.66, 0.60);
+    float grime = noise2(q * 0.9 + 11.0), moss = noise2(q * 2.3 + 3.0);
+    c *= 0.72 + 0.5 * grime;
+    c = mix(c, float3(0.16, 0.17, 0.10), smoothstep(0.66, 0.9, moss) * 0.55);
     base = c;
     // Seen along its slope a roof is not a mirror: the tiles' relief hides the sky from it, and their bump would only turn some of the
     // faces towards the light and the rest away (pale pink with dark specks on the slope turned from the eye).
