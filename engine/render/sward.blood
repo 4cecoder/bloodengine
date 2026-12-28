@@ -1,0 +1,203 @@
+/// Grass from scans on the town's own ground (`tools/scan/sward.py`): whole clumps of real Bermuda grass, weeds, straw and tall uncut
+/// grass about the eye, and beyond them photographs of the same clumps standing upright. The card places them, by the maps of what is
+/// paved and what each plot is laid with (`be.render.Mask`). Original code; the scans are CC0.
+namespace be.render
+
+@derive(Copy)
+pub struct Sward {
+    clumps: be.gfx.Buffer
+    cards: be.gfx.Buffer
+    colour: be.gfx.Texture
+    lean: be.gfx.Texture
+    corners: u32
+    kinds: u32
+}
+
+/// Metres between clumps, how far out, where it starts, and how much bigger each is than the scan.
+@derive(Copy)
+priv struct Swath { gap: f32, far: f32, near: f32, size: f32, card: bool }
+
+priv const SWATHS: [Swath; 3] = [Swath { gap: 0.23, far: 3.3, near: 0.0, size: 1.0, card: false }, Swath { gap: 0.27, far: 13.0, near: 2.5, size: 1.05, card: true },
+    Swath { gap: 0.72, far: 40.0, near: 9.8, size: 2.1, card: true }]
+
+pub fn Sward.new(clumps: [u8], colour: [u8], lean: [u8]) -> Sward needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let bad = be.gfx.GpuError { why: "not a sward file" }
+    if clumps.len() < 16 || clumps[0] != 66 || clumps[1] != 83 || clumps[2] != 87 || clumps[3] != 68 { fail bad }
+    let (sorts, kinds, corners) = (std.bytes.load_u32_le(clumps, 4), std.bytes.load_u32_le(clumps, 8), std.bytes.load_u32_le(clumps, 12))
+    let n = (sorts * kinds).to_u64()
+    let split = 16 + n * corners.to_u64() * 32
+    if sorts != 4 || clumps.len() != split + n * 32 { fail bad }
+    let read = Vec.with_capacity<f32>((split - 16) / 4)
+    for i in 0..(split - 16) / 4 { read.push(std.f32.from_bits(std.bytes.load_u32_le(clumps, 16 + i * 4))) }
+    let cards: Vec<f32> = []
+    for i in 0..n * 8 { cards.push(std.f32.from_bits(std.bytes.load_u32_le(clumps, split + i * 4))) }
+    let a = be.gfx.Gpu.buffer(read.len() * 4, false)?
+    be.gfx.Gpu.write_f32(a, 0, read)?
+    let b = be.gfx.Gpu.buffer(cards.len() * 4, false)?
+    be.gfx.Gpu.write_f32(b, 0, cards)?
+    Sward { clumps: a, cards: b, colour: picture(colour)?, lean: picture(lean)?, corners, kinds }
+}
+
+pub fn Sward.free(s: Sward) needs { be.gfx.Gpu } {
+    be.gfx.Gpu.free_buffer(s.clumps)
+    be.gfx.Gpu.free_buffer(s.cards)
+    be.gfx.Gpu.free_texture(s.colour)
+    be.gfx.Gpu.free_texture(s.lean)
+}
+
+fn Sward.draw(s: Sward, time: f32, treads: [(be.core.Vec3, f32)], eye: be.core.Vec3) needs { be.gfx.Gpu } {
+    be.gfx.Gpu.set_vertices(0, s.clumps, 0)
+    be.gfx.Gpu.set_vertices(1, s.cards, 0)
+    be.gfx.Gpu.set_texture(14, s.colour)
+    be.gfx.Gpu.set_texture(15, s.lean)
+    let count = tread(treads, eye)
+    for r in SWATHS {
+        let n = (1.48 * r.far / r.gap).to_u32()
+        let each = if r.near > 5.0 { 6u32 } else if r.card { 12u32 } else { s.corners }
+        be.gfx.Gpu.vertex_constants(1, [r.gap, r.far, r.near, n.to_f32(), r.size, count, if r.card { 1.0 } else { 0.0 }, time, s.corners.to_f32(), s.kinds.to_f32(), 0.0, 0.0])
+        be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, n * n * each)
+    }
+}
+
+const SWARD_MSL: str = """
+struct ScanCover { float4 colour [[color(0)]]; uint mask [[sample_mask]]; };
+struct Swath { float4 ring; float4 more; float4 file; };
+struct Blade { packed_float3 at; float up; float nx; float nz; float u; float v; };
+struct Card { float half_; float tall; float u; float v; float w; float h; float2 spare; };
+struct SwardOut { float4 clip [[position]]; float3 world; float3 n; float2 uv; float up; float3 tint; float straw; float card; };
+
+vertex SwardOut vs_sward(uint vid [[vertex_id]], device const Blade* blades [[buffer(0)]], device const Card* cards [[buffer(1)]],
+                         constant Frame& f [[buffer(4)]], constant Swath& s [[buffer(5)]], constant float4* feet [[buffer(6)]],
+                         texture2d<float> tmask [[texture(31)]], texture2d<float> thigh [[texture(32)]], texture2d<float> tyard [[texture(33)]]) {
+    SwardOut o;
+    o.clip = float4(0, 0, -2, 1);   // out of sight, until it's known to grow
+    o.world = float3(0); o.n = float3(0, 1, 0); o.uv = float2(0); o.up = 0; o.tint = float3(1); o.straw = 0; o.card = s.more.z;
+    bool card = s.more.z > 0.5;
+    float gap = s.ring.x, reach = s.ring.y;
+    uint n = uint(s.ring.w), each = card ? (s.ring.z > 5.0 ? 6 : 12) : uint(s.file.x), clump = vid / each, corner = vid % each;
+    float2 ahead = float2(f.view_proj[0].w, f.view_proj[2].w);
+    float2 cell = floor((f.cam.xz + ahead * reach * 0.52) / gap) + float2(float(clump % n), float(clump / n)) - floor(float(n) * 0.5);
+    float a = hash21(cell + 0.5), b = hash21(cell.yx + 71.5), c = hash21(cell + float2(13.5, 131.5)), d = hash21(cell + float2(5.5, 47.5));
+    float2 at = (cell + float2(a, b)) * gap;
+    float away = distance(at, f.cam.xz);
+    if (away > min(reach * mix(0.80, 1.0, c), 57.0) || (s.ring.z > 0 && away < s.ring.z * mix(1.0, 1.25, 1.0 - c))) return o;
+    // The ground's height, and what's laid there.
+    float2 u = at - 0.5, i0 = floor(u), fr = u - i0;
+    float hh[4];
+    for (int q = 0; q < 4; q++) {
+        float4 e = thigh.read(uint2(fmod(i0 + float2(q & 1, q >> 1) + 16000.0, 160.0))) * 255.0;
+        hh[q] = (e.x * 256.0 + e.y) / 65535.0 * 1024.0 - 300.0;
+    }
+    float3 root = float3(at.x, mix(mix(hh[0], hh[1], fr.x), mix(hh[2], hh[3], fr.x), fr.y), at.y);
+    float4 seen = on_screen(f, root);
+    if (seen.w < -0.5 || abs(seen.x) > seen.w * 1.1 + 0.6) return o;
+    if (hash21(cell + 55.0) > smoothstep(3.0, 4.2, root.y + f.screen.w)) return o;
+    uint2 cc = uint2(fmod(floor(at) + 16000.0, 160.0));
+    float4 m = tmask.read(cc), y = tyard.read(cc);
+    if (m.r + m.g + m.b > 0.5 || m.a > 0.9 || y.r > 0.52) return o;
+    float4 mx = tmask.read(uint2(fmod(float2(cc) + float2(161, 160), 160.0))) + tmask.read(uint2(fmod(float2(cc) + float2(159, 160), 160.0)))
+              + tmask.read(uint2(fmod(float2(cc) + float2(160, 161), 160.0))) + tmask.read(uint2(fmod(float2(cc) + float2(160, 159), 160.0)));
+    // Thin by an edge and under trees, only weeds here and there on bare earth.
+    float3 sort = turf_sort(at);
+    float open_ = y.b < 0.002 ? 1.0 : 0.0, rough_ = sort.z * open_;
+    float earth = max(y.g * 0.90, 0.75 * smoothstep(0.63, 0.72, cloud2(at * 0.055 + 140.0)));
+    float grows = clamp(1.0 - 0.28 * (mx.r + mx.g + mx.b) - 0.45 * mx.a, 0.08, 1.0) * (1.0 - earth) * (1.0 - 0.35 * sort.x);
+    if (hash21(cell + 91.0) > grows) return o;
+    // Which clump: tall ones in tussocks where nobody cuts, straw where it's scorched, weeds among the grass.
+    float tussock = smoothstep(0.40, 0.62, noise2(at * 0.9 + 5.0));
+    uint kind = d < rough_ * tussock * 0.55 ? 3 : (hash21(cell + 23.0) < sort.x * 0.85 ? 2 : (hash21(cell + 29.0) < 0.05 + 0.5 * sort.y ? 1 : 0));
+    uint which = kind * uint(s.file.y) + uint(c * 3.999);
+    // Kept short in a garden, let go on open ground.
+    float grown = mix(mix(0.42, 0.62, noise2(at * 0.35 + 9.0)), 1.0, open_ * 0.7) * (0.75 + 0.5 * a) * mix(1.0, kind == 3 ? 1.9 : 1.25, rough_);
+    float size = s.more.x * (card ? 1.0 : 1.0);
+    float turn = c * 97.0, cs = cos(turn), sn = sin(turn);
+    float3 q; float2 uv; float3 nn; float up;
+    if (card) {
+        Card k = cards[which];
+        uint quad = corner / 6, v = corner % 6;
+        float x = (v == 0 || v == 2 || v == 4) ? -1.0 : 1.0, h = (v == 2 || v == 4 || v == 5) ? 1.0 : 0.0;
+        if (v == 3) { x = 1.0; h = 0.0; }
+        // Two that cross, the first turned to face the eye more and more with distance.
+        float2 to = normalize(f.cam.xz - at + 1e-4);
+        float2 side = quad == 0 ? normalize(mix(float2(cs, sn), float2(-to.y, to.x), 0.75)) : float2(-sn, cs);
+        // Mown, not squashed: the card is cut off at the height it's kept to.
+        float kept = min(grown, 1.0), more = max(grown, 1.0);
+        q = float3(side.x * x * k.half_ * size, h * k.tall * size * kept * more, side.y * x * k.half_ * size);
+        uv = float2(k.u + (x * 0.5 + 0.5) * k.w, k.v + (1.0 - h * kept) * k.h);
+        nn = float3(side.y, 0.0, -side.x); up = h;
+    } else {
+        Blade p = blades[which * uint(s.file.x) + corner];
+        float3 r = float3(p.at) * size;
+        r.xz *= mix(0.62, 1.0, saturate(grown));
+        q = float3(r.x * cs - r.z * sn, r.y * grown, r.x * sn + r.z * cs);
+        uv = float2(p.u, p.v); up = p.up;
+        nn = float3(p.nx * cs - p.nz * sn, sqrt(max(0.0, 1.0 - p.nx * p.nx - p.nz * p.nz)), p.nx * sn + p.nz * cs);
+    }
+    // The wind runs over it in waves; what's trodden on lies flat, away from the foot.
+    float t = s.more.w, gust = noise2(at * 0.16 - float2(t * 0.9, t * 0.35)) * 0.8 + 0.2 * sin(t * 4.0 + a * 9.0 + at.x * 1.7);
+    q.xz += float2(0.93, 0.36) * (gust - 0.35) * 0.35 * q.y * up;
+    if (away < 25.0) for (int i = 0; i < int(s.more.y); i++) {
+        float2 e = root.xz + q.xz - feet[i].xz;
+        float r = length(e), wide = feet[i].w;
+        if (r > wide || abs(feet[i].y - root.y) > 0.6) continue;
+        float press = 1.0 - smoothstep(wide * 0.35, wide, r);
+        q.xz += e / max(r, 0.01) * press * q.y * 0.9; q.y *= 1.0 - 0.78 * press;
+    }
+    o.world = root + q;
+    o.n = nn;
+    o.uv = uv;
+    o.up = up;
+    o.straw = kind == 2 ? 1.0 : (kind == 3 ? 0.35 * c : 0.0) + 0.3 * sort.x;
+    float tone = 0.80 + 0.45 * noise2(at * 0.8 + 3.0);
+    o.tint = float3(tone) * mix(float3(1.0), float3(0.90, 0.88, 0.95), sort.y * 0.5) * (0.88 + 0.24 * d);
+    o.clip = on_screen(f, o.world);
+    return o;
+}
+
+fragment ScanCover fs_sward(SwardOut in [[stage_in]], bool front [[front_facing]], constant Frame& f [[buffer(0)]],
+                          depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]],
+                          texture2d<float> tex [[texture(14)]], texture2d<float> rest [[texture(15)]]) {
+    constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(1));
+    float4 c = tex.sample(s, in.uv, bias(-0.8));
+    float cover = saturate((c.a - 0.42) / max(fwidth(c.a) * 0.9, 1e-3) + 0.5);
+    if (cover < 0.02) discard_fragment();
+    ScanCover out;
+    float dither = fract(52.9829189 * fract(dot(in.clip.xy + f.still.x, float2(0.06711056, 0.00583715))));
+    uint count = uint(clamp(cover * 4.0 + dither, 0.0, 4.0));
+    if (f.still.y > 0.5) count = cover > dither ? 4 : 0;
+    out.mask = count >= 4 ? 0xFu : ((1u << count) - 1u);
+    float4 r = rest.sample(s, in.uv);
+    float3 v = normalize(f.cam.xyz - in.world), l = f.sun_dir.xyz;
+    float far = distance(f.cam.xyz, in.world);
+    float3 face = normalize(in.n + float3(0, 1e-3, 0));
+    if (dot(face, v) < 0.0) face = -face;
+    // A lawn is lit as a whole: the leaves' own way of facing shows close by, and gives way to the ground's.
+    float3 n = normalize(mix(face + float3((r.x - 0.5) * 0.8, 0.0, 0.0), float3(0, 1, 0), 0.50 + 0.35 * smoothstep(3.0, 20.0, far)));
+    // The scans' greens a little yellower and paler, as Rio's sun leaves them; straw is the same leaf bleached.
+    float grey = dot(c.rgb, float3(0.3, 0.55, 0.15));
+    float3 albedo = mix(c.rgb * float3(1.72, 1.48, 1.20), grey * float3(3.3, 2.75, 1.70), saturate(in.straw) * 0.8) * in.tint;
+    float4 lp = f.light_view_proj * float4(in.world + float3(0, 0.02, 0), 1.0);
+    float2 uv = float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    float sh = 1.0;
+    if (all(uv > 0.0) && all(uv < 1.0) && lp.z < 1.0) {
+        float phi = 6.2831853 * dither, wide = 0.05 / (f.params.y * f.shadow.y);
+        sh = 0.0;
+        float2 round_ = float2(cos(phi), sin(phi));
+        for (int i = 0; i < 4; i++) { sh += map.sample_compare(cmp, uv + round_ * sqrt((float(i) + 0.5) / 4.0) * wide, lp.z - 0.03 / f.shadow.x); round_ = golden(round_); }
+        sh /= 4.0;
+    }
+    // Deep in the sward little light arrives, and through the leaves it comes out yellow-green.
+    float deep = mix(0.55, 1.0, smoothstep(0.0, 0.5, in.up));
+    float ndl = dot(n, l), lit = saturate(ndl * 0.75 + 0.25);
+    float through = (pow(saturate(dot(-v, l)), 2.0) * 0.8 + 0.22) * (1.0 - 0.6 * saturate(in.straw));
+    float3 sun = f.sun_color.rgb * sh * deep;
+    float3 col = albedo * (sun * lit + ambient_at(in.world, n, f) * mix(0.65, 1.0, in.up) * soft_shade(in.clip.xy, shades, f));
+    col += albedo * float3(1.05, 1.20, 0.42) * sun * through * 0.55;
+    // The gloss of a leaf's wax, by how rough the scan is.
+    float gloss = 1.0 - 0.8 * r.z;
+    col += sun * pow(saturate(dot(n, normalize(l + v))), mix(18.0, 60.0, gloss)) * 0.06 * gloss * in.up;
+    col = fog(col, in.world, f);
+    out.colour = float4(finish(col, in.clip.xy, f), 1.0);
+    return out;
+}
+"""

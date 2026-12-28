@@ -23,6 +23,8 @@ struct Alleys {
     data:Vec<u8> = []
     offsets:Vec<u64> = []
     names:Vec<str> = []
+    /// Where the sea front's floodlights stand, in world metres: `Front` makes them.
+    beacons:Vec<(f32,f32)> = []
     cells:Map<u64,u64> = Map.new()
     groups:Vec<Vec<Fixture>> = []
 }
@@ -70,6 +72,16 @@ fn Landscape.dress(l:Landscape,move b:Vec<u8>) -> Alleys fails { be.land.BadMap 
     if i+36*n!=b.len() { fail be.land.BadMap {} }
     let wires=a.wire_models()
     let grid=l.string_up(b,i,n,wires)
+    // Where the high lines end: at their pylons.
+    let pylons:Vec<(f32,f32)> = []
+    for k in 0..n {
+        let r=i+36*k
+        if a.names[city_word(b,r)]!="high" { continue }
+        let (x,z,turn,long)=(metres(b,r+4),metres(b,r+8),metres(b,r+12)*0.001,metres(b,r+28)*0.1)
+        if l.under_sea_front(x,z,turn,long) { continue }
+        pylons.push((x,z))
+        pylons.push((x+be.core.cos(turn)*long,z+be.core.sin(turn)*long))
+    }
     a.grid.parent.push(0)
     a.grid.failed=Vec.filled<bool>(n+1,false)
     for node in 1..=n {
@@ -88,6 +100,17 @@ fn Landscape.dress(l:Landscape,move b:Vec<u8>) -> Alleys fails { be.land.BadMap 
             let q=grid.placed.get(node) ?? Strung {}
             x=q.x; z=q.z; angle=q.turn-l.turn; scale=q.long; kept=q.kept; ends=(q.near,q.far)
         }
+        // A bird sits on a wire that's there, across it, or isn't about.
+        if a.names[model]=="bird" {
+            if grid.perches.contains(parent) { let w=grid.perches.get(parent) ?? (0.0,0.0,0.0,0.0); x=w.0; z=w.1; h=w.2; angle=w.3-l.turn+1.5707964 } else { kept=false }
+        }
+        if a.names[model]=="high" && l.under_sea_front(x,z,metres(b,i+12)*0.001,scale) { kept=false }
+        if a.names[model]=="mast" && l.under_sea_front(x,z,0.0,0.0) { kept=false; a.beacons.push((x,z)) }
+        // A pylon without a line isn't there.
+        if a.names[model]=="tower" {
+            kept=false
+            for e in pylons { if be.core.abs(e.0-x)+be.core.abs(e.1-z)<3.0 { kept=true } }
+        }
         if parent>=node || model>=count || be.core.abs(x)>6000.0 || be.core.abs(z)>6000.0 { fail be.land.BadMap {} }
         a.grid.parent.push(parent)
         if key!=0 { a.grid.customers.insert(key,node) }
@@ -100,7 +123,7 @@ fn Landscape.dress(l:Landscape,move b:Vec<u8>) -> Alleys fails { be.land.BadMap 
         let rise=if scale>1.01 { l.height(p.x+c*scale,p.z+s*scale)-l.height(p.x,p.z)+
             (if a.names[model]=="drop" { -3.13 } else { 0.0 }) } else { 0.0 }
         let f=Fixture { at:level_at(p,y),c,s,scale,rise,model,node,near:ends.0,far:ends.1 }
-        if be.alley.activity(a.names[model]) is .Some(use_) {
+        if kept && be.alley.activity(a.names[model]) is .Some(use_) {
             let at=f.at
             match use_ {
                 .Lamp => {
@@ -115,6 +138,14 @@ fn Landscape.dress(l:Landscape,move b:Vec<u8>) -> Alleys fails { be.land.BadMap 
         }
         if kept { a.file(p,f) }
         i+=36
+    }
+    for s in grid.joins {
+        if !s.kept { continue }
+        let p=l.local(be.core.Vec3.new(s.x,0.0,s.z))
+        let angle=s.turn-l.turn
+        let (c,q)=(be.core.cos(angle),be.core.sin(angle))
+        a.file(p,Fixture { at:level_at(p,l.height(p.x,p.z)),c,s:q,scale:s.long,rise:l.height(p.x+c*s.long,p.z+q*s.long)-l.height(p.x,p.z),
+            model:wires.span,node:0,near:s.near,far:s.far })
     }
     // A line from the nearest pole to each house that has a meter.
     for d in grid.drops {
@@ -165,9 +196,11 @@ fn Alleys.vertices(a:Alleys,k:u64) -> Vec<f32> {
 
 struct Fittings {
     slots:Map<u64,u64> = Map.new()
+    things:Things = Things {}
 }
 
-fn Alleys.select(a:Alleys,eye:be.core.Vec3) -> Vec<Vec<f32>> {
+/// The fixtures near `eye`, by model and level; without those that have a scan, if `scans` are drawn in their place.
+fn Alleys.select(a:Alleys,eye:be.core.Vec3,scans:bool) -> Vec<Vec<f32>> {
     let poses=Vec.filled<Vec<f32>>(a.offsets.len(),[])
     let left:Vec<u64> = [119999,60000]
     let draws:Vec<u64> = [79,40]
@@ -177,7 +210,7 @@ fn Alleys.select(a:Alleys,eye:be.core.Vec3) -> Vec<Vec<f32>> {
         let cell=centre+((i+24)%49)/7*512+((i+24)%49)%7-1539
         let group=a.cells.get(cell) ?? continue
         for f in a.groups[group] {
-            if false { continue }
+            if scans && scan_of(a.names[f.model],0)!=NONE { continue }
             let d=f.at.distancesq(eye)
             let service=if a.power[f.model] { 1u64 } else { 0u64 }
             if d>(if service==1 { 36864.0 } else { 3600.0 }) { continue }
@@ -204,8 +237,10 @@ fn Alleys.select(a:Alleys,eye:be.core.Vec3) -> Vec<Vec<f32>> {
     poses
 }
 
-fn Fittings.follow(mut v:Fittings,a:Alleys,eye:be.core.Vec3,mut scene:be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    let poses=a.select(eye)
+fn Fittings.follow(mut v:Fittings,l:Landscape,eye:be.core.Vec3,mut scene:be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    v.things.follow(l,eye,mut scene)?
+    let a=l.alleys
+    let poses=a.select(eye,!v.things.slots.is_empty())
     let added:u64=0
     for k in 0..poses.len() {
         if poses[k].is_empty() || v.slots.contains(k) { continue }
