@@ -17,7 +17,14 @@ pub struct Groom {
     pub indices:Vec<u32> = []
     /// One colour per triangle, sRGB.
     pub colours:Vec<u32> = []
+    /// The least clearance in metres between the head's skin inside the hairline and the shell painted over it. Below
+    /// `SHELL_CLEAR` the scalp can show through the hair.
+    pub margin:f32 = 1.0
 }
+
+/// How far outside the skin the scalp shell must lie everywhere under hair: the head the shell was cut on is the neutral one,
+/// and the head drawn is skinned, so a millimetre or two is lost to the difference.
+pub const SHELL_CLEAR:f32 = 0.0025
 
 priv fn vec(x:f32,y:f32,z:f32) -> be.core.Vec3 { be.core.Vec3.new(x,y,z) }
 
@@ -177,7 +184,8 @@ priv fn Groom.rope(mut g:Groom,p:Path,radius:f32,sides:u64,id:u32,col:u32) {
 
 priv fn Groom.details(mut g:Groom,m:Model,s:Shape,p:Resident,seed:u32,lod:u64,base:u32) {
     let rng=be.core.Random.seeded(seed.to_i64())
-    let dark=((base>>1)&0x7f7f7f)+0x0a0806
+    // Brows and lashes are the hair's own colour (the shader darkens them a little, as the fibres are single and thin).
+    let dark=base
     if lod<2 {
         // Real brows and lashes, as the viewer grows them: on the triangles of this person's face, so they go where it goes.
         let look=BrowLook { thickness:if lod==0 { 0.10+0.05*rng.next_float() } else { 0.05 },length:0.85+0.3*rng.next_float(),lift:0.0,lashes:if lod==0 { 0.14 } else { 0.07 } }
@@ -296,6 +304,18 @@ pub fn groom_coloured(m:Model,s:Shape,p:Resident,cut:Cut,lod:u64,seed:u32,base:u
     let part=if seed%2==0 { 0.26f32 } else { -0.26 }
     let recess=be.core.saturate((p.age.to_f32()-32.0)/47.0)
     let k=Skull {c:centre,h:height,w:wide,d:0.115,part,recess}
+    // The ellipsoid the hair is laid on must contain the skull under the hairline: grown until it does, so no style can have the skin
+    // through it (the skull is not an ellipsoid: the back of this one used to lie inside it by several millimetres).
+    let grow:f32=1.0
+    for v in s.vertices {
+        let r=v.sub(centre)
+        if r.y<0.0 { continue }
+        let az=be.core.atan2(r.x,r.z)
+        let phi=be.core.atan2(std.f32.sqrt(r.x*r.x+r.z*r.z),r.y)
+        if phi/k.end(az)>=0.9 { continue }
+        grow=be.core.max(grow,std.f32.sqrt((r.x*r.x)/(k.w*k.w)+(r.y*r.y)/(k.h*k.h)+(r.z*r.z)/(k.d*k.d)))
+    }
+    k=Skull {c:centre,h:height*grow,w:wide*grow,d:0.115*grow,part,recess}
     let st=Style {volume,amp,freq,whorl:0.9*(if seed%3==0 { -1.0 } else { 1.0 })}
     // The shell under it all: dark roots, and the soft hairline of single strands where it ends.
     let rings:u64=if lod==2 { 2 } else if lod==1 { 6 } else { 8 }
@@ -311,6 +331,7 @@ pub fn groom_coloured(m:Model,s:Shape,p:Resident,cut:Cut,lod:u64,seed:u32,base:u
         for t in m.skin_triangles() {
             let ids=[t[0].to_u64(),t[1].to_u64(),t[2].to_u64()]
             let inside=true
+            let within=false
             let us:[f32;3]=[0.0,0.0,0.0]
             for q in 0..3u64 {
                 let r=s.vertices[ids[q]].sub(centre)
@@ -318,17 +339,23 @@ pub fn groom_coloured(m:Model,s:Shape,p:Resident,cut:Cut,lod:u64,seed:u32,base:u
                 let flat=std.f32.sqrt(r.x*r.x+r.z*r.z)
                 let phi=be.core.atan2(flat,r.y)
                 let e=k.end(az)
-                us[q]=phi/e
-                if us[q]>=1.0 || r.y<0.0 { inside=false }
+                us[q]=be.core.min(phi/e,1.25)
+                if us[q]<1.0 { within=true }
+                if r.y<0.0 { inside=false }
             }
-            if !inside { continue }
+            // Triangles that straddle the hairline stay, with their outer corners past the end: the shell fades out across them
+            // instead of stopping at a straight cut.
+            if !inside || !within { continue }
             let first=g.points.len().to_u32()
             for q in 0..3u64 {
                 let u=us[q]
                 let dens=if cut==.Fade { 0.95-0.85*be.core.smoothstep(0.35,0.97,u) } else { 0.97 }
                 let paint=if cut==.Fade { 1.0-0.8*be.core.smoothstep(0.20,0.92,u) } else { 1.0 }
                 let tag=if layer>0 { ink(977,dens,3.0,0.0,0.0,base) } else { ink(ids[q].to_u32(),paint,1.0,0.0,0.0,base) }
-                let at=s.vertices[ids[q]].add(skin[ids[q]].scale(0.0015+0.0010*layer.to_f32()))
+                // Well clear of the skin under the hair, sinking to the skin only at the hairline, where the shell has faded to nothing.
+                let lift=0.0042-0.0030*be.core.smoothstep(0.78,1.0,u)
+                if u<0.85 { g.margin=be.core.min(g.margin,lift) }
+                let at=s.vertices[ids[q]].add(skin[ids[q]].scale(lift))
                 g.vert(at,skin[ids[q]],vec(0.0,-1.0,0.0),u,0.0,0.0,tag)
                 g.indices.push(first+q.to_u32())
             }
@@ -345,7 +372,7 @@ pub fn groom_coloured(m:Model,s:Shape,p:Resident,cut:Cut,lod:u64,seed:u32,base:u
             for i in 0..sides {
                 let a=be.core.TAU*i.to_f32()/sides.to_f32()
                 let end=k.end(a)
-                let v=k.at(a,u*end,0.0065+0.25*volume*(1.0-0.85*u*u*u*u*u))
+                let v=k.at(a,u*end,shell_lift(volume,u))
                 let n=k.normal(v)
                 g.vert(v,n,vec(be.core.sin(a)*be.core.cos(u*end),-be.core.sin(u*end),be.core.cos(a)*be.core.cos(u*end)),u,0.0,0.0,ink(i.to_u32(),1.0,1.0,0.0,0.0,base))
                 if j==0 { continue }
@@ -356,6 +383,22 @@ pub fn groom_coloured(m:Model,s:Shape,p:Resident,cut:Cut,lod:u64,seed:u32,base:u
                 g.colours.push(base)
                 g.colours.push(base)
             }
+        }
+    }
+    if cover==0 {
+        // Every skin vertex under the hairline must lie inside the ellipsoid shell, with `SHELL_CLEAR` to spare.
+        for v in s.vertices {
+            let r=v.sub(centre)
+            if r.y<0.0 { continue }
+            let az=be.core.atan2(r.x,r.z)
+            let flat=std.f32.sqrt(r.x*r.x+r.z*r.z)
+            let phi=be.core.atan2(flat,r.y)
+            let e=k.end(az)
+            if phi/e>=0.85 { continue }
+            let u=phi/e
+            let off=shell_lift(volume,u)
+            let rho=std.f32.sqrt((r.x*r.x)/((k.w+off)*(k.w+off))+(r.y*r.y)/((k.h+off)*(k.h+off))+(r.z*r.z)/((k.d+off)*(k.d+off)))
+            g.margin=be.core.min(g.margin,(1.0-rho)*be.core.min(k.w,be.core.min(k.h,k.d)))
         }
     }
     if close { return g }
@@ -459,6 +502,9 @@ pub fn groom_coloured(m:Model,s:Shape,p:Resident,cut:Cut,lod:u64,seed:u32,base:u
     if lod==0 { g.fuzz(rows,seed,base) }
     g
 }
+
+/// How far the ellipsoid shell stands off the skull's ellipsoid at `u` of the way to the hairline (volume lifts it, as an afro stands off).
+priv fn shell_lift(volume:f32,u:f32) -> f32 { 0.0065+0.25*volume*(1.0-0.85*u*u*u*u*u) }
 
 /// A lock that is drawn up over the head to a tie at the back: from its root, a straight way over the skull's surface.
 priv fn tied_path(k:Skull,c:Lock,tie_a:f32,tie_phi:f32,hn:u64,bun:bool) -> Path {
