@@ -1,0 +1,127 @@
+/// Measuring a grown plant from the side, without a picture: how much sky shows through its crown, and how much one level's outline
+/// agrees with another's. A view is a grid of cells, 1 where some leaf, flower or branch covers the cell's centre, seen along the
+/// horizontal at azimuth `az`.
+namespace be.plants
+
+/// A side view: `w` by `h` cells of `cell` metres, the left edge at `-half` metres from the root and the bottom at the ground.
+pub struct View { pub w: u64, pub h: u64, pub cell: f64, pub half: f64, pub on: Vec<u64> }
+
+priv fn tri_side(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 { (bx - ax) * (py - ay) - (by - ay) * (px - ax) }
+
+/// Draws a level into a view with the given cell size. `wood` says whether branches and trunk count.
+pub fn view_of(l: Lod, az: f64, cell: f64, half: f64, top: f64, wood: bool) -> View {
+    let w = (2.0 * half / cell).ceil().to_u64() + 1
+    let h = (top / cell).ceil().to_u64() + 1
+    let on: Vec<u64> = []
+    for _i in 0..w * h { on.push(0) }
+    let sx = 0.0 - sin(az)
+    let sz = cos(az)
+    for sp in l.spans {
+        if sp.kind == WOOD && !wood { continue }
+        let at = sp.first
+        while at < sp.first + sp.count {
+            let a = l.index[at].to_u64()
+            let b = l.index[at + 1].to_u64()
+            let c = l.index[at + 2].to_u64()
+            at += 3
+            let pa = l.position(a)
+            let pb = l.position(b)
+            let pc = l.position(c)
+            let ax = pa.x * sx + pa.z * sz + half
+            let bx = pb.x * sx + pb.z * sz + half
+            let cx = pc.x * sx + pc.z * sz + half
+            let x0 = fmax(0.0, fmin(ax, fmin(bx, cx)) / cell).floor().to_u64()
+            let x1 = fmin((w - 1).to_f64(), fmax(ax, fmax(bx, cx)) / cell).floor().to_u64()
+            let y0 = fmax(0.0, fmin(pa.y, fmin(pb.y, pc.y)) / cell).floor().to_u64()
+            let y1 = fmin((h - 1).to_f64(), fmax(pa.y, fmax(pb.y, pc.y)) / cell).floor().to_u64()
+            for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    let px = (xx.to_f64() + 0.5) * cell
+                    let py = (yy.to_f64() + 0.5) * cell
+                    let d0 = tri_side(ax, pa.y, bx, pb.y, px, py)
+                    let d1 = tri_side(bx, pb.y, cx, pc.y, px, py)
+                    let d2 = tri_side(cx, pc.y, ax, pa.y, px, py)
+                    if (d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0) || (d0 <= 0.0 && d1 <= 0.0 && d2 <= 0.0) { on[yy * w + xx] = 1 }
+                }
+            }
+        }
+    }
+    View { w, h, cell, half, on }
+}
+
+/// The share of the crown's outline (the span from the leftmost to the rightmost covered cell of each row, over the rows that hold
+/// foliage) that is empty: the sky seen through the crown from one side, 0 to 1.
+pub fn sky_through(l: Lod, az: f64) -> f64 {
+    let top = 0.0
+    let reach = 0.0
+    for i in 0..l.corners() {
+        let p = l.position(i)
+        top = fmax(top, p.y)
+        reach = fmax(reach, sqrt(p.x * p.x + p.z * p.z))
+    }
+    let cell = top / 120.0
+    let leaves = view_of(l, az, cell, reach + cell, top, false)
+    let all = view_of(l, az, cell, reach + cell, top, true)
+    let hull: u64 = 0
+    let empty: u64 = 0
+    for y in 0..leaves.h {
+        let lo = leaves.w
+        let hi: u64 = 0
+        let any = false
+        for x in 0..leaves.w {
+            if leaves.on[y * leaves.w + x] == 1 {
+                any = true
+                if x < lo { lo = x }
+                hi = x
+            }
+        }
+        if !any { continue }
+        for x in lo..=hi {
+            hull += 1
+            if all.on[y * all.w + x] == 0 { empty += 1 }
+        }
+    }
+    if hull == 0 { 1.0 } else { empty.to_f64() / hull.to_f64() }
+}
+
+/// A view of coarser cells: a cell is on if at least half of the `k` by `k` fine cells under it are.
+pub fn coarsen(v: View, k: u64) -> View {
+    let w = v.w / k
+    let h = v.h / k
+    let on: Vec<u64> = []
+    for y in 0..h {
+        for x in 0..w {
+            let n: u64 = 0
+            for j in 0..k {
+                for i in 0..k { n += v.on[(y * k + j) * v.w + x * k + i] }
+            }
+            on.push(if n * 2 >= k * k { 1 } else { 0 })
+        }
+    }
+    View { w, h, cell: v.cell * k.to_f64(), half: v.half, on }
+}
+
+/// Of the cells either view has on, the share both have on, as seen from `distance` metres by a screen with 1600 pixels across 60
+/// degrees. Both levels are drawn into the same frame, the frame of `frame`, so their cells line up.
+pub fn outline_agreement(frame: Lod, other: Lod, az: f64, distance: f64) -> f64 {
+    let top = 0.0
+    let reach = 0.0
+    for i in 0..frame.corners() {
+        let p = frame.position(i)
+        top = fmax(top, p.y)
+        reach = fmax(reach, sqrt(p.x * p.x + p.z * p.z))
+    }
+    let fine = top * 1.15 / 240.0
+    let pixel = distance * 0.0007
+    let k = fmax(1.0, (pixel / fine).round()).to_u64()
+    let half = reach * 1.2 + fine * 4.0
+    let a = coarsen(view_of(frame, az, fine, half, top * 1.15, true), k)
+    let b = coarsen(view_of(other, az, fine, half, top * 1.15, true), k)
+    let both: u64 = 0
+    let either: u64 = 0
+    for i in 0..a.on.len() {
+        if a.on[i] == 1 && b.on[i] == 1 { both += 1 }
+        if a.on[i] == 1 || b.on[i] == 1 { either += 1 }
+    }
+    if either == 0 { 1.0 } else { both.to_f64() / either.to_f64() }
+}

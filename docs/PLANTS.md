@@ -97,3 +97,50 @@ Nothing here was changed in `engine/render`. The demo works around the gaps.
 `engine/plants/plants_tests.blood`: same seed gives same bits and another seed another plant; hashes pinned for four plants; arrays have matching lengths, numbers are finite, normals have length one, bend and phase are in 0 to 1 with bend reaching 0 and near 1; triangles have area, are inside the index range, and spans cover the index exactly; wood faces outward; heights fall in each species' real range across twelve seeds; budgets are kept and levels get cheaper; levels share height, spread and colour; scatter keeps to each habitat, is the same however the map is cut, and each condition alone excludes a species; wind and walkers behave.
 
 I planted bugs to check them: a bend that is not clamped, a seed that is ignored, a degenerate or flipped triangle, a too-tight budget, a too-wide crown, scatter that ignores distance to the sea, wind that blows the wrong way. Each one failed a test. Two of them (flipped winding on a tube, and sea distance in scatter) first passed, so I added the outward-facing and single-condition tests.
+
+## Round two: full crowns
+
+What changed. Broad-leaved trees (ids 4 to 9 and the new 21 mango, 22 fig, 23 jequitibá-rosa) now grow their wood by space colonisation. Points are scattered in an envelope of the species' shape and shoots grow towards them from the trunk. engine/trees has no space colonisation to reuse, so it is written fresh in `trees.blood`. Leaves sit on the outer shoots in sprays: one folded card each, with a scalloped leaf-shaped outline, turned towards the light. Corner normals lean to the crown's outside so a crown shades as one mass. Palms have ring-scarred grey trunks and a skirt of old brown leaves. Aroids have more and bigger leaves. Bamboo has dense plumes on arching culms. `probe.blood` measures sky seen through a crown and how well a level's outline matches level 0. `plants_demo ... --scene` draws 40 by 40 m of forest edge from scatter, at eye height.
+
+Photo references, looked at (Wikimedia Commons and iNaturalist, as references only, nothing copied). Whole trees were rare in iNaturalist, so I leaned on Commons.
+- Sea almond: wide, flat-layered crown, wider than tall, almost closed, leaf rosettes at the tips.
+- Quaresmeira: slender trunk, small upright crown, dark narrow leaves, purple flowers on the shoot tips.
+- Mango: huge, dense, dark dome on a short thick trunk, almost no sky.
+- Fig (Ficus microcarpa): very dense low dome, smooth pale trunk, arching limbs.
+- Cecropia: leaves of 7 to 9 lobes in clusters at the ends of thin pale stems.
+- Jequitibá: very thick grey flaky trunk, a high spreading crown with sky in it.
+- Yellow ipê: open crown, bare twigs with yellow clusters at the tips.
+- Pau-brasil: twisting orange and grey trunk, open crown of dark small leaves.
+No photo of Clusia fluminensis was found.
+
+Measured numbers, seed 7 (sky through the crown at azimuth 0; outline agreement with level 0 at 40, 100 and 300 m, 1 is identical):
+
+| Tree | L0 / L1 / L2 / L3 triangles | Sky | L1@40 | L2@100 | L3@300 |
+|---|---|---|---|---|---|
+| embaúba | 4052 / 1572 / 362 / 100 | 0.21 | 0.53 | 0.57 | 0.55 |
+| quaresmeira | 24949 / 5276 / 842 / 108 | 0.07 | 0.76 | 0.77 | 0.61 |
+| pau-brasil | 24012 / 7642 / 792 / 108 | 0.24 | 0.60 | 0.62 | 0.51 |
+| yellow ipê | 14823 / 3980 / 752 / 108 | 0.12 | 0.72 | 0.70 | 0.59 |
+| sea almond | 19296 / 3702 / 782 / 108 | 0.22 | 0.67 | 0.67 | 0.54 |
+| clusia | 21036 / 2108 / 702 / 108 | 0.12 | 0.72 | 0.75 | 0.64 |
+| mango | 23636 / 8996 / 842 / 108 | 0.16 | 0.71 | 0.67 | 0.59 |
+| fig | 13602 / 4848 / 722 / 108 | 0.41 | 0.53 | 0.48 | 0.44 |
+| jequitibá-rosa | 13388 / 6480 / 632 / 108 | 0.22 | 0.67 | 0.62 | 0.49 |
+
+Palms now: jerivá 18910 / 3656 / 250 / 106, juçara 11914, royal palm 17806, coconut 23248, tree fern 11922 near. Bamboo 17480 / 4340 / 1020 / 225.
+
+Tests added: sky through each crown between 3% and 50%; outline agreement of L1, L2, L3 at 40, 100, 300 m at least 0.5, 0.4, 0.35; leaf normals lean outwards. The outline measure is the share of cells that both levels cover, on a side view, with cells the size of a screen pixel at that distance.
+
+Sources for the three new trees: only the photographs above. Their sizes (mango 10 to 22 m, fig 12 to 24 m, jequitibá-rosa 25 to 40 m) are estimates and not read from a botanical source.
+
+### Still wrong after round two
+
+- Far levels (L2 and L3) of trees look like pillars and plates up close. They agree on outline only to about 0.5 to 0.7. Colour is the same on average but looks greyer and patchier in a render.
+- The fig is too thin: sky 0.41, branches show, no photo-like dome. Its hanging roots are few.
+- Ipê is a solid yellow ball. Real ipê in flower shows branches and sky.
+- Leaf sprays look like flat paper cut-outs. No texture, no midrib.
+- Embaúba has few big leaves and looks bare.
+- Bamboo plumes are flat ovals, not feathery. Bamboo level 3 matches poorly (0.31).
+- Small plants (heliconia, bromeliads, pes-caprae) were not reworked and their far levels do not match well in outline.
+- Forest edge picture: 1.5 million triangles, flowering ipê and quaresmeira together (they do not flower at the same time), little mid-canopy, and bare ground (no grass).
+- The jerivá skirt of old leaves is hard to see.
