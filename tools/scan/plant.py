@@ -128,12 +128,19 @@ def trunk_mesh(P,N,T,I,cell,uvcell):
     ymean=P[I][:,:,1].mean(1);ny=N[I][:,:,1].mean(1)
     ok&=~((ymean<0.06)&(ny>0.5))
     tri=tri[ok]
+    # Pieces not joined to the trunk (root fragments, the odd shard of the scan) are dropped: join by 3D cell, keep the big ones.
+    ct=cell_of[tri]
+    lab=components(len(k3),ct)
+    tl=lab[ct[:,0]];u,cnt=np.unique(tl,return_counts=True)
+    big=u[cnt>=0.25*cnt.max()]
+    tri=tri[np.isin(tl,big)]
     used=np.unique(tri);remap=-np.ones(len(ku),np.int64);remap[used]=np.arange(len(used))
     return pos[cell_of[used]],nor[cell_of[used]],uvm[used],remap[tri]
 
+SINK=0.16   # metres of the scan that go under the ground, so that the foot always meets it, slopes too
 LEVELS=[  # twig share, leaves wanted, leaf growth, trunk cell
-    (0.12,6500,2.2,0.045),
-    (0.03,1800,4.2,0.12),
+    (0.12,8500,2.2,0.045),
+    (0.03,2400,4.0,0.12),
     (0.0,500,8.0,0.28),
 ]
 
@@ -142,6 +149,11 @@ def build(path,scale):
     # prim order in the scan: trunk, leaves, twigs
     leaf_pts=split(lp,ln,lt,li);twig_pts=split(bp,bn,bt,bi)
     lcent=np.array([lp[x].mean(0) for x in leaf_pts])
+    # Short thin twigs only: the long thick ones read as bare sticks (and their leaves are there anyway).
+    twig_ok=[]
+    for pts in twig_pts:
+        p=bp[pts];c,f=frame(p);proj=(p-c)@f[0];q=p-c;perp=q-np.outer(q@f[0],f[0])
+        twig_ok.append(proj.max()-proj.min()<0.22 and np.linalg.norm(perp,axis=1).mean()<0.006)
     top=max(tp[:,1].max(),lp[:,1].max())
     allp=np.vstack([lp[::40]]);centre=np.array([allp[:,0].mean(),np.median(allp[:,1]),allp[:,2].mean()])
     radius=np.linalg.norm((allp-centre)*np.array([1,1.4,1]),axis=1).max()
@@ -149,7 +161,7 @@ def build(path,scale):
     for lv,(ft,nleaf,grow,cell) in enumerate(LEVELS):
         groups=[]
         # twigs first, then the leaves that sit on them
-        kept=[i for i in range(len(twig_pts)) if hash01(i,7)<ft]
+        kept=[i for i in range(len(twig_pts)) if hash01(i,7)<ft and twig_ok[i]]
         near=set()
         for i in kept:
             for q in np.floor(bp[twig_pts[i]][::4]/0.04).astype(np.int64): near.add((q[0],q[1],q[2]))
@@ -191,7 +203,7 @@ def write(out,levels,centre,radius,top,scale):
                     if name=='leaf':
                         n=n if n[1]>=0 else -n
                         n=n+(w-centre)/(np.linalg.norm(w-centre)+1e-9)*1.4;n/=np.linalg.norm(n)+1e-9
-                    p=(w-np.array([centre[0],0.0,centre[2]]))*scale
+                    p=(w-np.array([centre[0],SINK,centre[2]]))*scale
                     v[i]=[p[0],p[1],p[2],1.0 if name=='leaf' else 0.0,n[0],n[1],n[2],ph,u,vv,inside,max(w[1],0)/top]
                 idx=np.array(tris,'<u4').ravel()
                 f.write(struct.pack('<II',len(v),len(idx)));f.write(v.tobytes());f.write(idx.tobytes())
