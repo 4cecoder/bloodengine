@@ -1,0 +1,63 @@
+/// A copy of the hair shader's lobes (hair_shader.blood) in Blood, to check by numbers that hair gives back no more light than
+/// arrives and that dark hair stays dark: the shader's constants must match these.
+namespace be.render
+
+priv fn direction(mut r: be.core.Random) -> be.core.Vec3 {
+    let v = be.core.Vec3.new(r.next_float() * 2.0 - 1.0, r.next_float() * 2.0 - 1.0, r.next_float() * 2.0 - 1.0)
+    while v.dot(v) > 1.0 || v.dot(v) < 0.01 { v = be.core.Vec3.new(r.next_float() * 2.0 - 1.0, r.next_float() * 2.0 - 1.0, r.next_float() * 2.0 - 1.0) }
+    norm(v)
+}
+
+priv fn gauss(x: f32, a: f32, b: f32) -> f32 { be.core.exp(-(x - a) * (x - a) / (2.0 * b * b)) / (b * 2.5066283) }
+
+priv fn fresnel(x: f32) -> f32 { 0.0465 + 0.9535 * be.core.pow(1.0 - be.core.saturate(x), 5.0) }
+
+/// R plus TRT, and TT, as in `hair_lobes`, for a strand of linear colour `col`.
+priv fn lobes(t: be.core.Vec3, l: be.core.Vec3, v: be.core.Vec3, col: f32, beta: f32) -> (f32, f32) {
+    let si = be.core.clamp(t.dot(l), -1.0, 1.0)
+    let sr = be.core.clamp(t.dot(v), -1.0, 1.0)
+    let ti = be.core.asin(si)
+    let tr = be.core.asin(sr)
+    let th = 0.5 * (ti + tr)
+    let cd = std.f32.max(be.core.cos(0.5 * (tr - ti)), 0.05)
+    let lp = l.sub(t.scale(si))
+    let vp = v.sub(t.scale(sr))
+    let cphi = lp.dot(vp) / std.f32.sqrt(std.f32.max(lp.dot(lp) * vp.dot(vp), 1.0e-8))
+    let half = std.f32.sqrt(be.core.saturate(0.5 + 0.5 * cphi))
+    let fr = fresnel(cd * std.f32.sqrt(be.core.saturate(0.5 + 0.5 * v.dot(l))))
+    let a: f32 = -0.07
+    let r = gauss(th, a, beta) * 0.25 * half * fr
+    let tt = gauss(th, -0.5 * a, 0.5 * beta) * be.core.exp(-3.65 * cphi - 3.98) * (1.0 - fr) * (1.0 - fr)
+    let trt = gauss(th, -1.5 * a, 2.0 * beta) * be.core.exp(17.0 * cphi - 16.78) * (1.0 - fr) * (1.0 - fr) * fr
+    let c = std.f32.max(col, 0.002)
+    (r + trt * be.core.pow(c, 0.8 / cd), tt * be.core.pow(c, 0.47 / cd))
+}
+
+/// What a lit patch of hair of this colour shows, as a share of what a white diffuse surface facing the sun shows: the mean over
+/// views and strand directions, and the largest. The sun is in front and above.
+priv fn shown(col: f32) -> (f32, f32) {
+    let random = be.core.Random.seeded(5)
+    let l = norm(be.core.Vec3.new(0.3, 0.8, 0.5))
+    let total: f32 = 0.0
+    let most: f32 = 0.0
+    let n: u64 = 4000
+    for _ in 0..n {
+        let t = direction(mut random)
+        let v = direction(mut random)
+        let st = std.f32.sqrt(std.f32.max(0.0, 1.0 - t.dot(l) * t.dot(l)))
+        let (front, through) = lobes(t, l, v, col, 0.25)
+        let value = col * (0.2 + 0.8 * st) * 0.9 + 0.5 * (front + through)
+        total += value
+        most = std.f32.max(most, value)
+    }
+    (total / n.to_f32(), most)
+}
+
+test "hair in full sun gives back less light than arrives, and dark hair stays dark" {
+    let (black, black_most) = shown(0.01)
+    let (brown, brown_most) = shown(0.06)
+    let (blond, blond_most) = shown(0.45)
+    assert black < 0.05 && brown < 0.12 && blond < 0.6
+    assert black_most < 1.0 && brown_most < 1.0 && blond_most < 1.0
+    assert black < brown && brown < blond
+}
