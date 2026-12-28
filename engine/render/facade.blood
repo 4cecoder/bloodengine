@@ -103,7 +103,7 @@ float3 room_view(float3 p, float3 d, float w, float h, float depth, float hr, fl
 
 // A wall face with a bay code. `S` is 8 families + variant, `code` the grid phase and floor phase (992 and up: a plain wall, and its tint). `view` is towards
 // the eye. Returns the colour and fills `rough`, the glass coat and the glow.
-void facade(int S, int code, float3 world, float3 ln, float3 view, float far, float exposure, FacadeMaps fm, constant Frame& f,
+void facade(int S, int code, float3 world, float3 ln, float3 view, float far, float exposure, float edge_d, float edge_s, FacadeMaps fm, constant Frame& f,
             thread float3& base, thread float& rough, thread float3& n, thread Look& lk, thread float3& emit) {
     int fam = S / 8, vr = S % 8;
     float H = storey_h(fam), w = bay_w(fam, vr);
@@ -149,7 +149,7 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
     float pick = hash21(float2(hb * 11.0 + 2.1, hb2 * 17.0));
     int mt = mat == 1 ? 2 : mat == 2 ? 4 : (pick < 0.25 ? 0 : 1);
     if ((fam == 1 || fam == 3) && pick > 0.94) mt = 3;
-    float sc = mt == 2 ? 1.6 : mt == 3 ? 1.2 : mt == 4 ? 2.0 : 2.0;
+    float sc = mt == 2 ? 1.6 : mt == 3 ? 1.2 : mt == 4 ? 2.0 : 1.0;
     float2 uv = q / sc + hb * 7.0;
     float wb = smoothstep(0.35, 0.65, noise2(float2(us, q.y) * 0.17 + 5.0));
     float2 uv2 = float2(uv.x * 0.8 - uv.y * 0.6, uv.x * 0.6 + uv.y * 0.8) * 0.77 + 0.37;
@@ -227,7 +227,7 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
     float under_slab = smoothstep(H - 0.5, H - 0.02, fv) * (1.0 - smoothstep(H - 0.02, H, fv) * 0.0);
     wall *= 1.0 - 0.1 * under_slab * A * (0.5 + 0.5 * noise_f);
     wall *= 0.98 + 0.04 * lowf;
-    if (nearl) { float k_n = mt == 3 || mt == 4 || mt == 5 ? 0.45 : mt == 2 ? 0.25 : 0.2; nrel = (T * L.nxy.x + float3(0, 1, 0) * L.nxy.y) * k_n * near_ * (1.0 + 0.8 * chip_pl); }
+    if (nearl) { float k_n = mt == 3 || mt == 4 || mt == 5 ? 0.45 : mt == 2 ? 0.25 : 0.1; nrel = (T * L.nxy.x + float3(0, 1, 0) * L.nxy.y) * k_n * near_ * (1.0 + 0.8 * chip_pl); }
     float dirtD = streaks;
     // Towers are two-tone: every fourth bay column, and the top storeys' band, in a second paint.
     if (fam == 0 && mat != 1 && (kk - 4.0 * floor(kk / 4.0) < 0.5)) wall = mix(wall, tower_paint(fract(hb * 5.0 + 0.45)) * (mat == 2 ? 0.8 : 1.0) * (0.92 + 0.16 * lowf) * dd, 0.85);
@@ -236,6 +236,64 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
     float night_ = 1.0 - smoothstep(0.3, 2.5, dot(f.sun_color.rgb, float3(0.33)));
     emit += wall * float3(0.045, 0.055, 0.075) * night_ / max(exposure, 0.02) * 0.2;
     n = normalize(normalize(n) + nrel);
+    // Edges. A real corner has a radius (plaster about 15 mm, concrete 10, tile 3, varied by the building's seed), wavers a few millimetres
+    // on old plaster in the normal only, is rubbed and chipped where hands and wheels reach (0 to 1.2 m) and on old buildings only, and
+    // collects dirt where it turns in. The distance to a vertical corner comes in the walls' normals (apps/town/walls.blood); the opening's
+    // own edges are known here; the wall's foot and the slab above it from the height in the storey. Under a pixel the highlight widens and weakens by
+    // the same amount, so a corner's mean brightness is the same whatever level or distance it is drawn from.
+    if (f.ground.w > 0.5 && far < 160.0) {
+        float rr = (mt == 2 ? 0.003 : mt == 4 ? 0.010 : mt == 3 ? 0.008 : 0.015) * (0.55 + 0.9 * hash21(float2(hb * 23.0 + 4.0, 7.7)));
+        float pixw = max(length(dfdx(world)), length(dfdy(world)));
+        float reff = max(rr, 1.3 * pixw), sk = rr / reff;
+        float wob = 0.003 * (0.3 + 0.7 * A) * (noise2(float2(y * 3.1 + hb * 60.0, 1.3)) - 0.5) * 2.0;
+        float gd = dfdx(edge_d) * dfdx(u) + dfdy(edge_d) * dfdy(u);
+        float3 ecorner = T * (gd > 0.0 ? -1.0 : 1.0);
+        float dc = edge_d + wob;
+        float hw = 1.0 - smoothstep(1.0, 1.5, footh);
+        float cw = A * (0.15 + 0.85 * hw);
+        float3 dn = float3(0.0);
+        if (edge_d < 5.0 && edge_s > 0.0) {
+            float ph = asin(clamp(1.0 - max(dc, 0.0) / reff, 0.0, 1.0));
+            dn += (ecorner * sin(ph) - Nn * (1.0 - cos(ph))) * sk;
+            // Rubbed paint and chips, only where a cause reaches: hands and wheels low on the wall, more on the old.
+            float cn = noise2(float2(y * 5.0 + k * 3.0, hb * 20.0));
+            float chipw = (0.006 + 0.03 * noise2(float2(y * 11.0, hb * 9.0 + k))) * smoothstep(0.5, 0.7, cn) * cw * 2.0;
+            float rub = cw * hw * (1.0 - smoothstep(0.004, 0.02, dc));
+            float inch = 1.0 - smoothstep(chipw * 0.8, chipw, dc);
+            float3 plaster_ = mix(paint, float3(0.58, 0.56, 0.52), 0.7);
+            base = mix(base, plaster_ * 0.95, clamp(max(0.45 * rub, inch * step(0.002, chipw)), 0.0, 1.0));
+            if (fam != 0 && mt <= 1) base = mix(base, float3(0.30, 0.15, 0.11), inch * step(0.012, chipw) * (1.0 - smoothstep(0.35 * chipw, 0.5 * chipw, dc)) * 0.8);
+            rough = mix(rough, 0.97, max(inch, rub));
+        } else if (edge_d < 5.0 && edge_s < 0.0) {
+            // An inner joint: dirt packed into it and a darker, irregular band of paint beside it.
+            float irregular = dc + 0.02 * noise2(float2(y * 7.0, hb * 33.0 + k)) + 0.01 * noise2(float2(y * 31.0, k));
+            float dirt = (0.3 + 0.7 * A) * (1.0 - smoothstep(0.0, 0.07, irregular));
+            base *= 1.0 - 0.22 * dirt;
+            rough = mix(rough, 0.98, dirt * 0.5);
+        }
+        if (!blank) {
+            float dr = dopen + wob;
+            float rph = asin(clamp(1.0 - max(dr, 0.0) / reff, 0.0, 1.0));
+            float2 towards = float2(x < x0 ? 1.0 : x > x1 ? -1.0 : 0.0, y < y0 ? 1.0 : y > y1 ? -1.0 : 0.0);
+            float tl = length(towards);
+            float3 er = tl > 0.0 ? normalize(T * towards.x + float3(0, 1, 0) * towards.y) : float3(0.0);
+            if (dopen > 0.0 && dopen < reff) dn += (er * sin(rph) - Nn * (1.0 - cos(rph))) * sk;
+            base *= 1.0 - 0.1 * (0.3 + 0.7 * A) * (1.0 - smoothstep(0.0, 0.012, dopen)) * step(0.0, dopen);
+        }
+        // Where the wall meets the ground: splash and dust in a thin line that is never straight, moss on a damp old wall.
+        if (fl < 0.5) {
+            float hj = 0.04 + 0.08 * noise2(float2(us * 3.0, hb * 11.0)) + 0.03 * noise2(float2(us * 17.0, hb * 5.0)) + 0.02 * noise2(float2(us * 61.0, 3.0));
+            float below = 1.0 - smoothstep(hj * 0.4, hj, footh);
+            base *= 1.0 - 0.3 * (0.3 + 0.7 * A) * below;
+            float moss = below * damp * A * smoothstep(0.35, 0.7, noise2(float2(us * 9.0, hb * 4.0)));
+            base = mix(base, float3(0.16, 0.24, 0.09), moss * 0.55);
+            rough = mix(rough, 0.95, below * 0.5);
+        }
+        // Under the slab above: a thin darker line.
+        float slab_ = (smoothstep(H - 0.05 - 0.03 * noise2(float2(us * 13.0, hb * 3.0)), H - 0.005, fv));
+        base *= 1.0 - 0.14 * (0.3 + 0.7 * A) * slab_;
+        n = normalize(n + dn);
+    }
     if (blank) return;
 
     float3 frame_c = hb2 < 0.5 ? float3(0.55, 0.55, 0.53) : float3(0.05, 0.05, 0.055);
@@ -339,6 +397,18 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
 
 // Fittings of the near mesh, by their palette number from 6: glass, frames, plinth, door leaves, hardware, lobby glass, garage doors,
 // house numbers, intercoms, steps, canopies, fences and the porter's desk.
+// The top and bottom edges of an upright trim face (a slab's front, a roof's lip), which know their distance in the normals' y: rounded over `rr`
+// metres the same way a wall's corner is, widening and weakening under a pixel.
+void edge_round(float3 world, float3 un, float edge_d, float rr, float far, constant Frame& f, thread float3& n) {
+    if (f.ground.w < 0.5 || far > 120.0 || edge_d > 5.0) return;
+    float pixw = max(length(dfdx(world)), length(dfdy(world)));
+    float reff = max(rr, 1.3 * pixw), sk = rr / reff;
+    float dd = dfdx(edge_d) * dfdx(world.y) + dfdy(edge_d) * dfdy(world.y);
+    float3 e = float3(0.0, dd > 0.0 ? -1.0 : 1.0, 0.0);
+    float ph = asin(clamp(1.0 - edge_d / reff, 0.0, 1.0));
+    n = normalize(normalize(n) + (e * sin(ph) - un * (1.0 - cos(ph))) * sk);
+}
+
 void trim_look(int id, float3 world, float3 ln, float far, float exposure, FacadeMaps fm, constant Frame& f,
                thread float3& base, thread float& rough, thread float3& n, thread Look& lk, thread float3& emit) {
     float3 un = normalize(ln);
