@@ -1,0 +1,271 @@
+/// Lines, arcs and clothoids, joined end to end. A clothoid's curvature grows in step with the distance along it, so a
+/// car's steering turns at one rate (OpenDRIVE calls it a spiral). Every join has one heading, and the curvature has no jump
+/// between a line, a spiral and an arc.
+namespace be.roads
+
+/// One piece: where it starts, its heading there, the curvature at both ends and its length.
+@derive(Copy)
+pub struct Element { pub x: f32, pub z: f32, pub h: f32, pub k0: f32, pub k1: f32, pub len: f32, pub s0: f32 }
+
+@derive(Copy)
+pub struct Pose { pub at: P, pub h: f32, pub k: f32 }
+
+pub struct Alignment {
+    pub elems: Vec<Element>
+    pub len: f32
+    /// Corners that had to be tighter than the class allows, or that left the survey by more than the tolerance.
+    pub tight: u64
+}
+
+pub fn Element.is_line(e: Element) -> bool { e.k0 == 0.0 && e.k1 == 0.0 }
+
+/// The element `t` metres from its start. Lines and arcs are exact; a spiral is summed in short Gauss steps.
+pub fn Element.pose(e: Element, t: f32) -> Pose {
+    let k = e.k0 + (e.k1 - e.k0) * t / e.len
+    let h = e.h + e.k0 * t + (e.k1 - e.k0) * t * t / (2.0 * e.len)
+    if e.k0 == e.k1 {
+        if be.core.abs(e.k0) < 1.0e-7 { return Pose { at: p(e.x + be.core.cos(e.h) * t, e.z + be.core.sin(e.h) * t), h, k } }
+        let x = e.x + (be.core.sin(e.h + e.k0 * t) - be.core.sin(e.h)) / e.k0
+        let z = e.z - (be.core.cos(e.h + e.k0 * t) - be.core.cos(e.h)) / e.k0
+        return Pose { at: p(x, z), h, k }
+    }
+    let n = (t / 0.5).ceil().to_u64() + 1
+    let w = t / n.to_f32()
+    let x = e.x
+    let z = e.z
+    let nodes: [f32; 3] = [0.5 - 0.3872983, 0.5, 0.5 + 0.3872983]
+    let weights: [f32; 3] = [0.2777778, 0.4444444, 0.2777778]
+    for i in 0..n {
+        for j in 0..3u64 {
+            let u = (i.to_f32() + nodes[j]) * w
+            let a = e.h + e.k0 * u + (e.k1 - e.k0) * u * u / (2.0 * e.len)
+            x += be.core.cos(a) * w * weights[j]
+            z += be.core.sin(a) * w * weights[j]
+        }
+    }
+    Pose { at: p(x, z), h, k }
+}
+
+pub fn Element.end(e: Element) -> Pose { e.pose(e.len) }
+
+pub fn Alignment.new(elems: Vec<Element>) -> Alignment {
+    let out = Alignment { elems: [], len: 0.0, tight: 0 }
+    for e in elems {
+        let q = e
+        q.s0 = out.len
+        out.len += e.len
+        out.elems.push(q)
+    }
+    out
+}
+
+/// Where the alignment is `s` metres along.
+pub fn Alignment.at(a: Alignment, s: f32) -> Pose {
+    let x = be.core.clamp(s, 0.0, a.len)
+    let lo: u64 = 0
+    let hi = a.elems.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if a.elems[mid].s0 <= x { lo = mid } else { hi = mid - 1 }
+    }
+    let e = a.elems[lo]
+    e.pose(be.core.min(x - e.s0, e.len))
+}
+
+/// The nearest point: how far along, how far to the side (positive on the side headings turn to) and the distance.
+pub fn Alignment.project(a: Alignment, q: P) -> (f32, f32, f32) {
+    let best: f32 = 0.0
+    let bd: f32 = 1.0e9
+    let n = (a.len / 1.0).ceil().to_u64() + 1
+    for i in 0..n {
+        let s = a.len * i.to_f32() / n.to_f32()
+        let d = a.at(s).at.dist(q)
+        if d < bd { bd = d; best = s }
+    }
+    let step = a.len / n.to_f32()
+    let lo = be.core.max(0.0, best - step)
+    let hi = be.core.min(a.len, best + step)
+    for _ in 0..24u64 {
+        let m1 = lo + (hi - lo) * 0.382
+        let m2 = lo + (hi - lo) * 0.618
+        if a.at(m1).at.dist(q) < a.at(m2).at.dist(q) { hi = m2 } else { lo = m1 }
+    }
+    let s = (lo + hi) * 0.5
+    let at = a.at(s)
+    (s, q.sub(at.at).dot(dir(at.h).side()), at.at.dist(q))
+}
+
+/// The survey's points with those dropped that lie within `tol` of the line between those kept (Douglas and Peucker, 1973).
+pub fn simplify(pts: [P], tol: f32) -> Vec<P> {
+    let n = pts.len()
+    if n < 3 { return pts.to_vec() }
+    let keep: Vec<bool> = Vec.filled(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    let stack: Vec<(u64, u64)> = [(0, n - 1)]
+    while stack.len() > 0 {
+        let (a, b) = stack.pop() ?? (0, 0)
+        let far: f32 = 0.0
+        let at = a
+        for i in a + 1..b {
+            let (d, _) = seg_dist(pts[i], pts[a], pts[b])
+            if d > far { far = d; at = i }
+        }
+        if far > tol && at > a {
+            keep[at] = true
+            stack.push((a, at))
+            stack.push((at, b))
+        }
+    }
+    let out: Vec<P> = []
+    for i in 0..n { if keep[i] { out.push(pts[i]) } }
+    out
+}
+
+/// A spiral from straight to curvature 1/r over `ls`, seen from its own start along +x: how far on (x) and aside (y).
+priv fn spiral_end(r: f32, ls: f32) -> (f32, f32) {
+    if ls < 1.0e-4 { return (0.0, 0.0) }
+    let e = Element { x: 0.0, z: 0.0, h: 0.0, k0: 0.0, k1: 1.0 / r, len: ls, s0: 0.0 }
+    let q = e.end()
+    (q.at.x, q.at.z)
+}
+
+/// How far from the corner point the curve starts, for turn `delta`, radius `r` and spiral length `ls`.
+priv fn tangent(delta: f32, r: f32, ls: f32) -> (f32, f32) {
+    let th = ls / (2.0 * r)
+    let (xs, ys) = spiral_end(r, ls)
+    let shift = ys - r * (1.0 - be.core.cos(th))
+    let kk = xs - r * be.core.sin(th)
+    (kk + (r + shift) * be.core.tan(delta * 0.5), shift)
+}
+
+/// The radius, spiral and tangent length of the rounding at one corner. The road keeps within `budget` of the corner, is
+/// never tighter than `rmin` unless it must be, and fits inside `tmax`. The last result says it had to be tighter.
+priv fn rounding(delta: f32, tmax: f32, budget: f32, rmin: f32, rmax: f32, speed: f32) -> (f32, f32, f32, bool) {
+    let r = be.core.clamp(budget / be.core.max(1.0 - be.core.cos(delta * 0.5), 1.0e-6), rmin, rmax)
+    let ls: f32 = 0.0
+    let t: f32 = 0.0
+    for _ in 0..40u64 {
+        ls = be.core.min(be.core.min(speed * speed * speed / (1.2 * r), 0.45 * r * delta), 40.0)
+        let (tt, shift) = tangent(delta, r, ls)
+        t = tt
+        let off = (r + shift) - r * be.core.cos(delta * 0.5)
+        if t <= tmax && (off <= budget || r <= rmin) { return (r, ls, t, false) }
+        if r <= rmin { break }
+        r = be.core.max(rmin, r * 0.9)
+    }
+    // No room at the class's own radius: take what the room gives, with no spiral.
+    let rr = be.core.max(2.0, tmax / be.core.tan(delta * 0.5))
+    (rr, 0.0, rr * be.core.tan(delta * 0.5), true)
+}
+
+/// Fits lines, spirals and arcs to the survey's points. The curve keeps within `tol` of them where the class's smallest radius
+/// `rmin` allows. `speed` in m/s sets how long the spirals are.
+pub fn fit(survey: [P], tol: f32, rmin: f32, speed: f32) -> Alignment {
+    let pts = simplify(survey, tol * 0.5)
+    // Doubled points would have no heading.
+    let q: Vec<P> = []
+    for a in pts { if q.len() == 0 || a.dist(q[q.len() - 1]) > 0.05 { q.push(a) } }
+    let elems: Vec<Element> = []
+    let tight: u64 = 0
+    if q.len() < 2 { return Alignment.new([Element { x: if q.len() > 0 { q[0].x } else { 0.0 }, z: if q.len() > 0 { q[0].z } else { 0.0 }, h: 0.0, k0: 0.0, k1: 0.0, len: 1.0, s0: 0.0 }]) }
+    let n = q.len()
+    let cur = q[0]
+    let heading = q[1].sub(q[0]).heading()
+    for i in 1..n {
+        let to = q[i]
+        let corner = i + 1 < n
+        let d0 = q[i].sub(q[i - 1]).unit()
+        let d1 = if corner { q[i + 1].sub(q[i]).unit() } else { d0 }
+        let delta = if corner { wrap(d1.heading() - d0.heading()) } else { 0.0 }
+        let go = to
+        let turn = be.core.abs(delta)
+        let r: f32 = 0.0
+        let ls: f32 = 0.0
+        let t: f32 = 0.0
+        if corner && turn > 0.0004 {
+            let l0 = q[i].dist(q[i - 1])
+            let l1 = q[i].dist(q[i + 1])
+            let tmax = be.core.min(if i == 1 { l0 * 0.95 } else { l0 * 0.5 }, if i + 2 == n { l1 * 0.95 } else { l1 * 0.5 })
+            let (rr, ll, tt, bad) = rounding(turn, tmax, tol * 0.5, rmin, 4000.0, speed)
+            r = rr
+            ls = ll
+            t = tt
+            if bad { tight += 1 }
+            go = q[i].sub(d0.scale(t))
+        }
+        // The straight to where the rounding starts.
+        let run = go.sub(cur).dot(dir(heading))
+        if run > 0.001 { elems.push(Element { x: cur.x, z: cur.z, h: heading, k0: 0.0, k1: 0.0, len: run, s0: 0.0 }) }
+        else { run = 0.0 }
+        cur = cur.add(dir(heading).scale(run))
+        if r > 0.0 {
+            let sg = if delta > 0.0 { 1.0 } else { -1.0 }
+            let k = sg / r
+            let arc = r * (turn - ls / r)
+            for part in 0..3u64 {
+                if part != 1 && ls < 0.01 { continue }
+                let e = if part == 1 { Element { x: cur.x, z: cur.z, h: heading, k0: k, k1: k, len: arc, s0: 0.0 } }
+                        else if part == 0 { Element { x: cur.x, z: cur.z, h: heading, k0: 0.0, k1: k, len: ls, s0: 0.0 } }
+                        else { Element { x: cur.x, z: cur.z, h: heading, k0: k, k1: 0.0, len: ls, s0: 0.0 } }
+                if e.len < 0.001 { continue }
+                let end = e.end()
+                elems.push(e)
+                cur = end.at
+                heading = end.h
+            }
+        }
+    }
+    let out = Alignment.new(elems)
+    out.tight = tight
+    out
+}
+
+/// The largest distance from a surveyed point to the alignment.
+pub fn Alignment.deviation(a: Alignment, survey: [P]) -> f32 {
+    let worst: f32 = 0.0
+    for q in survey {
+        let (_, _, d) = a.project(q)
+        worst = be.core.max(worst, d)
+    }
+    worst
+}
+
+test "a bend is made of a line, a spiral, an arc and a spiral that meet with one heading and one curvature" {
+    let a = fit([p(0.0, 0.0), p(60.0, 0.0), p(60.0, 60.0)], 0.8, 12.0, 8.0)
+    assert a.elems.len() >= 4
+    for i in 1..a.elems.len() {
+        let e = a.elems[i - 1].end()
+        let f = a.elems[i]
+        assert be.core.abs(wrap(e.h - f.h)) < 1.0e-4
+        assert e.at.dist(p(f.x, f.z)) < 1.0e-3
+        assert be.core.abs(e.k - f.k0) < 1.0e-5
+    }
+    let last = a.at(a.len)
+    assert be.core.abs(wrap(last.h - be.core.PI * 0.5)) < 1.0e-3
+    assert last.at.dist(p(60.0, 60.0)) < 0.05
+    // 90 degrees: a 0.4 m budget means the class's own radius.
+    let tight = 0.0
+    for i in 0..300u64 { tight = be.core.max(tight, be.core.abs(a.at(a.len * i.to_f32() / 300.0).k)) }
+    assert tight <= 1.0 / 12.0 + 1.0e-4
+}
+
+test "a survey of a smooth bend is followed within the tolerance, with curvature that never passes the limit" {
+    // A 40 m radius turn sampled every 8 m, with a little noise from the survey.
+    let pts: Vec<P> = []
+    for i in 0..16u64 {
+        let a = i.to_f32() * 0.2
+        pts.push(p(40.0 * be.core.sin(a) + (noise(3, i, 1) - 0.5) * 0.2, 40.0 * (1.0 - be.core.cos(a)) + (noise(3, i, 2) - 0.5) * 0.2))
+    }
+    let a = fit(pts, 0.5, 15.0, 8.0)
+    assert a.deviation(pts) <= 0.5
+    assert a.tight == 0
+    for i in 0..400u64 { assert be.core.abs(a.at(a.len * i.to_f32() / 400.0).k) <= 1.0 / 15.0 + 1.0e-4 }
+}
+
+test "a corner that cannot keep the class's radius is counted, and one that can is not" {
+    let a = fit([p(0.0, 0.0), p(10.0, 0.0), p(10.0, 10.0)], 0.5, 30.0, 8.0)
+    assert a.tight == 1
+    let b = fit([p(0.0, 0.0), p(100.0, 0.0), p(100.0, 100.0)], 0.5, 30.0, 8.0)
+    assert b.tight == 0
+}

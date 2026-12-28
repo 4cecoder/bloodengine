@@ -1,0 +1,115 @@
+/// The road's height along its centre line: straight grades joined by parabolas, so the slope never jumps (the design
+/// rule of every highway manual, here with Brazil's DNIT limits as the class table in `class.blood`).
+namespace be.roads
+
+pub struct Vertical {
+    /// Where the grade lines meet, how high, and the length of the parabola rounding each of those corners.
+    pub s: Vec<f32>
+    pub y: Vec<f32>
+    pub curve: Vec<f32>
+    /// Steepest grade before the limit was applied to a stretch that could not meet it.
+    pub steep: f32
+}
+
+priv fn Vertical.grade(v: Vertical, i: u64) -> f32 { (v.y[i + 1] - v.y[i]) / (v.s[i + 1] - v.s[i]) }
+
+/// Height and slope `s` metres along.
+pub fn Vertical.at(v: Vertical, s: f32) -> (f32, f32) {
+    let n = v.s.len()
+    let x = be.core.clamp(s, v.s[0], v.s[n - 1])
+    let i: u64 = 0
+    while i + 2 < n && v.s[i + 1] <= x { i += 1 }
+    let g = v.grade(i)
+    // A parabola at the start of this stretch or at its end?
+    if i > 0 && x < v.s[i] + v.curve[i] * 0.5 { return v.rounded(i, x) }
+    if i + 2 < n && x > v.s[i + 1] - v.curve[i + 1] * 0.5 { return v.rounded(i + 1, x) }
+    (v.y[i] + g * (x - v.s[i]), g)
+}
+
+priv fn Vertical.rounded(v: Vertical, i: u64, x: f32) -> (f32, f32) {
+    let g1 = v.grade(i - 1)
+    let g2 = v.grade(i)
+    let l = v.curve[i]
+    let u = x - (v.s[i] - l * 0.5)
+    (v.y[i] - g1 * l * 0.5 + g1 * u + (g2 - g1) * u * u / (2.0 * l), g1 + (g2 - g1) * u / l)
+}
+
+/// Fits a profile to heights taken every `step` metres along the centre line. The ends keep their heights exactly, so roads
+/// that meet at a junction meet at one height. `tol` is how far the road may stand from the ground, `limit` the steepest
+/// grade and `k` the length of vertical curve, in metres, for each unit of change in grade (a crest or sag of K = 8 is
+/// comfortable at 30 km/h).
+pub fn fit_vertical(ground: [f32], step: f32, tol: f32, limit: f32, k: f32) -> Vertical {
+    let n = ground.len()
+    let h: Vec<f32> = ground.to_vec()
+    for _ in 0..3u64 {
+        let g = h.clone()
+        for i in 1..n - 1 { h[i] = (g[i - 1] + 2.0 * g[i] + g[i + 1]) * 0.25 }
+    }
+    // Keep the points that matter, by Douglas and Peucker's rule on height.
+    let keep: Vec<bool> = Vec.filled(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    let stack: Vec<(u64, u64)> = [(0, n - 1)]
+    while stack.len() > 0 {
+        let (a, b) = stack.pop() ?? (0, 0)
+        let far: f32 = 0.0
+        let at = a
+        for i in a + 1..b {
+            let line = h[a] + (h[b] - h[a]) * (i - a).to_f32() / (b - a).to_f32()
+            let d = be.core.abs(h[i] - line)
+            if d > far { far = d; at = i }
+        }
+        if far > tol && at > a {
+            keep[at] = true
+            stack.push((a, at))
+            stack.push((at, b))
+        }
+    }
+    let v = Vertical { s: [], y: [], curve: [], steep: 0.0 }
+    for i in 0..n {
+        if !keep[i] { continue }
+        v.s.push(i.to_f32() * step)
+        v.y.push(if i == 0 { ground[0] } else if i == n - 1 { ground[n - 1] } else { h[i] })
+    }
+    let m = v.s.len()
+    for _ in 0..8u64 {
+        for i in 1..m - 1 {
+            let lo = be.core.max(v.y[i - 1] - limit * (v.s[i] - v.s[i - 1]), v.y[i + 1] - limit * (v.s[i + 1] - v.s[i]))
+            let hi = be.core.min(v.y[i - 1] + limit * (v.s[i] - v.s[i - 1]), v.y[i + 1] + limit * (v.s[i + 1] - v.s[i]))
+            if lo <= hi { v.y[i] = be.core.clamp(v.y[i], lo, hi) }
+        }
+    }
+    for i in 0..m {
+        v.curve.push(0.0)
+        if i > 0 && i + 1 < m {
+            let a = be.core.abs(v.grade(i) - v.grade(i - 1))
+            if a > 1.0e-4 { v.curve[i] = be.core.min(k * a, be.core.min(v.s[i] - v.s[i - 1], v.s[i + 1] - v.s[i])) }
+        }
+        if i + 1 < m { v.steep = be.core.max(v.steep, be.core.abs(v.grade(i))) }
+    }
+    v
+}
+
+test "a profile follows the ground within the tolerance, has no jump in slope and keeps the end heights" {
+    let g: Vec<f32> = []
+    for i in 0..81u64 { g.push(5.0 + 0.04 * i.to_f32() - 1.5 * be.core.sin(i.to_f32() * 0.05)) }
+    let v = fit_vertical(g, 1.0, 0.1, 0.12, 8.0)
+    assert v.y[0] == g[0] && v.y[v.y.len() - 1] == g[80]
+    let worst: f32 = 0.0
+    for i in 0..81u64 { worst = be.core.max(worst, be.core.abs(v.at(i.to_f32()).0 - g[i])) }
+    assert worst < 0.25
+    let before = v.at(0.0).1
+    for i in 1..800u64 {
+        let q = v.at(i.to_f32() * 0.1)
+        assert be.core.abs(q.1 - before) < 0.02
+        assert be.core.abs(q.1) <= 0.12 + 1.0e-4
+        before = q.1
+    }
+}
+
+test "a steeper hill than the limit keeps its end heights and says how steep it is" {
+    let g: Vec<f32> = []
+    for i in 0..21u64 { g.push(i.to_f32() * 0.5) }
+    let v = fit_vertical(g, 1.0, 0.05, 0.12, 8.0)
+    assert v.y[v.y.len() - 1] == 10.0 && v.steep > 0.4
+}

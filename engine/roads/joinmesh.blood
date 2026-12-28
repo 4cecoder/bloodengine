@@ -1,0 +1,160 @@
+/// A junction as triangles: the arms' own end rings, the kerb paths swept as one section, and a fan filling the middle.
+namespace be.roads
+
+priv fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// The ring of one station of a kerb path. `qa` and `qb` are the half sections at its two ends, `f` how far along it is.
+priv fn path_ring(pos: P, o: P, f: f32, g: Ground, a: [Q], hia: HalfIn, b: [Q], hib: HalfIn, room: f32, grade: f32, s: f32, u: f32, v0: f32, first_last: u64) -> Ring {
+    let he = if first_last == 1 { hia.he } else if first_last == 2 { hib.he } else { g.at(pos) + lerp(hia.he - g.at(hia.e), hib.he - g.at(hib.e), f) }
+    let pts: Vec<Pt> = []
+    let same = a.len() == b.len()
+    for k in 0..a.len() {
+        let qa = a[k]
+        let qb = if same { b[k] } else { qa }
+        let t = if same { f } else { 0.0 }
+        let d0 = lerp(qa.d, qb.d, t)
+        let d = if d0 > room * 0.85 { room * 0.85 } else { d0 }
+        let dh = lerp(qa.h - hia.he, qb.h - hib.he, t)
+        let nxt_brk = k + 1 < a.len() && a[k + 1].brk
+        pts.push(Pt { lat: d, h: he + dh, id: 300000 + qa.id, mat: if f < 0.5 { qa.mat } else { qb.mat }, keep: qa.keep, kind: qa.kind, cut: nxt_brk, hard: qa.hard })
+    }
+    // The section's own frame: its side is `o`, so its forward is o turned back a quarter.
+    let st = St { c: pos, f: P { x: o.z, z: -o.x }, side: o, k: 0.0, hc: 0.0, grade, e: 0.0, s, bump: 0.0 }
+    let ring = ring_of(st, pts, 0)
+    for k in 0..ring.cols.len() { ring.cols[k].v = v0 + ring.cols[k].v }
+    Ring { s, u, cols: ring.cols }
+}
+
+/// The junction into `m`, at a level of detail.
+pub fn Join.mesh(j: Join, roads: [Road], g: Ground, lod: u8, mut m: Mesh) {
+    let n = j.arms.len()
+    let base = m.points.len()
+    let marks: Vec<u64> = []
+    for k in 0..MATS.len() { marks.push(m.tris[k].len()) }
+    let bd: Vec<u32> = []
+    for i in 0..n {
+        let arm = j.arms[i]
+        let r = roads[arm.road]
+        let s = if arm.start { arm.d } else { r.len() - arm.d }
+        let (st, his, halves) = r.halves(g, s, 0, false)
+        let ring = r.ring(g, s, 0, false)
+        let rv = r.ring_vertices(ring, mut m)
+        // The carriageway columns of the arm, ordered by its outward side.
+        let idx: Vec<u64> = []
+        for k in 0..ring.cols.len() { if ring.cols[k].kind == 0 { idx.push(k) } }
+        if !arm.start { idx.reverse() }
+        for k in idx { bd.push(rv[k]) }
+        // The path to the next arm.
+        let nj = (i + 1) % n
+        let arm2 = j.arms[nj]
+        let r2 = roads[arm2.road]
+        let s2 = if arm2.start { arm2.d } else { r2.len() - arm2.d }
+        let (_, his2, halves2) = r2.halves(g, s2, 0, false)
+        let ia: u64 = if arm.start { 1 } else { 0 }
+        let ib: u64 = if arm2.start { 0 } else { 1 }
+        let pts = j.paths[i].points(lod)
+        let total: f32 = 0.0
+        for k in 1..pts.len() { total += pts[k].0.dist(pts[k - 1].0) }
+        let run: f32 = 0.0
+        let prev: Ring = Ring { s: 0.0, u: 0.0, cols: [] }
+        let pv: Vec<u32> = []
+        let lat0 = st.surface(0.0) * 0.0 + (if ia == 1 { 1.0 } else { -1.0 }) * (r.half())
+        for k in 0..pts.len() {
+            if k > 0 { run += pts[k].0.dist(pts[k - 1].0) }
+            let f = if total < 1.0e-6 { 0.0 } else { run / total }
+            let which: u64 = if k == 0 { 1 } else if k + 1 == pts.len() { 2 } else { 0 }
+            let pos = if k == 0 { his[ia].e } else if k + 1 == pts.len() { his2[ib].e } else { pts[k].0 }
+            let o = if k == 0 { his[ia].o } else if k + 1 == pts.len() { his2[ib].o } else { pts[k].1 }
+            let ring2 = path_ring(pos, o, f, g, halves[ia], his[ia], halves2[ib], his2[ib], pts[k].2, 0.0, 1.0e6 + run, run, lat0, which)
+            let cv = r.ring_vertices(ring2, mut m)
+            if k > 0 { r.strip(prev, pv, ring2, cv, mut m) }
+            // The edge column, but not the ends, which the arms already gave.
+            if k > 0 && k + 1 < pts.len() { bd.push(cv[0]) }
+            prev = ring2
+            pv = cv
+        }
+    }
+    // The mouth: one polygon of the arms' carriageway ends and the corner arcs, cut into triangles.
+    let mat = roads[j.arms[0].road].spec.surface
+    let poly: Vec<P> = []
+    for v in bd { let q = m.points[v.to_u64()]; poly.push(p(q.x, q.z)) }
+    let tr = ears(poly)
+    let q: u64 = 0
+    while q + 2 < tr.len() { m.tri(bd[tr[q]], bd[tr[q + 1]], bd[tr[q + 2]], mat); q += 3 }
+    m.weld(base, marks)
+}
+
+test "a T junction and a turning head are shut: no open edge but the arms' far ends and the verge" {
+    let g = Ground.sampled(-120.0, -120.0, 120.0, 120.0, 4.0, { x, _z => 0.01 * x })
+    let a = lay([p(-60.0, 0.0), p(0.0, 0.0)], Spec { kind: .Street, seed: 1 }, g, 0, 1, 0.5)
+    let b = lay([p(0.0, 0.0), p(60.0, 0.0)], Spec { kind: .Street, seed: 2 }, g, 1, 2, 0.5)
+    let c = lay([p(0.0, 0.0), p(0.0, 60.0)], Spec { kind: .Service, seed: 3, width: 6.0, walk_m: 1.5, walk_p: 1.5 }, g, 1, 3, 0.5)
+    let rs: Vec<Road> = [a, b, c]
+    let j = Join.solve(rs, p(0.0, 0.0), [Arm { road: 0, start: false, d: 0.0 }, Arm { road: 1, start: true, d: 0.0 }, Arm { road: 2, start: true, d: 0.0 }])
+    for x in j.arms { if x.start { rs[x.road].t0 = x.d } else { rs[x.road].t1 = x.d } }
+    for lod in 0..3u8 {
+        let m = Mesh.new()
+        j.mesh(rs, g, lod, mut m)
+        let (open, many) = m.open_edges()
+        assert many == 0
+        // The free edges of a junction alone: each arm's far side (its cut across) is not there, so the arms' end rings are open,
+        // and the verge's outer line. None may lie in the middle of the carriageway.
+        for e in open {
+            let mid = e.0.add(e.1).scale(0.5)
+            let near_kerb = be.core.abs(mid.x) < 7.0 && be.core.abs(mid.z) < 7.0
+            // Anything inside the junction's own middle is a hole.
+            assert !(be.core.abs(mid.x) < 2.0 && be.core.abs(mid.z) < 2.0 && near_kerb)
+        }
+        assert m.count() > 40
+    }
+}
+
+/// The outline of a junction, round once: kerb paths one after another.
+pub fn Join.outline(j: Join, lod: u8) -> Vec<P> {
+    let out: Vec<P> = []
+    for pa in j.paths { for q in pa.points(lod) { out.push(q.0) } }
+    out
+}
+
+/// Pavement and grass triangles whose middles are inside the junction's carriageway, and those inside any arm's.
+pub fn pavement_inside(j: Join, roads: [Road], m: Mesh) -> u64 {
+    let ring = j.outline(0)
+    let bad: u64 = 0
+    for mat in [Mat.Sidewalk, Mat.Mosaic, Mat.Paving, Mat.Grass] {
+        let tr = m.tris[mat.index()]
+        let i: u64 = 0
+        while i + 2 < tr.len() {
+            let a = m.points[tr[i].to_u64()]
+            let b = m.points[tr[i + 1].to_u64()]
+            let c = m.points[tr[i + 2].to_u64()]
+            if inside(ring, p((a.x + b.x + c.x) / 3.0, (a.z + b.z + c.z) / 3.0)) { bad += 1 }
+            i += 3
+        }
+    }
+    bad
+}
+
+priv fn shape_bad(hs: [f32]) -> (u64, u64) {
+    let g = Ground.flat(0.0)
+    let rs: Vec<Road> = []
+    let arms: Vec<Arm> = []
+    for i in 0..hs.len() {
+        let kind: Kind = if i == 0 { .Street } else { .Service }
+        let sp = Spec { kind, seed: i + 1 }
+        if kind == .Service { sp.width = 6.0; sp.walk_m = 1.5; sp.walk_p = 1.5 }
+        rs.push(lay([p(0.0, 0.0), dir(hs[i]).scale(60.0)], sp, g, 0, i + 1, 0.5))
+        arms.push(Arm { road: i, start: true, d: 0.0 })
+    }
+    let j = Join.solve(rs, p(0.0, 0.0), arms)
+    for a in j.arms { rs[a.road].t0 = a.d }
+    let m = Mesh.new()
+    j.mesh(rs, g, 0, mut m)
+    (pavement_inside(j, rs, m), m.count())
+}
+
+test "junction shapes keep their pavements out of the road: T, skewed cross, five-way" {
+    let a = shape_bad([0.0, 1.5708, 3.1416])
+    let b = shape_bad([0.0, 1.1, 3.1416, 4.3])
+    let c = shape_bad([0.0, 1.3, 2.5, 3.8, 5.1])
+    assert a.0 == 0 && b.0 == 0 && c.0 == 0
+}

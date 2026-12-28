@@ -1,0 +1,325 @@
+/// The cross section of a road at one station, as a ring of columns that runs from one side across to the other. The kerb's
+/// foot is the gutter's last column and the kerb's top at the back is the pavement's first, so the pieces share vertices and
+/// cannot come apart on a slope. All heights come from the one grade line, sampled at the same station.
+namespace be.roads
+
+/// A column of the ring: where it is, which way it faces, and what the strip beyond it (towards positive) is made of.
+@derive(Copy)
+pub struct Col {
+    pub id: u32
+    pub pos: be.core.Vec3
+    pub n: be.core.Vec3
+    /// Metres from the centre line, positive to the right of travel.
+    pub v: f32
+    pub mat: Mat
+    /// Is there a strip between this column and the next?
+    pub link: bool
+    /// The finest detail it belongs to: 0 is the nearest level only, 2 stays at every level.
+    pub keep: u8
+    /// 0 carriageway, 1 gutter, 2 kerb, 3 pavement, 4 verge, 5 buried.
+    pub kind: u8
+}
+
+/// `s` is where it is along the road (paint is looked up by it); `u` is what the renderer's uv calls along.
+pub struct Ring { pub s: f32, pub u: f32, pub cols: Vec<Col> }
+
+@derive(Copy)
+pub struct St { pub c: P, pub f: P, pub side: P, pub k: f32, pub hc: f32, pub grade: f32, pub e: f32, pub s: f32, pub bump: f32 }
+
+/// A point in a half section, before it is placed: how far out, how high, and what the strip outward from it is.
+@derive(Copy)
+pub struct Q { pub d: f32, pub h: f32, pub mat: Mat, pub keep: u8, pub kind: u8, pub id: u32, pub brk: bool, pub hard: u8 }
+
+priv fn q(d: f32, h: f32, mat: Mat, keep: u8, kind: u8, id: u32) -> Q { Q { d, h, mat, keep, kind, id, brk: false, hard: 0 } }
+
+pub const CROWN: f32 = 0.02
+pub const BURIED: f32 = 0.17
+
+pub fn Road.state(r: Road, s: f32) -> St {
+    let at = r.align.at(s)
+    let (y, g) = r.vert.at(s)
+    let c = r.spec.kind.class()
+    let tilt = be.core.min(c.bank, be.core.max(0.0, c.speed * c.speed * be.core.abs(at.k) / 9.81 - 0.10))
+    let e = if at.k > 0.0 { -tilt } else { tilt }
+    let bump: f32 = 0.0
+    for f in r.feats {
+        if f.item == .Hump {
+            // A table of 0.10 m with 1.1 m ramps (CONTRAN's lombada is 8 to 10 cm).
+            let d = be.core.abs(s - f.s)
+            bump = be.core.max(bump, 0.10 * smooth((f.long * 0.5 + 0.55 - d) / 1.1))
+        }
+    }
+    St { c: at.at, f: dir(at.h), side: dir(at.h).side(), k: at.k, hc: y, grade: g, e, s, bump }
+}
+
+/// The carriageway's height at `lat`, with a crown falling 2% each way, or one plane when the road is banked.
+pub fn St.surface(st: St, lat: f32) -> f32 {
+    let fade = be.core.clamp(1.0 - be.core.abs(st.e) / CROWN, 0.0, 1.0)
+    st.hc + st.e * lat - CROWN * be.core.abs(lat) * fade
+}
+
+/// How far the kerb on this side has dropped at `s`: 0 is full height, 1 is flush. Flares ramp over 0.9 m.
+pub fn Road.dropped(r: Road, s: f32, side: f32) -> (f32, bool, bool) {
+    let d: f32 = 0.0
+    let tactile = false
+    let drive = false
+    for f in r.feats {
+        if (f.item != .Crossing && f.item != .Drive) || (f.side != 0.0 && f.side != side) { continue }
+        let x = be.core.abs(s - f.s) - f.long * 0.5
+        let w = 1.0 - smooth(x / 0.9)
+        if w > d { d = w }
+        if f.item == .Crossing && x <= 0.0 { tactile = true }
+        if f.item == .Drive && x <= 0.0 { drive = true }
+    }
+    (d, tactile, drive)
+}
+
+/// How far the carriageway is widened on this side at `s`, for a bay or lay-by.
+pub fn Road.bay(r: Road, s: f32, side: f32) -> f32 {
+    let w: f32 = 0.0
+    for f in r.feats {
+        if f.item != .Bay || f.side != side { continue }
+        let taper = be.core.max(4.0, 4.0 * f.wide)
+        let a = f.s - f.long * 0.5
+        let b = f.s + f.long * 0.5
+        w = be.core.max(w, f.wide * smooth((s - a) / taper) * smooth((b - s) / taper))
+    }
+    w
+}
+
+/// A kerbstone's own state at `s`: sideways and up by a few millimetres, and the depth of the joint's groove.
+pub fn Road.stone(r: Road, s: f32, side: f32) -> (f32, f32, f32) {
+    let js = if side < 0.0 { r.joints_m.clone() } else { r.joints_p.clone() }
+    let n = js.len()
+    if n < 2 { return (0.0, 0.0, 0.0) }
+    let lo: u64 = 0
+    let hi = n - 1
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if js[mid] <= s { lo = mid } else { hi = mid }
+    }
+    // The first and last stones stay true so that the kerb meets the next piece exactly.
+    let seed = r.spec.seed * 7 + (if side < 0.0 { 3 } else { 5 })
+    let edge = be.core.min(be.core.abs(s - js[lo]), be.core.abs(js[lo + 1] - s))
+    let notch = be.core.clamp(1.0 - edge / 0.003, 0.0, 1.0)
+    if lo == 0 || lo + 2 >= n { return (0.0, 0.0, notch * (if s > js[0] + 1.0e-4 && s < js[n - 1] - 1.0e-4 { 1.0 } else { 0.0 })) }
+    ((noise(seed, lo, 1) - 0.5) * 0.007, (noise(seed, lo, 2) - 0.5) * 0.005, notch)
+}
+
+/// What a half section needs to know. `e` is where the carriageway ends on this side, `o` points away from the road.
+@derive(Copy)
+pub struct HalfIn { pub e: P, pub o: P, pub he: f32, pub drop: f32, pub tactile: bool, pub drive: bool, pub dx: f32, pub dy: f32, pub notch: f32 }
+
+/// The outer part of a street: gutter, kerb, pavement and verge, out to the ground. `walk` is the pavement's width.
+pub fn Spec.half(sp: Spec, hi: HalfIn, g: Ground, walk: f32, gradient: f32) -> Vec<Q> {
+    if sp.kind == .Hill { return hill_half(hi, g) }
+    let out: Vec<Q> = []
+    let gran = sp.granite
+    let u0 = if gran { be.core.max(sp.up, 0.17) } else { sp.up }
+    let tw = if gran { 0.20 } else { 0.15 }
+    let batter = if gran { 0.015 } else { 0.02 }
+    let gw: f32 = if gran { 0.35 } else { 0.30 }
+    let up = u0 * (1.0 - hi.drop) + 0.012 * hi.drop
+    let nose = be.core.min(if gran { 0.03 } else { 0.025 }, up / 3.0)
+    let kerb = if gran { Mat.Granite } else { Mat.Concrete }
+    let hf = hi.he - 0.025
+    let dx = hi.dx
+    let dy = hi.dy
+    let groove = 0.008 * hi.notch
+    // Gutter, then the foot twice: once ending the gutter, once starting the face.
+    out.push(q(0.0, hi.he, .Concrete, 2, 0, 0))
+    out.push(q(gw * 0.5, hi.he - 0.008, .Concrete, 0, 1, 1))
+    let foot = q(gw + dx, hf + dy, .Concrete, 2, 1, 2)
+    foot.hard = 1
+    out.push(foot)
+    let face = q(gw + dx, hf + dy, kerb, 2, 2, 3)
+    face.hard = 2
+    out.push(face)
+    out.push(q(gw + batter + dx, hf + up - nose + dy - groove * 0.5, kerb, 2, 2, 4))
+    // The rounded nose, a quarter circle from the face to the top.
+    for i in 1..4u64 {
+        let a = be.core.PI * (1.0 - 0.125 * i.to_f32())
+        let keep: u8 = if i == 2 { 1 } else { 0 }
+        out.push(q(gw + batter + nose + nose * be.core.cos(a) + dx, hf + up - nose + nose * be.core.sin(a) + dy - groove, kerb, keep, 2, 4 + i.to_u32()))
+    }
+    out.push(q(gw + batter + nose + dx, hf + up + dy - groove, kerb, 2, 2, 8))
+    // The top's back edge is the pavement's first column.
+    let back = gw + batter + tw
+    let hp = hf + up
+    let ho = hf + u0 + 0.02 * walk
+    let pw = walk
+    let top = q(back + dx, hp + dy - groove, if sp.mosaic { Mat.Mosaic } else if hi.drive { Mat.Concrete } else { Mat.Sidewalk }, 2, 3, 9)
+    out.push(top)
+    out[out.len() - 2].mat = kerb
+    // Tactile paving: 0.4 m of yellow bars at the foot of a ramp.
+    let tact = be.core.min(0.45, pw * 0.3)
+    let pmat = if sp.mosaic { Mat.Mosaic } else if hi.drive { Mat.Concrete } else { Mat.Sidewalk }
+    top.mat = if hi.tactile { Mat.Yellow } else { pmat }
+    out[out.len() - 1].mat = top.mat
+    out.push(q(back + tact, hp + (ho - hp) * (tact / be.core.max(pw, 0.01)), pmat, 1, 3, 10))
+    out.push(q(back + pw * 0.6, hp + (ho - hp) * 0.6, pmat, 0, 3, 11))
+    out.push(q(back + pw, ho, .Grass, 2, 3, 12))
+    // Out to the ground. A steep fall takes a longer slope.
+    let o2 = back + pw
+    let vw: f32 = 0.8
+    let gy = g.at(hi.e.add(hi.o.scale(o2 + vw)))
+    if be.core.abs(gy - ho) > 0.32 { vw = be.core.clamp(2.5 * be.core.abs(gy - ho), 0.8, 6.0); gy = g.at(hi.e.add(hi.o.scale(o2 + vw))) }
+    out.push(q(o2 + vw, gy, .Grass, 2, 4, 13))
+    // The buried part: the kerb goes down 0.17 m at its foot and at its back, so that no daylight shows on a slope.
+    let b0 = q(gw + dx, hf + dy, .Concrete, 2, 5, 14)
+    b0.brk = true
+    b0.hard = 2
+    out.push(b0)
+    out.push(q(gw + dx, hf - BURIED + dy, .Concrete, 2, 5, 15))
+    out.push(q(back + dx, hp - BURIED + dy - groove, .Concrete, 2, 5, 16))
+    let b3 = q(back + dx, hp + dy - groove, .Concrete, 2, 5, 17)
+    b3.hard = 1
+    out.push(b3)
+    out
+}
+
+/// A road with no kerb: a shoulder, and on the uphill side a ditch, and on the downhill side a bank of 1 to 2.
+priv fn hill_half(hi: HalfIn, g: Ground) -> Vec<Q> {
+    let out: Vec<Q> = []
+    let sh = 0.7
+    let hs = hi.he - 0.014
+    out.push(q(0.0, hi.he, .Paving, 2, 0, 0))
+    out.push(q(sh, hs, .Paving, 2, 1, 1))
+    let up = hill_at(g, hi, sh + 2.0) > hs + 0.15
+    if up {
+        // A ditch 1.2 m across and 0.35 m deep, then the cut face to the ground.
+        let bottom = hs - 0.35
+        out.push(q(sh + 0.5, bottom, .Concrete, 2, 6, 2))
+        out.push(q(sh + 1.2, bottom, .Grass, 2, 6, 3))
+        let d = sh + 1.6
+        for _ in 0..4u64 { d = sh + 1.2 + be.core.clamp(1.5 * be.core.abs(hill_at(g, hi, d) - bottom), 0.4, 8.0) }
+        out.push(q(d, hill_at(g, hi, d), .Grass, 2, 4, 4))
+    } else {
+        let d = sh + 0.5
+        for _ in 0..4u64 { d = sh + be.core.clamp(2.0 * be.core.abs(hs - hill_at(g, hi, d)), 0.5, 8.0) }
+        let y = hill_at(g, hi, d)
+        out.push(q(sh + (d - sh) * 0.5, hs + (y - hs) * 0.5, .Grass, 0, 4, 2))
+        out.push(q(sh + (d - sh) * 0.75, hs + (y - hs) * 0.75, .Grass, 0, 4, 3))
+        out.push(q(d, y, .Grass, 2, 4, 4))
+    }
+    out
+}
+
+priv fn hill_at(g: Ground, hi: HalfIn, d: f32) -> f32 { g.at(hi.e.add(hi.o.scale(d))) }
+
+/// Columns that never leave the carriageway: lines, wheel tracks, the crown, with whether each stays at a level of detail.
+priv fn lats(r: Road, s: f32) -> Vec<(f32, u8)> {
+    let w = r.half()
+    let out: Vec<(f32, u8)> = [(0.0, 2)]
+    let lw = r.spec.width / r.spec.lanes.to_f32()
+    if lw >= 2.4 {
+        for i in 0..r.spec.lanes {
+            let c = -w + (i.to_f32() + 0.5) * lw
+            for t in [-0.8f32, 0.8] { for dd in [-0.3f32, 0.0, 0.3] { out.push((c + t + dd, 0)) } }
+        }
+        for i in 1..r.spec.lanes { out.push((-w + i.to_f32() * lw, 2)) }
+    }
+    for m in r.marks {
+        if m.stripe > 0.0 {
+            if s < m.s0 - 0.002 || s > m.s1 + 0.002 { continue }
+            let l = m.l0
+            while l <= m.l1 + 0.001 { out.push((l, 2)); l += m.stripe }
+        } else { out.push((m.l0, 2)); out.push((m.l1, 2)) }
+    }
+    out
+}
+
+priv fn rut_dip(lat: f32, r: Road, w: f32) -> f32 {
+    let lw = r.spec.width / r.spec.lanes.to_f32()
+    if lw < 2.4 { return 0.0 }
+    let best: f32 = 0.0
+    for i in 0..r.spec.lanes {
+        let c = -w + (i.to_f32() + 0.5) * lw
+        for t in [-0.8f32, 0.8] {
+            let d = be.core.abs(lat - c - t)
+            if d < 0.3 { best = be.core.max(best, 0.004 * (1.0 - d / 0.3)) }
+        }
+    }
+    best
+}
+
+/// A point of the ring before normals: lateral position, height, and what a column carries.
+@derive(Copy)
+priv struct Pt { pub lat: f32, pub h: f32, pub id: u32, pub mat: Mat, pub keep: u8, pub kind: u8, pub cut: bool, pub hard: u8 }
+
+/// A ring from the points: normals from the profile's own slope and the grade, with hard corners kept sharp.
+pub fn ring_of(st: St, pts: [Pt], lod: u8) -> Ring {
+    let pick: Vec<Pt> = []
+    for c in pts { if c.keep >= lod { pick.push(c) } }
+    // A column dropped at a coarse level takes its neighbours' strip with it.
+    let cols: Vec<Col> = []
+    let n = pick.len()
+    for i in 0..n {
+        let c = pick[i]
+        let has_prev = i > 0 && !pick[i - 1].cut
+        let has_next = i + 1 < n && !c.cut
+        let dl: f32 = 0.0
+        let dh: f32 = 0.0
+        if c.hard == 1 && has_prev { dl = c.lat - pick[i - 1].lat; dh = c.h - pick[i - 1].h }
+        else if c.hard == 2 && has_next { dl = pick[i + 1].lat - c.lat; dh = pick[i + 1].h - c.h }
+        else if has_prev && has_next { dl = pick[i + 1].lat - pick[i - 1].lat; dh = pick[i + 1].h - pick[i - 1].h }
+        else if has_next { dl = pick[i + 1].lat - c.lat; dh = pick[i + 1].h - c.h }
+        else if has_prev { dl = c.lat - pick[i - 1].lat; dh = c.h - pick[i - 1].h }
+        if be.core.abs(dl) + be.core.abs(dh) < 1.0e-6 { dl = 1.0 }
+        let nn = be.core.Vec3.new(0.0, dl, 0.0).add(v3(st.side, 0.0).scale(-dh)).sub(v3(st.f, 0.0).scale(st.grade * dl))
+        let ln = nn.length()
+        nn = if ln < 1.0e-9 { be.core.Vec3.new(0.0, 1.0, 0.0) } else { nn.scale(1.0 / ln) }
+        cols.push(Col { id: c.id, pos: be.core.Vec3.new(st.c.x + st.side.x * c.lat, c.h, st.c.z + st.side.z * c.lat), n: nn, v: c.lat, mat: c.mat, link: !c.cut && i + 1 < n, keep: c.keep, kind: c.kind })
+    }
+    Ring { s: st.s, u: st.s, cols }
+}
+
+/// The two half sections at `s`, negative side first, with where each starts and points.
+pub fn Road.halves(r: Road, g: Ground, s: f32, lod: u8, stone: bool) -> (St, Vec<HalfIn>, Vec<Vec<Q>>) {
+    let st = r.state(s)
+    let w = r.half()
+    let walks: [f32; 2] = [r.spec.walk_m, r.spec.walk_p]
+    let his: Vec<HalfIn> = []
+    let halves: Vec<Vec<Q>> = []
+    for si in 0..2u64 {
+        let sd: f32 = if si == 0 { -1.0 } else { 1.0 }
+        let edge = w + r.bay(s, sd)
+        let (dr, tac, drv) = r.dropped(s, sd)
+        let sv: (f32, f32, f32) = if stone && lod == 0 { r.stone(s, sd) } else { (0.0, 0.0, 0.0) }
+        let hi = HalfIn { e: st.c.add(st.side.scale(sd * edge)), o: st.side.scale(sd), he: st.surface(sd * edge), drop: dr, tactile: tac, drive: drv, dx: sv.0, dy: sv.1, notch: sv.2 }
+        his.push(hi)
+        halves.push(r.spec.half(hi, g, walks[si], st.grade))
+    }
+    (st, his, halves)
+}
+
+/// The ring at `s`. `lod` drops the finer columns; `stone` gives the kerbstones their offsets and joint grooves.
+pub fn Road.ring(r: Road, g: Ground, s: f32, lod: u8, stone: bool) -> Ring {
+    let (st, _, halves) = r.halves(g, s, lod, stone)
+    let w = r.half()
+    let bays: [f32; 2] = [r.bay(s, -1.0), r.bay(s, 1.0)]
+    let raw = lats(r, s)
+    raw.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    let pts: Vec<Pt> = []
+    // The negative half, turned round so that it runs from the outside in.
+    let hm = halves[0].clone()
+    let n = hm.len()
+    for k in 0..n {
+        let c = hm[n - 1 - k]
+        pts.push(Pt { lat: -(w + bays[0] + c.d), h: c.h, id: 200000 + c.id, mat: if k + 1 < n { hm[n - 2 - k].mat } else { r.spec.surface }, keep: c.keep, kind: c.kind, cut: c.brk, hard: if c.hard == 1 { 2 } else if c.hard == 2 { 1 } else { 0 } })
+    }
+    let last: f32 = -1.0e9
+    for c in raw {
+        if be.core.abs(c.0) > w - 0.04 { continue }
+        if c.0 - last < 0.03 { if c.1 > 0 && pts[pts.len() - 1].keep < c.1 { pts[pts.len() - 1].keep = c.1 }; continue }
+        last = c.0
+        let y = st.surface(c.0) + st.bump * be.core.clamp((w - 0.3 - be.core.abs(c.0)) / 0.3, 0.0, 1.0) - rut_dip(c.0, r, w)
+        pts.push(Pt { lat: c.0, h: y, id: 20000 + (c.0 * 200.0 + 4000.0).round().to_i64().to_u64().to_u32(), mat: r.spec.surface, keep: c.1, kind: 0, cut: false, hard: 0 })
+    }
+    let hp = halves[1].clone()
+    for k in 0..hp.len() {
+        let c = hp[k]
+        pts.push(Pt { lat: w + bays[1] + c.d, h: c.h, id: 100000 + c.id, mat: c.mat, keep: c.keep, kind: c.kind, cut: if k + 1 < hp.len() { hp[k + 1].brk } else { false }, hard: c.hard })
+    }
+    ring_of(st, pts, lod)
+}

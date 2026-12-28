@@ -12,13 +12,17 @@ struct Paving {
 }
 
 struct StreetPlan {
+    head:Vec<u32> = []
+    links:Vec<StreetLink> = []
     data:Vec<u8> = []
     tiles:Vec<Paving> = []
 }
 
 fn street_plan(move b:Vec<u8>) -> StreetPlan fails { be.land.BadMap } {
-    if b.len()<14 || city_word(b,0)!=0x31525453 { fail be.land.BadMap {} }
+    if b.len()<14 || city_word(b,0)!=0x32525453 { fail be.land.BadMap {} }
     let tiles:Vec<Paving> = []
+    let head=Vec.filled(768*768,0u32)
+    let links:Vec<StreetLink> = []
     let seen=Vec.filled(48*48,false)
     let pos:u64=4
     while pos<b.len() {
@@ -31,82 +35,216 @@ fn street_plan(move b:Vec<u8>) -> StreetPlan fails { be.land.BadMap } {
         if x>=48 || z>=48 || seen[x*48+z] || road+walk==0 || (road+walk)*12>b.len()-pos { fail be.land.BadMap {} }
         seen[x*48+z]=true
         tiles.push(Paving { x:(x.to_f32()-24.0)*256.0,z:(z.to_f32()-24.0)*256.0,offset:pos,road,walk })
+        for j in 0..road+walk {
+            let k=pos+12*j
+            let kind=short_city(b,k)/16384+4*(short_city(b,k+2)/16384)
+            if kind>7 { fail be.land.BadMap {} }
+            let lowx:u64=12800
+            let lowz:u64=12800
+            let highx:u64=0
+            let highz:u64=0
+            for v in 0..3 {
+                let u=short_city(b,k+4*v)&16383
+                let w=short_city(b,k+4*v+2)&16383
+                lowx=std.num.min(lowx,u)
+                lowz=std.num.min(lowz,w)
+                highx=std.num.max(highx,u)
+                highz=std.num.max(highz,w)
+            }
+            if lowx>=12800 || lowz>=12800 || highx>(lowx/800+1)*800 || highz>(lowz/800+1)*800 { fail be.land.BadMap {} }
+            let cell=(z*16+lowz/800)*768+x*16+lowx/800
+            links.push(StreetLink { offset:k.to_u32(),next:head[cell] })
+            head[cell]=links.len().to_u32()
+        }
         pos+=(road+walk)*12
     }
-    StreetPlan { data:move b, tiles }
+    StreetPlan { data:move b, tiles,head,links }
 }
 
 fn Paving.point(t:Paving,b:[u8],i:u64) -> be.core.Vec3 {
     let k=t.offset+4*i
-    be.shape.point(t.x+short_city(b,k).to_f32()*0.02,t.z+short_city(b,k+2).to_f32()*0.02)
-}
-
-fn Paving.mesh(t:Paving,l:Landscape) -> be.land.Mesh {
-    let m=be.land.Mesh {}
-    let corners:Map<u64,u32> = Map.new()
-    for i in 0..(t.road+t.walk)*3 {
-        let foot=i>=t.road*3
-        let key=city_word(l.paving.data,t.offset+i*4)+(if foot { 4294967296 } else { 0 })
-        if (try corners.get(key)).ok() is .Some(id) { m.indices.push(id); continue }
-        let w=t.point(l.paving.data,i)
-        let pos=l.local(w)
-        let y=l.height(pos.x,pos.z)
-        let q=level_at(pos,y+if foot { 0.135 } else { 0.045 })
-        let id=m.positions.len().to_u32()
-        corners.insert(key,id)
-        m.positions.push(q)
-        m.normals.push(l.normal(q,q))
-        m.indices.push(id)
-    }
-    m
-}
-
-fn Paving.object(t:Paving,l:Landscape) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    let m=t.mesh(l)
-    let parts:Vec<be.render.Part> = []
-    if t.road>0 { parts.push(be.render.Part { first:0,count:(t.road*3).to_u32(),material:be.render.Material.srgb(0.29,0.30,0.31,0.93,0.0).with(.Asphalt) }) }
-    if t.walk>0 { parts.push(be.render.Part { first:(t.road*3).to_u32(),count:(t.walk*3).to_u32(),material:be.render.Material.srgb(0.63,0.61,0.55,0.87,0.0).with(.Sidewalk) }) }
-    be.render.Object { mesh:be.render.Mesh.new(m.positions,m.normals,m.indices,parts,false)?,model:be.core.Float4x4.IDENTITY,casts_shadow:false,floor:false }
+    be.shape.point(t.x+(short_city(b,k)&16383).to_f32()*0.02,t.z+(short_city(b,k+2)&16383).to_f32()*0.02)
 }
 
 @derive(Copy)
-struct StreetSlot { tile:u64,slot:u64 }
+struct StreetLink { offset:u32,next:u32 }
 
-struct StreetView { live:Vec<StreetSlot> = [] }
-
-fn Paving.range(t:Paving,w:be.core.Vec3) -> f32 {
-    let x=be.core.max(0.0,be.core.abs(t.x+128.0-w.x)-128.0)
-    let z=be.core.max(0.0,be.core.abs(t.z+128.0-w.z)-128.0)
-    x*x+z*z
+/// Clip in plan against the actual terrain face, including its morph.
+/// A triangle intersected with three half planes has at most six corners.
+fn drape(mut m:be.land.Mesh,t:Triangle,points:[be.core.Vec3;3],lift:f32) {
+    let p=[points[0],points[1],points[2],t.a,t.a,t.a,t.a]
+    let n:u64=3
+    let a=t.c
+    for b in [t.a,t.b,t.c] {
+        let edge=b.sub(a)
+        let out=p
+        let count:u64=0
+        let u=p[n-1]
+        let d=edge.cross(u.sub(a)).y
+        for i in 0..n {
+            let v=p[i]
+            let e=edge.cross(v.sub(a)).y
+            if d*e<0.0 {
+                out[count]=if d>0.0 { u.add(v.sub(u).scale(d/(d-e))) } else { v.add(u.sub(v).scale(e/(e-d))) }
+                count+=1
+            }
+            if e>=0.0 { out[count]=v; count+=1 }
+            u=v
+            d=e
+        }
+        if count<3 { return }
+        p=out
+        n=count
+        a=b
+    }
+    let normal=t.b.sub(t.a).cross(t.c.sub(t.a)).normalize()
+    let first=m.positions.len().to_u32()
+    for i in 0..n {
+        let q=p[i]
+        let h=t.a.y-((q.x-t.a.x)*normal.x+(q.z-t.a.z)*normal.z)/normal.y
+        m.positions.push(level_at(q,h+lift))
+        m.normals.push(normal)
+        if i>=2 {
+            m.indices.push(first)
+            m.indices.push(first+i.to_u32()-1)
+            m.indices.push(first+i.to_u32())
+        }
+    }
 }
 
-fn StreetView.follow(mut v:StreetView,l:Landscape,p:be.core.Vec3,mut scene:be.render.Scene) -> bool needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    let w=l.world(p.x,p.z)
-    let tiles=l.paving.tiles
-    let vacant=v.live.len()
-    for i in 0..v.live.len() {
-        let entry=v.live[i]
-        let seen=tiles[entry.tile].range(w)<420.0*420.0
-        scene.objects[entry.slot].visible=seen
-        if !seen { vacant=i }
+priv fn cell_at(x:f32) -> u64 { be.core.clamp(384.0+x/16.0,0.0,767.0).to_u64() }
+
+fn Sheet.pave(mut s:Sheet,l:Landscape,t:Triangle,range:f32) {
+    if range>430.0 || l.paving.head.is_empty() { return }
+    let lo=be.core.Vec3.splat(7000.0)
+    let hi=lo.neg()
+    for q in [t.a,t.b,t.c] {
+        let w=l.world(q.x,q.z)
+        lo.x=be.core.min(lo.x,w.x)
+        lo.z=be.core.min(lo.z,w.z)
+        hi.x=be.core.max(hi.x,w.x)
+        hi.z=be.core.max(hi.z,w.z)
     }
-    let pick=tiles.len()
-    let closest:f32=330.0*330.0
-    for i in 0..tiles.len() {
-        let d=tiles[i].range(w)
-        if d>=closest { continue }
-        for entry in v.live { if entry.tile==i { break } } else { pick=i; closest=d }
+    let b=l.paving.data
+    for z in cell_at(lo.z)..=cell_at(hi.z) { for x in cell_at(lo.x)..=cell_at(hi.x) {
+        let j=l.paving.head[z*768+x]
+        while j!=0 {
+            let link=l.paving.links[j.to_u64()-1]
+            j=link.next
+            let k=link.offset.to_u64()
+            let kind=short_city(b,k)/16384+4*(short_city(b,k+2)/16384)
+            if range>300.0 && (kind==4 || kind==5) || range>350.0 && kind==1 { continue }
+            let p=[t.a,t.b,t.c]
+            let tile=Paving { x:(x/16).to_f32()*256.0-6144.0,z:(z/16).to_f32()*256.0-6144.0,offset:k,road:0,walk:0 }
+            for i in 0..3 { p[i]=l.local(tile.point(b,i)) }
+            let lift=street_lift(kind)
+            let first=s.paved[kind].positions.len()
+            drape(mut s.paved[kind],t,p,lift)
+            if kind==1 && range<90.0 { returns(mut s.paved[kind],l,first) }
+        }
+    } }
+}
+
+fn pavement(id:u64) -> be.render.Material {
+    match id {
+        0 => be.render.Material.srgb(0.29,0.30,0.31,0.93,0.0).with(.Asphalt)
+        1 => be.render.Material.srgb(0.63,0.61,0.55,0.87,0.0).with(.Sidewalk)
+        2 => be.render.Material.srgb(0.52,0.39,0.27,0.96,0.0)
+        3 => be.render.Material.srgb(0.43,0.34,0.22,0.98,0.0)
+        4 => be.render.Material.srgb(0.95,0.73,0.12,0.77,0.0)
+        6 => be.render.Material.srgb(0.34,0.25,0.16,0.97,0.0)
+        7 => be.render.Material.srgb(0.43,0.49,0.25,0.94,0.0)
+        _ => be.render.Material.srgb(0.91,0.90,0.84,0.79,0.0)
     }
-    if pick==tiles.len() { return false }
-    let fresh=tiles[pick].object(l)?
-    if vacant==v.live.len() {
-        v.live.push(StreetSlot { tile:pick,slot:scene.objects.len() })
-        scene.objects.push(fresh)
-    } else {
-        let slot=v.live[vacant].slot
-        scene.objects[slot].mesh.free()
-        scene.objects[slot]=fresh
-        v.live[vacant].tile=pick
+}
+/// Apply the sparse street grade before land computes crags and channels.
+/// Site patches remain authoritative, and driving reads the same lattice.
+fn graded_land(move b:Vec<u8>,patch:[u8]) -> be.land.Terrain fails { be.land.BadMap } {
+    if patch.len()<4 || city_word(patch,0)!=0x31475453 || (patch.len()-4)%6!=0 { fail be.land.BadMap {} }
+    let k:u64=4
+    let last:u64=0
+    while k<patch.len() {
+        let cell=city_word(patch,k)
+        let at=12+2*cell
+        if cell>=2667*2667 || at+2>b.len() || (k>4 && cell<=last) { fail be.land.BadMap {} }
+        let old=short_city(b,at)
+        let target=short_city(patch,k+4)
+        if old>target+40 || target>old+40 { fail be.land.BadMap {} }
+        b[at]=patch[k+4]
+        b[at+1]=patch[k+5]
+        last=cell
+        k+=6
     }
-    true
+    be.land.load(move b)?
+}
+
+fn street_lift(kind:u64) -> f32 {
+    match kind {
+        1 => 0.12
+        4 | 5 => 0.051
+        6 => 0.012
+        7 => 0.046
+        _ => 0.035
+    }
+}
+
+/// The same 16 m buckets as drawing, queried in world metres. Paint has
+/// no collision of its own. Unpaved tracks have a lower wheel path.
+fn StreetPlan.contact(plan:StreetPlan,x:f32,z:f32) -> Option<u64> {
+    if plan.head.is_empty() || be.core.abs(x)>5990.0 || be.core.abs(z)>5990.0 { return .None }
+    let u=cell_at(x)
+    let v=cell_at(z)
+    let q=be.shape.point(x,z)
+    let j=plan.head[v*768+u]
+    while j!=0 {
+        let link=plan.links[j.to_u64()-1]
+        j=link.next
+        let k=link.offset.to_u64()
+        let kind=short_city(plan.data,k)/16384+4*(short_city(plan.data,k+2)/16384)
+        if kind==4 || kind==5 { continue }
+        let tile=Paving { x:(u/16).to_f32()*256.0-6144.0,z:(v/16).to_f32()*256.0-6144.0,offset:k,road:0,walk:0 }
+        let a=tile.point(plan.data,2)
+        for i in 0..3 {
+            let b=tile.point(plan.data,i)
+            if b.sub(a).cross(q.sub(a)).y<0.0 { break }
+            a=b
+        } else { return .Some(kind) }
+    }
+    .None
+}
+
+fn Landscape.footing(l:Landscape,x:f32,z:f32) -> f32 {
+    let p=l.world(x,z)
+    let h=l.height(x,z)
+    if l.paving.contact(p.x,p.z) is .Some(k) { return h+street_lift(k) }
+    h
+}
+
+fn kerb(mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3) {
+    let down=be.core.Vec3.new(0.0,-street_lift(1)-0.02,0.0)
+    let normal=down.cross(b.sub(a)).normalize()
+    let base=m.positions.len().to_u32()
+    for p in [a,b,b.add(down),a.add(down)] {
+        m.positions.push(p)
+        m.normals.push(normal)
+    }
+    for i in [0u32,2,1,0,3,2] { m.indices.push(base+i) }
+}
+
+/// Interior diagonals and terrain splits have pavement across them.
+/// Test the dry side before adding a fascia to a clipped edge.
+priv fn returns(mut m:be.land.Mesh,l:Landscape,first:u64) {
+    let end=m.positions.len()
+    if end==first { return }
+    let a=m.positions[end-1]
+    for i in first..end {
+        let b=m.positions[i]
+        let axis=be.shape.point(a.z-b.z,b.x-a.x)
+        if axis.length()>0.025 {
+            let q=a.add(b).scale(0.5).add(axis.normalize().scale(0.025))
+            let world=l.world(q.x,q.z)
+            if l.paving.contact(world.x,world.z)!=.Some(1) { kerb(mut m,a,b) }
+        }
+        a=b
+    }
 }
