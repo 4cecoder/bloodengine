@@ -96,6 +96,9 @@ pub fn Bridge.length(b: Bridge) -> f32 { (b.x.len() - 1).to_f32() * STATION }
 
 pub fn Bridge.span_length(b: Bridge) -> f32 { (b.to - b.from).to_f32() * STATION }
 
+/// The longest this kind of structure spans between supports.
+pub fn Bridge.longest(b: Bridge) -> f32 { reach_of(b.kind, b.span_length()) }
+
 /// The road surface at a distance along the line.
 pub fn Bridge.top(b: Bridge, s: f32) -> f32 {
     let f = be.core.clamp(s / STATION, 0.0, (b.x.len() - 1).to_f32())
@@ -202,7 +205,7 @@ priv fn Terrain.way_chains(t: Terrain, ways: [Way]) -> Vec<Chain> {
     let out: Vec<Chain> = []
     for w in ways {
         if w.bore || w.pts.len() < 2 { continue }
-        let c = Chain { pts: w.pts.clone(), ys: w.ys.clone(), half: w.width * 0.5 + 1.7, way: w.id }
+        let c = Chain { pts: w.pts.clone(), ys: w.ys.clone(), half: w.width * 0.5 + (if w.width < 3.0 { 2.4 } else { 1.7 }), way: w.id }
         for e in ends {
             if hypot(e.0 - w.pts[0].0, e.1 - w.pts[0].1) < 15.0 { c.mouth_a = true }
             if hypot(e.0 - w.pts[w.pts.len() - 1].0, e.1 - w.pts[w.pts.len() - 1].1) < 15.0 { c.mouth_b = true }
@@ -374,13 +377,13 @@ priv fn relax(p: [(f32, f32)], times: u64) -> Vec<(f32, f32)> {
 }
 
 /// Follows the road mapped past a chord's end, as far as it is in the survey, then straight on.
-priv fn Terrain.onward(t: Terrain, x0: f32, z0: f32, dx0: f32, dz0: f32) -> Vec<(f32, f32)> {
+priv fn Terrain.onward(t: Terrain, x0: f32, z0: f32, dx0: f32, dz0: f32, reach: f32) -> Vec<(f32, f32)> {
     let out: Vec<(f32, f32)> = []
     let x = x0
     let z = z0
     let dx = dx0
     let dz = dz0
-    let steps = (REACH / 3.0).to_u64()
+    let steps = (reach / 3.0).to_u64()
     for _ in 0..steps {
         let turns: [f32; 5] = [0.0, -0.18, 0.18, -0.36, 0.36]
         for k in turns {
@@ -550,25 +553,27 @@ priv fn Terrain.lines(t: Terrain, chains: Vec<Chain>) -> Lines {
         let core = chain.pts.clone()
         let length: f32 = 0.0
         for k in 1..core.len() { length += hypot(core[k].0 - core[k - 1].0, core[k].1 - core[k - 1].1) }
-        let line0 = resample(relax(core.view_of(), 3).view_of(), STATION)
-        if line0.len() < 3 { continue }
+        let line0 = resample(relax(core.view_of(), if chain.half > 0.0 { 1 } else { 3 }).view_of(), STATION)
+        if line0.len() < 2 { continue }
         // The road beyond each end, so that a ramp has somewhere to go.
         let lead: Vec<(f32, f32)> = []
         let trail: Vec<(f32, f32)> = []
         let m = line0.len()
         if !chain.mouth_a {
-            let l = be.core.max(hypot(line0[0].0 - line0[2].0, line0[0].1 - line0[2].1), 1.0e-4)
-            lead = t.onward(line0[0].0, line0[0].1, (line0[0].0 - line0[2].0) / l, (line0[0].1 - line0[2].1) / l)
+            let q = std.num.min(2, m - 1)
+            let l = be.core.max(hypot(line0[0].0 - line0[q].0, line0[0].1 - line0[q].1), 1.0e-4)
+            lead = t.onward(line0[0].0, line0[0].1, (line0[0].0 - line0[q].0) / l, (line0[0].1 - line0[q].1) / l, if chain.half > 0.0 && chain.half < 3.4 { 18.0 } else { REACH })
         }
         if !chain.mouth_b {
-            let l = be.core.max(hypot(line0[m - 1].0 - line0[m - 3].0, line0[m - 1].1 - line0[m - 3].1), 1.0e-4)
-            trail = t.onward(line0[m - 1].0, line0[m - 1].1, (line0[m - 1].0 - line0[m - 3].0) / l, (line0[m - 1].1 - line0[m - 3].1) / l)
+            let q = if m >= 3 { m - 3 } else { 0 }
+            let l = be.core.max(hypot(line0[m - 1].0 - line0[q].0, line0[m - 1].1 - line0[q].1), 1.0e-4)
+            trail = t.onward(line0[m - 1].0, line0[m - 1].1, (line0[m - 1].0 - line0[q].0) / l, (line0[m - 1].1 - line0[q].1) / l, if chain.half > 0.0 && chain.half < 3.4 { 18.0 } else { REACH })
         }
         let whole: Vec<(f32, f32)> = []
         for k in 0..lead.len() { whole.push(lead[lead.len() - 1 - k]) }
         for p in line0 { whole.push(p) }
         for p in trail { whole.push(p) }
-        let line = resample(relax(whole.view_of(), 3).view_of(), STATION)
+        let line = resample(relax(whole.view_of(), if chain.half > 0.0 { 1 } else { 3 }).view_of(), STATION)
         let n = line.len()
         let road_cells = 0u64
         let c0 = std.num.min((lead.len().to_f32() * 1.5).to_u64(), n - 1)
@@ -576,7 +581,7 @@ priv fn Terrain.lines(t: Terrain, chains: Vec<Chain>) -> Lines {
         for k in c0..c1 { if road_near(t, line[k].0, line[k].1) { road_cells += 1 } }
         let road_share = road_cells.to_f32() / (c1 - c0).to_f32()
         let by_way = chain.half > 0.0
-        let path = if by_way { chain.half < 3.0 } else { length < 70.0 && road_share < 0.35 && chain.twin == 0.0 }
+        let path = if by_way { chain.half < 3.4 } else { length < 70.0 && road_share < 0.35 && chain.twin == 0.0 }
         let half = if by_way { chain.half } else if path { 1.4 } else { 7.2 + 0.5 * chain.twin }
         let target: Vec<f32> = []
         for k in 0..n { target.push(if by_way { way_y(chain.pts.view_of(), chain.ys.view_of(), line[k].0, line[k].1) } else { NOTHING }) }
@@ -599,7 +604,7 @@ priv fn Terrain.lines(t: Terrain, chains: Vec<Chain>) -> Lines {
             let lifted = false
             if i >= first && i <= last {
                 let d = if by_way { target[i] } else { chords.at(line[i].0, line[i].1) }
-                lifted = d > NOTHING && d > seen[i].ground + 3.0
+                lifted = d > NOTHING && d > seen[i].ground + (if by_way { 0.5 } else { 3.0 })
                 // A deck of the street survey is a structure the whole way along, not only where it is over something.
                 if by_way && !path { lifted = true }
             }
@@ -623,7 +628,7 @@ priv fn Terrain.lines(t: Terrain, chains: Vec<Chain>) -> Lines {
             // It has to be on the survey's own chord, not only on the road beyond.
             if end < first || lo > last { continue }
             let len = (end - lo + 1).to_f32() * STATION
-            if end - lo + 1 < 3 || (road_share < 0.2 && len < 40.0) { continue }
+            if end - lo + 1 < 3 || (!by_way && road_share < 0.2 && len < 40.0) { continue }
             let wet = 0u64
             for k in lo..=end { if seen[k].water > NOTHING && seen[k].river == 0.0 { wet += 1 } }
             all.runs.push(Run { line: index, lo, hi: end, sea: wet.to_f32() / (end - lo + 1).to_f32(), length: len, low: seen[lo].ground < 15.0 && seen[end].ground < 15.0 })
@@ -740,7 +745,7 @@ priv fn Terrain.design(t: Terrain, all: Lines, run: Run, landmark: bool) -> Opti
     while from > 0 && top[from] - seen[from].ground > EMBANK { from -= 1 }
     while to + 1 < n && top[to] - seen[to].ground > EMBANK { to += 1 }
     length = (to - from).to_f32() * STATION
-    if length > 40.0 { spans = be.core.ceil(length / reach_of(kind, length)).to_u64() }
+    spans = std.num.max(1, be.core.ceil(length / reach_of(kind, length)).to_u64())
     // Where the road meets the ground on each side: there the structure ends, and the road is the land's own.
     let e0 = from
     while e0 > 0 && top[e0] > seen[e0].ground + 0.03 { e0 -= 1 }
