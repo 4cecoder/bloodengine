@@ -61,6 +61,9 @@ priv struct Sample {
 
 /// One designed crossing, from the road at one end to the road at the other. Stations are `STATION` apart along its line.
 pub struct Bridge {
+    /// Walls hold the fill at the first / last end, where a road or pavement lies below it: the fill stops at the wall, with no slope.
+    pub wall_a: bool = false
+    pub wall_b: bool = false
     pub x: Vec<f32> = []
     pub z: Vec<f32> = []
     /// The finished road surface.
@@ -904,7 +907,50 @@ priv fn Terrain.design(t: Terrain, all: Lines, run: Run, landmark: bool) -> Opti
     let fill: f32 = 0.0
     for i in 0..b.x.len() { fill = be.core.max(fill, b.y[i] - b.ground[i]) }
     b.reach = half + SHOULDER + 2.0 * fill + 2.0
+    // Where a road or pavement lies under what an end's fill would cover, the fill is held by walls instead.
+    b.wall_a = t.fill_meets_road(b, all.roads, true)
+    b.wall_b = t.fill_meets_road(b, all.roads, false)
     .Some(b)
+}
+
+/// Whether the fill at one end of a bridge would lie on a street (its lanes and the pavement beside them, 1 m clear), the bridge's own
+/// road, which runs along it, apart.
+priv fn Terrain.fill_meets_road(t: Terrain, b: Bridge, roads: Roads, first: bool) -> bool {
+    let sa = b.from.to_f32() * STATION
+    let sb = b.to.to_f32() * STATION
+    let length = b.length()
+    // The approach and the stretch of structure the fill climbs under: its end slope is `seat / ENDS` long.
+    let run = (b.depth + 0.4) / ENDS + 2.0
+    let q = if first { 0.0 } else { sb - run }
+    let stop = if first { sa + run } else { length }
+    let meets = false
+    // Low land by the sea or a river is the road's own embankment, and no wall is built there: the streets on it would flood.
+    let low = false
+    while q <= stop {
+        let i = std.num.min((q / STATION).to_u64(), b.x.len() - 2)
+        let f = be.core.clamp(q / STATION - i.to_f32(), 0.0, 1.0)
+        let dx = b.x[i + 1] - b.x[i]
+        let dz = b.z[i + 1] - b.z[i]
+        let l = be.core.max(hypot(dx, dz), 1.0e-4)
+        let px = b.x[i] + dx * f
+        let pz = b.z[i] + dz * f
+        for side in [-1.0f32, 1.0] {
+            let d = if q > sa && q < sb { 0.0 } else { b.half + SHOULDER + 0.3 }
+            while d < b.reach {
+                let x = px + dz / l * side * d
+                let z = pz - dx / l * side * d
+                let fill_h = b.fill(q, side * d)
+                let ground = t.raw(x, z)
+                if fill_h > ground + 0.3 && fill_h > NOTHING + 1.0 {
+                    if ground < 2.0 || t.rivers.near(x, z) is .Some(_) { low = true }
+                    if roads.hit(x, z, if d > b.half + SHOULDER { 0.0 } else { dx / l }, if d > b.half + SHOULDER { 0.0 } else { dz / l }, 1.0, false) { meets = true }
+                }
+                d += 1.5
+            }
+        }
+        q += 3.0
+    }
+    meets && !low
 }
 
 /// All the crossings the survey's chords come to, designed.
@@ -1031,8 +1077,12 @@ pub fn Bridge.fill(b: Bridge, s: f32, d: f32) -> f32 {
     let cross = SLOPE * be.core.max(0.0, ad - (b.half + SHOULDER))
     // Under the deck's ends the fill stops at the seat and then falls away along the road.
     let seat = b.depth + 0.4
-    let f = if s <= sa || s >= sb { b.top(s) }
-        else { be.core.max(b.top(sa) - seat - ENDS * (s - sa), b.top(sb) - seat - ENDS * (sb - s)) }
+    // A walled end holds its fill: none at the sides of the approach, and none beyond the abutment's wall under the deck.
+    if b.wall_a && s <= sa && ad > b.half + SHOULDER { return NOTHING }
+    if b.wall_b && s >= sb && ad > b.half + SHOULDER { return NOTHING }
+    let under_a = if b.wall_a { NOTHING } else { b.top(sa) - seat - ENDS * (s - sa) }
+    let under_b = if b.wall_b { NOTHING } else { b.top(sb) - seat - ENDS * (sb - s) }
+    let f = if s <= sa || s >= sb { b.top(s) } else { be.core.max(under_a, under_b) }
     f - cross
 }
 
@@ -1211,6 +1261,21 @@ pub fn Terrain.guards(t: Terrain, x: f32, z: f32, reach: f32) -> Vec<Guard> {
                 let cz = mz - dx / len * side * b.half
                 if hypot(cx - x, cz - z) > reach + 2.0 { continue }
                 out.push(Guard { x: cx, y: 0.5 * (b.y[i] + b.y[i + 1]) - 0.2, z: cz, dx: dx / len, dz: dz / len, along: len + 0.1, up: up + 0.2, across: 0.4 })
+            }
+        }
+        // The walls that hold a walled end's fill: solid from the land to a metre over the road.
+        for i in lo..=hi2 {
+            if !((i < b.from && b.wall_a) || (i >= b.to && b.wall_b)) || b.y[i] - b.ground[i] < 0.3 { continue }
+            let dx = b.x[i + 1] - b.x[i]
+            let dz = b.z[i + 1] - b.z[i]
+            let len = be.core.max(hypot(dx, dz), 1.0e-4)
+            for side in [-1.0f32, 1.0] {
+                let off = b.half + SHOULDER + 0.2
+                let cx = 0.5 * (b.x[i] + b.x[i + 1]) + dz / len * side * off
+                let cz = 0.5 * (b.z[i] + b.z[i + 1]) - dx / len * side * off
+                if hypot(cx - x, cz - z) > reach + 2.0 { continue }
+                let foot = be.core.min(b.ground[i], t.height(cx, cz)) - 0.5
+                out.push(Guard { x: cx, y: foot, z: cz, dx: dx / len, dz: dz / len, along: len + 0.1, up: b.y[i] + 1.0 - foot, across: 0.4 })
             }
         }
         for s in b.piers {

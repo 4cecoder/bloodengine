@@ -1,0 +1,83 @@
+namespace town
+
+// The banks at the ends of bridges: where the road climbs onto a deck on fill, the fill must stay off lanes and pavements (a wall holds
+// it where a road lies below) and its faces must be no steeper than 1 in 1.5, which is also what stays grass. Run with
+// `blood test -k "town.the banks"`.
+
+struct Banks {
+    steep: Count = Count { name: "fill face steeper than 1:1.5 without a wall" }
+    on_lane: Count = Count { name: "fill on a lane or pavement of another street" }
+}
+
+priv const FACE: f32 = 1.0 / 1.5
+
+fn Banks.text(k: Banks) -> str {
+    let out = "banks\n"
+    out.push(k.steep.text())
+    out.push(k.on_lane.text())
+    out
+}
+
+fn find_banks(map: be.land.Terrain, n: be.traffic.Network) -> Banks {
+    let k = Banks {}
+    for b in map.bridges {
+        let steep = false
+        let why = ""
+        let length = b.length()
+        let q = 0.0f32
+        while q < length {
+            let i = std.num.min((q / be.land.STATION).to_u64(), b.x.len() - 2)
+            // The walls of an end hold its fill: no face there.
+            let walled = (q < b.from.to_f32() * be.land.STATION + 20.0 && b.wall_a) || (q > b.to.to_f32() * be.land.STATION - 20.0 && b.wall_b)
+            // (At the abutment itself the seat's step is the abutment's concrete wall.)
+            let sa = b.from.to_f32() * be.land.STATION
+            let sb = b.to.to_f32() * be.land.STATION
+            let at_seat = be.core.abs(q - sa) < 2.5 || be.core.abs(q - sb) < 2.5
+            if !walled && !at_seat {
+                let dx = b.x[i + 1] - b.x[i]
+                let dz = b.z[i + 1] - b.z[i]
+                let len = be.core.max(std.f32.hypot(dx, dz), 1.0e-4)
+                for side in [-1.0f32, 1.0] {
+                    let d = 0.0f32
+                    while d < b.reach {
+                        let x = b.x[i] + dz / len * side * d
+                        let z = b.z[i] - dx / len * side * d
+                        let f = b.fill(q, side * d)
+                        // A face where the fill stands clear of the land, and is more than knee high.
+                        if d > b.half + 0.7 && f > map.raw(x, z) + 0.5 && f > -900.0 {
+                            let gs = b.fill(q + 1.0, side * d) - f
+                            let gd = b.fill(q, side * (d + 1.0)) - f
+                            if be.core.abs(gs) < 900.0 && be.core.abs(gd) < 900.0 && be.core.max(be.core.abs(gs), be.core.abs(gd)) > FACE + 0.01 && !steep { steep = true; why = " q ${q} of ${length} (structure ${b.from.to_f32() * be.land.STATION} to ${b.to.to_f32() * be.land.STATION}) d ${side * d} fill ${f} raw ${map.raw(x, z)} gs ${gs} gd ${gd}" }
+                        }
+                        d += 1.0
+                    }
+                }
+            }
+            q += 2.0
+        }
+        k.steep.note(steep, 1.0, "way ${b.way} (${b.role.name()}) at ${b.x[b.from].to_i32()},${b.z[b.from].to_i32()}${why}")
+    }
+    // Streets other than a bridge's own road, with fill over them.
+    for e in n.edges {
+        let a = n.points[e.a]
+        let c = n.points[e.b]
+        let len = std.f32.hypot(c.x - a.x, c.z - a.z)
+        if len < 1.0 { continue }
+        let ux = (c.x - a.x) / len
+        let uz = (c.z - a.z) / len
+        let reach = 1.65 * e.lanes.to_f32() + 1.5
+        let bad = false
+        let why = ""
+        let at = 0.0f32
+        while at <= len && !bad {
+            for off in [-reach, 0.0, reach] {
+                let x = a.x + ux * at + uz * off
+                let z = a.z + uz * at - ux * off
+                if map.filled(x, z) > 0.1 && map.road_on(x, z) is .None && !bad { bad = true; why = " lane offset ${off} filled ${map.filled(x, z)} at ${x.to_i32()},${z.to_i32()}" }
+            }
+            at += 4.0
+        }
+        k.on_lane.note(bad, 1.0, "street at ${a.x.to_i32()},${a.z.to_i32()}${why}")
+    }
+    k
+}
