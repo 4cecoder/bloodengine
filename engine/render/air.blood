@@ -1,0 +1,367 @@
+/// The air over a scene: a sky worked out from how sunlight scatters in it, and clouds that light passes through. The card draws it
+/// into a map of the whole sky, a strip each frame, which the sky, windows and distant haze are then coloured from.
+///
+/// Rayleigh and Mie scattering as in Bruneton and Neyret (2008) with Schüler's approximation of the Chapman function (GPU Pro 3) for
+/// the sun's way through the air; clouds after Schneider's Nubis talks (2015, 2017) and the scattering octaves of Wrenninge et al.
+/// (2013). Written here from the papers.
+namespace be.render
+
+pub struct Air {
+    /// Counts the frames drawn of this sky: at 0 all of it is drawn, and then a strip each time.
+    pub tick: u64 = 0
+    /// Towards the sun, which may have set while the scene's light is the moon's.
+    pub sun: be.core.Vec3 = be.core.Vec3 { x: 0.4, y: 0.7, z: 0.6 }
+    /// Towards the moon, and how bright its light is beside the sun's.
+    pub moon: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+    pub moonlight: f32 = 0.0
+    /// Droplets and dust, per metre at the ground: 0.00001 on a clear day, 0.0001 in haze.
+    pub dust: f32 = 0.00002
+    /// The heap clouds: metres above the ground, and how much of the sky they fill.
+    pub base: f32 = 1000.0
+    pub top: f32 = 2400.0
+    pub cover: f32 = 0.45
+    /// 0 for heaps, 1 for an even sheet.
+    pub sheet: f32 = 0.0
+    /// Thin ice cloud, high up.
+    pub veil: f32 = 0.3
+    /// How far the wind has carried the heaps and the veil, in metres.
+    pub drift: be.core.Float2 = be.core.Float2 {}
+    pub high_drift: be.core.Float2 = be.core.Float2 {}
+    /// A thundercloud: where, its top, and how grown it is, 0 to 1.
+    pub tower: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub power: f32 = 0.0
+}
+
+/// The map's width in pixels, and how many strips it's drawn in.
+priv const SKY_SIZE: u32 = 1536
+priv const STRIPS: u32 = 16
+/// What sunlight is above the air, in a scene's units: a white surface facing it would show `SUNLIGHT`.
+pub const SUNLIGHT: f32 = 3.0
+
+priv const RAYLEIGH: be.core.Vec3 = be.core.Vec3 { x: 0.0000058, y: 0.0000135, z: 0.0000331 }
+priv const OZONE: be.core.Vec3 = be.core.Vec3 { x: 0.0098, y: 0.0282, z: 0.0013 }
+priv const PLANET: f32 = 6360000.0
+
+/// The air to look through towards `up` (the sine of the height above the horizon), over that straight up, in air that thins by e in
+/// `scale` metres, from `high` metres up.
+priv fn through(scale: f32, high: f32, up: f32) -> f32 {
+    let x = (PLANET + high) / scale
+    let c = std.f32.sqrt(1.5707963 * x)
+    let thin = be.core.exp(-high / scale)
+    if up >= 0.0 { return c / ((c - 1.0) * up + 1.0) * thin }
+    // Below the horizon the ray first comes down to its lowest place.
+    let s = std.f32.sqrt(be.core.max(1.0 - up * up, 0.0))
+    let low = (PLANET + high) * s - PLANET
+    if low < -4000.0 { return 1.0e6 }
+    2.0 * c * be.core.exp(-low / scale) - c / ((c - 1.0) * -up + 1.0) * thin
+}
+
+priv fn exp3(v: be.core.Vec3) -> be.core.Vec3 { be.core.Vec3.new(be.core.exp(v.x), be.core.exp(v.y), be.core.exp(v.z)) }
+
+/// How much of the sunlight comes through the air to a place `high` metres up.
+pub fn Air.sunlight(a: Air, high: f32, up: f32) -> be.core.Vec3 {
+    let far = RAYLEIGH.scale(8000.0 * through(8000.0, high, up)).add(OZONE.scale(be.core.min(through(8000.0, 0.0, be.core.max(up, 0.0)), 14.0))).add(be.core.Vec3.splat(a.dust * 1.1 * 1200.0 * through(1200.0, high, up)))
+    exp3(far.scale(-1.0))
+}
+
+/// The clear sky's colour towards `d` with the sun towards `sun`, in a scene's units. The shader does the same (`air_seen`).
+pub fn Air.seen(a: Air, d: be.core.Vec3, sun: be.core.Vec3) -> be.core.Vec3 {
+    let mu = d.dot(sun)
+    let r_phase = 0.0596831 * (1.0 + mu * mu)
+    let g: f32 = 0.76
+    let m_phase = 0.1193662 * (1.0 - g * g) * (1.0 + mu * mu) / ((2.0 + g * g) * be.core.pow(1.0 + g * g - 2.0 * g * mu, 1.5))
+    let up = be.core.max(d.y, 0.004)
+    let out = be.core.Vec3.ZERO
+    let gone = be.core.Vec3.ZERO
+    let last: f32 = 0.0
+    let long = 60000.0 / (up + 0.10)
+    for i in 0..16u64 {
+        let u = (i.to_f32() + 1.0) / 16.0
+        let t = long * u * u * u
+        let step = t - last
+        let mid = last + step * 0.5
+        last = t
+        let high = mid * up + mid * mid / (2.0 * PLANET)
+        let r = be.core.exp(-high / 8000.0)
+        let m = be.core.exp(-high / 1200.0) * a.dust
+        let here = RAYLEIGH.scale(r).add(be.core.Vec3.splat(m * 1.1))
+        let way = exp3(gone.add(here.scale(step * 0.5)).scale(-1.0))
+        gone = gone.add(here.scale(step))
+        let lit = a.sunlight(high, sun.y)
+        // Light scattered more than once comes from all around: a share of what the high air gets.
+        let round = a.sunlight(high + 9000.0, be.core.max(sun.y, -0.09) + 0.03).scale(0.045 * be.core.saturate(sun.y * 5.0 + 0.6))
+        let one = lit.mul(RAYLEIGH.scale(r * r_phase).add(be.core.Vec3.splat(m * m_phase)))
+        out = out.add(way.mul(one.add(round.mul(RAYLEIGH.scale(r).add(be.core.Vec3.splat(m))))).scale(step))
+    }
+    out.scale(SUNLIGHT * be.core.PI)
+}
+
+/// The sun and the sky's plain colours that go with this air, for whatever isn't coloured from the map.
+pub fn Air.daylight(a: Air, sun: be.core.Vec3) -> (be.core.Vec3, Sky) {
+    let filled = be.core.saturate(a.cover * 1.25 - 0.2) * (0.45 + 0.55 * a.sheet)
+    let beam = a.sunlight(0.0, sun.y).scale(SUNLIGHT * be.core.saturate(sun.y * 60.0 + 0.5) * (1.0 - 0.93 * filled * a.sheet))
+    let zenith = a.seen(be.core.Vec3.new(0.0, 1.0, 0.0), sun)
+    let edge = be.core.Vec3.ZERO
+    for i in 0..6u64 {
+        let turn = be.core.TAU * (i.to_f32() + 0.5) / 6.0
+        edge = edge.add(a.seen(be.core.Vec3.new(be.core.cos(turn) * 0.99, 0.14, be.core.sin(turn) * 0.99), sun).scale(1.0 / 6.0))
+    }
+    // Under cloud the light comes down white and weaker.
+    let grey = be.core.Vec3.splat(edge.dot(be.core.Vec3.new(0.25, 0.6, 0.15)) * (0.95 - 0.45 * a.sheet))
+    let glow = be.core.Vec3.new(0.010, 0.013, 0.020).scale(0.6 + a.moonlight * 2.0)
+    zenith = zenith.lerp(grey, be.core.Vec3.splat(filled * 0.8)).add(glow)
+    let horizon = edge.lerp(grey, be.core.Vec3.splat(filled * 0.6)).add(glow)
+    let fall = beam.scale(be.core.max(sun.y, 0.0)).add(horizon.scale(0.8))
+    (beam, Sky { zenith, horizon, ground: be.core.Vec3.new(fall.x * 0.17, fall.y * 0.165, fall.z * 0.13) })
+}
+
+priv fn Air.constants(a: Air, eye: be.core.Vec3) -> Vec<f32> {
+    let out: Vec<f32> = []
+    push_vec4(mut out, a.sun, SKY_SIZE.to_f32())
+    push_vec4(mut out, a.moon, a.moonlight)
+    let wide = be.core.max(a.top - a.base, 100.0)
+    for v in [a.dust, a.base, a.base + wide, a.cover, a.sheet, a.veil, a.power, eye.y, a.drift.x + eye.x, a.drift.y + eye.z, a.high_drift.x + eye.x, a.high_drift.y + eye.z] { out.push(v) }
+    push_vec4(mut out, be.core.Vec3.new(a.tower.x - eye.x, a.tower.y, a.tower.z - eye.z), SUNLIGHT)
+    out
+}
+
+/// Random bytes, with each second one the first of a place further on, so that one look gives two layers of a solid noise.
+priv fn grain_tile() -> Vec<u8> {
+    let n: u64 = 256
+    let one: Vec<u8> = []
+    let rng = be.core.Random.seeded(20260912)
+    for _ in 0..n * n { one.push((rng.next() >> 24).to_u8()) }
+    let out: Vec<u8> = []
+    for y in 0..n { for x in 0..n {
+        out.push(one[y * n + x])
+        out.push(one[(y + 239) % n * n + (x + 37) % n])
+        out.push(one[(y + 101) % n * n + (x + 151) % n])
+        out.push(255)
+    } }
+    out
+}
+
+@derive(Copy)
+struct Heaven { map: be.gfx.Texture, grain: be.gfx.Texture, pass: be.gfx.Pipeline }
+
+fn heaven() -> Heaven needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let d = be.gfx.PipelineDesc.new("$MSL$AIR_MSL", "vs_sky", "fs_air")
+    d.color = .Some(.Rgba16f)
+    let grain = be.gfx.Gpu.texture(256, 256, .Rgba8, true, false, 1)?
+    be.gfx.Gpu.write_texture(grain, grain_tile())?
+    Heaven { map: be.gfx.Gpu.texture(SKY_SIZE, SKY_SIZE, .Rgba16f, true, true, 1)?, grain, pass: be.gfx.Gpu.pipeline(d)? }
+}
+
+fn Heaven.draw(h: Heaven, a: Air, eye: be.core.Vec3) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let p = be.gfx.Pass.new()
+    p.color = h.map
+    if a.tick == 0 { p.clear_color = .Some((0.0, 0.0, 0.0, 1.0)) }
+    be.gfx.Gpu.begin_pass(p)?
+    if a.tick > 0 {
+        let tall = SKY_SIZE / STRIPS
+        be.gfx.Gpu.set_viewport(0, (a.tick % STRIPS.to_u64()).to_u32() * tall, SKY_SIZE, tall)
+    }
+    be.gfx.Gpu.set_pipeline(h.pass)
+    be.gfx.Gpu.set_texture(0, h.grain)
+    be.gfx.Gpu.fragment_constants(0, a.constants(eye))
+    be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+    be.gfx.Gpu.end_pass()
+}
+
+const AIR_MSL: str = """
+struct Air {
+    float4 sun;      // towards it, and the map's width in pixels
+    float4 moon;     // and its light over the sun's
+    float4 heap;     // dust, the clouds' base and top, how much they fill
+    float4 more;     // sheet, veil, the thundercloud's growth, how high the viewer is
+    float4 drift;    // of the clouds and of the veil
+    float4 tower;    // where, its top, and sunlight above the air
+};
+
+constant float3 RAYLEIGH = float3(5.8e-6, 13.5e-6, 33.1e-6);
+constant float PLANET = 6360000.0;
+constexpr sampler tiled(filter::linear, address::repeat);
+
+float through(float scale, float high, float up) {
+    float x = (PLANET + high) / scale, c = sqrt(1.5707963 * x), thin = exp(-high / scale);
+    if (up >= 0.0) return c / ((c - 1.0) * up + 1.0) * thin;
+    float low = (PLANET + high) * sqrt(max(1.0 - up * up, 0.0)) - PLANET;
+    if (low < -4000.0) return 1e6;
+    return 2.0 * c * exp(-low / scale) - c / ((c - 1.0) * -up + 1.0) * thin;
+}
+
+float3 sunlight(float dust, float high, float up) {
+    return exp(-(RAYLEIGH * 8000.0 * through(8000.0, high, up) + float3(0.0098, 0.0282, 0.0013) * min(through(8000.0, 0.0, max(up, 0.0)), 14.0)
+        + dust * 1.1 * 1200.0 * through(1200.0, high, up)));
+}
+
+float3 air_seen(float dust, float3 d, float3 sun) {
+    float mu = dot(d, sun), g = 0.76;
+    float rp = 0.0596831 * (1.0 + mu * mu);
+    float mp = 0.1193662 * (1.0 - g * g) * (1.0 + mu * mu) / ((2.0 + g * g) * pow(1.0 + g * g - 2.0 * g * mu, 1.5));
+    float up = max(d.y, 0.004), last = 0.0, far = 60000.0 / (up + 0.10);
+    float3 out = 0.0, gone = 0.0;
+    for (int i = 0; i < 16; i++) {
+        float u = (float(i) + 1.0) / 16.0, t = far * u * u * u, dt = t - last, mid = last + dt * 0.5;
+        last = t;
+        float high = mid * up + mid * mid / (2.0 * PLANET);
+        float r = exp(-high / 8000.0), m = exp(-high / 1200.0) * dust;
+        float3 here = RAYLEIGH * r + m * 1.1;
+        float3 way = exp(-(gone + here * dt * 0.5));
+        gone += here * dt;
+        float3 many = sunlight(dust, high + 9000.0, max(sun.y, -0.09) + 0.03) * 0.045 * saturate(sun.y * 5.0 + 0.6);
+        out += way * (sunlight(dust, high, sun.y) * (RAYLEIGH * r * rp + m * mp) + many * (RAYLEIGH * r + m)) * dt;
+    }
+    return out;
+}
+
+float solid_noise(float3 p, texture2d<float> grain) {
+    float3 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float2 two = grain.sample(tiled, (i.xy + float2(37.0, 239.0) * i.z + f.xy + 0.5) / 256.0, level(0)).xy;
+    return mix(two.x, two.y, f.z);
+}
+
+// Round heaps with creases between them.
+float puffs(float3 p, texture2d<float> grain) { return 1.0 - abs(2.0 * solid_noise(p, grain) - 1.0); }
+
+float heaps(float3 p, constant Air& a, texture2d<float> grain, bool fine) {
+    float h = (p.y - a.heap.y) / (a.heap.z - a.heap.y);
+    float d = 0.0;
+    float3 q = p;
+    if (h > 0.0 && h < 1.0) {
+        float2 w = q.xz / 5200.0;
+        float fill = solid_noise(float3(w, 3.7), grain) * 0.62 + solid_noise(float3(w * 2.7 + 11.0, 8.1), grain) * 0.38;
+        fill = smoothstep(0.92 - a.heap.w, 1.25 - a.heap.w * 0.8, fill + 0.12);
+        // A flat foot and a round top, which is higher where the cloud is wider.
+        float shape = saturate(h * 14.0) * saturate((fill * 1.15 + 0.12 - h) * 2.6);
+        shape = mix(shape, saturate(h * 6.0) * saturate((1.0 - h) * 3.0), a.more.x);
+        if (fill * shape > 0.01) {
+            float body = puffs(q / 760.0, grain) * 0.60 + puffs(q / 310.0 + 5.3, grain) * 0.40;
+            d = saturate((body - (1.0 - fill * shape * mix(1.05, 1.7, a.more.x))) / 0.45);
+            if (fine && d > 0.0 && d < 0.95) {
+                float bits = puffs(q / 118.0, grain) * 0.6 + puffs(q / 47.0, grain) * 0.4;
+                // Torn below, heaped above.
+                bits = mix(1.0 - bits, bits, saturate(h * 5.0));
+                d = saturate(d - (1.0 - bits) * 0.42 * (1.0 - d));
+            }
+        }
+    }
+    if (a.more.z > 0.01 && p.y > a.heap.y && p.y < a.tower.y) {
+        float g = (p.y - a.heap.y) / max(a.tower.y - a.heap.y, 1.0);
+        float2 to = p.xz - a.drift.xy - a.tower.xz;
+        float wide = mix(2600.0 - 900.0 * g, 7500.0, smoothstep(0.78, 0.95, g));
+        float body = puffs(p / 1500.0, grain) * 0.6 + puffs(p / 520.0, grain) * 0.4;
+        d = max(d, saturate((1.0 - length(to) / wide) * 3.0 + body - 1.0) * saturate((1.0 - g) * 14.0) * a.more.z);
+    }
+    return d;
+}
+
+float lobe(float mu, float g) { return 0.0795775 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * mu, 1.5); }
+
+// How far to a height above this one, over a round world.
+float reach(float rise, float up) { float k = rise / PLANET; return rise * (2.0 + k) / (up + sqrt(max(up * up + k * (2.0 + k), 0.0))); }
+
+fragment float4 fs_air(SkyOut in [[stage_in]], constant Air& a [[buffer(0)]], texture2d<float> grain [[texture(0)]]) {
+    float2 q = (in.clip.xy / a.sun.w - 0.5) / 0.48;
+    float r2 = dot(q, q);
+    float3 d = normalize(float3(2.0 * q.x, max(1.0 - r2, 0.004), 2.0 * q.y));
+    float dust = a.heap.x, light = a.tower.w * PI;
+    float3 sky = air_seen(dust, d, a.sun.xyz) * light;
+    bool night = a.sun.y < -0.07;
+    sky += air_seen(dust, d, a.moon.xyz) * light * a.moon.w * saturate(a.moon.y * 8.0 + 0.5);
+    sky += float3(0.0040, 0.0052, 0.0082) * (1.0 + 1.5 * (1.0 - d.y));
+    float left = 1.0;
+    float3 l = night ? a.moon.xyz : a.sun.xyz;
+    float strong = light * (night ? a.moon.w : 1.0);
+    float mu = dot(d, l);
+    float3 over = air_seen(dust, float3(0.0, 1.0, 0.0), l) * strong + float3(0.0040, 0.0052, 0.0082) * 0.5;
+
+    // The veil: threads of ice combed out by the wind.
+    float far = reach(9500.0 - a.more.w, d.y);
+    if (a.more.y > 0.01 && far < 160000.0) {
+        float2 w = (d.xz * far + a.drift.zw) / 9000.0;
+        float2 bend = float2(solid_noise(float3(w * 0.7, 1.0), grain), solid_noise(float3(w * 0.7 + 9.0, 2.0), grain)) - 0.5;
+        w += bend * 0.38;
+        float2 comb = float2(w.x * 0.9 + w.y * 0.35, (w.y - w.x * 0.35) * 4.5);
+        float comb_ = solid_noise(float3(comb * 2.0, 4.0), grain) * 0.45 + solid_noise(float3(comb * 5.1, 5.0), grain) * 0.3 + solid_noise(float3(comb * float2(9.0, 14.0), 6.0), grain) * 0.25;
+        float where_ = solid_noise(float3(w * 0.8 + 3.0, 7.0), grain);
+        float ice = smoothstep(0.45, 0.95, comb_ * 0.75 + where_ * 0.55) * a.more.y * 0.75;
+        float haze = exp(-far * 1.4e-5);
+        float3 white = (sunlight(dust, 9500.0, l.y) * strong * (lobe(mu, 0.75) * 0.75 + 0.05) + over * 0.8);
+        sky = mix(sky, white, saturate(ice * haze));
+        left *= 1.0 - saturate(ice * haze) * 0.6;
+    }
+
+    float top = a.more.z > 0.01 ? max(a.tower.y, a.heap.z) : a.heap.z;
+    float t0 = reach(max(a.heap.y - a.more.w, 1.0), d.y), t1 = reach(max(top - a.more.w, 2.0), d.y);
+    t1 = min(t1, t0 + 9000.0 + (top - a.heap.z) * 2.0);
+    if (t0 < 70000.0) {
+        int steps = int(mix(64.0, 40.0, saturate(d.y * 1.6)));
+        float dt = (t1 - t0) / float(steps);
+        float wobble = fract(52.9829189 * fract(dot(in.clip.xy, float2(0.06711056, 0.00583715))));
+        float3 beam = sunlight(dust, a.heap.y + 500.0, l.y) * strong;
+        float3 under = beam * max(l.y, 0.0) * 0.045 + over * 0.12;
+        float3 sent = 0.0;
+        float clear = 1.0, depth = 0.0, weight = 0.0;
+        for (int i = 0; i < steps; i++) {
+            float t = t0 + (float(i) + wobble) * dt;
+            float up = a.more.w + t * d.y + t * t / (2.0 * PLANET);
+            float3 p = float3(d.x * t + a.drift.x, up, d.z * t + a.drift.y);
+            float n = heaps(p, a, grain, true);
+            if (n <= 0.001) continue;
+            float thick = n * 0.030;
+            // What's between here and the sun.
+            float before = 0.0, s = 0.0, ds = 55.0;
+            for (int j = 0; j < 5; j++) {
+                before += heaps(p + l * (s + ds * 0.5), a, grain, j < 2) * 0.030 * ds;
+                s += ds;
+                ds *= 2.1;
+            }
+            // Light that has bounced once, twice, thrice: dimmed less and spread wider each time.
+            float3 e = 0.0;
+            float share = 1.0, dim = 1.0, bend = 1.0;
+            for (int k = 0; k < 3; k++) {
+                e += beam * share * exp(-before * dim) * mix(lobe(mu, 0.8 * bend), lobe(mu, -0.25 * bend), 0.35);
+                share *= 0.55; dim *= 0.32; bend *= 0.5;
+            }
+            float g = saturate((up - a.heap.y) / (a.heap.z - a.heap.y));
+            // Edges are paler than the hollows between heaps, where light has to come from all sides.
+            e += over * (0.16 + 0.34 * g) * (0.55 + 0.45 * exp(-n * 2.0)) + under * (1.0 - g) * 0.6;
+            float pass = exp(-thick * dt);
+            sent += clear * (1.0 - pass) * e;
+            weight += clear * (1.0 - pass);
+            depth += clear * (1.0 - pass) * t;
+            clear *= pass;
+            if (clear < 0.015) { clear = 0.0; break; }
+        }
+        if (weight > 0.0) {
+            // The air between here and there.
+            float away = depth / weight;
+            float3 haze = exp(-away * (RAYLEIGH + dust * 0.9) * 0.62);
+            float3 plain = sky;
+            sky = sky * clear + sent * haze + plain * (1.0 - clear) * (1.0 - haze);
+            left *= clear;
+        }
+    }
+    return float4(sky, left);
+}
+"""
+
+test "the sky is blue at noon, red where the sun goes down, dark after, and the noon sun is a little yellow" {
+    let a = Air {}
+    let noon = be.core.Vec3.new(0.3, 0.95, 0.1).normalize()
+    let up = a.seen(be.core.Vec3.new(0.0, 1.0, 0.0), noon)
+    assert up.z > up.y * 1.4 && up.y > up.x * 1.2
+    let edge = a.seen(be.core.Vec3.new(-0.99, 0.05, 0.1).normalize(), noon)
+    assert edge.y > up.y * 1.1 && edge.x / edge.z > up.x / up.z * 1.2
+    let low = be.core.Vec3.new(1.0, 0.015, 0.0).normalize()
+    let glow = a.seen(be.core.Vec3.new(1.0, 0.03, 0.0).normalize(), low)
+    assert glow.x > glow.z * 1.5
+    let gone = a.seen(be.core.Vec3.new(0.0, 1.0, 0.0), be.core.Vec3.new(1.0, -0.4, 0.0).normalize())
+    assert gone.y < up.y * 0.01
+    let (sun, sky) = a.daylight(noon)
+    assert sun.x > sun.z && sun.x > 1.8 && sun.x < SUNLIGHT
+    let (dim, grey) = Air { cover: 1.0, sheet: 1.0 }.daylight(noon)
+    assert dim.x < sun.x * 0.2 && grey.zenith.z / grey.zenith.x < sky.zenith.z / sky.zenith.x * 0.6
+}

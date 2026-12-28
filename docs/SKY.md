@@ -60,3 +60,9 @@ informs the advected coverage and height masks. Lobes repeat. Ice and liquid sha
   This is the contrast approximation discussed by [Wrenninge, Art-Directable Multiple Volumetric Scattering](https://history.siggraph.org/wp-content/uploads/2022/10/2015-Talks-Wrenninge_Art-Directable-Multiple-Volumetric-Scattering.pdf)
   and [Hillaire, Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite](https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/s2016-pbs-frostbite-sky-clouds-new.pdf).
   Weight each constant-source step by Tview (1−exp(−σt Δs))/σt. No renderer or GPU timing yet.
+
+## Drawn
+
+`engine/render/air.blood` draws it: scattering and ozone through the air, two layers of cloud marched through noise, and high wisps, into a map of the whole sky.
+A sixteenth of the map is redrawn each frame, so clouds and light move without a hitch. Fog takes its colour from the same map. `apps/town/day.blood` joins the sky, the weather and the
+light to the town's clock. Missing: cloud shadows on the land, stars and the moon's phase on the card, and rain.
