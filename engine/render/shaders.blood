@@ -111,13 +111,16 @@ float3 agx_sigmoid(float3 x) {
 
 // Display-linear colour for scene light `x` (already exposed). `look` lifts contrast around middle grey (the log pivot) and saturation.
 float3 agx(float3 x) {
-    const float slope = 1.12, pivot = 10.0 / 16.5;
+    const float slope = 1.32, pivot = 10.0 / 16.5;
     float3 e = AGX_IN * max(x, 0.0);
     float3 l = saturate((log2(max(e, 1e-7)) + 12.47393) / 16.5);
     l = saturate((l - pivot) * slope + pivot);
     float3 s = saturate(AGX_OUT * agx_sigmoid(l));
+    // A real black point, and an S in display space that leaves middle grey alone: deeper shadows, brighter lights.
+    s = saturate((s - 0.012) * 1.012);
+    s = mix(s, s * s * (3.0 - 2.0 * s), 0.5);
     float g = dot(s, float3(0.2126, 0.7152, 0.0722));
-    s = saturate(mix(float3(g), s, 1.08));
+    s = saturate(mix(float3(g), s, 1.10));
     return pow(s, 2.2);
 }
 
@@ -250,11 +253,15 @@ float ign(float2 p) { return fract(52.9829189 * fract(dot(p, float2(0.06711056, 
 // The tone curve's inverse, for reading back a finished picture as light: undo the display gamma, the saturation, the outset, the
 // sigmoid (Newton's steps on its polynomial, which only rises) and the log, then the inset. The saturation step is undone roughly.
 float3 untone(float3 y, float exposure) {
-    const float slope = 1.12, pivot = 10.0 / 16.5;
+    const float slope = 1.32, pivot = 10.0 / 16.5;
     y = clamp(y, 0.0005, 0.97);
     float3 s = pow(y, 1.0 / 2.2);
     float g = dot(s, float3(0.2126, 0.7152, 0.0722));
-    s = saturate(mix(float3(g), s, 1.0 / 1.08));
+    s = saturate(mix(float3(g), s, 1.0 / 1.10));
+    // The S, undone by a few steps of Newton, and the black point.
+    float3 t = s;
+    for (int i = 0; i < 4; i++) { float3 v = mix(t, t * t * (3.0 - 2.0 * t), 0.5) - s; t = clamp(t - v / (1.0 + 0.5 * (6.0 * t * (1.0 - t) - 1.0)), 0.0, 1.0); }
+    s = t / 1.012 + 0.012;
     // The outset matrix is the inset's inverse and the inset the outset's.
     s = AGX_IN * s;
     float3 l = float3(0.5);
@@ -480,7 +487,9 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
         coat_direct = ggx_d(saturate(dot(nc, h)), acl) * (ac * ac) / (acl * acl) * ggx_v(ndlc, ndvc, ac) * frc * ndlc * cs;
     }
     float3 diffuse = base * (1.0 - metal) * (1.0 - fr) / PI * keep;
-    float3 direct = (diffuse + dsp * vsp * fr * comp * keep) * ndl * sh * f.sun_color.rgb * PI;
+    // Dry rough stuff (road, plaster) throws back less of a low sun than the smooth-surface lobe says.
+    float dull = 1.0 - 0.6 * saturate((rough - 0.6) * 2.5) * (1.0 - metal);
+    float3 direct = (diffuse + dsp * vsp * fr * comp * keep * dull) * ndl * sh * f.sun_color.rgb * PI;
     direct += coat_direct * sh * f.sun_color.rgb * PI;
     // Flakes: each a small mirror at its own angle, so a few catch the sun while the rest hold the sky.
     float3 flake_light = float3(0.0);
@@ -498,7 +507,9 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     float occl = mix(1.0, saturate(0.4 + 0.6 * sh), 0.5) * ao;
     // Under a coat the paint's own gloss is dull, and the coat's is what's sharp.
     float3 env = mirror(world, bent, v, cs > 0.0 ? max(rough, 0.72) : rough, occl, frag, f, mp);
-    float3 amb_spec = env * (f0 * ab.x + ab.y) * comp * keep;
+    // Rough dielectrics seen very aslant (a road under a low sun) mirror less than the fit says: their own relief hides the rest.
+    float aslant = mix(1.0, saturate(0.3 + 2.0 * ndv), saturate((rough - 0.55) * 2.5) * (1.0 - metal));
+    float3 amb_spec = env * (f0 * ab.x + ab.y) * comp * keep * aslant;
     if (cs > 0.0) amb_spec += mirror(world, nc, v, lk.coat_rough, occl, frag, f, mp) * (0.04 * abc.x + abc.y) * cs;
     return direct + amb + amb_spec + flake_light;
 }
