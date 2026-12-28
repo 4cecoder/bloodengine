@@ -10,7 +10,58 @@ fn Landscape.reserved(l:Landscape,p:be.core.Vec3) -> bool {
 
 struct Canopy {
     slots:Map<u64,u64> = Map.new()
+    /// The palm bark's pictures (colour, normals, roughness), once loaded.
+    bark:Vec<be.gfx.Texture> = []
 }
+
+/// What a palm is cut into: its trunk and crown shaft for the scan pipeline (the bark picture wrapped `wraps` times round, in
+/// triangles of their own so that the picture's seam is where the triangles end), and the indices of everything else.
+struct PalmParts {
+    trunk:Vec<f32> = []
+    trunk_index:Vec<u32> = []
+    rest:Vec<u32> = []
+}
+
+fn palm_parts(lod:be.plants.Lod,wraps:f32) -> PalmParts {
+    let out=PalmParts {}
+    let height:f32=0.01
+    for i in 0..lod.corners() { height=be.core.max(height,lod.positions[3*i+1]) }
+    for s in lod.spans {
+        for t in 0..s.count/3 {
+            let ids:Vec<u64>=[]
+            for j in 0..3 { ids.push(lod.index[s.first+3*t+j].to_u64()) }
+            if s.kind!=be.plants.WOOD {
+                for i in ids { out.rest.push(i.to_u32()) }
+                continue
+            }
+            let us:Vec<f32>=[]
+            for i in ids { us.push(be.core.atan2(lod.normals[3*i+2],lod.normals[3*i])/be.core.TAU*wraps+wraps*0.5) }
+            let top=be.core.max(us[0],be.core.max(us[1],us[2]))
+            for j in 0..3 {
+                let i=ids[j]
+                let u=if top-us[j]>wraps*0.5 { us[j]+wraps } else { us[j] }
+                for k in 0..3 { out.trunk.push(lod.positions[3*i+k]) }
+                out.trunk.push(lod.bend[i])
+                for k in 0..3 { out.trunk.push(lod.normals[3*i+k]) }
+                out.trunk.push(lod.phase[i])
+                out.trunk.push(u)
+                out.trunk.push(lod.positions[3*i+1]/0.9)
+                out.trunk.push(0.0)
+                out.trunk.push(be.core.clamp(lod.positions[3*i+1]/height,0.0,1.0))
+                out.trunk_index.push((out.trunk_index.len()).to_u32())
+            }
+        }
+    }
+    if out.trunk.is_empty() {
+        // A batch cannot be empty: a point's worth of nothing.
+        for _ in 0..36 { out.trunk.push(0.0) }
+        out.trunk_index=[0,1,2]
+    }
+    out
+}
+
+/// How many times the bark picture goes round each palm's trunk, by species.
+fn palm_wraps(id:u64) -> f32 { match id { 0 => 3.0, 1 => 1.0, 2 => 4.0, _ => 3.0 } }
 
 fn leaves(lod:be.plants.Lod) -> Vec<f32> {
     let points=Vec.with_capacity<f32>(lod.corners()*12)
@@ -84,7 +135,7 @@ fn shoots(tiles:[Grove],eye:be.core.Vec3) -> Vec<Shoot> {
                     continue
                 }
             }
-            list.push(Shoot { at:b.position[i],angle:b.turn[i],size:b.size[i],key:b.plant[i]*be.plants.LEVELS+b.level[i],distance:d })
+            list.push(Shoot { at:b.position[i],angle:b.turn[i],size:b.size[i],key:b.plant[i]*be.plants.LEVELS+b.level[i],distance:d,look:if b.plant[i]==3 { 12.0 } else { 0.0 } })
         }
     }
     list.sort_by_key({ p => (p.distance*10.0).to_u64() })
@@ -168,8 +219,23 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
         if k==scene.foliage.len() {
             if added { continue }
             if key>=100 { scene.foliage.push(yard_batch(key-100)?) } else {
-                let model=be.plants.grow(key/be.plants.LEVELS,7,key%be.plants.LEVELS)
-                scene.foliage.push(be.render.Foliage.new(leaves(model),model.index)?)
+                let id=key/be.plants.LEVELS
+                let model=be.plants.grow(id,7,key%be.plants.LEVELS)
+                if id<4 && !v.bark.is_empty() {
+                    // A palm: fronds as before, and its trunk with photographed bark, placed where the fronds are.
+                    let parts=palm_parts(model,palm_wraps(id))
+                    if parts.rest.is_empty() { parts.rest=[0,1,2] }
+                    scene.foliage.push(be.render.Foliage.new(leaves(model),parts.rest)?)
+                    let trunk=be.render.Foliage.new(parts.trunk,parts.trunk_index)?
+                    trunk.scan=true
+                    trunk.twin=true
+                    trunk.plain=true
+                    trunk.colour=v.bark[0]; trunk.normal=v.bark[1]; trunk.rough=v.bark[2]
+                    scene.foliage.push(trunk)
+                    poses.push([])
+                } else {
+                    scene.foliage.push(be.render.Foliage.new(leaves(model),model.index)?)
+                }
             }
             v.slots.insert(key,k)
             poses.push([])

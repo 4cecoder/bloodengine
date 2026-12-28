@@ -146,12 +146,13 @@ def trunk_mesh(P,N,T,I,cell,uvcell):
     used=np.unique(tri);remap=-np.ones(len(ku),np.int64);remap[used]=np.arange(len(used))
     return pos[cell_of[used]],nor[cell_of[used]],uvm[used],remap[tri]
 
+LIMB_CELL=[0.02,0.035,0.07,0.12]
 SINK=0.16   # metres of the scan that go under the ground, so that the foot always meets it, slopes too
 LEVELS=[  # twig share, leaves wanted, leaf growth, trunk cell. Leaves times growth squared stay about the same, so the crown keeps its mass
-    (0.12,11000,3.0,0.028),
+    (0.12,11000,3.0,0.018),
     (0.03,3500,5.3,0.07),
-    (0.0,900,9.5,0.15),
-    (0.0,230,19.0,0.45),
+    (0.05,900,9.5,0.15),
+    (0.025,230,19.0,0.45),
 ]
 
 def load_meshes(path,ids):
@@ -202,46 +203,129 @@ def build_raw(path,bark_ids,leaf_ids):
         print('level',lv,[(g[0],len(g[1]),len(g[2])) for g in groups])
     return levels,centre,radius,top
 
+def wood_index(v_tw,i_tw,v_tr,i_tr,size=0.07):
+    """Drawn wood as a grid of points (the trunk's and twigs' points and the middles of their triangles), to ask how far wood is."""
+    def dense(p,ix):
+        if len(ix)==0: return np.zeros((0,3))
+        t=p[ix];return np.vstack([p,t.mean(1)]+[(t[:,i]+t[:,(i+1)%3])/2 for i in range(3)])
+    P=np.vstack([dense(v_tw,i_tw),dense(v_tr,i_tr)]);grid={}
+    for p,q in zip(P,np.floor(P/size).astype(np.int64)): grid.setdefault(tuple(q),[]).append(p)
+    return {k:np.array(v) for k,v in grid.items()},size
+
+def wood_within(index,e,reach=0.07):
+    grid,size=index;q=np.floor(e/size).astype(np.int64)
+    for a in (-1,0,1):
+        for b in (-1,0,1):
+            for c in (-1,0,1):
+                w=grid.get((q[0]+a,q[1]+b,q[2]+c))
+                if w is not None and np.linalg.norm(w-e,axis=1).min()<=reach: return True
+    return False
+
+def prune_leaves(rows,tris,index):
+    """Leaves (6 points, 4 triangles each) whose stalk ends both lie away from the drawn wood are let go."""
+    nr=[];nt=[]
+    for j in range(len(rows)//6):
+        if not any(wood_within(index,rows[6*j+m][0]) for m in (1,4)): continue
+        base=len(nr);nr+=rows[6*j:6*j+6]
+        nt+=[[t-6*j+base for t in tri] for tri in tris[4*j:4*j+4]]
+    return nr,nt
+
 def build(path,scale):
     (tp,tn,tt,ti),(lp,ln,lt,li),(bp,bn,bt,bi)=load(path)
     # prim order in the scan: trunk, leaves, twigs
     leaf_pts=split(lp,ln,lt,li);twig_pts=split(bp,bn,bt,bi)
     lcent=np.array([lp[x].mean(0) for x in leaf_pts])
-    # Short thin twigs are picked by share; the limbs that carry them are kept whole wherever a kept twig or leaf is near, so that none hangs in the air.
+    # What hangs from what. The scan's wood is the trunk plus about five thousand pieces (twigs and limbs); a piece belongs to the tree
+    # if a chain of pieces touching one another (within about 3 cm) leads from it to the trunk. `parent` is the next piece towards the
+    # trunk (-1: it touches the trunk), -2: joined to nothing and never drawn.
+    CELL=0.03
+    def ucells(P): return {tuple(c) for c in np.floor(P/CELL).astype(np.int64)}
+    def around(c): return [(c[0]+a,c[1]+b,c[2]+d) for a in (-1,0,1) for b in (-1,0,1) for d in (-1,0,1)]
+    tri3=tp[ti];dense=np.vstack([tp,tri3.mean(1)]+[(tri3[:,i]+tri3[:,(i+1)%3])/2 for i in range(3)])
+    rootg={n for c in ucells(dense) for n in around(c)}
+    comp_cells=[ucells(bp[x]) for x in twig_pts]
+    owner={}
+    for i,cs in enumerate(comp_cells):
+        for c in cs: owner.setdefault(c,[]).append(i)
+    parent=[-2]*len(twig_pts);queue=[i for i,cs in enumerate(comp_cells) if cs&rootg]
+    for i in queue: parent[i]=-1
+    for i in queue:
+        for c in comp_cells[i]:
+            for n in around(c):
+                for j in owner.get(n,()):
+                    if parent[j]==-2: parent[j]=i;queue.append(j)
+    print('wood pieces joined to the trunk:',len(queue),'of',len(twig_pts))
+    def chain(i):
+        out=[]
+        while i>=0: out.append(i);i=parent[i]
+        return out
     twig_ok=[];limb=[]
-    for pts in twig_pts:
+    for k,pts in enumerate(twig_pts):
         p=bp[pts];c,f=frame(p);proj=(p-c)@f[0];q=p-c;perp=q-np.outer(proj,f[0])
         short=proj.max()-proj.min()<0.22 and np.linalg.norm(perp,axis=1).mean()<0.006
-        twig_ok.append(short);limb.append(False)  # whole limbs as tubes came out as bare straight sticks
+        rad=np.linalg.norm(perp,axis=1).mean()
+        # Pieces too thin for the limbs' grid are drawn as tubes along their axis (they are straight enough); only the stout ones are clustered.
+        tube=short or (proj.max()-proj.min()<0.6 and rad<0.014)
+        twig_ok.append(tube and parent[k]!=-2);limb.append(not tube and parent[k]!=-2)
     top=max(tp[:,1].max(),lp[:,1].max())
     allp=np.vstack([lp[::40]]);centre=np.array([allp[:,0].mean(),np.median(allp[:,1]),allp[:,2].mean()])
     radius=np.linalg.norm((allp-centre)*np.array([1,1.4,1]),axis=1).max()
     levels=[]
     for lv,(ft,nleaf,grow,cell) in enumerate(LEVELS):
         groups=[]
-        # twigs first, then the leaves that sit on them
-        kept=[i for i in range(len(twig_pts)) if hash01(i,7)<ft and twig_ok[i]]
-        near=set()
-        for i in kept:
-            for q in np.floor(bp[twig_pts[i]][::4]/0.04).astype(np.int64): near.add((q[0],q[1],q[2]))
+        # The twigs picked, with every piece between each of them and the trunk; the leaves that sit on that wood; and the twigs
+        # that got a leaf (the rest are let go, and with them the pieces that only they needed).
+        def wood_of(ids):
+            ks=set()
+            for i in ids: ks|=set(chain(i))
+            return ks
+        picked=[i for i in range(len(twig_pts)) if hash01(i,7)<ft and twig_ok[i]]
+        K=wood_of(picked)
+        def cells_of(ks,step,size):
+            out=set()
+            for i in ks:
+                for q in np.floor(bp[twig_pts[i]][::step]/size).astype(np.int64):
+                    for a in (-1,0,1):
+                        for b in (-1,0,1):
+                            for d in (-1,0,1): out.add((q[0]+a,q[1]+b,q[2]+d))
+            return out
+        near=cells_of(K,3,0.04)
         cand=[]
         for i,c in enumerate(lcent):
-            q=np.floor(c/0.04).astype(np.int64)
-            if ft==0 or any((q[0]+a,q[1]+b,q[2]+d) in near for a in (-1,0,1) for b in (-1,0,1) for d in (-1,0,1)): cand.append(i)
+            if tuple(np.floor(c/0.04).astype(np.int64)) in near: cand.append(i)
         if len(cand)>nleaf: cand=sorted(cand,key=lambda i:hash01(i,11))[:nleaf]
+        leafcells={(q[0]+a,q[1]+b,q[2]+d) for i in cand for q in [np.floor(lcent[i]/0.05).astype(np.int64)] for a in (-1,0,1) for b in (-1,0,1) for d in (-1,0,1)}
+        picked=[i for i in picked if any(tuple(q) in leafcells for q in np.floor(bp[twig_pts[i]][::8]/0.05).astype(np.int64))]
+        K=wood_of(picked);near=cells_of(K,3,0.04)
+        cand=[i for i in cand if tuple(np.floor(lcent[i]/0.04).astype(np.int64)) in near]
+        woodpts={}
+        for i in K:
+            for w in bp[twig_pts[i]][::2]: woodpts.setdefault(tuple(np.floor(w/0.04).astype(np.int64)),[]).append(w)
         rows=[];tris=[]
         for i in cand:
             first=len(rows)
             # The end of the leaf that is nearer to wood (a twig, else the crown's middle) is its stalk: it grows from there.
             p=lp[leaf_pts[i]];c,f=frame(p);ls=(((p-c)@f[0]).max()-((p-c)@f[0]).min())
             ends=[c+f[0]*ls*0.5,c-f[0]*ls*0.5]
-            def wood(e):
-                q=np.floor(e/0.04).astype(np.int64)
-                return any((q[0]+a,q[1]+b,q[2]+d) in near for a in (-1,0,1) for b in (-1,0,1) for d in (-1,0,1))
-            hit=[wood(e) for e in ends]
-            if hit[0]!=hit[1]: anchor=0.5 if hit[0] else -0.5
-            else: anchor=0.5 if np.linalg.norm(ends[0]-centre)<np.linalg.norm(ends[1]-centre) else -0.5
+            def nearest(e):
+                q=np.floor(e/0.04).astype(np.int64);best=(9.0,None)
+                for a in (-1,0,1):
+                    for b in (-1,0,1):
+                        for d in (-1,0,1):
+                            for w in woodpts.get((q[0]+a,q[1]+b,q[2]+d),()):
+                                dd=np.linalg.norm(w-e)
+                                if dd<best[0]: best=(dd,w)
+                return best
+            hit=[nearest(e) for e in ends]
+            k=0 if hit[0][0]<=hit[1][0] else 1
+            if hit[k][0]>0.08: continue    # no wood near either end: it would hang in the air
+            anchor=0.5 if k==0 else -0.5
             pivot=leaf_mesh(lp,leaf_pts[i],lt,centre,grow,rows,tris,hash01(i,3),anchor)
+            # The stalk end is put on the wood: the scan's leaves sit a little off its twigs, which our simpler twigs would leave in the air.
+            shift=hit[k][1]-ends[k]
+            for m in range(first,len(rows)):
+                w,nw,u,vv,ph=rows[m];rows[m]=(w+shift,nw,u,vv,ph)
+            pivot=pivot+shift
             # The scan's crown is open and lopsided. Half of the leaves are turned about their own stalk by a random angle, which
             # fills the gaps without adding any and without leaving the twig.
             if hash01(i,17)<0.6:
@@ -254,25 +338,27 @@ def build(path,scale):
 
         groups.append(('leaf',rows,tris))
         rows=[];tris=[]
-        have=set()
-        for i in cand:
-            q=np.floor(lcent[i]/0.05).astype(np.int64)
-            for a in (-1,0,1):
-                for b in (-1,0,1):
-                    for d in (-1,0,1): have.add((q[0]+a,q[1]+b,q[2]+d))
-        if ft>0:
-            kept=[i for i in kept if any(tuple(q) in have for q in np.floor(bp[twig_pts[i]][::8]/0.05).astype(np.int64))]
-            for i in kept:
-                for q in np.floor(bp[twig_pts[i]][::3]/0.05).astype(np.int64):
-                    for a in (-1,0,1):
-                        for b in (-1,0,1):
-                            for d in (-1,0,1): have.add((q[0]+a,q[1]+b,q[2]+d))
-            kept+=[i for i in range(len(twig_pts)) if limb[i] and any(tuple(q) in have for q in np.floor(bp[twig_pts[i]][::8]/0.05).astype(np.int64))]
-        for i in kept: twig_mesh(bp,twig_pts[i],rows,tris,hash01(i,5))
+        limbs=[]
+        for i in sorted(K):
+            if twig_ok[i]: twig_mesh(bp,twig_pts[i],rows,tris,hash01(i,5))
+            else: limbs.append(i)
+        if limbs:
+            # Limbs keep their own shape: clustered on a grid like the trunk, with the branch picture.
+            sel=np.zeros(len(bp),bool)
+            for i in limbs: sel[twig_pts[i]]=True
+            pos,nor,uv,idx=trunk_mesh(bp,bn,bt,bi[sel[bi[:,0]]],LIMB_CELL[lv],1/48)
+            base=len(rows)
+            rows+=[(pos[i],nor[i],uv[i,0],uv[i,1],0.0) for i in range(len(pos))]
+            tris+=(idx+base).tolist()
         groups.append(('twig',rows,tris))
         pos,nor,uv,idx=trunk_mesh(tp,tn,tt,ti,cell,1/48)
         rows=[(pos[i],nor[i],uv[i,0],uv[i,1],0.0) for i in range(len(pos))]
         groups.append(('trunk',rows,idx.tolist()))
+        # Last, by the wood as it is drawn: a leaf whose stalk is not on it goes.
+        index=wood_index(np.array([r[0] for r in groups[1][1]]).reshape(-1,3),np.array(groups[1][2]).reshape(-1,3),
+                         np.array([r[0] for r in rows]).reshape(-1,3),idx.reshape(-1,3))
+        lr,lt_=prune_leaves(groups[0][1],groups[0][2],index)
+        groups[0]=('leaf',lr,lt_)
         levels.append(groups)
         print('level',lv,[(g[0],len(g[1]),len(g[2])) for g in groups])
     return levels,centre,radius,top
@@ -295,10 +381,62 @@ def write(out,levels,centre,radius,top,scale):
                 idx=np.array(tris,'<u4').ravel()
                 f.write(struct.pack('<II',len(v),len(idx)));f.write(v.tobytes());f.write(idx.tobytes())
 
+def read_plant(path):
+    """The groups of a plant file: per level, three (points, indices) pairs."""
+    b=open(path,'rb').read();assert b[:4]==b'BPLT'
+    n=struct.unpack_from('<I',b,4)[0];at=8;out=[]
+    for _ in range(n):
+        gs=[]
+        for _ in range(3):
+            nv,ni=struct.unpack_from('<II',b,at);at+=8
+            v=np.frombuffer(b,'<f4',nv*12,at).reshape(-1,12);at+=nv*48
+            ix=np.frombuffer(b,'<u4',ni,at).reshape(-1,3).astype(np.int64);at+=ni*4
+            gs.append((v,ix))
+        out.append(gs)
+    return out
+
+def check(path,tol=0.05,leaf_tol=0.075):
+    """Nothing hangs in the air: every piece of drawn wood touches the trunk or a chain of wood that does (within `tol` metres), and
+    every leaf has wood within `leaf_tol` at its stalk end. Reports per level; returns the number of faults."""
+    faults=0
+    for lv,((lv_v,lv_i),(tw_v,tw_i),(tr_v,tr_i)) in enumerate(read_plant(path)):
+        def dense(v,ix):
+            if len(ix)==0 or len(v)<4: return np.zeros((0,3))
+            p=v[:,:3].astype('f8');t=p[ix];return np.vstack([p,t.mean(1)]+[(t[:,i]+t[:,(i+1)%3])/2 for i in range(3)])
+        root=dense(tr_v,tr_i)
+        cell=0.06   # a little looser than the maker (0.05), whose grid sits elsewhere
+        def cells(P): return {tuple(c) for c in np.floor(P/cell).astype(np.int64)} if len(P) else set()
+        def grown(cs): return {(x+a,y+b,z+c) for (x,y,z) in cs for a in (-1,0,1) for b in (-1,0,1) for c in (-1,0,1)}
+        if len(tw_i):
+            lab=components(len(tw_v),tw_i);pieces={}
+            for t in tw_i: pieces.setdefault(lab[t[0]],[]).append(t)
+            cs={k:cells(dense(tw_v,np.array(t))) for k,t in pieces.items()}
+            reach=grown(cells(root));joined=set();grew=True
+            while grew:
+                grew=False
+                for k,c in cs.items():
+                    if k not in joined and c&reach: joined|={k};reach|=grown(c);grew=True
+            hang=len(cs)-len(joined)
+            wood=cells(np.vstack([root,dense(tw_v,tw_i)]))
+        else: hang=0;wood=cells(root)
+        index=wood_index(tw_v[:,:3].astype('f8'),tw_i,tr_v[:,:3].astype('f8'),tr_i)
+        # Leaves are 6 points each (two rows of three); the middle point of a row is a stalk end.
+        loose=0
+        if len(lv_v):
+            P=lv_v[:,:3].astype('f8')
+            for k in range(0,len(P)-5,6):
+                if not (wood_within(index,P[k+1],leaf_tol) or wood_within(index,P[k+4],leaf_tol)): loose+=1
+        nl=len(lv_v)//6
+        print(f'level {lv}: wood pieces hanging {hang}, leaves without wood {loose} of {nl}')
+        faults+=hang+(loose if lv<2 else 0)
+    return faults
+
 if __name__=='__main__':
-    ap=argparse.ArgumentParser();ap.add_argument('out');ap.add_argument('source');ap.add_argument('--scale',type=float,default=1.0)
+    ap=argparse.ArgumentParser();ap.add_argument('out');ap.add_argument('source',nargs='?');ap.add_argument('--scale',type=float,default=1.0)
     ap.add_argument('--bark',default='');ap.add_argument('--leaves',default='')   # mesh numbers: whole-mesh scans
+    ap.add_argument('--check',action='store_true')   # test a plant file instead of making one
     o=ap.parse_args()
+    if o.check: raise SystemExit(1 if check(o.out) else 0)
     if o.leaves:
         lv,c,r,t=build_raw(o.source,[int(x) for x in o.bark.split(',') if x],[int(x) for x in o.leaves.split(',')])
     else: lv,c,r,t=build(o.source,o.scale)
