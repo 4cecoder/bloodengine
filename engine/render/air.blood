@@ -6,6 +6,7 @@
 /// (2013). Written here from the papers.
 namespace be.render
 
+@derive(Copy)
 pub struct Air {
     /// Counts the frames drawn of this sky: at 0 all of it is drawn, and then a strip every second frame.
     pub tick: u64 = 0
@@ -142,33 +143,55 @@ priv fn grain_tile() -> Vec<u8> {
 }
 
 @derive(Copy)
-struct Heaven { map: be.gfx.Texture, grain: be.gfx.Texture, pass: be.gfx.Pipeline }
+struct Heaven {
+    /// The finished sky, and the one being drawn, which takes its place when its last strip is done.
+    map: be.gfx.Texture, next: be.gfx.Texture, grain: be.gfx.Texture, pass: be.gfx.Pipeline
+    strip: u32 = 0
+    /// What the finished one was drawn for, and the next: all its strips are for one eye and one moment, or they wouldn't meet.
+    of: Air = Air {}, from_: be.core.Vec3 = be.core.Vec3.ZERO, due: Air = Air {}, due_from: be.core.Vec3 = be.core.Vec3.ZERO
+}
+
+/// How far the clouds have moved past the eye since the finished sky was drawn, over how high they are above it.
+fn Heaven.shift(h: Heaven, a: Air, eye: be.core.Vec3) -> be.core.Float2 {
+    let up = be.core.max(a.base - eye.y, 150.0)
+    be.core.Float2.new((a.drift.x + eye.x - h.of.drift.x - h.from_.x) / up, (a.drift.y + eye.z - h.of.drift.y - h.from_.z) / up)
+}
 
 fn heaven() -> Heaven needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let d = be.gfx.PipelineDesc.new("$MSL$AIR_MSL", "vs_sky", "fs_air")
     d.color = .Some(.Rgba16f)
     let grain = be.gfx.Gpu.texture(256, 256, .Rgba8, true, false, 1)?
     be.gfx.Gpu.write_texture(grain, grain_tile())?
-    Heaven { map: be.gfx.Gpu.texture(SKY_SIZE, SKY_SIZE, .Rgba16f, true, true, 1)?, grain, pass: be.gfx.Gpu.pipeline(d)? }
+    Heaven { map: be.gfx.Gpu.texture(SKY_SIZE, SKY_SIZE, .Rgba16f, true, true, 1)?, next: be.gfx.Gpu.texture(SKY_SIZE, SKY_SIZE, .Rgba16f, true, true, 1)?, grain, pass: be.gfx.Gpu.pipeline(d)? }
 }
 
-fn Heaven.draw(h: Heaven, a: Air, eye: be.core.Vec3) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+fn Heaven.draw(mut h: Heaven, a: Air, eye: be.core.Vec3) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    // Another hour or another place: the whole of it at once.
+    let gone = h.shift(a, eye)
+    let whole = a.tick == 0 || a.sun.dot(h.of.sun) < 0.999 || gone.dot(gone) > 0.04
     // Clouds and sun move too slowly to need a strip every frame: one in two is drawn, so the whole sky is new every half second or so.
-    if a.tick % 2 == 1 { return }
+    if !whole && a.tick % 2 == 1 { return }
+    if whole || h.strip == 0 { h.due = a; h.due_from = eye }
     let p = be.gfx.Pass.new()
-    p.color = h.map
+    p.color = if whole { h.map } else { h.next }
     be.gfx.Gpu.label("sky map")
-    if a.tick == 0 { p.clear_color = .Some((0.0, 0.0, 0.0, 1.0)) }
+    if whole { p.clear_color = .Some((0.0, 0.0, 0.0, 1.0)) }
     be.gfx.Gpu.begin_pass(p)?
-    if a.tick > 0 {
+    if !whole {
         let tall = SKY_SIZE / STRIPS
-        be.gfx.Gpu.set_viewport(0, ((a.tick / 2) % STRIPS.to_u64()).to_u32() * tall, SKY_SIZE, tall)
+        be.gfx.Gpu.set_viewport(0, h.strip * tall, SKY_SIZE, tall)
     }
     be.gfx.Gpu.set_pipeline(h.pass)
     be.gfx.Gpu.set_texture(0, h.grain)
-    be.gfx.Gpu.fragment_constants(0, a.constants(eye))
+    be.gfx.Gpu.fragment_constants(0, h.due.constants(h.due_from))
     be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
     be.gfx.Gpu.end_pass()
+    h.strip = if whole { 0 } else { (h.strip + 1) % STRIPS }
+    if h.strip == 0 {
+        h.of = h.due
+        h.from_ = h.due_from
+        if !whole { let done = h.next; h.next = h.map; h.map = done }
+    }
 }
 
 const AIR_MSL: str = """

@@ -22,7 +22,7 @@ struct Frame {
     float4 params;      // exposure, shadow texel in metres, fog density, sun angular radius
     float4 shadow;      // light depth range in metres, shadow map size, floor pattern offset x and z
     float4 contact;     // x, z, radius and strength of the soft dark patch under a standing figure
-    float4 floor_p;     // checker strength
+    float4 floor_p;     // checker strength, and how far the clouds have moved since the sky map was drawn, over their height
     float4 room_light;  // and how many rooms there are
     float4 rooms[24];   // three each: middle and softness, half its size and brightness, its turn
     float4 screen;      // one over its width and height, whether there's soft shade to read, and whether there's a sky map
@@ -79,7 +79,9 @@ constexpr sampler land_s(filter::linear, mip_filter::linear, address::clamp_to_e
 constexpr sampler sky_s(filter::linear, address::clamp_to_edge);
 
 // The map of the sky (air.blood): its colour, and how much of what's beyond the clouds comes through.
-float4 sky_at(float3 d, texture2d<float> heaven) {
+float4 sky_at(float3 d, texture2d<float> heaven, constant Frame& f) {
+    // The map was drawn from where the eye was: the clouds have moved a little since.
+    d = normalize(float3(d.x, max(d.y, 0.0), d.z) + float3(f.floor_p.y, 0.0, f.floor_p.z) * max(d.y, 0.0));
     return heaven.sample(sky_s, 0.5 + 0.48 * d.xz / (1.0 + max(d.y, 0.0)));
 }
 
@@ -166,13 +168,14 @@ fragment float4 fs_sky(SkyOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
     if (f.refl.y > 0.5) {
         // For the environment cube: light, not tone, with no sun (its glints are worked out on their own) and ground below.
         float3 up = normalize(float3(d.x, max(d.y, 0.003), d.z));
-        float3 c = f.screen.w > 0.0 ? sky_at(up, heaven).rgb : sky_glow(up, f);
+        float3 c = f.screen.w > 0.0 ? sky_at(up, heaven, f).rgb : sky_glow(up, f);
         return float4(mix(c, f.ground.rgb, smoothstep(0.0, -0.1, d.y)), 1.0);
     }
     if (f.screen.w > 0.0) {
         d = normalize(float3(d.x, max(d.y, 0.003), d.z));
         // Five looks, which hide the grain that the clouds were sampled with.
-        float2 uv = 0.5 + 0.48 * d.xz / (1.0 + d.y), px = float2(0.8 / float(heaven.get_width()), 0.0);
+        float3 g = normalize(d + float3(f.floor_p.y, 0.0, f.floor_p.z) * d.y);
+        float2 uv = 0.5 + 0.48 * g.xz / (1.0 + g.y), px = float2(0.8 / float(heaven.get_width()), 0.0);
         float4 s = heaven.sample(sky_s, uv) * 0.28 + (heaven.sample(sky_s, uv + px.xx) + heaven.sample(sky_s, uv - px.xx) + heaven.sample(sky_s, uv + px.xx * float2(1, -1)) + heaven.sample(sky_s, uv + px.xx * float2(-1, 1))) * 0.18;
         float edge = acos(clamp(dot(d, f.sun_dir.xyz), -1.0, 1.0)) / 0.00465;
         // The sun is darker towards its rim.
@@ -381,7 +384,7 @@ float4 trace(float3 world, float3 r, float rough, float2 frag, constant Frame& f
 float3 mirror(float3 world, float3 n, float3 v, float rough, float sky_vis, float2 frag, constant Frame& f, Maps mp) {
     float3 r = reflect(-v, n);
     float3 up = float3(r.x, max(r.y, 0.0), r.z);
-    float3 env = f.screen.w > 0.0 ? sky_at(normalize(up + float3(0, 1e-4, 0)), mp.sky).rgb : sky_glow(up, f);
+    float3 env = f.screen.w > 0.0 ? sky_at(normalize(up + float3(0, 1e-4, 0)), mp.sky, f).rgb : sky_glow(up, f);
     env = mix(env, f.ground.rgb, smoothstep(0.0, -0.1, r.y));
     float w = f.refl.x > 0.5 ? 1.0 - smoothstep(0.3, 0.55, rough) : 0.0;
     if (w > 0.0 && f.cube_at.w > 0.5) env = mix(env, cube_colour(cube_direction(world, r, f), rough * 4.0, f, mp.cube), w);
@@ -551,7 +554,7 @@ float3 fog(float3 c, float3 world, constant Frame& f, texture2d<float> heaven) {
     float low = f.cam.y + f.screen.w, dy = to.y / 1200.0;
     float lying = exp(-max(low, 0.0) / 1200.0) * (abs(dy) < 0.01 ? 1.0 : (1.0 - exp(-dy)) / dy);
     float3 left = exp(-dist * (float3(5.8e-6, 13.5e-6, 33.1e-6) + f.params.z * lying));
-    float3 beyond = sky_at(normalize(float3(dir.x, max(dir.y, 0.0) + 0.05, dir.z)), heaven).rgb;
+    float3 beyond = sky_at(normalize(float3(dir.x, max(dir.y, 0.0) + 0.05, dir.z)), heaven, f).rgb;
     return c * left + beyond * (1.0 - left);
 }
 """
@@ -643,7 +646,7 @@ fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], c
             n = mix(normalize(n), g, t.w);
             open = mix(1.0, 0.45 + 0.55 * smoothstep(0.25, 0.80, t.z), t.w);
         }
-        wild(in.world, (f.cam.xyz - in.world) / max(far, 0.01), in.world.y + f.screen.w, far, base, rough, n, sm);
+        wild(in.world, (f.cam.xyz - in.world) / max(far, 0.01), in.world.y + f.screen.w, far, base, rough, n, sm, f.lie);
         // The soft shade looks a metre or so about, which on a far hill is less than its own depth's grain.
         ao = mix(ao, 1.0, smoothstep(40.0, 160.0, far)) * open;
     }
@@ -736,7 +739,7 @@ fragment float4 fs_env_glass(VOut in [[stage_in]], constant Frame& f [[buffer(0)
     float c = max(abs(dot(n, v)), 1e-3);
     float3 r = reflect(-v, n);
     float3 up = normalize(float3(r.x, max(r.y, 0.0), r.z) + float3(0, 1e-4, 0));
-    float3 sky = f.screen.w > 0.0 ? sky_at(up, heaven).rgb : sky_glow(up, f);
+    float3 sky = f.screen.w > 0.0 ? sky_at(up, heaven, f).rgb : sky_glow(up, f);
     float fr = 0.04 + 0.96 * pow(1.0 - c, 5.0);
     return float4(sky * max(fr, 0.12) + 0.025, 1.0);
 }
