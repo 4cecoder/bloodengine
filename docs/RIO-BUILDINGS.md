@@ -27,6 +27,11 @@ Written from photographs, not from the building code: the code texts reachable f
 - `apps/town/frontwall.blood`: front wall, railing and gate for houses, between the footprint and the road map's first road cell. Three kinds (solid plastered 1.9 m; dado 1.0 m plus railing to 1.9 m; pebble-dash dado 1.2 m plus railing to 2.0 m), piers 2.15 m, a pedestrian gate 1.05 m centred on the door's place, a vehicle gate 2.7 m on some. `front_runs` is tested to keep the gate clear of the ends and each other.
 - House eaves: pale soffit, white fascia, a downpipe; the canopy over the door is a slab with a soffit, on posts for some and absent on others.
 
+## House front detail (`apps/town/colonial.blood`), measured from the photographs above, +-10%
+- Matched photographs: Casa em Vila Isabel (s2; scaled by the Logan, 4.25 m): window leaves 1.0 m wide, 2.0 to 2.4 m high from about 0.5 m above the pavement, architrave boards 11 cm, sill on two brackets, two-leaf louvred shutters, cornice about 15 cm deep, two string courses, dark dado to about 1.0 m. Casa na Rua Marques (s6): scalloped pantile eave, aluminium-framed upper windows in a row, lattice grilles, a wire along the front. Méier (r0, r2): plinth band, damp dark footing, pebble-dash dado.
+- Share: one house in six gets the colonial front here (Barra/Jacarepagua, built 1970-2010); older districts would reach one in two, but the data has no district age yet, so the share is the same everywhere. A third of the plain houses get aluminium sliding windows. Every house gets a 40 cm plinth standing 3 cm proud.
+- Not done: windows are recessed 16 cm as real geometry in near tiles only; beyond that the shader's parallax stands in. Neighbours are not checked for matching type and colour (a lot does not know its neighbours). Pantile scallops are one quad per arch, at most 14 per eave edge, not a true curve.
+
 ## Not done, and not known
 - No figures for roof pitch, eave depth, floor heights or setbacks from a code or a survey; the numbers in the code remain eyeballed from the photographs above.
 - Not read at all: Copacabana Art Deco, sobrado with a shop, 1960s tile slab blocks, brick unfinished houses, favela buildings, Lúcio Costa's Barra plan rules, IPHAN inventories.
