@@ -1,0 +1,168 @@
+namespace town
+
+// Smoke from tailpipes. It is a pure function of the car (its seed, state and place) and the tick, with nothing kept between frames, so
+// everyone looking at the same traffic at the same time sees the same smoke. Puffs are born on a fixed beat of ticks, age by the
+// tick, and are thin as they are born and as they die, so none pops in or out. Only the cars near the viewer are asked.
+
+const SMOKE_REACH: f32 = 45.0
+const BEAT: u64 = 4
+const PUFFS: u64 = 12
+
+/// How much a car smokes at all, 0 for most. Worn engines smoke, buses and bikes more than cars; a new car almost never does.
+pub fn smoke_load(owner: u64,shell: be.place.Shell,age: u64) -> f32 {
+    let p: f32 = match shell {
+        .Car => match age { 0 => 0.015, 1 => 0.08, 2 => 0.4, _ => 0.8 },
+        .Bus => 0.7,
+        .Van | .Ambulance => 0.3,
+        .Motorcycle => 0.4,
+        _ => 0.0
+    }
+    let u = (be.core.hash_word(owner,311)%1000).to_f32()/1000.0
+    if u>=p { return 0.0 }
+    let heavy: f32 = match shell { .Bus => 0.3, .Motorcycle => 0.15, .Van | .Ambulance => 0.1, _ => 0.0 }
+    be.core.min(1.0,0.35+0.15*age.to_f32()+heavy+0.2*(1.0-u/p))
+}
+
+/// Smoke comes in spells of a few seconds, a third of the time or so, with soft ends.
+pub fn smoke_gate(owner: u64,tick: u64) -> f32 {
+    let t = tick.to_f32()/60.0/16.0
+    let spell = t.floor().to_u64()
+    let on = be.core.hash_word(owner,spell+1000)%100<38
+    if !on { return 0.0 }
+    let u = t-t.floor()
+    be.core.min(be.core.smoothstep(0.0,0.18,u),be.core.smoothstep(1.0,0.82,u))
+}
+
+/// Steam-white from a cold engine, blue-grey from a worn one, black from a diesel bus.
+priv fn smoke_stuff(owner: u64,shell: be.place.Shell,tick: u64) -> be.place.Stuff {
+    if shell==.Bus { return .Soot }
+    let spell = (tick.to_f32()/60.0/16.0).floor().to_u64()
+    if be.core.hash_word(owner,spell+2000)%3==0 { .Steam } else { .Smoke }
+}
+
+priv fn unit(h: u64) -> f32 { (h%1024).to_f32()/1024.0 }
+
+priv fn breeze(tick: u64) -> be.core.Vec3 {
+    let t = tick.to_f32()/60.0
+    be.core.Vec3.new(0.5*be.core.sin(t*0.11),0.0,0.4*be.core.cos(t*0.07))
+}
+
+/// The puffs of one car as one solid, or None if it isn't smoking now. A normal's length is how thick its puff is.
+fn Ride.smoke(v: Ride,tick: u64) -> be.place.Solid {
+    let none = be.place.solid([])
+    let tip = match be.place.tailpipe(v.shell) { .Some(t) => t, .None => return none }
+    let age = be.place.street_age(v.owner)
+    let load = smoke_load(v.owner,v.shell,age)
+    let gate = smoke_gate(v.owner,tick)
+    if load<=0.0 || gate<=0.0 || v.hidden { return none }
+    let throttle = be.core.saturate((v.car.rpm-1000.0)/2500.0)
+    let thick = gate*load*(0.5+0.5*throttle)
+    if thick<0.03 { return none }
+    let speed = v.car.speed
+    // Gone within two or three metres of the pipe, however slowly the car goes.
+    let life = be.core.min(0.8,2.6/be.core.max(be.core.abs(speed),3.2))
+    let forward = v.body().axes()[0]
+    let pipe = v.local(tip)
+    let wind = breeze(tick)
+    let stuff = smoke_stuff(v.owner,v.shell,tick)
+    let out = be.place.solid([])
+    let beat = tick/BEAT
+    let phase = (tick%BEAT).to_f32()/BEAT.to_f32()
+    for k in 0..PUFFS {
+        let a = (k.to_f32()+phase)*BEAT.to_f32()/60.0
+        let u = a/life
+        if u>=1.0 { break }
+        let born = be.core.hash_word(v.owner,beat-k)
+        let dens = thick*1.5*(1.0-u)*(1.0-u)*be.core.min(1.0,u/0.12)
+        if dens<0.01 { continue }
+        let out_run = 1.5*(1.0-be.core.exp(-a*3.0))/3.0
+        let at = pipe.sub(forward.scale(speed*a+out_run)).add(wind.scale(a*0.7)).add(be.core.Vec3.new(0.0,0.3*a+0.25*a*a,0.0))
+        let r = (0.035+0.17*std.f32.sqrt(u))*(0.8+0.4*unit(born))
+        let sideways = (unit(born>>10)-0.5)*0.06*a
+        let b = be.place.block(at.x+sideways,at.y,at.z-sideways,r*2.0,r*2.0,r*2.0,0.0,stuff).as(.Ball)
+        let puff = be.place.solid([b])
+        let base = out.points.len().to_u32()
+        for p in puff.points { out.points.push(p) }
+        for n in puff.normals { out.normals.push(n.scale(dens)) }
+        for i in puff.indices { out.indices.push(i+base) }
+        let first = out.indices.len().to_u32()-puff.indices.len().to_u32()
+        for (s,offset,count) in puff.runs { out.runs.push((s,first+offset,count)) }
+    }
+    out
+}
+
+/// Every nearby car's smoke in one solid, for the card.
+fn MotorPool.smoke(m: MotorPool,at: be.core.Vec3) -> be.place.Solid {
+    let all = be.place.solid([])
+    for v in m.rides {
+        if v.at().sub(at).length()>SMOKE_REACH { continue }
+        let one = v.smoke(m.tick)
+        let base = all.points.len().to_u32()
+        for p in one.points { all.points.push(p) }
+        for n in one.normals { all.normals.push(n) }
+        let first = all.indices.len().to_u32()
+        for i in one.indices { all.indices.push(i+base) }
+        for (s,offset,count) in one.runs { all.runs.push((s,first+offset,count)) }
+    }
+    all
+}
+
+/// A seed whose smoke is heavy enough to look at, and the tick of a spell it is on.
+priv fn smoky(shell: be.place.Shell) -> (u64,u64) {
+    for owner in 1..4000u64 {
+        if smoke_load(owner,shell,be.place.street_age(owner))<0.5 { continue }
+        for spell in 0..40u64 {
+            let tick = spell*960+480
+            if smoke_gate(owner,tick)>0.9 { return (owner,tick) }
+        }
+    }
+    (0,0)
+}
+
+test "only some cars smoke, old ones and buses more, and the smoke is the same for the same seed and time" {
+    let counts: [u64;4] = [0,0,0,0]
+    let seen: [u64;4] = [0,0,0,0]
+    for owner in 0..3000u64 {
+        let age = be.place.street_age(owner)
+        counts[age] += 1
+        if smoke_load(owner,.Car,age)>0.0 { seen[age] += 1 }
+        assert smoke_load(owner,.Car,age)==smoke_load(owner,.Car,age)
+        assert smoke_load(owner,.Boat,age)==0.0 && smoke_load(owner,.Bicycle,age)==0.0
+    }
+    assert seen[0]*100<counts[0]*4
+    assert seen[2]*100>counts[2]*25 && seen[3]*100>counts[3]*55
+    let (owner,tick) = smoky(.Car)
+    assert owner!=0
+    let v = Ride.make(.Hatch,be.core.Vec3.new(10.0,0.0,5.0),0.4,owner)
+    v.car.speed = 2.0
+    let a = v.smoke(tick)
+    let b = v.smoke(tick)
+    assert a.points.len()>100 && a.points.len()==b.points.len()
+    for i in 0..a.points.len() { assert a.points[i]==b.points[i] && a.normals[i]==b.normals[i] }
+    // Thin: no puff is dense enough to hide what is behind it, and every one is within a few metres of the pipe.
+    let tip = v.local(match be.place.tailpipe(v.shell) { .Some(t) => t, .None => be.core.Vec3.ZERO })
+    for i in 0..a.points.len() {
+        assert a.normals[i].length()<0.4
+        assert a.points[i].sub(tip).length()<4.0
+    }
+    // Later it is somewhere else, and before a spell begins there is none.
+    let c = v.smoke(tick+7)
+    assert c.points[0]!=a.points[0]
+        // A car that does not smoke has none.
+    let none: u64 = 1
+    for o in 1..5000u64 { if smoke_load(o,.Car,be.place.street_age(o))==0.0 { none = o; break } }
+    let clean = Ride.make(.Hatch,be.core.Vec3.ZERO,0.0,none)
+    assert clean.smoke(tick).points.is_empty()
+}
+
+test "smoke fades out before it is gone, so that nothing pops" {
+    let (owner,tick) = smoky(.Car)
+    let v = Ride.make(.Hatch,be.core.Vec3.ZERO,0.0,owner)
+    let s = v.smoke(tick)
+    let thickest: f32 = 0.0
+    for n in s.normals { thickest = be.core.max(thickest,n.length()) }
+    assert thickest>0.02
+    // The newest puff is nearly empty, and what leaves the end of its life is too.
+    assert smoke_gate(owner,0)<0.01
+}
+
