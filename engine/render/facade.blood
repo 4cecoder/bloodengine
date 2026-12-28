@@ -6,21 +6,42 @@
 namespace be.render
 
 pub const FACADE_MSL: str = """
-struct FacadeMaps { texture2d<float> plaster; texture2d<float> plaster_n; texture2d<float> concrete; texture2d<float> tile; texture2d<float> tile_n; texture2d<float> roof; texture2d<float> roof_n; };
+struct FacadeMaps { texture2d<float> plaster; texture2d<float> plaster_n; texture2d<float> concrete; texture2d<float> tile; texture2d<float> tile_n; texture2d<float> roof; texture2d<float> roof_n; texture2d<float> atlas; texture2d<float> atlas_n; };
 constexpr sampler wall_s(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
+// The baked material atlas (tools/material/bake.py): nine tiles, 3 x 3. 0 stucco, 1 painted plaster, 2 ceramic tile, 3 brick, 4 concrete, 5 stone,
+// 6 clay roof, 7 painted metal, 8 wood. Colour with height in alpha; the second atlas has normal x and y, roughness and cavity. A tile is not wrapped by
+// the card, so the repeat is made here, with the size picked from the unwrapped coordinates and held to a tile of 32 texels or more, so no neighbour
+// bleeds in; a quarter-texel inset keeps the last row clear.
+constexpr sampler atl_s(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(8), lod_clamp(0.0, 4.0));
+constant float4 atl_mean[9] = { float4(0.5948, 0.5781, 0.5558, 0.645), float4(0.6498, 0.6498, 0.6498, 0.9), float4(0.6025, 0.5962, 0.5818, 0.244),
+                                float4(0.1185, 0.0697, 0.0497, 0.911), float4(0.3468, 0.3371, 0.3143, 0.854), float4(0.2284, 0.2117, 0.1927, 0.769),
+                                float4(0.1183, 0.0663, 0.0471, 0.849), float4(0.3717, 0.3763, 0.3802, 0.443), float4(0.1586, 0.1365, 0.1093, 0.519) };
+float2 atl_at(int t, float2 uv) { return (float2(float(t % 3), float(t / 3)) + 0.002 + fract(uv) * 0.996) * (1.0 / 3.0); }
+struct Lay { float3 col; float h; float2 nxy; float rough; float cav; };
+// One tile at `uv` in tile repeats; `near` also reads the normal, roughness and cavity (far, only the colour and the mean roughness).
+Lay atl_lay(texture2d<float> A, texture2d<float> B, int t, float2 uv, bool near) {
+    float2 gx = dfdx(uv) * 0.332, gy = dfdy(uv) * 0.332;
+    float2 at = atl_at(t, uv);
+    float4 c = A.sample(atl_s, at, gradient2d(gx, gy));
+    Lay l; l.col = c.rgb; l.h = c.a; l.nxy = float2(0.0); l.rough = atl_mean[t].w; l.cav = 0.3;
+    if (near) { float4 d = B.sample(atl_s, at, gradient2d(gx, gy)); l.nxy = d.rg * 2.0 - 1.0; l.rough = d.b; l.cav = d.a; }
+    return l;
+}
+float4 atl_c(texture2d<float> a, int t, float2 uv) { return a.sample(atl_s, atl_at(t, uv), gradient2d(dfdx(uv) * 0.332, dfdy(uv) * 0.332)); }
+
 
 float3 paint_raw(float h) {
     // Rio's paints, as light: off-white, cream, salmon, pale green, light blue, terracotta, grey, ochre, pink, sand.
-    if (h < 0.16) return float3(0.50, 0.48, 0.42);
-    if (h < 0.30) return float3(0.56, 0.45, 0.26);
+    if (h < 0.16) return float3(0.54, 0.50, 0.43);
+    if (h < 0.30) return float3(0.58, 0.44, 0.25);
     if (h < 0.40) return float3(0.46, 0.24, 0.18);
     if (h < 0.50) return float3(0.26, 0.38, 0.26);
     if (h < 0.60) return float3(0.27, 0.38, 0.48);
     if (h < 0.68) return float3(0.36, 0.14, 0.09);
     if (h < 0.78) return float3(0.30, 0.30, 0.30);
-    if (h < 0.86) return float3(0.50, 0.34, 0.09);
+    if (h < 0.86) return float3(0.52, 0.33, 0.09);
     if (h < 0.93) return float3(0.50, 0.30, 0.30);
-    return float3(0.45, 0.38, 0.27);
+    return float3(0.47, 0.38, 0.27);
 }
 
 // Paint fades in the sun and dust: never as saturated as the swatch.
@@ -111,46 +132,105 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
     float2 q = float2(u - 1024.0 * floor(u / 1024.0), -world.y);
     float us = q.x - 64.0 * floor(q.x / 64.0);
     float3 paint = fam == 0 ? (mat == 1 ? tower_tile(hb) : tower_paint(hb)) : paint_of(hb);
+    // The opening of this bay (its edges also say where the paint chips and where the streaks run).
+    float x0, x1, y0, y1, dg;
+    float sillh = fam == 1 || fam == 2 ? 0.9 : 0.95;
+    if (bay == 1) { x0 = 0.06 * w; x1 = 0.94 * w; y0 = 0.02; y1 = 2.5; dg = 1.25; }
+    else if (bay == 2) { x0 = 0.02 * w; x1 = 0.98 * w; y0 = sillh; y1 = sillh + 1.3; dg = 0.16; }
+    else { float ww = clamp(w * 0.5, 0.9, 1.7); x0 = 0.5 * (w - ww); x1 = x0 + ww; y0 = sillh; y1 = sillh + (fam == 0 ? 1.25 : 1.3); dg = 0.16; }
     float3 wall;
     float3 nrel = float3(0.0);
     float lowf = noise2(float2(us, q.y) * 0.11 + hb * 40.0);
-    if (mat == 1) {
-        float3 tp = fm.tile.sample(wall_s, q / 2.0).rgb;
-        float d = clamp(dot(tp, float3(0.3, 0.5, 0.2)) / 0.09, 0.3, 2.4);
-        wall = paint * mix(1.0, d, 0.85) * (0.9 + 0.2 * lowf);
-        if (near_ > 0.01) { float3 tn = fm.tile_n.sample(wall_s, q / 2.0).rgb * 2.0 - 1.0; nrel = (T * tn.x + float3(0, 1, 0) * tn.y) * 0.55 * near_; }
-        rough = 0.35;
-    } else if (mat == 2) {
-        float3 cp = two_copies(fm.concrete, q / 1.8, smoothstep(0.35, 0.65, noise2(float2(us, q.y) * 0.2 + 5.0)));
-        wall = mix(fam == 0 ? float3(0.60, 0.60, 0.58) : float3(0.34, 0.34, 0.33), paint * 0.7, fam == 0 ? 0.35 : 0.25) * clamp(dot(cp, float3(0.3, 0.5, 0.2)) / 0.425, 0.4, 1.7);
-        rough = 0.92;
+    // Age: houses and shops have all ages, towers are young; the building's own seed sets it.
+    float ag = hash21(float2(hb * 37.0 + 1.3, float(tint) + 5.5));
+    float A = fam == 0 ? 0.05 + 0.3 * ag : fam == 2 ? 0.3 + 0.7 * ag : ag;
+    bool nearl = near_ > 0.01;
+    // Which material: tower tile, concrete, or a render (stucco or painted plaster), now and then bare brick on a house.
+    float pick = hash21(float2(hb * 11.0 + 2.1, hb2 * 17.0));
+    int mt = mat == 1 ? 2 : mat == 2 ? 4 : (pick < 0.25 ? 0 : 1);
+    if ((fam == 1 || fam == 3) && pick > 0.94) mt = 3;
+    float sc = mt == 2 ? 1.6 : mt == 3 ? 1.2 : mt == 4 ? 2.0 : 2.0;
+    float2 uv = q / sc + hb * 7.0;
+    float wb = smoothstep(0.35, 0.65, noise2(float2(us, q.y) * 0.17 + 5.0));
+    float2 uv2 = float2(uv.x * 0.8 - uv.y * 0.6, uv.x * 0.6 + uv.y * 0.8) * 0.77 + 0.37;
+    // A single parallax step in the first 6 m: the tile's height shifts what is seen, more where it is deep.
+    float3 Vp = float3(dot(view, T), view.y, max(dot(view, Nn), 0.08));
+    float par = (1.0 - smoothstep(3.0, 6.0, far)) * (mt == 3 || mt == 2 || mt == 4 ? 0.035 : 0.012);
+    if (par > 0.0) { float h0 = atl_c(fm.atlas, mt, uv).a; float2 sh = float2(Vp.x, -Vp.y) / Vp.z * (h0 - 0.5) * par; uv -= sh; uv2 -= sh; }
+    Lay L1 = atl_lay(fm.atlas, fm.atlas_n, mt, uv, nearl);
+    Lay L2 = atl_lay(fm.atlas, fm.atlas_n, mt, uv2, nearl);
+    Lay L; L.col = mix(L1.col, L2.col, wb); L.h = mix(L1.h, L2.h, wb); L.nxy = mix(L1.nxy, L2.nxy, wb); L.rough = mix(L1.rough, L2.rough, wb); L.cav = mix(L1.cav, L2.cav, wb);
+    float4 mean_ = atl_mean[mt];
+    // The scan is only detail: divided by its own mean it multiplies the paint, grain and stains darken and lighten it and never replace its
+    // colour. At a distance the detail fades to its mean, so the whole wall keeps the one colour near and far.
+    float3 sdet = L.col / max(mean_.rgb, float3(1e-3));
+    float sdl = dot(sdet, float3(0.3, 0.5, 0.2));
+    float dd = mix(1.0, clamp(sdl, 0.6, 1.5), (mt == 0 ? 0.55 : 0.85) * (1.0 - smoothstep(60.0, 160.0, far)));
+    // Wear has causes. Each mask is a place, soft at every edge, times the building's age.
+    float noise_f = noise2(float2(us, q.y) * 2.3 + hb * 5.0);
+    float footh = fl < 0.5 ? fv : 9.0;
+    // Damp from the ground: a soft, irregular line between 0.3 and 0.8 m, higher on the old.
+    float tide = (0.3 + 0.5 * noise2(float2(us * 0.7, hb * 9.0)) + 0.12 * (noise2(float2(us * 5.0, hb * 3.0)) - 0.5)) * (0.55 + 0.45 * A);
+    float damp = (1.0 - smoothstep(tide - 0.45, tide + 0.12, footh)) * (0.15 + 0.85 * A);
+    // Small chips at the corners of openings and the foot of the wall, a few centimetres, only on the old, their shape from the baked height.
+    float2 dop = float2(max(x0 - x, x - x1), max(y0 - y, y - y1));
+    float dopen = blank ? 9.0 : length(max(dop, 0.0));
+    float cornerp = (1.0 - smoothstep(0.0, 0.14, dopen)) * (dopen > 0.0 || blank ? 1.0 : 0.0) + (fl < 0.5 ? 1.0 - smoothstep(0.0, 0.10, fv) : 0.0);
+    float chipn = L.h * 0.6 + 0.4 * noise2(float2(us, q.y) * 14.0 + hb * 3.0);
+    float chip_pl = smoothstep(0.62, 0.70, chipn + (cornerp - 0.6) * 0.5) * cornerp * A * A;
+    float chip_br = smoothstep(0.78, 0.84, chipn + (cornerp - 0.6) * 0.3) * chip_pl;
+    float3 raw_ = mix(paint, float3(0.58, 0.56, 0.52), 0.7) * dd;   // the plaster under the paint: paler and greyer
+    if (mt <= 1) {
+        wall = paint * dd;
+        wall = mix(wall, raw_, chip_pl);
+        if (fam != 0) wall = mix(wall, atl_c(fm.atlas, 3, uv * 1.6).rgb * 0.9, chip_br);
+        rough = mix(L.rough, 0.98, chip_pl);
+    } else if (mt == 2) {
+        wall = paint * dd * 1.05; rough = L.rough;
+    } else if (mt == 3) {
+        wall = L.col * 0.95; rough = L.rough;
     } else {
-        // The stucco's grain from the fine photograph, turned and blended; the plaster photograph, which has joints in it, only faintly.
-        float3 pp = two_copies(fm.concrete, q / 1.3, smoothstep(0.35, 0.65, noise2(float2(us, q.y) * 0.2 + 5.0)));
-        float3 pj = fm.plaster.sample(wall_s, q / 3.4).rgb;
-        float dd = mix(clamp(dot(pp, float3(0.3, 0.5, 0.2)) / 0.425, 0.5, 1.6), clamp(dot(pj, float3(0.3, 0.5, 0.2)) / 0.45, 0.5, 1.6), 0.25);
-        wall = paint * mix(1.0, dd, 0.8) * (0.92 + 0.16 * lowf);
-        if (near_ > 0.01) { float3 pn = fm.plaster_n.sample(wall_s, q / 3.4).rgb * 2.0 - 1.0; nrel = (T * pn.x + float3(0, 1, 0) * pn.y) * 0.08 * near_; }
-        rough = 0.88;
+        wall = mix(float3(0.40, 0.40, 0.38), paint * 0.7, fam == 0 ? 0.35 : 0.25) * dd; rough = L.rough;
     }
+    wall *= 1.0 - 0.22 * damp;
+    wall = mix(wall, wall * float3(0.95, 0.97, 0.95), damp);
+    rough = mix(rough, min(rough, 0.6), damp * 0.5);
+    // Grime in the cavities of the render, a little more on the old.
+    wall *= 1.0 - (0.02 + 0.08 * A) * smoothstep(0.45, 0.9, L.cav);
+    // Streaks: thin, from where water leaves something (the ends of a sill, an air conditioner's drain, the cornice), strongest at the start and
+    // fading downward with no edge; each runs in its own line, wobbling a little, broken by a noise along its length.
+    float streaks = 0.0;
+    if (!blank) {
+        float wob = (noise2(float2(y * 2.0, hb * 50.0 + k)) - 0.5) * 0.04;
+        float below = y0 - y;
+        float fade = below > -0.02 ? exp(-max(below, 0.0) * 1.4) * smoothstep(-0.02, 0.06, below) : 0.0;
+        float run = 0.35 + 0.65 * noise2(float2(y * 4.0 + hc * 20.0, x * 3.0 + hb * 30.0));
+        float ends = exp(-pow((x - x0 + wob) / 0.045, 2.0)) + exp(-pow((x - x1 + wob) / 0.045, 2.0));
+        float mids = 0.35 * smoothstep(0.55, 0.9, noise2(float2(x * 14.0 + hb * 40.0, 3.0 + hc * 5.0))) * smoothstep(x0, x0 + 0.1, x) * smoothstep(x1, x1 - 0.1, x);
+        streaks = (ends + mids) * fade * run;
+        if (bay == 0 && hc < 0.30) {
+            float ax = x0 + 0.3 * (x1 - x0);
+            float ab = (y0 - 0.55) - y;
+            streaks += exp(-pow((x - ax + wob) / 0.05, 2.0)) * (ab > -0.02 ? exp(-max(ab, 0.0) * 1.1) * smoothstep(-0.02, 0.05, ab) : 0.0) * run;
+        }
+        // Under the cornice and the slab's lip: many hair-thin runs at random places, short.
+        float cell = floor(x / 0.3) + 7.0 * floor(fl + 3.0) + hb * 31.0;
+        float cx = (x / 0.3 - floor(x / 0.3) - 0.2 - 0.6 * hash21(float2(cell, 1.7))) * 0.3;
+        float dtop = H - fv;
+        streaks += step(0.55, hash21(float2(cell, 4.4))) * exp(-pow(cx / 0.04, 2.0)) * exp(-max(dtop, 0.0) * 2.2) * smoothstep(0.0, 0.05, dtop) * 0.7 * run;
+    }
+    streaks = clamp(streaks, 0.0, 1.0) * (0.1 + 0.9 * A);
+    wall *= 1.0 - 0.45 * streaks;
+    wall = mix(wall, wall * float3(0.9, 0.86, 0.78), streaks * 0.5);
+    rough = mix(rough, 0.97, streaks * 0.4);
+    // Dirt under a ledge: a soft darkening just below the slab's underside, wide and faint.
+    float under_slab = smoothstep(H - 0.5, H - 0.02, fv) * (1.0 - smoothstep(H - 0.02, H, fv) * 0.0);
+    wall *= 1.0 - 0.1 * under_slab * A * (0.5 + 0.5 * noise_f);
+    wall *= 0.98 + 0.04 * lowf;
+    if (nearl) { float k_n = mt == 3 || mt == 4 || mt == 5 ? 0.45 : mt == 2 ? 0.25 : 0.2; nrel = (T * L.nxy.x + float3(0, 1, 0) * L.nxy.y) * k_n * near_ * (1.0 + 0.8 * chip_pl); }
+    float dirtD = streaks;
     // Towers are two-tone: every fourth bay column, and the top storeys' band, in a second paint.
-    if (fam == 0 && mat != 1 && (kk - 4.0 * floor(kk / 4.0) < 0.5)) wall = mix(wall, tower_paint(fract(hb * 5.0 + 0.45)) * (mat == 2 ? 0.8 : 1.0) * (0.92 + 0.16 * lowf), 0.85);
-    if (fam == 1 || fam == 2) {
-        // Old paint and plaster: faded in broad patches, patched here and there, damp creeping up from the foot, black mould under the tops.
-        wall *= 0.95 + 0.12 * noise2(float2(us, q.y) * 0.35 + hb * 17.0);
-        float2 pc = float2(us / 1.4, q.y / 1.9);
-        float2 pi_ = floor(pc);
-        float ph = hash21(pi_ - 64.0 * floor(pi_ / 64.0) + hb * 9.0);
-        float2 pf = fract(pc);
-        if (ph < 0.10 && pf.x > 0.12 && pf.x < 0.88 && pf.y > 0.15 && pf.y < 0.7) wall *= 0.9 + 0.2 * hash21(pi_ + 4.0);
-        float topv = smoothstep(H - 0.6, H, fv);
-        wall *= 1.0 - 0.18 * topv * smoothstep(0.35, 0.8, noise2(float2(us * 2.2, 3.0 + hb * 20.0)));
-        float footv = 1.0 - smoothstep(0.0, 1.0, fv);
-        wall *= 1.0 - 0.14 * footv * (0.5 + 0.5 * noise2(float2(us * 4.0, q.y * 2.0)));
-    }
-    // Rain streaks down the whole wall, heavier high up under the cornice.
-    float streak = noise2(float2(us * 1.3, world.y * 0.12 + hb * 30.0)) * 0.6 + 0.4 * noise2(float2(us * 3.1 + 7.0, world.y * 0.35));
-    wall *= 1.0 - (fam == 0 ? 0.05 : 0.14) * smoothstep(0.4, 0.8, streak) * (0.4 + 0.6 * near_);
+    if (fam == 0 && mat != 1 && (kk - 4.0 * floor(kk / 4.0) < 0.5)) wall = mix(wall, tower_paint(fract(hb * 5.0 + 0.45)) * (mat == 2 ? 0.8 : 1.0) * (0.92 + 0.16 * lowf) * dd, 0.85);
     base = wall;
     // The city's own light at night: street lamps and sky glow reach every wall a little, so a wall in shade is dim, not black.
     float night_ = 1.0 - smoothstep(0.3, 2.5, dot(f.sun_color.rgb, float3(0.33)));
@@ -158,21 +238,11 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
     n = normalize(normalize(n) + nrel);
     if (blank) return;
 
-    // The opening of this bay.
-    float x0, x1, y0, y1, dg;
-    float sillh = fam == 1 || fam == 2 ? 0.9 : 0.95;
-    if (bay == 1) { x0 = 0.06 * w; x1 = 0.94 * w; y0 = 0.02; y1 = 2.5; dg = 1.25; }
-    else if (bay == 2) { x0 = 0.02 * w; x1 = 0.98 * w; y0 = sillh; y1 = sillh + 1.3; dg = 0.16; }
-    else { float ww = clamp(w * 0.5, 0.9, 1.7); x0 = 0.5 * (w - ww); x1 = x0 + ww; y0 = sillh; y1 = sillh + (fam == 0 ? 1.25 : 1.3); dg = 0.16; }
     float3 frame_c = hb2 < 0.5 ? float3(0.55, 0.55, 0.53) : float3(0.05, 0.05, 0.055);
     if (fam != 0) frame_c = hash21(float2(hb, 4.4)) < 0.6 ? float3(0.62, 0.62, 0.58) : float3(0.07, 0.05, 0.04);
     float sill_w = 0.07;
     // The sill's own thin ledge and shadow, drip stain below the opening.
     bool in_x = x > x0 - 0.02 && x < x1 + 0.02;
-    if (in_x && y < y0 && y > y0 - 0.9) {
-        float st = (1.0 - (y0 - y) / 0.9) * smoothstep(0.35, 0.8, noise2(float2(x * 13.0 + fract(k * 0.1) * 30.0, 2.0 + hb * 20.0)));
-        base *= 1.0 - 0.4 * st * (0.5 + 0.5 * near_);
-    }
     if (in_x && y < y0 && y > y0 - sill_w) { base = mix(base, float3(0.45, 0.44, 0.41), 0.8); rough = 0.8; }
     if (in_x && y < y0 - sill_w && y > y0 - sill_w - 0.05) base *= 0.55;
     // An air conditioner under some windows.
@@ -244,13 +314,19 @@ void facade(int S, int code, float3 world, float3 ln, float3 view, float far, fl
         if (min(min(d1, 1.0 - d1), min(d2, 1.0 - d2)) < 0.05) { base = float3(0.55, 0.55, 0.52) * (hb2 < 0.25 ? 0.15 : 1.0); rough = 0.5; emit = float3(0.0); lk.coat = 0.0; return; }
     }
     // By day a tower's glass shows the sky: the more the higher it is looked up at, and a little even straight on.
-    if (fam == 0 && !open_) {
-        float3 sky = mix(f.horizon.rgb, f.zenith.rgb, 0.45);
-        radiance = mix(radiance, sky * 0.55 * day, 0.55 * day);
+    // Glass reflects by angle (Schlick): face on, the room shows through; at a grazing view the sky takes over and the room fades. Towers' big
+    // panes reflect more of it, and a dusty pane (more below a sill) scatters the reflection.
+    float cosv = clamp(dot(view, Nn), 0.0, 1.0);
+    float Fg = 0.04 + 0.96 * pow(1.0 - cosv, 5.0);
+    radiance *= 1.0 - Fg;
+    if (!open_) {
+        float3 sky = mix(f.horizon.rgb, f.zenith.rgb, 0.45 + 0.4 * clamp(view.y * -1.0 + 0.3, 0.0, 1.0));
+        float refl = (fam == 0 ? 0.3 : 0.12) + 0.7 * Fg;
+        radiance = mix(radiance, sky * 0.55 * day, clamp(refl, 0.0, 0.9) * day);
     }
     emit = radiance;
     lk.coat = open_ ? 0.0 : 1.0;
-    lk.coat_rough = 0.025;
+    lk.coat_rough = 0.025 + 0.1 * dirtD * (0.3 + A);
     lk.coat_n = n;
     // A loggia's rail, glass or painted, in front of the sliding doors.
     if (bay == 1 && y < 1.08) {
@@ -280,7 +356,7 @@ void trim_look(int id, float3 world, float3 ln, float far, float exposure, Facad
         if (hr < 0.45) { float fold = 0.7 + 0.3 * sin(u * 34.0); room = mix(room, paint_of(fract(hr * 9.0)) * 0.7 * fold, 0.9); }
         else if (hr < 0.6) { room = mix(room, float3(0.5, 0.48, 0.42) * (0.8 + 0.2 * step(0.5, fract(world.y * 20.0))), 0.9); }
         base = float3(0.008); rough = 0.05; lk.coat = 1.0; lk.coat_rough = 0.025; lk.coat_n = n;
-        emit = room * al * 0.22;
+        emit = room * al * 0.22 * (1.0 - (0.04 + 0.96 * pow(1.0 - clamp(abs(dot(normalize(f.cam.xyz - world), Nn)), 0.0, 1.0), 5.0)));
         if (id == 17) emit = room * (float3(1.0, 0.85, 0.6) * (0.12 + 0.7 * night / max(exposure, 0.02)) + al * 0.05);
         else if (hash21(float2(cell + 3.0, hr * 40.0)) < 0.3) emit += room * float3(1.0, 0.72, 0.4) * night * 0.8 / max(exposure, 0.02);
     } else if (id == 27) {
@@ -372,6 +448,34 @@ void trim_look(int id, float3 world, float3 ln, float far, float exposure, Facad
     }
     else if (id == 26) { base = float3(0.60, 0.60, 0.57); rough = 0.85; }
     else { base = float3(0.3); rough = 0.8; }
+    // Every fitting that is a material (not glass, brass, rubber) takes the baked tile's grain, relief, cavity and roughness; the colour stays
+    // the fitting's own paint. Plaster, concrete and stone are rough; painted metal and glazed tile are not.
+    int tt = -1; float tsc = 1.0, tk = 0.6;
+    if (id == 7 || id == 8 || id == 41 || id == 42 || id == 46 || id == 35) { tt = 7; tsc = 0.8; tk = 0.5; }
+    else if (id == 12 || id == 13 || id == 14 || id == 15 || id == 16 || id == 24 || id == 40) { tt = 8; tsc = 1.2; tk = 0.5; }
+    else if (id == 9 || id == 21 || id == 22 || id == 25) { tt = 4; tsc = 1.8; tk = 0.8; }
+    else if (id == 26 || id == 44) { tt = 1; tsc = 2.0; tk = 0.6; }
+    else if (id == 45) { tt = 5; tsc = 1.2; tk = 0.8; }
+    else if (id >= 29 && id <= 31) { tt = 2; tsc = 1.6; tk = 0.4; }
+    else if (id == 37 || id == 43) { tt = 6; tsc = 2.6; tk = 0.5; }
+    else if (id == 32) { tt = 3; tsc = 1.2; tk = 0.8; }
+    if (tt >= 0) {
+        bool nl = far < 45.0;
+        Lay L = atl_lay(fm.atlas, fm.atlas_n, tt, uv / tsc, nl);
+        float4 mm = atl_mean[tt];
+        float dd = clamp(dot(L.col, float3(0.3, 0.5, 0.2)) / max(dot(mm.rgb, float3(0.3, 0.5, 0.2)), 1e-3), 0.5, 1.6);
+        base *= mix(1.0, dd, 0.75) * (1.0 - 0.3 * smoothstep(0.35, 0.8, L.cav));
+        if (nl) {
+            rough = mix(rough, L.rough, 0.6);
+            n = normalize(n + (T * L.nxy.x + float3(0, 1, 0) * L.nxy.y) * tk * (1.0 - smoothstep(20.0, 45.0, far)));
+        }
+    }
+    // Dust on every ledge and slab top, held where nothing has washed it off: pale, and rough.
+    if (un.y > 0.7 && id != 6 && id != 17 && id != 27) {
+        float dust = smoothstep(0.7, 0.95, un.y) * (0.45 + 0.55 * noise2(uv * 5.0));
+        base = mix(base, float3(0.46, 0.43, 0.38) * 0.9, dust * 0.4);
+        rough = mix(rough, 0.97, dust * 0.5);
+    }
 }
 
 // Clay roof tiles on a sloping face, courses along the slope's contours, photographed at 2.6 m.
@@ -381,24 +485,28 @@ void roof_tiles(float3 world, float3 ln, float3 eye, float far, float t, FacadeM
     float3 T = normalize(cross(float3(0, 1, 0), ah));
     float3 D = normalize(cross(a, T));
     float2 q = float2(dot(world, T), dot(world, D)) / 2.6;
-    float k = smoothstep(0.35, 0.65, noise2(q * 2.0 + 3.0));
-    float3 c1 = fm.roof.sample(wall_s, q).rgb;
-    float3 c2 = fm.roof.sample(wall_s, float2(q.y, -q.x) * 0.83 + 0.21).rgb;
-    float3 c = mix(c1, c2, k) * (0.85 + 0.3 * t);
-    // Measured off the photographs of Vila Isabel and Méier: weathered clay is brown-red, not orange, with dark grime and a green of moss.
-    float lum = dot(c, float3(0.3, 0.5, 0.2));
-    c = mix(float3(lum), c, 0.62) * float3(0.78, 0.66, 0.60);
-    float grime = noise2(q * 0.9 + 11.0), moss = noise2(q * 2.3 + 3.0);
-    c *= 0.72 + 0.5 * grime;
-    c = mix(c, float3(0.16, 0.17, 0.10), smoothstep(0.66, 0.9, moss) * 0.55);
+    // The baked roof set (clay graded to the measured colour, lichen and run-down dirt in it), two copies, one turned, by a slow noise in
+    // world coordinates, so that the blend does not change at the edges of a face.
+    float k = smoothstep(0.35, 0.65, noise2(world.xz * 0.21 + world.y * 0.13 + 3.0));
+    float2 q2 = float2(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * 0.77 + 0.37;
+    float near_ = 1.0 - smoothstep(30.0, 90.0, far);
+    bool atl = fm.atlas.get_width() > 8;
+    Lay r1, r2;
+    if (atl) { r1 = atl_lay(fm.atlas, fm.atlas_n, 6, q, near_ > 0.01); r2 = atl_lay(fm.atlas, fm.atlas_n, 6, q2, near_ > 0.01); }
+    else { r1.col = float3(0.12, 0.07, 0.05); r1.h = 0.5; r1.nxy = float2(0.0); r1.rough = 0.85; r1.cav = 0.3; r2 = r1; }
+    float3 c = mix(r1.col, r2.col, k) * (0.85 + 0.3 * t);
+    // Whole roofs differ: some are older, some cleaner, some have taken more lichen; a slow world-space noise per roof.
+    float roofage = noise2(world.xz * 0.05 + 17.0);
+    c *= 0.85 + 0.3 * noise2(world.xz * 0.9 + world.y * 0.4);
+    c = mix(c, c * float3(1.15, 1.05, 0.9), roofage);
+    c *= 1.0 - 0.25 * mix(r1.cav, r2.cav, k);
     base = c;
     // Seen along its slope a roof is not a mirror: the tiles' relief hides the sky from it, and their bump would only turn some of the
     // faces towards the light and the rest away (pale pink with dark specks on the slope turned from the eye).
     float facing = smoothstep(0.05, 0.45, dot(a, eye));
-    rough = mix(1.0, 0.7, facing);
+    rough = mix(1.0, mix(r1.rough, r2.rough, k), facing);
     base *= mix(0.8, 1.0, facing);
-    float near_ = 1.0 - smoothstep(30.0, 90.0, far);
-    float3 tn = fm.roof_n.sample(wall_s, q).rgb * 2.0 - 1.0;
+    float2 tnx = mix(r1.nxy, r2.nxy, k); float3 tn = float3(tnx, 0.0);
     n = normalize(n + (T * tn.x + D * tn.y) * 0.9 * near_ * facing);
 }
 """
