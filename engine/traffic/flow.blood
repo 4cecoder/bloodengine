@@ -31,6 +31,8 @@ pub struct Service {
     pub destination: u64 = 0
     pub fare: u64 = 0
     pub shoulder: u64 = 0
+    /// How far to the left of its lane it keeps, to get by something that stands in it.
+    pub dodge: f32 = 0.0
     pub fuel: f32 = 40.0
     pub metres: f32 = 0.0
 }
@@ -214,8 +216,9 @@ priv fn lead(f: Fleet, ix: Index, n: Network, id: u64, lane: u64) -> Lead {
             let z = s.at.z-base.z
             let on = x*e.dx+z*e.dz
             let d = dist+on
-            if on<0.0 || on>e.length || d<=0.0 || be.core.abs(x*e.dz-z*e.dx-offset(e,l))>1.0+s.wide { continue }
-            let gap = d-0.5*length(t.kind)-s.long
+            if on<0.0 || on>e.length || d<=0.0 || be.core.abs(x*e.dz-z*e.dx-offset(e,l)-f.jobs[id].dodge)>1.0+s.wide { continue }
+            // It stops well short of a car that stands there, to have room to steer round it.
+            let gap = d-0.5*length(t.kind)-s.long-(if s.stands() { 5.0 } else { 0.0 })
             if gap<best.gap { best = Lead { gap, speed: be.core.max(0.0,s.vx*e.dx+s.vz*e.dz) } }
         }
         dist += e.length
@@ -227,6 +230,74 @@ priv fn lead(f: Fleet, ix: Index, n: Network, id: u64, lane: u64) -> Lead {
         if r!=0 { l=connection(e,n.edge(r),l) }
     }
     best
+}
+
+/// A car left standing, and not someone on foot, who will move on.
+priv fn Stranger.stands(s: Stranger) -> bool { s.long>1.0 && s.vx*s.vx+s.vz*s.vz<0.1 }
+
+priv fn half_width(k: be.drive.Kind) -> f32 { match k { .Bus => 1.25, .Van | .Ambulance => 1.05, .Moto => 0.4, _ => 0.9 } }
+
+/// How far left of its lane (right if below nought) trip `id` should keep to get by the cars standing in it, and nought if there are
+/// none. None: it can't get by now, for want of room or because of who comes the other way, and has to wait behind them.
+priv fn dodge(f: Fleet, ix: Index, n: Network, id: u64) -> Option<f32> {
+    let t = f.trips[id]
+    let half = half_width(t.kind)
+    let left: f32 = 0.0
+    let right: f32 = 0.0
+    let r = t.route
+    let dist = -t.along
+    let l = t.lane
+    while r!=0 && dist<32.0 {
+        let e = n.edge(r)
+        l = std.num.min(l,e.lanes-1)
+        let base = n.points[e.a]
+        let o = offset(e,l)
+        for s in ix.strangers {
+            if !s.stands() { continue }
+            let x = s.at.x-base.x
+            let z = s.at.z-base.z
+            let on = x*e.dx+z*e.dz
+            let d = dist+on
+            // What it has only just passed, maybe on the stretch before, still counts until its own tail is by.
+            if on<(if r==t.route { -10.0 } else { 0.0 }) || on>e.length || d>32.0 || d< -(s.long+0.5*length(t.kind)+1.0) { continue }
+            let side = x*e.dz-z*e.dx-o
+            let room = s.wide+half+0.4
+            if be.core.abs(side)>=room { continue }
+            if side<=0.0 { left = be.core.max(left,side+room) } else { right = be.core.min(right,side-room) }
+        }
+        dist += e.length
+        let path = n.paths[r]
+        r = path.tail
+        if r!=0 { l = connection(e,n.edge(r),l) }
+    }
+    if left==0.0 && right==0.0 { return .Some(0.0) }
+    if left>0.0 && right<0.0 || left>3.2 || right< -1.2 { return .None }
+    let shift = left+right
+    // Already on its way round: the others wait.
+    if f.jobs[id].dodge!=0.0 { return .Some(shift) }
+    let e = n.edge(t.route)
+    let base = n.points[e.a]
+    let to = offset(e,t.lane)+shift
+    let from = offset(e,t.lane)
+    for b in f.bodies {
+        if b.id==id || f.trips[b.id].parked { continue }
+        let x = b.car.x-base.x
+        let z = b.car.z-base.z
+        let d = x*e.dx+z*e.dz-t.along
+        let side = x*e.dz-z*e.dx
+        if be.core.abs(side-to)>half+half_width(f.trips[b.id].kind)+0.2 { continue }
+        let way = be.core.sin(b.car.yaw)*e.dx+be.core.cos(b.car.yaw)*e.dz
+        if way<0.0 && d> -4.0 && d<48.0 { return .None }
+        if way>=0.0 && d> -14.0 && d<8.0 && be.core.abs(side-from)>1.2 { return .None }
+    }
+    for s in ix.strangers {
+        if s.stands() || s.long<1.0 { continue }
+        let x = s.at.x-base.x
+        let z = s.at.z-base.z
+        let d = x*e.dx+z*e.dz-t.along
+        if d> -4.0 && d<48.0 && be.core.abs(x*e.dz-z*e.dx-to)<half+s.wide+0.2 { return .None }
+    }
+    .Some(shift)
 }
 
 priv fn change(f: Fleet, ix: Index, n: Network, id: u64, limit: f32, accel: f32) -> u64 {
@@ -331,10 +402,11 @@ pub fn Fleet.focus(mut f: Fleet, n: Network, p: Point, radius: f32) {
     }
 }
 
-priv fn local_step(mut car: be.drive.Car, n: Network, t: Trip, acc: f32, rain: f32, shoulder: u64, controls: [be.drive.Input]) -> f32 {
+priv fn local_step(mut car: be.drive.Car, n: Network, t: Trip, acc: f32, rain: f32, shoulder: u64, dodge: f32, controls: [be.drive.Input]) -> f32 {
     let aim = target(n,t,6.0+0.7*t.speed)
     let e = n.edge(t.route)
     if shoulder>0 { aim.x -= 2.7*e.dz; aim.z += 2.7*e.dx }
+    aim.x += dodge*e.dz; aim.z -= dodge*e.dx
     let start_x = car.x
     let start_z = car.z
     for k in 0..12u64 {
@@ -401,6 +473,11 @@ priv fn Fleet.update(mut f: Fleet, n: Network, mut ix: Index, wet: f32, manual: 
         let job = f.jobs[i]
         let e = n.edge(t.route)
         let limit = e.limit*(1.0-0.26*rain)*(if t.urgent { 1.2 } else { 1.0-0.13*t.driver.caution })
+        if i!=manual && !ix.strangers.is_empty() {
+            job.dodge = dodge(f,ix,n,i) ?? 0.0
+            f.jobs[i].dodge = job.dodge
+            if job.dodge!=0.0 { limit = be.core.min(limit,7.0) }
+        } else if job.dodge!=0.0 { job.dodge = 0.0; f.jobs[i].dodge = 0.0 }
         let ahead = lead(f,ix,n,i,t.lane)
         let a = idm(t.driver,t.speed,limit,ahead.gap,ahead.speed)
         if job.cooldown>0 {
@@ -410,7 +487,7 @@ priv fn Fleet.update(mut f: Fleet, n: Network, mut ix: Index, wet: f32, manual: 
                 if ix.local[i]<count { f.bodies[ix.local[i]].car.cabin.indicator = 0 }
             }
         }
-        if f.tick%5==i%5 && i!=manual {
+        if f.tick%5==i%5 && i!=manual && job.dodge==0.0 {
             let lane = change(f,ix,n,i,limit,a)
             if lane!=t.lane {
                 let signal: i32 = if lane<t.lane { -1 } else { 1 }
@@ -452,12 +529,12 @@ priv fn Fleet.update(mut f: Fleet, n: Network, mut ix: Index, wet: f32, manual: 
                 let p = position(n,t)
                 distance = (f.bodies[k].car.x-p.x)*e.dx+(f.bodies[k].car.z-p.z)*e.dz
             } else {
-                distance = local_step(mut f.bodies[k].car,n,t,a,rain,job.shoulder,if i==manual { controls } else { controls[0..0] })
+                distance = local_step(mut f.bodies[k].car,n,t,a,rain,job.shoulder,job.dodge,if i==manual { controls } else { controls[0..0] })
             }
             speed = be.core.max(0.0,f.bodies[k].car.speed)
         }
         t.speed = speed
-        let desired = offset(e,t.lane)-(if job.shoulder>0 { 2.7 } else { 0.0 })
+        let desired = offset(e,t.lane)-(if job.shoulder>0 { 2.7 } else { 0.0 })+job.dodge
         t.lateral += be.core.clamp(desired-t.lateral,-0.26,0.26)
         if distance>=remaining && e.junction { ix.owner[e.b] = i }
         progress(mut t,n,distance)
