@@ -19,16 +19,20 @@ Ramp (one lane, 3.0 to 3.6 m wide, limit 25 or more) and Rail (none mapped) have
 
 `blood test -k "town.the decks"` (apps/town/conflicts.blood) lists every pair of decks that cross or run together, and decks against parcels. Fixes by rule, in `design_bridges` (apps/town/culverts.blood): parallel decks of one real bridge are merged and a footway mapped beside a road deck is joined to it (apps/town/tidy.blood); where a deck crosses over another on a different layer with too little room it is raised (up to three passes); piers keep off other decks (`Roads.add_deck`); an own-culvert deck that runs along a survey deck is dropped.
 
-Counts, before (merged tree) and after:
+Counts, before (the tidy, raise and pier rules switched off) and after, both under today's definitions of the checks (the earlier table used the first definitions, which counted same-layer pairs in check 1 and a looser footprint in check 3):
 
 | Check | Before | After |
 | --- | --- | --- |
-| 1 crossing at one height on differing layers | 31 of 45 | 1 of 39 |
-| 2 headroom | 14 of 14 | 11 of 39 |
-| 3 doubled decks | 39 of 43 | 16 of 21 |
-| 4 pavement bridged on its own | 3 of 5 | 2 of 3 |
-| 5 pier on another deck | 52 of 821 | 40 of 750 |
-| 6 deck through a building | 17 of 234 | 16 (parcels) |
+| 1 crossing at one height, layers differ | 4 of 8 | 1 of 8 |
+| 1b same layer at one height (junctions, informational) | 23 of 33 | 18 of 31 |
+| 1 old definition (1 + 1b) | 27 | 19 |
+| 2 headroom | 18 of 41 | 11 of 39 |
+| 3 doubled decks (0.6 of touching) | 30 of 33 | 13 of 16 |
+| 3b side by side, 0.6 to 0.9 (informational) | 41 of 45 | 16 of 21 |
+| 3 old definition (3 + 3b) | 71 | 29 |
+| 4 pavement bridged on its own | 1 of 1 | 0 of 0 |
+| 5 pier on another deck | 48 of 840 | 40 of 750 |
+| 6 deck through a building | 16 | 16 (parcels) |
 
 Audit (a to g, `blood test -k "town.the audit"`): a 1929 to 1926, b 28 to 17, c 50054 to 49989, d 62 (unchanged), e 3313 to 3265, f 12, g 1929 to 1926.
 
