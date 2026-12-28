@@ -3,7 +3,7 @@
 A multiplayer-first 3D engine in [Blood](https://github.com/anomalyco/blood), and the game it's for: an ordinary-looking city where
 you can't tell who is a player. No HUD, no hand-holding, no fast travel. Read [docs/ROADMAP.md](docs/ROADMAP.md) before choosing work.
 One permanent map: Rio around Barra da Tijuca, with a hospital on the mountain (`assets/world/hospital.txt`) as the showpiece and
-Windsor Tower second. The seed varies people and situations, never the map.
+Windsor Tower second and the BarraShopping mall third. The seed varies people and situations, never the map.
 
 ## Two buildings, two places: never mix them up
 
@@ -14,6 +14,9 @@ Windsor Tower second. The seed varies people and situations, never the map.
 | What stands round it | The garages, lots, roads and buildings of its own campus, which move with it as one piece | Its real neighbours in Barra |
 | Work on it | First | Second |
 | Files | `assets/world/hospital.txt`, `assets/world/grounds.txt` | `assets/world/windsor.txt`, made by `tools/world/windsor.py` |
+
+The third is **BarraShopping**, the mall on Avenida das Américas in Barra. Like Windsor Tower it stays where it really is, about 3.9 km
+west of the origin (`assets/world/mall.txt`, `tools/world/mall.py`).
 
 - The hospital never stands on or replaces Windsor Tower, and neither borrows the other's rooms, looks or neighbours.
 - `hospital.txt` and `grounds.txt` are in the hospital's own metres: (0, 0) there is a corner of the hospital, not the map's origin.
