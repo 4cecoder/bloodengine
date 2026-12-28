@@ -27,3 +27,9 @@ No palm: Poly Haven has no CC0 palm model (only a palm bark texture), so palms s
 `tools/scan/picture.py`. Used for the trunks of the engine's own palms. No CC0 palm model exists; fronds are the engine's geometry.
 
 `tools/scan/plant.py FILE --check` tests a shipped `.plant`: no wood hangs from nothing and every leaf stalk is on wood.
+
+## Worn metal
+
+`metal_rust.pic`, `metal_rust_nr.pic`: Poly Haven "Rust Coarse 01" (CC0), 1k colour, normal (OpenGL) and roughness, made with
+`tools/scan/picture.py` at 512 wide; the second picture packs the normal's x and y in red and green and roughness in blue. Used by
+`wear_to_metal` and `steel_look` in `engine/render/shaders.blood` for rust and bare steel on cars, and meant for gates, poles and shutters.
