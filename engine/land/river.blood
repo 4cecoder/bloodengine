@@ -1,0 +1,290 @@
+namespace be.land
+
+/// Rivers as one network: every drainage cell with at least `RIVER_AREA` m2 upstream is a node, and each joins the node
+/// downstream of it. Positions are smoothed over the tree (so confluences share their point), the water level only ever falls
+/// downstream, width grows with the catchment, and the bed is carved into the height function (`Terrain.height`), so that
+/// walking, driving and the drawn ground and water all agree.
+pub const RIVER_AREA: f32 = 90000.0
+priv const BANK_SLOPE: f32 = 0.7
+priv const BANK_REACH: f32 = 7.0
+priv const BUCKET: f32 = 32.0
+priv const BUCKETS: u64 = 376
+priv const NONE: u64 = 0xffffffffffff
+
+pub struct Channels {
+    pub x: Vec<f32> = []
+    pub z: Vec<f32> = []
+    /// Water level, metres: never rises going downstream.
+    pub level: Vec<f32> = []
+    /// Half the water's width, and its depth at the middle.
+    pub half: Vec<f32> = []
+    pub depth: Vec<f32> = []
+    pub area: Vec<f32> = []
+    /// The node downstream, or `NONE`.
+    pub down: Vec<u64> = []
+    priv offset: Vec<u32> = []
+    priv list: Vec<u32> = []
+}
+
+pub fn river_width(area: f32) -> f32 { 1.6 + 0.0055 * std.f32.sqrt(area) }
+pub fn river_depth(width: f32) -> f32 { be.core.clamp(0.22 + 0.07 * width, 0.3, 2.4) }
+
+priv fn bucket(x: f32, z: f32) -> u64 {
+    let a = be.core.clamp(be.core.floor(x / BUCKET) + 188.0, 0.0, 375.0).to_u64()
+    let b = be.core.clamp(be.core.floor(z / BUCKET) + 188.0, 0.0, 375.0).to_u64()
+    b * BUCKETS + a
+}
+
+/// Builds the network from the drainage reaches. Needs the raw ground height, so call it before sites are attached.
+pub fn Terrain.channels(t: Terrain) -> Channels {
+    let c = Channels {}
+    let index: Map<u64, u64> = Map.new()
+    for i in 0..t.reaches {
+        let r = t.reach(i)
+        if r.area_m2 < RIVER_AREA || r.from.y < 0.45 { continue }
+        let a = cell(r.from.x, r.from.z)
+        let b = cell(r.to.x, r.to.z)
+        let ia = index.lookup(a) ?? {
+            c.x.push(r.from.x); c.z.push(r.from.z); c.area.push(r.area_m2); c.down.push(NONE)
+            index.insert(a, c.x.len() - 1)
+            c.x.len() - 1
+        }
+        let ib = index.lookup(b) ?? {
+            c.x.push(r.to.x); c.z.push(r.to.z); c.area.push(r.area_m2); c.down.push(NONE)
+            index.insert(b, c.x.len() - 1)
+            c.x.len() - 1
+        }
+        c.down[ia] = ib
+        if c.area[ib] < r.area_m2 { c.area[ib] = r.area_m2 }
+    }
+    let n = c.x.len()
+    // Smooth the staircase of cells over the tree, so that two streams meeting share one point.
+    for _ in 0..7 {
+        let sx: Vec<f32> = Vec.filled(n, 0.0)
+        let sz: Vec<f32> = Vec.filled(n, 0.0)
+        let up: Vec<f32> = Vec.filled(n, 0.0)
+        for i in 0..n { let d = c.down[i]; if d != NONE { sx[d] += c.x[i]; sz[d] += c.z[i]; up[d] += 1.0 } }
+        let nx: Vec<f32> = Vec.filled(n, 0.0)
+        let nz: Vec<f32> = Vec.filled(n, 0.0)
+        for i in 0..n {
+            let d = c.down[i]
+            // Mouths and nodes beside the sea stay where they are.
+            if d == NONE || t.raw(c.x[i], c.z[i]) < 0.8 { nx[i] = c.x[i]; nz[i] = c.z[i]; continue }
+            let wu = up[i]
+            let ax = if wu > 0.0 { sx[i] / wu } else { c.x[i] }
+            let az = if wu > 0.0 { sz[i] / wu } else { c.z[i] }
+            let k = if wu > 0.0 { 1.0 } else { 0.0 }
+            nx[i] = (2.0 * c.x[i] + c.x[d] + k * ax) / (3.0 + k)
+            nz[i] = (2.0 * c.z[i] + c.z[d] + k * az) / (3.0 + k)
+        }
+        c.x = nx
+        c.z = nz
+    }
+    // Level: the lowest ground near the node, then never higher than anything upstream.
+    let low: Vec<f32> = []
+    for i in 0..n {
+        let h = be.core.min(t.raw(c.x[i], c.z[i]), be.core.min(be.core.min(t.raw(c.x[i] + STEP, c.z[i]), t.raw(c.x[i] - STEP, c.z[i])), be.core.min(t.raw(c.x[i], c.z[i] + STEP), t.raw(c.x[i], c.z[i] - STEP))))
+        low.push(be.core.max(h - 0.05, 0.0))
+    }
+    c.level = low.clone()
+    c.half = Vec.filled(n, 0.0)
+    c.depth = Vec.filled(n, 0.0)
+    // Upstream before downstream: a node waits for every node that drains into it.
+    let waiting: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n { if c.down[i] != NONE { waiting[c.down[i]] += 1 } }
+    let ready: Vec<u64> = []
+    for i in 0..n { if waiting[i] == 0 { ready.push(i) } }
+    while !ready.is_empty() {
+        let i = ready.pop() ?? break
+        c.half[i] = be.core.max(c.half[i], 0.5 * river_width(c.area[i]))
+        let d = c.down[i]
+        if d == NONE { continue }
+        let run = std.f32.sqrt((c.x[i] - c.x[d]) * (c.x[i] - c.x[d]) + (c.z[i] - c.z[d]) * (c.z[i] - c.z[d]))
+        let drop = be.core.max(c.level[i] - 0.0015 * run, 0.0)
+        if c.level[d] > drop { c.level[d] = drop }
+        if c.half[d] < c.half[i] { c.half[d] = c.half[i] }
+        waiting[d] -= 1
+        if waiting[d] == 0 { ready.push(d) }
+    }
+    for i in 0..n { c.depth[i] = river_depth(2.0 * c.half[i]) }
+    // The bucket lists: each segment is in every bucket within its reach.
+    let counts: Vec<u32> = Vec.filled(BUCKETS * BUCKETS + 1, 0)
+    for pass in 0..2u64 {
+        if pass == 1 {
+            let sum: u32 = 0
+            for i in 0..counts.len() { let v = counts[i]; counts[i] = sum; sum += v }
+            c.offset = counts.clone()
+            c.list = Vec.filled(sum.to_u64(), 0)
+            for i in 0..counts.len() { counts[i] = 0 }
+        }
+        for i in 0..n {
+            let d = c.down[i]
+            if d == NONE { continue }
+            let reach = be.core.max(c.half[i], c.half[d]) + BANK_REACH + 1.0
+            let lo_x = be.core.min(c.x[i], c.x[d]) - reach
+            let hi_x = be.core.max(c.x[i], c.x[d]) + reach
+            let lo_z = be.core.min(c.z[i], c.z[d]) - reach
+            let hi_z = be.core.max(c.z[i], c.z[d]) + reach
+            let a0 = be.core.clamp(be.core.floor(lo_x / BUCKET) + 188.0, 0.0, 375.0).to_u64()
+            let a1 = be.core.clamp(be.core.floor(hi_x / BUCKET) + 188.0, 0.0, 375.0).to_u64()
+            let b0 = be.core.clamp(be.core.floor(lo_z / BUCKET) + 188.0, 0.0, 375.0).to_u64()
+            let b1 = be.core.clamp(be.core.floor(hi_z / BUCKET) + 188.0, 0.0, 375.0).to_u64()
+            for b in b0..=b1 { for a in a0..=a1 {
+                let at = b * BUCKETS + a
+                if pass == 0 { counts[at] += 1 } else {
+                    c.list[c.offset[at].to_u64() + counts[at].to_u64()] = i.to_u32()
+                    counts[at] += 1
+                }
+            } }
+        }
+    }
+    c
+}
+
+/// Where a point is in the channel: distance from the middle line, the water level, half width and depth there, and the
+/// node upstream and downstream with how far along.
+@derive(Copy)
+pub struct Near { pub r: f32, pub level: f32, pub half: f32, pub depth: f32, pub from: u64, pub to: u64, pub along: f32 }
+
+/// The nearest stretch of river within reach of the point, if any.
+pub fn Channels.near(c: Channels, x: f32, z: f32) -> Option<Near> {
+    if c.list.is_empty() { return .None }
+    let at = bucket(x, z)
+    let best: Option<Near> = .None
+    let far: f32 = 1.0e9
+    for k in c.offset[at]..c.offset[at + 1] {
+        let i = c.list[k.to_u64()].to_u64()
+        let d = c.down[i]
+        let ax = c.x[i]
+        let az = c.z[i]
+        let bx = c.x[d] - ax
+        let bz = c.z[d] - az
+        let len2 = be.core.max(bx * bx + bz * bz, 1.0e-4)
+        let s = be.core.clamp(((x - ax) * bx + (z - az) * bz) / len2, 0.0, 1.0)
+        let dx = x - ax - bx * s
+        let dz = z - az - bz * s
+        let r = std.f32.sqrt(dx * dx + dz * dz)
+        if r < far {
+            far = r
+            best = .Some(Near { r, level: be.core.lerp(c.level[i], c.level[d], s), half: be.core.lerp(c.half[i], c.half[d], s),
+                depth: be.core.lerp(c.depth[i], c.depth[d], s), from: i, to: d, along: s })
+        }
+    }
+    match best { .Some(b) => if b.r < b.half + BANK_REACH { best } else { .None }, .None => .None }
+}
+
+priv fn smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = be.core.max(k - be.core.abs(a - b), 0.0) / k
+    be.core.min(a, b) - h * h * k * 0.25
+}
+
+/// The ground with the river bed cut into it: a parabolic bed under the water, banks rising at 1 in 1.4 to meet the land.
+pub fn Near.carve(n: Near, ground: f32) -> f32 {
+    let cut = if n.r <= n.half {
+        let u = n.r / n.half
+        n.level - n.depth * (1.0 - u * u)
+    } else {
+        n.level + (n.r - n.half) * BANK_SLOPE
+    }
+    let fade = be.core.smoothstep(n.half + BANK_REACH, n.half + BANK_REACH - 3.0, n.r)
+    let low = if n.r <= n.half { be.core.min(ground, cut) } else { smin(ground, cut, 0.45) }
+    be.core.lerp(ground, be.core.min(low, ground), fade)
+}
+
+/// One strip of water for the card, in the survey's own metres. Per vertex: `flow` is (east, south) velocity, across from -1 to 1
+/// over the water (more beyond it, over the banks), and the depth; `extra` is turbulence, tea (0 clear, 1 brown), and two spare.
+pub struct Ribbon {
+    pub positions: Vec<be.core.Vec3> = []
+    pub flow: Vec<f32> = []
+    pub extra: Vec<f32> = []
+    pub indices: Vec<u32> = []
+}
+
+priv const ACROSS: u64 = 13
+
+/// Water speed in m/s from the fall of the level: Manning's equation with a roughness of 0.05 and the hydraulic radius a third of
+/// the depth, capped, and never still.
+pub fn stream_speed(slope: f32, depth: f32) -> f32 {
+    be.core.clamp(be.core.pow(be.core.max(depth * 0.5, 0.05), 0.6667) / 0.05 * std.f32.sqrt(be.core.max(slope, 0.0)), 0.25, 5.0)
+}
+
+/// Every river from its source to the sea as strips, one for each stretch that has no branch joining it from the side (a stream
+/// ends at the edge of the river it joins). `keep` says whether a point is wanted (not inside an engineered site).
+pub fn Terrain.ribbons(t: Terrain) -> Ribbon {
+    let c = t.rivers
+    let n = c.x.len()
+    let r = Ribbon {}
+    // The main stem into each node is the upstream one with the biggest catchment.
+    let main: Vec<u64> = Vec.filled(n, NONE)
+    for i in 0..n {
+        let d = c.down[i]
+        if d == NONE { continue }
+        if main[d] == NONE || c.area[main[d]] < c.area[i] { main[d] = i }
+    }
+    for s in 0..n {
+        // A strip starts where nothing upstream continues into the node as the main stem.
+        if main[s] != NONE { continue }
+        let path: Vec<u64> = [s].to_vec()
+        let i = s
+        let joins: u64 = NONE
+        while true {
+            let d = c.down[i]
+            if d == NONE { break }
+            if main[d] != i { joins = d; break }
+            path.push(d)
+            i = d
+        }
+        // Tributaries stop short of the river they join, inside its width.
+        let pos: Vec<be.core.Vec3> = []
+        let half: Vec<f32> = []
+        let lev: Vec<f32> = []
+        for p in path { pos.push(be.core.Vec3.new(c.x[p], c.level[p], c.z[p])); half.push(c.half[p]); lev.push(c.level[p]) }
+        if joins != NONE {
+            let last = path[path.len() - 1]
+            let dx = c.x[joins] - c.x[last]
+            let dz = c.z[joins] - c.z[last]
+            let len = be.core.max(std.f32.sqrt(dx * dx + dz * dz), 0.01)
+            let stop = be.core.min(len, be.core.max(len - 0.85 * c.half[joins], 0.0))
+            pos.push(be.core.Vec3.new(c.x[last] + dx / len * stop, c.level[joins] + (c.level[last] - c.level[joins]) * (1.0 - stop / len), c.z[last] + dz / len * stop))
+            half.push(be.core.lerp(c.half[last], c.half[joins], stop / len))
+            lev.push(pos[pos.len() - 1].y)
+        }
+        if pos.len() < 2 { continue }
+        let first = r.positions.len().to_u32()
+        for k in 0..pos.len() {
+            let a = pos[if k == 0 { 0 } else { k - 1 }]
+            let b = pos[if k + 1 == pos.len() { k } else { k + 1 }]
+            let tx = b.x - a.x
+            let tz = b.z - a.z
+            let tl = be.core.max(std.f32.sqrt(tx * tx + tz * tz), 1.0e-3)
+            let (dx, dz) = (tx / tl, tz / tl)
+            let slope = be.core.max((a.y - b.y) / tl, 0.0)
+            let w = half[k]
+            let depth_mid = river_depth(2.0 * w)
+            let speed = stream_speed(slope, depth_mid)
+            let turb = be.core.smoothstep(0.035, 0.14, slope)
+            let tea = be.core.saturate((lev[k] - 5.0) / 30.0)
+            for j in 0..ACROSS {
+                let u = (j.to_f32() / (ACROSS - 1).to_f32() * 2.0 - 1.0) * 1.35
+                let px = pos[k].x - dz * u * w
+                let pz = pos[k].z + dx * u * w
+                let bed = t.height(px, pz)
+                let wet = if t.on_site(px, pz) { 0.0 } else { be.core.max(lev[k] - bed, 0.0) }
+                r.positions.push(be.core.Vec3.new(px, lev[k], pz))
+                r.flow.push(dx * speed); r.flow.push(dz * speed); r.flow.push(u / 1.35 * 1.35); r.flow.push(wet)
+                r.extra.push(turb); r.extra.push(tea); r.extra.push(w); r.extra.push(0.0)
+            }
+        }
+        for k in 0..pos.len() - 1 {
+            for j in 0..ACROSS - 1 {
+                let a = first + (k * ACROSS + j).to_u32()
+                let b = a + 1
+                let cc = a + ACROSS.to_u32()
+                let dd = cc + 1
+                r.indices.push(a); r.indices.push(cc); r.indices.push(b)
+                r.indices.push(b); r.indices.push(cc); r.indices.push(dd)
+            }
+        }
+    }
+    r
+}

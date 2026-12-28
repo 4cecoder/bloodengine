@@ -1,0 +1,166 @@
+/// Running water: ribbons of surface that lie in the ground the land has cut for them. The card moves the ripples along the flow
+/// (two layers of them, cross-faded, so that they never stretch), shows the bed through shallow water and fades it into green or
+/// brown with depth, and puts white water behind stones and where the bed falls steeply. Original code; the cross-fade of two
+/// advected layers is the flow-map method of Vlachos, "Water Flow in Portal 2" (SIGGRAPH 2010), with procedural ripples.
+namespace be.render
+
+/// A strip of running water, in the scene's own metres. See `be.land.Ribbon` for what each vertex says.
+@derive(Copy)
+pub struct River {
+    pub vertices: u32
+    pub indices: u32
+    priv positions: be.gfx.Buffer
+    priv flow: be.gfx.Buffer
+    priv extra: be.gfx.Buffer
+    priv index_buffer: be.gfx.Buffer
+    /// A ball round it, so that rivers out of view cost nothing.
+    pub ball: (be.core.Vec3, f32)
+}
+
+pub fn River.new(positions: [be.core.Vec3], flow: [f32], extra: [f32], indices: [u32]) -> River needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if positions.len() == 0 || flow.len() != positions.len() * 4 || extra.len() != positions.len() * 4 || indices.len() == 0 || indices.len() % 3 != 0 {
+        fail be.gfx.GpuError { why: "a river needs four numbers of flow and of extras for each vertex, and whole triangles" }
+    }
+    let p = be.gfx.Gpu.buffer(positions.len() * 12, false)?
+    let f = be.gfx.Gpu.buffer(flow.len() * 4, false)?
+    let e = be.gfx.Gpu.buffer(extra.len() * 4, false)?
+    let ib = be.gfx.Gpu.buffer(indices.len() * 4, false)?
+    be.gfx.Gpu.write_vec3(p, 0, positions)?
+    be.gfx.Gpu.write_f32(f, 0, flow)?
+    be.gfx.Gpu.write_f32(e, 0, extra)?
+    be.gfx.Gpu.write_u32(ib, 0, indices)?
+    River { vertices: positions.len().to_u32(), indices: indices.len().to_u32(), positions: p, flow: f, extra: e, index_buffer: ib, ball: ball_of(positions) }
+}
+
+pub fn River.free(r: River) needs { be.gfx.Gpu } {
+    be.gfx.Gpu.free_buffer(r.positions)
+    be.gfx.Gpu.free_buffer(r.flow)
+    be.gfx.Gpu.free_buffer(r.extra)
+    be.gfx.Gpu.free_buffer(r.index_buffer)
+}
+
+fn River.draw(r: River) needs { be.gfx.Gpu } {
+    be.gfx.Gpu.set_vertices(0, r.positions, 0)
+    be.gfx.Gpu.set_vertices(1, r.flow, 0)
+    be.gfx.Gpu.set_vertices(2, r.extra, 0)
+    be.gfx.Gpu.draw(r.index_buffer, 0, r.indices)
+}
+
+pub const RIVER_MSL: str = """
+struct RIn { float3 pos [[attribute(0)]]; float4 a [[attribute(1)]]; float4 b [[attribute(2)]]; };
+struct ROut { float4 clip [[position]]; float3 world; float4 a; float4 b; };
+
+vertex ROut vs_river(RIn v [[stage_in]], constant Frame& f [[buffer(4)]]) {
+    ROut o;
+    float3 w = v.pos;
+    // The coarse ground far off can't show a bed a few metres wide, so the water is drawn a little nearer along the line of
+    // sight, which changes its depth but not where it appears.
+    float away = distance(w, f.cam.xyz);
+    w += normalize(f.cam.xyz - w) * min(0.04 * away, 24.0);
+    w.y += 0.02;
+    o.world = w;
+    o.clip = f.view_proj * float4(w, 1.0);
+    o.a = v.a; o.b = v.b;
+    return o;
+}
+
+// Ripples in the frame of the flow: x along it, stretched, y across. Returns the surface's slope there.
+float2 ripple_slope(float2 q, float turb) {
+    float2 e = float2(0.12, 0.0);
+    float2 p = q * float2(0.5, 1.0) * 1.5;
+    float h0 = noise2(p) * 0.6 + noise2(p * 2.7 + 5.1) * 0.3 + noise2(p * 4.1 + 11.3) * (0.05 + 0.3 * turb);
+    float hx = noise2(p + e.xy) * 0.6 + noise2((p + e.xy) * 2.7 + 5.1) * 0.3 + noise2((p + e.xy) * 4.1 + 11.3) * (0.05 + 0.3 * turb);
+    float hy = noise2(p + e.yx) * 0.6 + noise2((p + e.yx) * 2.7 + 5.1) * 0.3 + noise2((p + e.yx) * 4.1 + 11.3) * (0.05 + 0.3 * turb);
+    return float2(hx - h0, hy - h0) / e.x;
+}
+
+fragment float4 fs_river(ROut in [[stage_in]], constant Frame& f [[buffer(0)]], constant float4& tm [[buffer(1)]],
+                         depth2d<float> map [[texture(0)]], texture2d<float> heaven [[texture(3)]]) {
+    float depth = in.a.w;
+    float edge = smoothstep(0.0, 0.07, depth);
+    if (edge <= 0.0) discard_fragment();
+    float2 flow = in.a.xy;
+    float speed = length(flow);
+    float2 dir = flow / max(speed, 1e-3), perp = float2(-dir.y, dir.x);
+    float turb = in.b.x, tea = in.b.y;
+    float away = distance(in.world, f.cam.xyz);
+    float t = tm.x;
+
+    // Two layers of ripples carried by the flow, each fading out as the other fades in.
+    const float T = 1.3;
+    float2 slope = float2(0.0);
+    for (int i = 0; i < 2; i++) {
+        float ph = fract(t / T + 0.5 * float(i));
+        float w = 1.0 - abs(2.0 * ph - 1.0);
+        float2 p = in.world.xz - flow * ph * T + float(i) * 17.3;
+        float2 q = float2(dot(p, dir), dot(p, perp));
+        slope += ripple_slope(q, turb) * w;
+    }
+    float amp = (0.010 + 0.05 * turb + 0.004 * speed) * (1.0 - smoothstep(30.0, 160.0, away) * 0.9);
+    float2 g = slope * amp;
+    float3 n = normalize(float3(-(dir.x * g.x + perp.x * g.y), 1.0, -(dir.y * g.x + perp.y * g.y)));
+    float3 v = normalize(f.cam.xyz - in.world), l = f.sun_dir.xyz;
+    float ndv = max(dot(n, v), 1e-3);
+    float fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+
+    // What it mirrors: the sky, and the sun as a glitter that follows the ripples.
+    float3 r = reflect(-v, n);
+    float3 up_r = normalize(float3(r.x, max(r.y, 0.02), r.z));
+    float3 mirrored = f.screen.w > 0.0 ? sky_at(up_r, heaven).rgb : sky_glow(up_r, f);
+    float3 h = normalize(l + v);
+    float ndh = saturate(dot(n, h));
+    float rough = 0.22 + 0.12 * turb;
+    float a2 = rough * rough * rough * rough;
+    float dd = a2 / (PI * pow(ndh * ndh * (a2 - 1.0) + 1.0, 2.0));
+    float3 glitter = f.sun_color.rgb * min(dd * 0.25, 12.0) * saturate(l.y * 4.0);
+
+    // What it is made of: green in the open, tea in the hills, and more of either the deeper it is.
+    float3 clear = float3(0.025, 0.17, 0.12), brown = float3(0.12, 0.055, 0.015);
+    float3 body = mix(clear, brown, tea);
+    float3 lit = ambient_light(float3(0, 1, 0), f) * 0.9 + f.sun_color.rgb * 0.12 * saturate(l.y);
+    float kappa = mix(3.6, 5.5, tea);
+    float a_body = (1.0 - exp(-depth * kappa)) * edge;
+
+    // White water: turbulence, shallows over stones, and the wake behind each stone.
+    float foam = 0.0;
+    float2 cellp = in.world.xz / 2.2;
+    float2 base = floor(cellp);
+    float stone = 0.0;
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+        float2 c = base + float2(i, j);
+        float k = hash21(c + 3.7);
+        if (k < 0.45 || depth > 1.1) continue;
+        float2 at = (c + float2(hash21(c + 9.1), hash21(c + 21.9))) * 2.2;
+        float rad = 0.12 + 0.28 * hash21(c + 5.3);
+        float2 d = in.world.xz - at;
+        float along = dot(d, dir), across = dot(d, perp);
+        float m = length(d);
+        float shallow = smoothstep(1.1, 0.3, depth);
+        stone = max(stone, smoothstep(rad, rad * 0.85, m) * smoothstep(0.7, 0.2, depth) * (0.6 + 0.4 * k));
+        foam = max(foam, smoothstep(rad + 0.22, rad, m) * 0.8 * shallow);
+        float wake = step(0.0, along) * exp(-along * 0.55 / (0.4 + speed * 0.3)) * exp(-across * across / (0.03 + 0.012 * along)) * shallow;
+        foam = max(foam, wake * 0.9);
+    }
+    float streak = noise2(float2(dot(in.world.xz, dir) - t * speed * 0.8, dot(in.world.xz, perp) * 3.0) * 2.0);
+    foam = max(foam, turb * smoothstep(0.35, 0.8, streak + 0.25 * turb) );
+    float fine = noise2(in.world.xz * 4.0 + t * 0.4);
+    foam *= smoothstep(0.2, 0.6, fine + foam * 0.5);
+    // A line of froth where it laps the bank.
+    foam = max(foam, (1.0 - smoothstep(0.03, 0.14, depth)) * 0.25 * smoothstep(0.35, 0.65, fine));
+    foam = saturate(foam) * edge;
+
+    float3 skyl = ambient_light(float3(0, 1, 0), f);
+    float3 foam_c = float3(0.9, 0.93, 0.95) * (skyl * 0.9 + f.sun_color.rgb * 0.25 * saturate(l.y)) * 1.1;
+    float a1 = 1.0 - (1.0 - a_body) * (1.0 - fres * edge);
+    float3 p1 = fres * edge * mirrored + (1.0 - fres * edge) * a_body * body * lit + glitter * edge * fres * 4.0;
+    // The foam is over all of that, and a stone over the foam.
+    float af = foam;
+    float3 p2 = foam_c * af + p1 * (1.0 - af);
+    float a2_ = af + a1 * (1.0 - af);
+    float3 stone_c = float3(0.17, 0.15, 0.13) * (skyl + f.sun_color.rgb * 0.3 * saturate(dot(n, l))) ;
+    p2 = stone_c * stone + p2 * (1.0 - stone);
+    a2_ = stone + a2_ * (1.0 - stone);
+    float3 c = fog(p2 / max(a2_, 1e-3), in.world, f, heaven);
+    return float4(finish(c, in.clip.xy, f), a2_);
+}
+"""
