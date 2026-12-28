@@ -173,9 +173,7 @@ differ in how tall the forehead is. The test `the hairline of an adult is four f
 25 to 45 and a mean within 0.5 cm of 8 cm. Measured on those heads after fitting: 6.9 to 8.6 cm, mean 7.9. Before fitting they measured 6.4 to 9.3 cm, mean 7.8.
 
 **Vault height.** The model's crown stands about 11 cm above the eye line (the top of the head is `0.09 m` from the head's centre, which is
-6 mm below the eyes, and the highest vertex is 11 to 12.5 cm over the eyes). Published head heights: eye height standing against stature
-differs by about 11 to 13 cm in adults (men's stature 1756 mm against eye height 1628 mm, women's 1626 against 1515, as remembered from the ANSUR
-tables: to be re-read from the source before anyone leans on them). So the vault is in range, not low; what makes a front view read as bald is the
+6 mm below the eyes, and the highest vertex is 11 to 12.5 cm over the eyes). I have no verified published figure for eye-to-vertex height (anthropometric tables such as ANSUR were not re-read, and numbers from memory are not used here), so the vault is judged only against photographs. What makes a front view read as bald is the
 8 cm hairline leaving 2 to 3 cm of skull above it, so the hair has to stand 3 to 5 cm over that to give the mass. The head was not changed.
 
 **Outline.** `Skull.end` is now the real outline by angle from straight ahead: forehead line, frontal corner, temple point (which recedes with age),
@@ -197,3 +195,40 @@ sides, 2.6 at the back) and `Long`.
 hash. At 0.5 to 1 m that is about a tenth, and the ribbon is thinner than a pixel, so 15,000 to 20,000 strands over a bell of 30 cm hair give a
 curtain that is about half transparent, not a mass. Strands are therefore the texture and the edge; the mass is the shell (short hair) or cards laid on
 the same guides (long hair, 300 plus 460 over the top). This is what a studio's strand renderers pay for with 100,000 strands and 5 ms.
+
+
+## 9. Sections, flow and layers (research and build)
+
+**How a hairdresser divides a head** (sources: MIMAS G23 cutting guide, a UK university open hairdressing course; open-exam-prep cosmetology
+study guides; HJI on vertical and horizontal sectioning; HairFinder graduated-cut guides; quality mixed, and they disagree on exact borders).
+Landmarks: front hairline, temple recession point, parietal ridge (the crest where the skull turns from top to side), apex and crown whorl, occipital
+bone, nape. Partings: centre front to nape, and ear to ear over the crown. Sections: fringe (front hairline back to the parting), top, crown, sides
+(temples to ears), occipital (back, over the occipital bone) and nape. The horseshoe section runs from the temple recessions over the parietal
+ridge round the crown and separates the inner top from the outer perimeter. Growth direction: away from the whorl, turning to lie forwards at the
+front hairline, down and round the ear at the sides, and downward at the nape. Elevation (the angle a lock is held from the head when cut) is
+0, 45, 90 or 180 degrees: one length is cut at 0 with a blunt perimeter, graduation at up to 45 with tension (the lower rows are shorter, so they
+stack), layers at 90 (the upper rows are shorter, so they blend). Length is kept over the crown whorl or it springs up.
+
+**Taken from it.** The scalp is six named sections (`Section`, `section_of` in `groom.blood`), mirrored about the parting. Each has its own row in
+a cut's table (`Hair`, `hair_of`: length, stand-off from the skull, and per-cut gravity, sweep, shrink and wrap); the values blend between section
+anchors with a Gaussian weight (`Hair.mix`) so nothing jumps at a border; the seed varies lengths by about 12 per cent. The growth field is
+continuous except at the parting. The whorl sits 0.4 rad (3 to 4 cm) behind the vertex.
+
+**How research builds hair.** Choe and Ko (statistical wisp model, IEEE TVCG 2005): hair as wisps, each a curve with a random, clumped spread of
+strands round it; taken: lock splitting, wisp parameters per region. Kim and Neumann (multiresolution hair, SIGGRAPH 2002): clusters at several
+scales, split as you zoom in; taken: locks split into smaller locks and then strands, which is the level-of-detail plan. Ward et al. (strip and
+cluster levels of detail for hair): only found in search results, authors and patent status not confirmed; taken: strips for far hair. Yuksel et
+al. (hair meshes): patented, so not followed. Orientation fields from photographs (Paris et al. 2008): not checked, idea only: the field is a
+2D direction map over the scalp, which is what `growth_angle` is. Clumping: strands pull towards a lock's axis, more at the tips.
+
+**Live-patent checks.** US 6,720,962 expired 2021; US 7,098,910 expired 2024; US 7,418,371 (Choe et al., wisp model): Google Patents shows
+expired (anticipated expiry 2026-01-17), which is not a legal conclusion, and I read only most of that page; US 8,674,988 lapsed for unpaid
+fees in 2026 and could be revived, so not relied on; US 10,685,499 (Ephere, live) cites Kim and Neumann: its method is not followed. Not
+checked: any patent by Kim and Neumann or Ward et al., Paris et al. and the Yuksel family beyond the one noted. This is not legal advice.
+
+**Layers, scalp outward** (debug switch `DEBUG_HAIR` in `groom.blood`, set at build time: 1 layers, 2 sections, 3 flow): (a) scalp: skin tinted by
+the roots, the shell's strength fading over about 1.2 cm at the hairline (`t0` per vertex); (b) undercoat: the short dense shell, opaque from
+every angle; (c) body: rows of locks rooted from the hairline upward, lower rows darker (covered) and the upper ones standing further off;
+(d) top and fringe: from the parting and front hairline, front roots included, combed by the field, held out of the face and ears by the
+`Body` face and ear maps (`Body.clear`, a hair that would cross the face is dropped); (e) breakup: about 4 per cent loose, longer, wilder
+strands. Not done: baby hairs and split tips of different lengths, and tests for rays through the scalp and for row overlap (see the report).
