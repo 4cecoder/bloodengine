@@ -1,0 +1,107 @@
+namespace town
+
+/// Remove the inside of a rectangular cellar, preserving triangles crossing the rim.
+priv fn excavate(mut g: be.place.Grounds, b: be.place.Box2) {
+    let keep: Vec<(be.place.Stuff,be.core.Vec3,be.core.Vec3,be.core.Vec3)> = []
+    for (stuff,a,c,d) in g.flats {
+        let poly = [a,c,d].to_vec()
+        for (x,z,k) in [(1.0f32,0.0f32,b.x0),(-1.0,0.0,-b.x1),(0.0,1.0,b.y0),(0.0,-1.0,-b.y1)] {
+            if poly.len()<3 { break }
+            let inner: Vec<be.core.Vec3> = []
+            let outer: Vec<be.core.Vec3> = []
+            let p = poly[poly.len()-1]
+            for q in poly {
+                let u = p.x*x+p.z*z-k
+                let v = q.x*x+q.z*z-k
+                if u*v<0.0 {
+                    let cut = p.add(q.sub(p).scale(u/(u-v)))
+                    inner.push(cut)
+                    outer.push(cut)
+                }
+                if v>=0.0 { inner.push(q) }
+                if v<=0.0 { outer.push(q) }
+                p = q
+            }
+            if outer.len()>=3 {
+                for i in 2..outer.len() {
+                    if outer[i-1].sub(outer[0]).cross(outer[i].sub(outer[0])).y>0.000001 {
+                        keep.push((stuff,outer[0],outer[i-1],outer[i]))
+                    }
+                }
+            }
+            poly = inner
+        }
+    }
+    g.flats = keep
+}
+
+/// Start at the edge of the existing open-air slab. A shallow change gets a
+/// continuous ramp. Larger changes use equal risers below the walking limit.
+fn approach(mut g: be.place.Grounds, p: be.core.Vec3, turn: f32, run: f32) {
+    let dir = be.core.Vec3.new(be.core.cos(turn),0.0,be.core.sin(turn))
+    let end = p.add(dir.scale(run))
+    let rise = g.grade.height(end.x,end.z)+0.025-p.y
+    let steps = be.core.abs(rise)>run*0.083
+    let count = if steps { (be.core.abs(rise)/0.16).ceil().to_u64() } else { run.ceil().to_u64() }
+    let length = run/count.to_f32()
+    let y = p.y
+    for i in 0..count {
+        let q = p.add(dir.scale(length*(i+1).to_f32()))
+        let top = if steps { p.y+rise*(i+1).to_f32()/count.to_f32() } else { be.core.max(g.grade.height(q.x,q.z)+0.025,p.y+rise*(i+1).to_f32()/count.to_f32()) }
+        let mid = q.sub(dir.scale(length*0.5))
+        let dy = if steps { 0.0 } else { top-y }
+        let h = be.core.max(0.18,top-g.grade.height(mid.x,mid.z)+0.1)
+        let block = be.place.block(mid.x,top-dy*0.5-h,mid.z,length,h,2.0,turn,.Paving)
+        block.rise = dy
+        g.blocks.push(block)
+        y = top
+    }
+}
+
+fn entrances(all: [be.place.Storey], mut g: be.place.Grounds) -> Option<be.place.Block> {
+    if g.grade.nx==0 { return .None }
+    for s in all {
+        if s.floor!=0.0 { continue }
+        for d in s.place.doors {
+            let a = s.place.rooms[d.a.to_u64()]
+            let b = s.place.rooms[d.b.to_u64()]
+            let r = if be.place.in_the_open(a.kind) { a } else { b }
+            if r.kind!="street" && r.kind!="ambulance_bay" { continue }
+            let box = be.place.bounds(r)
+            let (x,z) = d.middle()
+            let v = be.core.Vec3.new((box.x0+box.x1)*0.5-x,0.0,(box.y0+box.y1)*0.5-z)
+            let angle = be.core.radians(d.heading)
+            let n = be.core.Vec3.new(-be.core.sin(angle),0.0,be.core.cos(angle))
+            let dir = if n.dot(v)<0.0 { n.scale(-1.0) } else { n }
+            let p = be.core.Vec3.new(x,0.03,z).add(dir.scale(2.0*be.core.abs(n.dot(v))))
+            // The bay opens north onto the cross street. Its west end faces a wall.
+            if r.kind=="ambulance_bay" {
+                approach(mut g,be.core.Vec3.new(box.x0+4.0,0.03,box.y0),-0.5*be.core.PI,23.0)
+            } else {
+                let run: f32 = 0.5
+                while run<6.0 {
+                    let q = p.add(dir.scale(run))
+                    let paved = for (kind,a,b,c) in g.flats {
+                        if kind!=.Road { continue }
+                        if b.sub(a).cross(q.sub(a)).y>=0.0 && c.sub(b).cross(q.sub(b)).y>=0.0 && a.sub(c).cross(q.sub(c)).y>=0.0 { break true }
+                    } else { false }
+                    if paved { break }
+                    run+=0.5
+                }
+                if run>0.5 { approach(mut g,p,be.core.atan2(dir.z,dir.x),run) }
+            }
+        }
+    }
+    if all[0].floor>=0.0 { return .None }
+    let b = be.place.Box2 { x0: 1e6,y0: 1e6,x1: -1e6,y1: -1e6 }
+    for r in all[0].place.rooms {
+        if be.place.in_the_open(r.kind) { continue }
+        let q = be.place.bounds(r)
+        b.x0 = be.core.min(b.x0,q.x0)
+        b.x1 = be.core.max(b.x1,q.x1)
+        b.y0 = be.core.min(b.y0,q.y0)
+        b.y1 = be.core.max(b.y1,q.y1)
+    }
+    excavate(mut g,b)
+    .Some(be.place.block((b.x0+b.x1)*0.5,all[0].floor,(b.y0+b.y1)*0.5,b.x1-b.x0,-all[0].floor,b.y1-b.y0,0.0,.Concrete))
+}

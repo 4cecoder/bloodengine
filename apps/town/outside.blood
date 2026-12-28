@@ -1,0 +1,400 @@
+namespace town
+
+struct Landscape {
+    map: be.land.Terrain
+    grade: be.place.Grade
+    high: be.core.Float2
+    turn: f32
+    roads: be.place.Bare
+    lamps: Vec<be.core.Vec3> = []
+    drains: Vec<be.core.Vec3> = []
+}
+
+fn Town.connect(mut t: Town) needs { std.sys.Fs } fails { std.sys.IoError, be.land.BadMap } {
+    let g = t.grounds.grade
+    if g.nx==0 || !t.land.is_empty() { return }
+    let hotel = g.datum==5.0
+    let map = be.land.load(std.sys.Fs.read("assets/world/land.bin")?)?
+    for name in (if hotel { ["windsor","hospital"] } else { ["hospital","windsor"] }) {
+        map.attach(std.sys.Fs.read("assets/world/$name.grade")?)?
+    }
+    let high = be.core.Float2.new(g.x+(g.nx-1).to_f32()*g.step,g.z+(g.nz-1).to_f32()*g.step)
+    let roads = be.place.Bare.new(g.x,g.z,high.x,high.y,1.0)
+    for (stuff,a,b,c) in t.grounds.flats {
+        if stuff==.Road { roads.clear([(a.x,a.z),(b.x,b.z),(c.x,c.z)]) }
+    }
+    let site = map.sites[0]
+    let east = site.local(1024.0,0.0).sub(site.local(0.0,0.0))
+    let land = Landscape { map,grade: g.clone(),high,turn: be.core.atan2(-east.y,east.x),roads }
+    for b in t.grounds.blocks {
+        if b.stuff==.Metal && b.size.y==4.7 { land.lamps.push(b.at) }
+        if b.stuff==.Rubber && b.size.x==0.62 { land.drains.push(b.at) }
+    }
+    t.land.push(land)
+}
+
+fn Landscape.inside(l: Landscape,x: f32,z: f32) -> bool {
+    x>=l.grade.x && x<=l.high.x && z>=l.grade.z && z<=l.high.y
+}
+
+fn Landscape.world(l: Landscape,x: f32,z: f32) -> be.core.Vec3 {
+    let site = l.map.sites[0]
+    site.project(be.core.Float2.new(x,z).sub(site.minimum),0.0)
+}
+
+fn Landscape.local(l: Landscape,p: be.core.Vec3) -> be.core.Vec3 {
+    let site = l.map.sites[0]
+    let q = site.local(p.x,p.z).add(site.minimum)
+    be.core.Vec3.new(q.x,p.y-l.altitude(),q.y)
+}
+
+fn Landscape.height(l: Landscape,x: f32,z: f32) -> f32 {
+    if l.inside(x,z) { return l.grade.height(x,z) }
+    let p = l.world(x,z)
+    l.map.height(p.x,p.z)-l.altitude()
+}
+
+fn Landscape.altitude(l: Landscape) -> f32 { l.grade.datum }
+
+fn Landscape.turned(l: Landscape,world: be.core.Vec3) -> be.core.Vec3 {
+    let c = be.core.cos(l.turn)
+    let r = be.core.sin(l.turn)
+    be.core.Vec3.new(c*world.x+r*world.z,world.y,c*world.z-r*world.x)
+}
+
+@derive(Copy)
+struct Triangle { a: be.core.Vec3,b: be.core.Vec3,c: be.core.Vec3 }
+
+struct Sheet {
+    x: f32
+    z: f32
+    eye: be.core.Vec3
+    mesh: be.land.Mesh = be.land.Mesh {}
+    groups: Vec<Vec<u32>> = []
+    pending: Vec<Triangle> = []
+    cell: u64 = 0
+    side: u64 = 8
+}
+
+fn sheet(x: f32,z: f32,eye: be.core.Vec3) -> Sheet {
+    let s = Sheet { x,z,eye }
+    for _ in 0..8 { s.groups.push([]) }
+    s
+}
+
+priv fn Landscape.point(l: Landscape,x: f32,z: f32) -> be.core.Vec3 {
+    be.core.Vec3.new(x,l.height(x,z),z)
+}
+
+priv fn distance(x: f32,z: f32) -> f32 { std.f32.sqrt(x*x+z*z) }
+
+/// Distance to the nearest edge, including on the inside of the excavation
+/// in the regional mesh. Grade knots and their +/-1 m smoothing offsets are integral.
+priv fn Landscape.rim(l: Landscape,x: f32,z: f32) -> f32 {
+    let u = be.core.max(l.grade.x-x,x-l.high.x)
+    let v = be.core.max(l.grade.z-z,z-l.high.y)
+    if u<0.0 && v<0.0 { -be.core.max(u,v) } else { distance(be.core.max(0.0,u),be.core.max(0.0,v)) }
+}
+
+/// Longest-edge bisection (Duchaineau et al., ROAM). Both incident faces
+/// decide from the same midpoint. Each radius grows by sqrt(2) per parent,
+/// enough to cover the half-edge shift. New vertices start on the old chord.
+priv fn Sheet.divide(mut s: Sheet,l: Landscape,t: Triangle) -> bool {
+    let d = distance(t.a.x-t.b.x,t.a.z-t.b.z)
+    if d<1.5 { return false }
+    let m = t.a.add(t.b).scale(0.5)
+    let w = l.world(m.x,m.z)
+    let edge = l.rim(m.x,m.z)
+    let cliff = d>=16.0 && distance(w.x-3847.0,w.z+1431.0)<240.0+2.0*d
+    // Keep the narrow Barra shore visible even from the mountain.
+    let beach = d>=48.0 && distance(be.core.max(0.0,be.core.abs(w.x+1800.0)-3400.0),w.z-90.0)<130.0+2.0*d
+    let fixed = edge<1.32*d || cliff || beach
+    let f = if fixed { 1.0 } else if d<6.0 { 0.0 } else {
+        1.0-be.core.smoothstep(4.5*d,5.8*d,distance(m.x-s.eye.x,m.z-s.eye.z))
+    }
+    if f<=0.0 { return false }
+    let target = l.height(m.x,m.z)
+    m.y=if f==1.0 { target } else { be.core.lerp(m.y,target,f) }
+    s.pending.push(Triangle { a: t.c,b: t.a,c: m })
+    s.pending.push(Triangle { a: t.b,b: t.c,c: m })
+    true
+}
+
+/// All smooth faces sharing a corner sample one height gradient, even
+/// across a material or block boundary. Match the grade at the join.
+fn Landscape.normal(l: Landscape,q: be.core.Vec3) -> be.core.Vec3 {
+    if l.inside(q.x,q.z) { return l.grade.normal(q.x,q.z) }
+    let w = l.world(q.x,q.z)
+    let n = l.turned(l.map.normal(w.x,w.z))
+    let gap = l.rim(q.x,q.z)
+    if gap>=be.land.STEP { return n }
+    let edge = l.grade.normal(be.core.clamp(q.x,l.grade.x,l.high.x),be.core.clamp(q.z,l.grade.z,l.high.y))
+    edge.lerp(n,be.core.Vec3.splat(gap/be.land.STEP)).normalize()
+}
+
+priv fn Sheet.facet(mut s: Sheet,l: Landscape,id: u64,t: Triangle,hard: bool) {
+    let n = t.b.sub(t.a).cross(t.c.sub(t.a)).normalize()
+    if n.y<=0.0 { return }
+    for q in [t.a,t.b,t.c] {
+        s.groups[id].push(s.mesh.positions.len().to_u32())
+        s.mesh.positions.push(q)
+        s.mesh.normals.push(if hard { n } else { l.normal(q) })
+    }
+}
+
+priv fn Sheet.face(mut s: Sheet,l: Landscape,a: be.core.Vec3,b: be.core.Vec3,c: be.core.Vec3) {
+    let center = a.add(b).add(c).scale(1.0/3.0)
+    if l.inside(center.x,center.z) { return }
+    let p = l.world(center.x,center.z)
+    let ground = l.map.ground(p.x,p.z)
+    let id = soil_id(ground)
+    let (kind,bend) = l.map.relief(p.x,p.z,ground)
+    // Insert only an interior point. Neighbours keep exactly the same edge.
+    // Broken bedrock resolves smaller changes of slope than loose debris.
+    let threshold: f32 = match kind { .Outcrop => 0.65, .Scree => 1.2, .Gully => 1.5, .Smooth => 0.0 }
+    if threshold>0.0 && be.core.abs(bend)>threshold {
+        let y = l.height(center.x,center.z)
+        if be.core.abs(y-center.y)>0.15 {
+            center.y=y
+            for (u,v) in [(a,b),(b,c),(c,a)] { s.facet(l,id,Triangle { a: u,b: v,c: center },true) }
+            return
+        }
+    }
+    s.facet(l,id,Triangle { a,b,c },kind!=.Smooth)
+}
+
+priv fn Sheet.emit(mut s: Sheet,l: Landscape,t: Triangle) {
+    let w = l.world(t.a.x,t.a.z)
+    let reach = be.core.max(be.core.abs(w.x),be.core.abs(w.z))
+    if reach<5907.0 { s.face(l,t.a,t.b,t.c); return }
+    if reach>6090.0 { return }
+    let poly = [t.a,t.b,t.c].to_vec()
+    for (u,v) in [(1.0f32,0.0f32),(-1.0,0.0),(0.0,1.0),(0.0,-1.0)] {
+        let clipped: Vec<be.core.Vec3> = []
+        let a = poly[poly.len()-1]
+        for b in poly {
+            let p = l.world(a.x,a.z)
+            let q = l.world(b.x,b.z)
+            let i = 5998.5-u*p.x-v*p.z
+            let j = 5998.5-u*q.x-v*q.z
+            if i*j<0.0 {
+                // Always interpolate from inside so reversed edges round identically.
+                clipped.push(if i>0.0 { a.add(b.sub(a).scale(i/(i-j))) } else { b.add(a.sub(b).scale(j/(j-i))) })
+            }
+            if j>=0.0 { clipped.push(b) }
+            a=b
+        }
+        if clipped.len()<3 { return }
+        poly=clipped
+    }
+    for i in 2..poly.len() { s.face(l,poly[0],poly[i-1],poly[i]) }
+}
+
+/// A 512 m block can take many frames near a site. Even one base cell
+/// can contain thousands of faces, so yield within the subdivision.
+fn Sheet.advance(mut s: Sheet,l: Landscape,work: u64) -> bool {
+    for _ in 0..work {
+        if s.pending.is_empty() {
+            if s.cell==s.side*s.side { return true }
+            let x = s.x+64.0*(s.cell%s.side).to_f32()
+            let z = s.z+64.0*(s.cell/s.side).to_f32()
+            s.cell+=1
+            let p = l.world(x+32.0,z+32.0)
+            if be.core.abs(p.x)>6044.0 || be.core.abs(p.z)>6044.0 { continue }
+            let a = l.point(x,z)
+            let b = l.point(x+64.0,z+64.0)
+            s.pending.push(Triangle { a,b,c: l.point(x+64.0,z) })
+            s.pending.push(Triangle { a: b,b: a,c: l.point(x,z+64.0) })
+        }
+        let t = s.pending.pop() ?? continue
+        if !s.divide(l,t) { s.emit(l,t) }
+    }
+    false
+}
+priv fn soil_id(g: be.land.Ground) -> u64 {
+    match g {
+        .Rock => 0
+        .Forest => 1
+        .Sand => 2
+        .Grass => 3
+        .Road => 4
+        .Wet => 5
+        .Soil => 6
+    }
+}
+
+priv fn surface(id: u64) -> be.render.Material {
+    let colours: [(f32,f32,f32);8] = [(0.47,0.45,0.42),(0.19,0.29,0.15),(0.87,0.79,0.61),(0.37,0.48,0.24),
+        (0.32,0.33,0.34),(0.28,0.26,0.19),(0.54,0.35,0.22),(0.09,0.39,0.44)]
+    let (r,g,b) = colours[id]
+    be.render.Material.srgb(r,g,b,if id==7 { 0.15 } else { 0.91 },0.0)
+}
+
+priv fn terrain_object(m: be.land.Mesh,parts: [be.render.Part],dynamic: bool) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    be.render.Object { mesh: be.render.Mesh.new(m.positions,m.normals,m.indices,parts,dynamic)?,model: be.core.Float4x4.IDENTITY,casts_shadow: false,floor: false }
+}
+
+priv fn Sheet.object(mut s: Sheet) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let parts: Vec<be.render.Part> = []
+    for i in 0..s.groups.len() {
+        if s.groups[i].is_empty() { continue }
+        parts.push(be.render.Part { first: s.mesh.indices.len().to_u32(),count: s.groups[i].len().to_u32(),material: surface(i) })
+        for k in s.groups[i] { s.mesh.indices.push(k) }
+    }
+    terrain_object(s.mesh,parts,false)?
+}
+
+priv fn Landscape.feature(l: Landscape,mut m: be.land.Mesh,id: u64,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if m.indices.is_empty() { return }
+    for i in 0..m.positions.len() {
+        m.positions[i]=l.local(m.positions[i])
+        m.normals[i]=l.turned(m.normals[i])
+    }
+    scene.objects.push(terrain_object(m,[be.render.Part { first: 0,count: m.indices.len().to_u32(),material: surface(id) }],false)?)
+}
+
+/// Flat across the survey so the lagoon shares the shoreline datum. Beyond
+/// the survey the sea falls away by the small-angle spherical sagitta.
+fn Landscape.features(l: Landscape,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let sea = be.land.Mesh {}
+    for j in 0..24 {
+        let radius = if j==0 { 0.0 } else { 8000.0+(j-1).to_f32()*1000.0 }
+        let drop = be.core.max(0.0,radius-8600.0)
+        for i in 0..96 {
+            let a = be.core.TAU*i.to_f32()/96.0
+            sea.positions.push(be.core.Vec3.new(radius*be.core.sin(a),-drop*drop/12742000.0,radius*be.core.cos(a)))
+            sea.normals.push(be.core.Vec3.new(0.0,1.0,0.0))
+            if j==0 { continue }
+            let b = (j*96+i).to_u32()
+            let c = (j*96+(i+1)%96).to_u32()
+            sea.triangle(b-96,b,c)
+            if j>1 { sea.triangle(b-96,c,c-96) }
+        }
+    }
+    l.feature(mut sea,7,mut scene)?
+    let rivers = be.land.Mesh {}
+    for i in 0..l.map.reaches {
+        let reach = l.map.reach(i)
+        let p = l.local(reach.from)
+        if reach.width<2.0 && distance(p.x,p.z)>800.0 { continue }
+        rivers.channel(reach)
+        if rivers.positions.len()>4096 {
+            l.feature(mut rivers,7,mut scene)?
+            rivers=be.land.Mesh {}
+        }
+    }
+    l.feature(mut rivers,7,mut scene)?
+    let bridges = be.land.Mesh {}
+    for i in 0..l.map.spans {
+        let span = l.map.span(i)
+        if l.map.on_site(span.a.x,span.a.z) || l.map.on_site(span.b.x,span.b.z) { continue }
+        let p = l.local(span.a)
+        let b = l.map.crossing(i)
+        let first = bridges.positions.len().to_u32()
+        // Far crossings keep the slab. Omit narrow railings and columns.
+        let full = span.tunnel || distance(p.x,p.z)<1000.0
+        let n = if full { b.positions.len() } else { 24 }
+        for k in 0..n {
+            bridges.positions.push(b.positions[k])
+            bridges.normals.push(b.normals[k])
+        }
+        for k in 0..(n/4*6) { bridges.indices.push(first+b.indices[k]) }
+        if bridges.positions.len()>4096 {
+            l.feature(mut bridges,0,mut scene)?
+            bridges=be.land.Mesh {}
+        }
+    }
+    l.feature(mut bridges,0,mut scene)?
+}
+
+@derive(Copy)
+struct Tile { x: f32,z: f32,slot: u64,side: u64 }
+
+struct Outside {
+    tiles: Vec<Tile> = []
+    jobs: Vec<u64> = []
+    work: Vec<Sheet> = []
+    ready: Vec<(u64,be.render.Object)> = []
+    eye: be.core.Vec3 = be.core.Vec3.ZERO
+    grove: Vec<Grove> = []
+    lawns: Vec<BladeTile> = []
+    bare: Option<be.place.Bare> = .None
+    streets: Vec<Runoff> = []
+    hour: u64 = 0
+}
+
+fn Outside.free(mut o: Outside) needs { be.gfx.Gpu } {
+    for i in 0..o.ready.len() { o.ready[i].1.mesh.free() }
+}
+
+/// Load the complete survey before the first picture, including a one-cell
+/// halo for clipping the rotated edges. Only blocks in the two detail discs
+/// need replacing on a move. Commit the set together so neighbours agree.
+priv fn Outside.load(mut o: Outside,l: Landscape,p: be.core.Vec3,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    o.eye=p
+    for j in 0..48 { for i in 0..48 {
+        let x = (i.to_f32()-24.0)*512.0
+        let z = (j.to_f32()-24.0)*512.0
+        let center = l.world(x+256.0,z+256.0)
+        if be.core.abs(center.x)>6361.0 || be.core.abs(center.z)>6361.0 { continue }
+        // Keep the dense metre seam in smaller buffers. Even a completed
+        // tile has to fit the time left for sorting and upload.
+        let n: u64 = if l.rim(x+256.0,z+256.0)<365.0 { 4 } else { 1 }
+        for k in 0..n*n {
+            let u = x+(k%n).to_f32()*512.0/n.to_f32()
+            let v = z+(k/n).to_f32()*512.0/n.to_f32()
+            let s = sheet(u,v,p)
+            s.side=8/n
+            while !s.advance(l,512) {}
+            if s.mesh.positions.is_empty() { continue }
+            o.tiles.push(Tile { x: u,z: v,slot: scene.objects.len(),side: s.side })
+            scene.objects.push(s.object()?)
+        }
+    } }
+}
+
+priv fn Tile.near(t: Tile,p: be.core.Vec3) -> bool {
+    let half = t.side.to_f32()*32.0
+    distance(be.core.max(0.0,be.core.abs(t.x+half-p.x)-half),be.core.max(0.0,be.core.abs(t.z+half-p.z)-half))<526.0
+}
+
+fn Outside.follow(mut o: Outside,l: Landscape,p: be.core.Vec3,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let first = o.tiles.is_empty()
+    if first {
+        o.load(l,p,mut scene)?
+        o.streets.push(l.runoff())
+    }
+    let hour = (scene.time/3600.0).to_u64()
+    if o.hour<=hour {
+        l.rain(mut o.streets[0],19,o.hour)
+        o.hour+=1
+    }
+    let start = std.perf.now_ns()
+    if o.jobs.is_empty() && distance(o.eye.x-p.x,o.eye.z-p.z)>2.0 {
+        for i in 0..o.tiles.len() {
+            if o.tiles[i].near(p) || o.tiles[i].near(o.eye) { o.jobs.push(i) }
+        }
+        o.eye=p
+    }
+    while !o.jobs.is_empty() && std.perf.now_ns()-start<700000 {
+        let tile = o.tiles[o.jobs[o.jobs.len()-1]]
+        if o.work.is_empty() {
+            let next = sheet(tile.x,tile.z,o.eye)
+            next.side=tile.side
+            o.work.push(next)
+        }
+        if !o.work[0].advance(l,96) { continue }
+        let s = o.work.pop() ?? break
+        let _ = (try o.jobs.pop()).ok()
+        if !s.mesh.positions.is_empty() { o.ready.push((tile.slot,s.object()?)) }
+    }
+    if o.jobs.is_empty() && !o.ready.is_empty() {
+        while !o.ready.is_empty() {
+            let (i,obj) = o.ready.pop() ?? break
+            scene.objects[i].mesh.free()
+            scene.objects[i]=obj
+        }
+    }
+    blades_near(mut o.lawns,l,p,if first { 0 } else { start })
+    grow_near(mut o.grove,l,p,if first { 0 } else { start })
+}

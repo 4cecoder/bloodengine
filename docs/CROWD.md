@@ -39,7 +39,7 @@ docs/CROWD.md not written; tools/human/build.sh not edited (add `python tools/hu
 - Demo flags: --people --bench --shot --frames --size --dist --yaw --pitch --look --time --shoulders --novsync --no-shadows --skin N --eyes N --full-px --middle-px.
 
 ## Known bugs and doubts
-- `Crowd.frame` removes its objects with `scene.objects.truncate(base)` taken on first call: other objects added later by an app are lost.
+- Objects added to the scene after `Crowd.frame` are lost unless `Crowd.leave` is called first.
 - Face updates for L0 never visually checked; FaceRegion runs may be off.
 - The L2 shadow mesh is created for everyone in range, costing memory at 100+ people (about 3k vertices each, fine).
 - Pose clock for `intent.clip` plays from random start; speed only used when no clip.

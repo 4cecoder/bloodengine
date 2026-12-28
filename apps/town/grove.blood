@@ -1,0 +1,154 @@
+namespace town
+
+struct Instances {
+    plant: Vec<u64> = []
+    level: Vec<u64> = []
+    position: Vec<be.core.Vec3> = []
+    turn: Vec<f32> = []
+    size: Vec<f32> = []
+}
+
+priv fn species(p: be.land.Plant) -> u64 {
+    match p.group {
+        .Emergent => 8
+        .Canopy => 4+p.seed%4
+        .Palm => if p.at.y<15.0 { 3 } else { 1 }
+        .StreetTree => if p.seed%2==0 { 0 } else { 7 }
+        .Understorey => 5
+        .TreeFern => 10
+        .Shrub => 9
+        .Fern => 19
+        .Herb => 11
+        .Liana => 12+p.seed%2
+        .Epiphyte => 16
+        .RockPlant => 15
+        .Garden => if p.seed%3==0 { 20 } else { 14 }
+        .Mown => 19
+    }
+}
+
+/// Look for intersecting carriageways by counting disjoint arms on a circle.
+priv fn Landscape.junction(l: Landscape,p: be.core.Vec3) -> bool {
+    let arms: u64 = 0
+    let last = false
+    for i in 0..33 {
+        let a = be.core.TAU*i.to_f32()/32.0
+        let x = p.x+14.0*be.core.cos(a)
+        let z = p.z+14.0*be.core.sin(a)
+        let road = l.inside(x,z) && l.roads.is_bare(x,z)
+        if i>0 && road && !last { arms+=1 }
+        last = road
+    }
+    arms>=3
+}
+
+fn Landscape.plants(l: Landscape,x: i32,z: i32) -> Vec<be.land.Plant> {
+    let out: Vec<be.land.Plant> = []
+    for tree in l.map.forest(x,z,[]) {
+        let p = tree
+        p.at = l.local(tree.at)
+        p.turn -= l.turn
+        if l.inside(p.at.x,p.at.z) {
+            let mask = l.map.sites[0].mask(l.map.sites[0].local(tree.at.x,tree.at.z))
+            if (mask&63)<3 { continue }
+            let blocked = false
+            p.at.y = l.grade.height(p.at.x,p.at.z)+tree.at.y-l.map.height(tree.at.x,tree.at.z)
+            for lamp in l.lamps {
+                if be.core.abs(lamp.x-p.at.x)<4.0 && be.core.abs(lamp.z-p.at.z)<4.0 { blocked=true; break }
+            }
+            if blocked || l.junction(p.at) { continue }
+            if p.group==.Mown && tree.seed%9==0 {
+                for i in 0..12 {
+                    let a = be.core.TAU*i.to_f32()/12.0
+                    let u = p.at.x+8.0*be.core.cos(a)
+                    let v = p.at.z+8.0*be.core.sin(a)
+                    if l.inside(u,v) && l.roads.is_bare(u,v) {
+                        p.group = .StreetTree
+                        p.height = 6.0
+                        p.diameter = 0.24
+                        break
+                    }
+                }
+            }
+        }
+        if p.group!=.Mown { out.push(p) }
+    }
+    out
+}
+
+fn instances(plants: [be.land.Plant],eye: be.core.Vec3) -> Instances {
+    let sizes: [f32;21] = [14.5,13.7,23.7,22.7,10.6,10.4,11.1,10.0,18.7,5.0,6.5,2.4,4.0,4.0,0.63,1.0,0.19,9.8,0.21,0.45,1.2]
+    let order: Vec<(u64,u64)> = []
+    for i in 0..plants.len() {
+        let d = plants[i].at.sub(eye).length()
+        let level: u64 = if d<15.0 { 0 } else if d<45.0 { 1 } else if d<120.0 { 2 } else { be.plants.LEVELS-1 }
+        order.push((species(plants[i])*be.plants.LEVELS+level,i))
+    }
+    order.sort_by_key({ k => k.0 })
+    let out = Instances {}
+    for (key,i) in order {
+        let id = key/be.plants.LEVELS
+        out.plant.push(id)
+        out.level.push(key%be.plants.LEVELS)
+        out.position.push(plants[i].at)
+        out.turn.push(plants[i].turn)
+        out.size.push(plants[i].height/sizes[id])
+    }
+    out
+}
+
+struct Stems {
+    x: i32 = -999
+    z: i32 = -999
+    blocks: Vec<be.place.Block> = []
+}
+
+fn Stems.nearby(mut s: Stems,l: Landscape,p: be.core.Vec3,mut more: Vec<be.place.Block>) {
+    let w = l.world(p.x,p.z)
+    let x = (w.x/32.0).floor().to_i32()
+    let z = (w.z/32.0).floor().to_i32()
+    if s.x!=x || s.z!=z {
+        s.x=x
+        s.z=z
+        s.blocks=[]
+        for i in 0..3 { for j in 0..3 {
+            for t in l.plants(x+i.to_i32()-1,z+j.to_i32()-1) {
+                if t.diameter<=0.0 || t.height<1.5 { continue }
+                s.blocks.push(be.place.block(t.at.x,t.at.y-0.3,t.at.z,t.diameter,t.height+0.3,t.diameter,t.turn,.Wood))
+            }
+        } }
+    }
+    for b in s.blocks {
+        if be.core.abs(p.x-b.at.x)<2.0 && be.core.abs(p.z-b.at.z)<2.0 { more.push(b) }
+    }
+}
+
+struct Grove {
+    x: i32
+    z: i32
+    plants: Vec<be.land.Plant>
+    batch: Instances
+    eye: be.core.Vec3
+}
+
+/// The renderer can consume one batch per tile. Collision never consults this cache.
+fn grow_near(mut tiles: Vec<Grove>,l: Landscape,eye: be.core.Vec3,start: u64) {
+    let w = l.world(eye.x,eye.z)
+    let x = (w.x/32.0).floor().to_i32()
+    let z = (w.z/32.0).floor().to_i32()
+    for j in 0..121 {
+        if start!=0 && std.perf.now_ns()-start>900000 { break }
+        let u = x+j.to_i32()%11-5
+        let v = z+j.to_i32()/11-5
+        let i = ((v+11000)%11*11+(u+11000)%11).to_u64()
+        if tiles.is_empty() { tiles=Vec.filled(121,Grove { x: -999,z: -999,plants: [],batch: Instances {},eye }) }
+        if tiles[i].x!=u || tiles[i].z!=v {
+            let plants = l.plants(u,v)
+            let batch = instances(plants,eye)
+            tiles[i]=Grove { x: u,z: v,plants,batch,eye }
+        } else if tiles[i].eye.sub(eye).length()>4.0 {
+            tiles[i].batch=instances(tiles[i].plants,eye)
+            tiles[i].eye=eye
+        }
+    }
+}

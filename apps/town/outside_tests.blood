@@ -1,0 +1,244 @@
+namespace town
+
+test "every street and ambulance door admits a walker from the road and the garage holds its floor" {
+    provide { std.sys.Host } {
+        for (name,file) in [("hospital","grounds"),("windsor","windsor_graded")] {
+            let t = Town.read(Files { place: std.sys.Fs.read_text("assets/world/$name.txt")?, grounds: std.sys.Fs.read_text("assets/world/$file.txt")?, front: "", materials: "" },"1")?
+            t.connect()?
+            let required: Vec<str> = []
+            for storey in t.all {
+                for d in storey.place.doors {
+                    let a = storey.place.rooms[d.a.to_u64()].kind
+                    let b = storey.place.rooms[d.b.to_u64()].kind
+                    if a=="street" || b=="street" || a=="ambulance_bay" || b=="ambulance_bay" { required.push(d.name.clone()) }
+                }
+            }
+            let s = Script { town: t,player: someone(0.0,0.0),kit: [],width: 1,height: 1 }
+            let seen: Vec<str> = []
+            for line in std.sys.Fs.read_text("assets/scripts/${name}_doors.txt")?.lines() {
+                if line.trim().is_empty() { continue }
+                let ws: Vec<str> = []
+                for w in line.split(" ") { ws.push(w.clone()) }
+                assert s.act(ws) is .Ok(_)
+                if ws[0]=="at" && s.player.body.at.y>=0.0 {
+                    let p = s.player.body.at
+                    assert s.town.land[0].roads.is_bare(p.x,p.z)
+                }
+                for d in s.town.doors {
+                    if d.now.open>0.1 && !seen.contains(d.leaf.name) { seen.push(d.leaf.name.clone()) }
+                }
+            }
+            for door in required { assert seen.contains(door) }
+            if name=="windsor" {
+                for (_,a,b,c) in s.town.grounds.flats {
+                    let p = a.add(b).add(c).scale(1.0/3.0)
+                    assert p.x<=0.0 || p.x>=40.0 || p.z<=0.0 || p.z>=64.799
+                }
+            }
+        }
+    }
+}
+
+test "ramps and treads climb a raised sill" {
+    for y in [0.22f32,1.12] {
+        let g = be.place.Grounds.parse("")?
+        approach(mut g,be.core.Vec3.new(0.0,y,0.0),0.0,5.0)
+        assert (g.blocks[0].rise==0.0)==(y>1.0)
+        let ground = be.place.Ground.new(g.blocks)
+        let body = be.place.Body { at: be.core.Vec3.new(5.3,0.0,0.0),falling: 0.0 }
+        for _ in 0..255 { body=ground.walk(body,be.core.Vec3.new(-0.02,0.0,0.0),[],1.0/60.0) }
+        assert body.at.x<0.3 && body.at.y>y-0.19
+    }
+}
+
+test "both grades meet the outer grid and blade samples without a step" {
+    provide { std.sys.Host } {
+        for (name,file) in [("hospital","grounds"),("windsor","windsor_graded")] {
+            let t = Town.read(Files { place: std.sys.Fs.read_text("assets/world/$name.txt")?, grounds: std.sys.Fs.read_text("assets/world/$file.txt")?, front: "", materials: "" },"1")?
+            t.connect()?
+            let l = t.land[0]
+            let g = l.grade
+            let p = l.local(l.world(g.x,g.z))
+            assert be.core.abs(p.x-g.x)+be.core.abs(p.z-g.z)<0.002
+            let a = l.blades(g.x,g.z)
+            let b = l.blades(g.x+32.0,g.z)
+            for i in 0..33 { assert a[33*i+32]==b[33*i] }
+            assert a[0]==g.height(g.x,g.z) && a[0]!=a[32]
+            let s = sheet(-512.0,-512.0,be.core.Vec3.ZERO)
+            assert !s.advance(l,4)
+            assert s.advance(l,1000000)
+            let count: u64 = 0
+            for group in s.groups {
+                for k in group {
+                    let q = s.mesh.positions[k.to_u64()]
+                    if l.inside(q.x,q.z) {
+                        assert q.x==g.x || q.z==g.z || q.x==l.high.x || q.z==l.high.y
+                        assert q.y==g.height(q.x,q.z)
+                        count+=1
+                    }
+                }
+            }
+            assert count>10
+            assert l.altitude()==g.datum
+            let east = l.turned(be.core.Vec3.new(1.0,0.0,0.0))
+            let w = l.world(east.x,east.z).sub(l.world(0.0,0.0))
+            assert be.core.abs(w.x-1.0)+be.core.abs(w.z)<0.001
+            let eye = be.core.Vec3.new(513.0,0.0,200.0)
+            let left = sheet(0.0,0.0,eye)
+            let right = sheet(512.0,0.0,eye)
+            assert left.advance(l,1000000) && right.advance(l,1000000)
+            let rim: Vec<be.core.Vec3> = []
+            for q in left.mesh.positions { if q.x==512.0 { rim.push(q) } }
+            assert rim.len()>20
+            for q in right.mesh.positions { if q.x==512.0 { assert rim.contains(q) } }
+            let r = l.runoff()
+            assert r.route.len()>100
+            r.hour(8.0,0.0)
+            let sum = r.drained
+            for (i,j) in r.route {
+                assert r.wet[i]>0 && r.film[j]>0.0
+                sum+=r.film[i]
+            }
+            assert r.drained>0.0 && be.core.abs(sum/r.route.len().to_f32()-8.0)<0.02
+            r.hour(0.0,1000.0)
+            for (i,_) in r.route { assert r.wet[i]==0 }
+            l.rain(mut r,19,9)
+        }
+    }
+}
+
+test "forest instances are sorted and their stems stop a walker before drawing" {
+    provide { std.sys.Host } {
+        let t = Town.read(Files { place: std.sys.Fs.read_text("assets/world/hospital.txt")?, grounds: std.sys.Fs.read_text("assets/world/grounds.txt")?, front: "", materials: "" },"1")?
+        t.connect()?
+        let l = t.land[0]
+        let found = false
+        for j in 0..20 {
+            let trees = l.plants(84+j.to_i32(),-90)
+            if trees.len()<10 { continue }
+            let batch = instances(trees,trees[0].at)
+            assert batch.position.len()==trees.len()
+            for i in 1..trees.len() {
+                assert batch.plant[i]*4+batch.level[i]>=batch.plant[i-1]*4+batch.level[i-1]
+                assert batch.size[i]>0.0 && batch.plant[i]<21
+            }
+            let more: Vec<be.place.Block> = []
+            let stems = Stems {}
+            stems.nearby(l,trees[0].at,mut more)
+            if more.is_empty() { continue }
+            let b = more[0]
+            assert b.at.sub(trees[0].at).length()<4.0
+            let ground = be.place.Ground.new([])
+            let body = be.place.Body { at: b.at.add(be.core.Vec3.new(-1.0,0.3,0.0)),falling: 0.0 }
+            for _ in 0..80 { body=ground.walk_on(body,be.core.Vec3.new(0.02,0.0,0.0),more,1.0/60.0,.Some(b.at.y+0.3)) }
+            assert body.at.x<b.at.x
+            found=true
+            break
+        }
+        assert found
+    }
+}
+
+test "the whole rotated survey reaches all four limits and preserves the summit" {
+    provide { std.sys.Host } {
+        let t = Town.read(Files { place: std.sys.Fs.read_text("assets/world/hospital.txt")?, grounds: std.sys.Fs.read_text("assets/world/grounds.txt")?, front: "", materials: "" },"1")?
+        t.connect()?
+        let l = t.land[0]
+        let west: f32 = 0.0
+        let east: f32 = 0.0
+        let north: f32 = 0.0
+        let south: f32 = 0.0
+        let peak: f32 = 0.0
+        let triangles: u64 = 0
+        for j in 0..48 { for i in 0..48 {
+            let s = sheet((i.to_f32()-24.0)*512.0,(j.to_f32()-24.0)*512.0,be.core.Vec3.new(52.0,0.0,93.0))
+            while !s.advance(l,96) {}
+            triangles+=s.mesh.positions.len()/3
+            for q in s.mesh.positions {
+                let p = l.world(q.x,q.z)
+                west=be.core.min(west,p.x)
+                east=be.core.max(east,p.x)
+                north=be.core.min(north,p.z)
+                south=be.core.max(south,p.z)
+                if be.core.abs(p.x-3847.0)<110.0 && be.core.abs(p.z+1431.0)<125.0 { peak=be.core.max(peak,q.y+l.altitude()) }
+            }
+        } }
+        for d in [-west,east,-north,south] { assert be.core.abs(d-5998.5)<0.02 }
+        assert peak>839.0 && peak<843.0
+        assert triangles>70000 && triangles<130000
+    }
+}
+
+priv fn angle_between(a: be.core.Vec3,b: be.core.Vec3) -> f32 {
+    be.core.degrees(be.core.atan2(a.cross(b).length(),a.dot(b)))
+}
+
+test "the largest lighting crease across a graded corner stays below a hundredth of a degree" {
+    provide { std.sys.Host } {
+        for file in ["grounds","windsor_graded"] {
+            let g = be.place.Grounds.parse(std.sys.Fs.read_text("assets/world/$file.txt")?)?
+            let m = g.floor()
+            let first: Map<u64,u64> = Map.new()
+            let worst: f32 = 0.0
+            let slope: f32 = 0.0
+            let shared: u64 = 0
+            for i in 0..m.points.len() {
+                let q = m.points[i]
+                if be.core.abs(q.y-g.grade.height(q.x,q.z))>0.001 { continue }
+                let key = (q.x.to_bits().to_u64()<<32)|q.z.to_bits().to_u64()
+                if (try first.get(key)).ok() is .Some(j) {
+                    worst=be.core.max(worst,angle_between(m.normals[i],m.normals[j]))
+                    shared+=1
+                } else { first.insert(key,i) }
+                slope=be.core.max(slope,angle_between(m.normals[i],be.core.Vec3.new(0.0,1.0,0.0)))
+            }
+            assert shared>1000 && slope>1.0
+            assert worst<0.01
+        }
+    }
+}
+
+/// Encode both endpoints at centimetre precision within a 512 m block.
+priv fn corner_id(p: be.core.Vec3,s: Sheet) -> u64 {
+    ((p.x-s.x)*100.0).round().to_u64()*65536+((p.z-s.z)*100.0).round().to_u64()
+}
+
+test "Gávea retains the RMS turn of its rock faces after lighting" {
+    provide { std.sys.Host } {
+        let t = Town.read(Files { place: std.sys.Fs.read_text("assets/world/hospital.txt")?, grounds: std.sys.Fs.read_text("assets/world/grounds.txt")?, front: "", materials: "" },"1")?
+        t.connect()?
+        let l = t.land[0]
+        let peak = l.local(be.core.Vec3.new(3847.0,842.0,-1431.0))
+        let s = sheet((peak.x/512.0).floor()*512.0,(peak.z/512.0).floor()*512.0,peak)
+        while !s.advance(l,96) {}
+        let edges: Map<u64,(be.core.Vec3,be.core.Vec3)> = Map.new()
+        let count: u64 = 0
+        let raw: f32 = 0.0
+        let lit: f32 = 0.0
+        let detail: u64 = 0
+        for i in 0..s.groups[0].len()/3 {
+            let k = s.groups[0][3*i].to_u64()
+            let a = s.mesh.positions[k]
+            let plane = s.mesh.positions[k+1].sub(a).cross(s.mesh.positions[k+2].sub(a)).normalize()
+            for j in 0..3u64 {
+                let p = s.mesh.positions[k+j]
+                if be.core.abs(p.x-p.x.round())>0.1 { detail+=1 }
+                let u = corner_id(p,s)
+                let v = corner_id(s.mesh.positions[k+(j+1)%3],s)
+                let key = (std.num.min(u,v)<<32)|std.num.max(u,v)
+                let n = s.mesh.normals[k+(if u<v { j } else { (j+1)%3 })]
+                if (try edges.get(key)).ok() is .Some((other,normal)) {
+                    let before = angle_between(plane,other)
+                    let after = angle_between(n,normal)
+                    raw+=before*before
+                    lit+=after*after
+                    count+=1
+                } else { edges.insert(key,(plane,n)) }
+            }
+        }
+        assert count>20 && detail>10
+        let geometric = std.f32.sqrt(raw/count.to_f32())
+        let shaded = std.f32.sqrt(lit/count.to_f32())
+        assert geometric>3.0 && shaded>0.95*geometric
+    }
+}

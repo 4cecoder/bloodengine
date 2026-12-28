@@ -1,0 +1,108 @@
+namespace town
+
+/// One more row and column than cells. Interpolate each blade root before
+/// applying wind, so adjacent 32 m tiles agree even at a downhill corner.
+fn Landscape.blades(l: Landscape,x: f32,z: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for j in 0..33 { for i in 0..33 {
+        out.push(l.height(x+i.to_f32(),z+j.to_f32()))
+    } }
+    out
+}
+
+struct Runoff {
+    nx: u64
+    nz: u64
+    // Each road cell names its downhill neighbour, or itself at an inlet.
+    route: Vec<(u64,u64)> = []
+    film: Vec<f32>
+    wet: Vec<u8>
+    drained: f32 = 0.0
+}
+
+fn Landscape.runoff(l: Landscape) -> Runoff {
+    let nx = l.roads.nx.to_u64()
+    let nz = l.roads.nz.to_u64()
+    let r = Runoff { nx,nz,film: Vec.filled(nx*nz,0.0),wet: Vec.filled(nx*nz,0) }
+    let inlet = be.place.Bare.new(l.grade.x,l.grade.z,l.high.x,l.high.y,1.0)
+    for p in l.drains {
+        inlet.clear([(p.x-1.5,p.z-1.5),(p.x+1.5,p.z-1.5),(p.x+1.5,p.z+1.5),(p.x-1.5,p.z+1.5)])
+    }
+    for k in 0..nx*nz {
+        let x = l.grade.x+(k%nx).to_f32()+0.5
+        let z = l.grade.z+(k/nx).to_f32()+0.5
+        if !l.roads.is_bare(x,z) { continue }
+        let to = k
+        let low = l.height(x,z)
+        if !inlet.is_bare(x,z) {
+            for (dx,dz) in [(1.0f32,0.0f32),(-1.0,0.0),(0.0,1.0),(0.0,-1.0)] {
+                let u = x+dx
+                let v = z+dz
+                if !l.inside(u,v) || !l.roads.is_bare(u,v) { continue }
+                let y = l.height(u,v)
+                if y<low || inlet.is_bare(u,v) {
+                    low=y
+                    to=(v-l.grade.z).to_u64()*nx+(u-l.grade.x).to_u64()
+                    if inlet.is_bare(u,v) { break }
+                }
+            }
+        }
+        r.route.push((k,to))
+    }
+    r
+}
+
+/// Twelve five-minute exchanges. Keep a surface film and send excess to
+/// lower pavement. Sags have a buried inlet into the site's drain network.
+fn Runoff.hour(mut r: Runoff,rain: f32,loss: f32) {
+    let next: Vec<f32> = Vec.filled(r.nx*r.nz,0.0)
+    r.drained=0.0
+    for _ in 0..12 {
+        for (i,j) in r.route {
+            let mm = be.core.max(0.0,r.film[i]+(rain-loss)/12.0)
+            let excess = be.core.max(0.0,mm-0.35)
+            if i==j {
+                let take = be.core.min(excess,30.0/12.0)
+                r.drained+=take
+                next[i]+=mm-take
+            } else {
+                next[i]+=mm-excess
+                next[j]+=excess
+            }
+        }
+        for (i,_) in r.route {
+            r.film[i]=next[i]
+            next[i]=0.0
+            r.wet[i]=(255.0*be.core.saturate(r.film[i]*0.5)).round().to_u8()
+        }
+    }
+}
+
+fn Landscape.rain(l: Landscape,mut r: Runoff,seed: u64,hour: u64) {
+    let p = l.world((l.grade.x+l.high.x)*0.5,(l.grade.z+l.high.y)*0.5)
+    let rain: f64 = 0.0
+    let loss: f64 = 0.0
+    for i in 0..12 {
+        let a = be.weather.sample(seed,(hour.to_f64()+(i.to_f64()+0.5)/12.0)/24.0,p.x.to_f64(),p.z.to_f64())
+        rain+=a.rain
+        loss+=0.2+(1.0-a.humidity)*(1.0+be.core.saturate_f64(a.heat)+be.core.abs_f64(a.south)*0.15)
+    }
+    r.hour((rain/12.0).to_f32(),(loss/12.0).to_f32())
+}
+
+struct BladeTile { x: f32,z: f32,heights: Vec<f32> }
+
+fn blades_near(mut tiles: Vec<BladeTile>,l: Landscape,p: be.core.Vec3,start: u64) {
+    let x = (p.x/32.0).floor().to_i32()
+    let z = (p.z/32.0).floor().to_i32()
+    if tiles.is_empty() { tiles=Vec.filled(25,BladeTile { x: -99999.0,z: -99999.0,heights: [] }) }
+    for j in 0..25 {
+        if start!=0 && std.perf.now_ns()-start>900000 { break }
+        let u = x+j.to_i32()%5-2
+        let v = z+j.to_i32()/5-2
+        let i = ((v+5000)%5*5+(u+5000)%5).to_u64()
+        let a = u.to_f32()*32.0
+        let b = v.to_f32()*32.0
+        if tiles[i].x!=a || tiles[i].z!=b { tiles[i]=BladeTile { x: a,z: b,heights: l.blades(a,b) } }
+    }
+}

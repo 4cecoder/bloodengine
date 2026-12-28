@@ -146,9 +146,59 @@ four u32 values (two end indices, biased deck height, tunnel flag). Indices star
   sampled ground or sea along the corridor, with 0.8 m slab thickness. The 11 tunnel records give paired portals.
   Long curves, road layers, abutment ramps, traffic collision and excavated tunnels remain approximate or absent.
 
-## Needs
+## Town
 
-The local town still needs the outer patch, streamed vegetation and a sloping grass renderer.
-Vehicle turning envelopes, stair landings at exterior facades and basement excavation need separate checks.
-Weather can pass rainfall directly in mm/h. Physics needs to register deck and wall colliders separately.
-Render needs streaming, vegetation instances and water animation. The current horizon ends at the map boundary.
+```sh
+blood build --release town.main -o /tmp/town
+/tmp/town --script assets/scripts/hospital_doors.txt
+/tmp/town --place assets/world/windsor.txt --grounds assets/world/windsor_graded.txt --script assets/scripts/windsor_doors.txt
+```
+
+`Town.connect` loads both patches, active site first. Use `t.land[0]` when present.
+`altitude()` gives local zero in metres above sea level. `turned(world)` rotates
+a world direction into the same local frame as the buildings. Sky and air belong to the renderer.
+
+`show` adds the sea, channels and crossings. `Shown.follow` calls
+`s.outside.follow(t.land[0],at,mut s.scene)` before drawing. The first call builds the
+whole 12 km survey, clipped in world coordinates. Both cameras see to 16 km.
+A 60 km diameter sea curves down beyond the survey. Land stays loaded. Subsequent
+calls split triangles near the viewer, morph heights from the parent chord and
+replace adjoining blocks together. The grade perimeter stays at one-metre spacing.
+The 2 ms goal is a soft CPU budget. Timers only schedule drawing.
+
+Lighting uses height differences on graded ground, banks, beaches and road
+shoulders. Outside the patches, slope and signed curvature distinguish rock
+faces, scree and gullies. These are inferred surface types. The map has no
+lithology survey. A sharp bend adds an interior vertex at the measured height
+without moving shared edges. The largest normal jump at repeated grade corners
+was 0° on both sites. On 2,889 shared rock edges at Pedra da Gávea, geometric
+and shaded RMS turns both measured 11.42°.
+
+## Renderer inputs on Shown.outside
+
+- Each `grove` entry owns a 32 m world tile. Read `batch.plant`, `level`, `position`,
+  `turn`, `size` in parallel. Instance consecutive equal (plant, level) pairs using
+  `be.plants.grow(plant,7,level)`. Positions are already local, yaw is radians
+  from +X toward +Z and size is a uniform multiplier. Stems collide independently.
+- `lawns` tiles start at local x,z. Bind `heights` as 33 × 33 row-major floats
+  on one-metre corners. Interpolate at each blade root, splitting along the
+  low-x low-z to high-x high-z diagonal. Replace the constant Lawn.y before
+  bending and use the tile height range for culling. Keep the separate `bare` bit mask.
+- `streets[0].wet` is R8, nx × nz, one metre per texel from grade.x,z in +x,+z
+  order. Zero is dry, 255 is at least 2 mm. `film` is mm. Twelve exchanges per
+  hour send water down the steepest road edge. Grates and local sags remove
+  up to 30 mm/h. `Landscape.rain` takes a weather seed and elapsed hour.
+  Town uses seed 19 and scene seconds pending the shared weather clock.
+
+Only terrain and water are drawn here. Plant instancing, blade height sampling
+and wet shading await renderer support. Sight lines use road arms inferred
+from the surveyed pavement. Small channels and bridge details are omitted
+far from the active site. Bridge collision, tides and drain backflow are absent.
+The excavation assumes one rectangular basement. Access scripts cover all seven
+ground-level outside doors. Roof terraces use the interior stairs and lifts.
+
+On Linux with buffer writes stubbed, a release build prepared the hospital
+scene in 1.47 s. Exterior triangles including water and bridges numbered
+157,026 at the hospital and 134,814 at Windsor Tower. Over 600 moving frames
+at each site, exterior CPU time peaked at 1.50 and 1.01 ms respectively.
+These samples exclude Metal. M1 startup, visibility and transitions need a Mac check.
