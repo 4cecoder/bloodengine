@@ -109,7 +109,9 @@ def tile(key):
     # What was cut from the road beside a pavement belongs to it; slivers left over do not.
     path = sh.union_all([p for p in parts(path) if p.area > .15 or p.intersection(walk).area > .8*p.area])
     new, path = (sh.set_precision(g.simplify(.05).intersection(here), .02) for g in (new, path))
-    path = path.difference(new)
+    # Simplified edges may lean over the paths, verges and ruts beside them, which keep their own ground.
+    new = sh.set_precision(new.difference(earth), .02)
+    path = sh.set_precision(path.difference(sh.union_all([new, earth])), .02)
     rest = raw[(kind != 0) & (kind != 1)]
     at = (kind != 0) & (kind != 1)
     first, last = raw[:r][at[:r]].tobytes(), raw[r:][at[r:]].tobytes()
