@@ -12,7 +12,7 @@ This is not legal advice. No leaked source was opened for any of it.
 | Hairs on a head | about 100,000 | [m] |
 | Thickness | 40 to 140 um across the wide way; a sample 79 +-16 um | [r] 2 |
 | Hair from one pore group | 1 to 4, about 2 | [s] |
-| Hairline, women: mid brow to front middle | 5.5 cm; out to the highest side point 3.7 to 4.0; on to the temporal point 3.5 to 3.8 | [s] 3, 360 women |
+| Hairline, women: mid brow to front middle | 5.5 cm; out to the highest side point 3.7 to 4.0; on to the temporal point 3.5 to 3.8 | [s] 3, 360 women; secondary summaries, the paper itself not read. We use a range by person (women about 5.1 to 5.9, men 5.8 to 6.6 and higher with age: the men's figures are our estimate) |
 | Widow's peak | 81 percent of those women, but 24 percent of a Thai sample: it varies by people | [s] 3, 4 |
 | Hairline as surgeons set it for men | 7.5 to 9.5 cm above the glabella (older men, set high on purpose) | [r] 5 |
 | Soft zone in front of the line | 0.5 to 1 cm of single, finer hairs | [r] 5 |
@@ -59,6 +59,18 @@ direction and lying on the hair rooted below them (section 1); the cut as a surf
 parting, drawn into clumps, 12 percent strays; a narrow card for each guide as mass; an undercoat of the skin's own triangles. All levels use the same guides.
 
 To look at one head: `crowd_demo.main --people 1 --who 14 --cut 12 --shoulders 0 --size 900x900 --round out/hair` (six pictures, no window).
+
+**How the other kinds come out of the same guides and field** (a plan, not built):
+- *Afro and coily volume:* guides leave along the skin's outward direction instead of the combing one, short, each with its own lean; the cut is a surface at a
+  distance from the skin (a rounded shape), not a height. Strands coil round their guide, clumps are 3 to 8 mm, and length along the coil is several times the reach.
+- *Locs and braids:* the scalp is divided into cells (squares, or rows for cornrows) as clump areas, one guide each, with skin showing between cells. The body
+  is a tube or three crossing strands round that guide; the roots of the cell are drawn into it within a centimetre. The layer height is the rope's thickness.
+- *Ponytail and bun:* the field points to the tie along the skin instead of away from the parting, and guides hug the skin until they reach it. There all
+  are gathered into a ring, and a second walk starts from the tie: a falling bundle that fans out, or a coil for a bun.
+What this asks of the structure: the field, the cut and the clump areas are separate parts that a style supplies; the walk, layers, binding and drawing are shared.
+
+**Limits before this is merged:** the near head at most 120,000 vertices and 6 MB, only for the nearest two or three people, with a blend to the middle
+level that does not jump; growing a head takes at most 2 ms of a frame, or is spread or kept. Measured on the Mac, one head and five at 1 to 3 m, against main.
 
 ## 5. Physics: later, but the shape is ready for it
 
