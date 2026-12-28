@@ -1,0 +1,316 @@
+/// Barra's sea front, along its whole length and round its bends: from the avenue to the water come the red cycle path, a kerb, a walk
+/// paved in pictures of small stones, a low wall to sit on, a short planted bank with
+/// board steps, and the sand. The line is the map's own
+/// (`tools/world/front.py`); widths, furniture and pictures are ours. Offsets are metres from the cycle path's middle, towards the sea.
+namespace town
+
+priv const STATIONS: u64 = 10
+priv const CYCLES: f32 = 1.6
+priv const WALK_FROM: f32 = 1.9
+priv const SEAWALL: f32 = 8.4
+priv const PAVED_TO: f32 = 8.75
+/// How far the paving stands above the ground it lies on.
+priv const RAISED: f32 = 0.135
+
+/// A point of the line in the place's own metres, and the ways along it (east) and to the sea.
+@derive(Copy)
+struct Shore { at: be.core.Vec3, along: be.core.Vec3, sea: be.core.Vec3 }
+
+struct Front {
+    line: Vec<Shore> = []
+    /// Which stretches between two points come near a 32 m square.
+    cells: Map<u64, Vec<u64>> = Map.new()
+    /// The furniture of each piece of 40 m.
+    things: Vec<Vec<be.place.Block>> = []
+}
+
+priv fn front_cell(x: f32, z: f32) -> u64 { ((x / 32.0).floor() + 50000.0).to_u64() * 100000 + ((z / 32.0).floor() + 50000.0).to_u64() }
+
+/// Reads `x,z` lines in world metres.
+fn Landscape.lay_front(mut l: Landscape, file: str) fails { be.land.BadMap } {
+    let f = Front {}
+    for row in file.split("\n") {
+        let k = row.find(",") ?? continue
+        let x = (std.num.parse_f64(row[0..k]) ?? fail be.land.BadMap {}).to_f32()
+        let z = (std.num.parse_f64(row[k + 1..]) ?? fail be.land.BadMap {}).to_f32()
+        let p = l.local(be.core.Vec3.new(x, 0.0, z))
+        f.line.push(Shore { at: be.core.Vec3.new(p.x, l.height(p.x, p.z), p.z), along: be.core.Vec3.ZERO, sea: be.core.Vec3.ZERO })
+    }
+    if f.line.len() < STATIONS { fail be.land.BadMap {} }
+    for i in 0..f.line.len() {
+        let a = f.line[if i == 0 { 0 } else { i - 1 }].at
+        let b = f.line[if i + 1 == f.line.len() { i } else { i + 1 }].at
+        let d = be.core.Vec3.new(b.x - a.x, 0.0, b.z - a.z).normalize()
+        f.line[i].along = d
+        f.line[i].sea = be.core.Vec3.new(-d.z, 0.0, d.x)
+    }
+    // The paving lies level from its inland edge to the wall, at the highest ground under it: the bank falls away beyond.
+    for i in 0..f.line.len() {
+        let a = f.line[i]
+        for o in [-1.0f32, 2.5, 5.0] { f.line[i].at.y = be.core.max(f.line[i].at.y, l.height(a.at.x + a.sea.x * o, a.at.z + a.sea.z * o)) }
+    }
+    for i in 0..f.line.len() - 1 {
+        let at = f.line[i].at
+        let near: Vec<u64> = []
+        for u in 0..3u64 { for v in 0..3u64 {
+            let key = front_cell(at.x + (u.to_f32() - 1.0) * 16.0, at.z + (v.to_f32() - 1.0) * 16.0)
+            if near.contains(key) { continue }
+            near.push(key)
+            let list = f.cells.get(key) ?? []
+            list.push(i)
+            f.cells.insert(key, list)
+        } }
+    }
+    l.front = f
+    for k in 0..l.front.pieces() { l.front.things.push(l.furnish(k)) }
+}
+
+fn Front.pieces(f: Front) -> u64 { if f.line.is_empty() { 0 } else { (f.line.len() - 1) / STATIONS } }
+
+/// How far (x, z) is from the cycle path's middle, positive towards the sea, and how far along. None away from the front.
+fn Front.across(f: Front, x: f32, z: f32) -> Option<(f32, f32)> {
+    let best: f32 = 14.0 * 14.0
+    let found: Option<(f32, f32)> = .None
+    let near = f.cells.get(front_cell(x, z)) ?? return .None
+    for i in near {
+        let a = f.line[i]
+        let b = f.line[i + 1].at
+        let ex = b.x - a.at.x
+        let ez = b.z - a.at.z
+        let t = be.core.clamp(((x - a.at.x) * ex + (z - a.at.z) * ez) / (ex * ex + ez * ez), 0.0, 1.0)
+        let dx = x - a.at.x - ex * t
+        let dz = z - a.at.z - ez * t
+        let d = dx * dx + dz * dz
+        if d >= best { continue }
+        best = d
+        let off = std.f32.sqrt(d)
+        found = .Some((if dx * a.sea.x + dz * a.sea.z < 0.0 { -off } else { off }, 4.0 * (i.to_f32() + t)))
+    }
+    found
+}
+
+/// Whether the front's paving covers it.
+fn Front.paved(f: Front, x: f32, z: f32) -> bool {
+    if f.across(x, z) is .Some((o, s)) { return o > -CYCLES - 0.15 && o < PAVED_TO }
+    false
+}
+
+/// Whether the front keeps the forest's own trees and undergrowth off it: the paving, room for roots beside it, and the bank.
+fn Front.keeps(f: Front, x: f32, z: f32) -> bool {
+    if f.across(x, z) is .Some((o, s)) { return o > -CYCLES - 2.0 }
+    false
+}
+
+/// Whether it is on the walk, clear of the wall and the cycles.
+fn Front.walk(f: Front, x: f32, z: f32) -> bool {
+    if f.across(x, z) is .Some((o, s)) { return o > WALK_FROM && o < SEAWALL }
+    false
+}
+
+/// Every 80 m the wall opens for the steps down the bank: this far from the middle of the gap.
+priv fn from_gap(s: f32) -> f32 { be.core.abs(s - 80.0 * (s / 80.0).floor() - 60.0) }
+
+/// How high a foot stands there, if the front is paved there.
+fn Front.top(f: Front, x: f32, z: f32) -> Option<f32> {
+    if f.across(x, z) is .Some((o, s)) {
+        if o < -CYCLES - 0.15 || o > PAVED_TO { return .None }
+        let i = std.num.min((s / 4.0).to_u64(), f.line.len() - 2)
+        let y = be.core.lerp(f.line[i].at.y, f.line[i + 1].at.y, be.core.clamp(s / 4.0 - i.to_f32(), 0.0, 1.0))
+        return .Some(y + if o > SEAWALL && from_gap(s) > 1.2 { RAISED + 0.36 } else { RAISED })
+    }
+    .None
+}
+
+/// Whether a high line from (x, z) in the world comes near the sea front: there it runs under the ground, and has no pylons.
+fn Landscape.under_sea_front(l: Landscape, x: f32, z: f32, turn: f32, long: f32) -> bool {
+    for t in [0.0f32, 0.5, 1.0] {
+        let p = l.local(be.core.Vec3.new(x + be.core.cos(turn) * long * t, 0.0, z + be.core.sin(turn) * long * t))
+        for i in 0..l.front.line.len() / 5 {
+            let q = l.front.line[i * 5].at
+            if (q.x - p.x) * (q.x - p.x) + (q.z - p.z) * (q.z - p.z) < 3600.0 { return true }
+        }
+    }
+    false
+}
+
+/// The furniture within `reach`, for someone walking there.
+fn Front.nearby(f: Front, p: be.core.Vec3, reach: f32, mut more: Vec<be.place.Block>) {
+    let last: u64 = 1000000
+    let near = f.cells.get(front_cell(p.x, p.z)) ?? []
+    for i in near {
+        let k = i / STATIONS
+        if k == last || k >= f.things.len() { continue }
+        last = k
+        for b in f.things[k] {
+            let far = reach + 0.5 * (b.size.x + b.size.z)
+            if b.size.y > 0.03 && be.core.abs(b.at.x - p.x) < far && be.core.abs(b.at.z - p.z) < far { more.push(b) }
+        }
+    }
+}
+
+/// A point `s` metres into piece `k` and `o` off the middle, on the ground or at the paving's level.
+priv fn Landscape.shore(l: Landscape, k: u64, s: f32, o: f32) -> be.core.Vec3 {
+    let i = be.core.min((s / 4.0).floor(), (STATIONS - 1).to_f32())
+    let a = l.front.line[k * STATIONS + i.to_u64()]
+    let p = a.at.add(a.along.scale(s - 4.0 * i)).add(a.sea.scale(o))
+    if o > -CYCLES - 0.15 && o < PAVED_TO { return be.core.Vec3.new(p.x, be.core.lerp(a.at.y, l.front.line[k * STATIONS + i.to_u64() + 1].at.y, s / 4.0 - i), p.z) }
+    be.core.Vec3.new(p.x, l.height(p.x, p.z), p.z)
+}
+
+/// Sets something made round its own foot, facing the sea, where it stands along the front.
+priv fn Landscape.stand(l: Landscape, k: u64, s: f32, o: f32, up: f32, made: [be.place.Block], mut out: Vec<be.place.Block>) {
+    let p = l.shore(k, s, o)
+    let a = l.front.line[k * STATIONS + be.core.min((s / 4.0).floor(), (STATIONS - 1).to_f32()).to_u64()]
+    let turn = be.core.atan2(a.along.z, a.along.x)
+    for b in made { out.push(b.moved(p.x, p.y + up, p.z, turn)) }
+}
+
+/// What stands along one piece of 40 m.
+priv fn Landscape.furnish(l: Landscape, k: u64) -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    let lamp: Vec<be.place.Block> = []
+    front_lamp(mut lamp, 0.0, 0.0)
+    l.stand(k, 6.0, 2.5, RAISED, lamp, mut out)
+    let bench: Vec<be.place.Block> = []
+    front_bench(mut bench, 0.0, 0.0)
+    for s in [12.0f32, 34.0] { l.stand(k, s, 7.7, RAISED, bench, mut out) }
+    let bin: Vec<be.place.Block> = []
+    front_bin(mut bin)
+    l.stand(k, 14.4, 7.9, RAISED, bin, mut out)
+    if k % 6 == 2 {
+        let kiosk: Vec<be.place.Block> = []
+        front_kiosk(mut kiosk, 0.0, 0.0)
+        l.stand(k, 23.0, 6.4, RAISED, kiosk, mut out)
+    }
+    if k % 3 == 1 {
+        let shower: Vec<be.place.Block> = []
+        front_shower(mut shower, 0.0, 0.0)
+        l.stand(k, 28.0, 7.9, RAISED, shower, mut out)
+    }
+    if k % 7 == 3 {
+        let post: Vec<be.place.Block> = []
+        front_post(mut post, 0.0, 0.0, 0.0, 1 + (k / 7) % 9)
+        l.stand(k, 30.0, 40.0, 0.0, post, mut out)
+    }
+    // A dashed line down the cycle path.
+    for i in 0..8u64 { l.stand(k, 5.0 * i.to_f32() + 1.0, 0.0, RAISED - 0.007, [be.place.block(0.0, 0.0, 0.0, 2.0, 0.006, 0.1, 0.0, .Line)], mut out) }
+    // The wall, and a rail of posts and boards that keeps feet off the dune's plants.
+    for i in 0..16u64 {
+        let s = 2.5 * i.to_f32() + 1.25
+        if from_gap(40.0 * (k % 2).to_f32() + s) < 1.9 { continue }
+        l.stand(k, s, SEAWALL + 0.17, -0.15, [be.place.block(0.0, 0.0, 0.0, 2.53, RAISED + 0.51, 0.34, 0.0, .Concrete)], mut out)
+        // A rail keeps feet off the plants here and there.
+        if front_unit(k, 11) < 0.5 { continue }
+        let rail = [be.place.block(-1.25, -0.2, 0.0, 0.08, 1.0, 0.08, 0.0, .Wood), be.place.block(0.0, 0.30, 0.0, 2.52, 0.05, 0.05, 0.0, .Wood), be.place.block(0.0, 0.62, 0.0, 2.52, 0.05, 0.05, 0.0, .Wood)]
+        l.stand(k, s, 9.7, 0.0, rail, mut out)
+    }
+    if k % 2 == 1 {
+        // Board steps down the bank to the sand.
+        for i in 0..26u64 { l.stand(k, 20.0, PAVED_TO + 0.4 + 0.42 * i.to_f32(), -0.25, [be.place.block(0.0, 0.0, 0.0, 1.9, 0.30, 0.40, 0.0, .Planks)], mut out) }
+    }
+    out
+}
+
+/// The floodlights the map has along the beach: tall steel columns with a ring of lamps, out of the road.
+fn Landscape.light_front(mut l: Landscape) {
+    for (x, z) in l.alleys.beacons {
+        let p = l.local(be.core.Vec3.new(x, 0.0, z))
+        let best: f32 = 1.0e9
+        let mine: u64 = 0
+        for k in 0..l.front.pieces() {
+            let q = l.front.line[k * STATIONS + STATIONS / 2].at
+            let d = (q.x - p.x) * (q.x - p.x) + (q.z - p.z) * (q.z - p.z)
+            if d < best { best = d; mine = k }
+        }
+        let w = be.core.Vec3.new(x, 0.0, z)
+        if l.paving.contact(w.x, w.z) is .Some(kind) { if kind == 0 { continue } }
+        if l.front.paved(p.x, p.z) { continue }
+        let made: Vec<be.place.Block> = []
+        front_floodlight(mut made)
+        for b in made { l.front.things[mine].push(b.moved(p.x, l.height(p.x, p.z), p.z, 0.4)) }
+    }
+}
+
+/// The paving of piece `k`: drawn in its own frame, whose x goes along the front, so that the stones' pictures follow every bend.
+/// Each piece holds one whole picture.
+/// `more` lifts it for a look from afar, where the ground is drawn in larger steps and would come through.
+fn Landscape.front_paving(l: Landscape, k: u64, more: f32) -> (be.place.Solid, be.core.Vec3, f32) {
+    let first = l.front.line[k * STATIONS]
+    let end = l.front.line[(k + 1) * STATIONS].at
+    let turn = be.core.atan2(end.z - first.at.z, end.x - first.at.x)
+    let c = be.core.cos(turn)
+    let sn = be.core.sin(turn)
+    let from = 40.0 * (k % 4).to_f32()
+    let origin = be.core.Vec3.new(first.at.x - c * from, first.at.y, first.at.z - sn * from)
+    let out = be.place.Solid { points: [], normals: [], indices: [], runs: [] }
+    let strips: Vec<(be.place.Stuff, Vec<(f32, f32)>)> = [
+        (.Concrete, [(-CYCLES - 0.15, -0.35), (-CYCLES - 0.15, RAISED), (-CYCLES, RAISED)]),
+        (.Red, [(-CYCLES, RAISED - 0.01), (0.0, RAISED - 0.01), (CYCLES, RAISED - 0.01)]),
+        (.Concrete, [(CYCLES, RAISED), (WALK_FROM, RAISED)]),
+        (.Mosaic, [(WALK_FROM, RAISED), (4.0, RAISED), (6.2, RAISED), (SEAWALL, RAISED)]),
+        (.Concrete, [(SEAWALL, RAISED), (PAVED_TO, RAISED), (PAVED_TO, -1.9)])]
+    for (stuff, line) in strips {
+        let run = out.indices.len().to_u32()
+        for j in 0..line.len() - 1 {
+            let upright = line[j].0 == line[j + 1].0
+            let base = out.points.len().to_u32()
+            for i in 0..=STATIONS {
+                let a = l.front.line[k * STATIONS + i]
+                for (o, up) in [line[j], line[j + 1]] {
+                    let p = a.at.add(a.sea.scale(o))
+                    let q = p.sub(origin)
+                    out.points.push(be.core.Vec3.new(q.x * c + q.z * sn, a.at.y + up + (if up < 0.0 { 0.0 } else { more }) - origin.y, q.z * c - q.x * sn))
+                    let side: f32 = if o < 0.0 { -1.0 } else { 1.0 }
+                    out.normals.push(if upright { be.core.Vec3.new(0.0, 0.0, side) } else { be.core.Vec3.new(0.0, 1.0, 0.0) })
+                }
+            }
+            for i in 0..STATIONS {
+                let b = base + (2 * i).to_u32()
+                // The seaward face is wound the other way, being seen from the other side.
+                for n in [0u32, 1, 2, 2, 1, 3] { out.indices.push(b + n) }
+            }
+        }
+        out.runs.push((stuff, run, out.indices.len().to_u32() - run))
+    }
+    (out, origin, turn)
+}
+
+/// The dunes' plants in one 32 m tile of the grove, by its world numbers: creepers and bromeliads in drifts on the bank below the
+/// wall, and coconut palms in loose groups. The same each time.
+fn Landscape.front_plants(l: Landscape, x: i32, z: i32, mut out: Vec<be.land.Plant>) {
+    let w = l.local(be.shape.point(x.to_f32() * 32.0 + 16.0, z.to_f32() * 32.0 + 16.0))
+    let done: Vec<u64> = []
+    for u in 0..5u64 { for v in 0..5u64 {
+        let near = l.front.cells.get(front_cell(w.x + (u.to_f32() - 2.0) * 16.0, w.z + (v.to_f32() - 2.0) * 16.0)) ?? []
+        for i in near {
+            if !done.contains(i / STATIONS) && i / STATIONS < l.front.pieces() { done.push(i / STATIONS) }
+        }
+    } }
+    for k in done {
+        for n in 0..96u64 {
+            let id = k * 100 + n
+            let s = 40.0 * front_unit(id, 4)
+            let palm = n < 3
+            let depth = front_unit(id, 5)
+            let o = if palm { 10.2 + 5.0 * depth } else { 9.3 + 10.0 * depth * std.f32.sqrt(depth) }
+            if from_gap(40.0 * (k % 2).to_f32() + s) < 1.6 { continue }
+            let p = l.shore(k, s, o)
+            let q = l.world(p.x, p.z)
+            if (q.x / 32.0).floor().to_i32() != x || (q.z / 32.0).floor().to_i32() != z { continue }
+            if palm {
+                // In twos and threes, with open stretches between.
+                if front_unit(k, 9) < 0.35 { continue }
+                out.push(be.land.Plant { group: .Palm, at: p, turn: 6.28 * front_unit(id, 2), height: 7.0 + 5.5 * front_unit(id, 3), diameter: 0.34, seed: 900 + id })
+                continue
+            }
+            let drift = 0.5 + 0.5 * be.core.sin((40.0 * k.to_f32() + s) * 0.19 + 2.0 * be.core.sin(o * 0.31)) * be.core.cos((40.0 * k.to_f32() + s) * 0.07 + o * 0.23)
+            if front_unit(id, 6) > 0.25 + 0.75 * drift { continue }
+            let kind = front_unit(id, 7)
+            let much = front_unit(id, 8)
+            let group: be.land.Group = if kind < 0.55 { .Herb } else { .Garden }
+            let size = if kind < 0.55 { 0.15 + 0.12 * much } else if kind < 0.85 { 0.4 + 0.3 * much } else { 0.4 + 0.5 * much }
+            // Creepers carry a big seed so the grove knows them from heliconia; a garden plant's seed in threes is a bromeliad.
+            out.push(be.land.Plant { group, at: p, turn: 6.28 * front_unit(id, 9), height: size, diameter: 0.0, seed: if kind < 0.55 { 1099511627776 + id } else { 3 * id } })
+        }
+    }
+}

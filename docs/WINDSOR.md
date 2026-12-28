@@ -60,6 +60,14 @@ Tripadvisor and two others refused or challenged automated reading and were left
   south of the origin and the shore 150 m. So the plot is a strip between that street and that building, and the sea is to the south.
 - The plan is turned 12.7 degrees to stand square to both.
 
+## The sea front
+
+`apps/town/front.blood` lays Barra's front along the map's own cycle path (way 29915543, 7.9 km, `tools/world/front.py` into
+`assets/world/front.csv`), bends and all. From the water inland: sand, dunes with creepers and duckboards, a low wall, the walk, the cycle
+path, Avenida Lucio Costa 8 m further in, and only then buildings; the ground climbs from the water to the road. The walk's pictures in black,
+white and red stone are original, a whole one every 40 m (`calcada` in `engine/render/surface.blood`). Widths, furniture and spacing are
+guesses. The floodlight columns stand where the map has masts.
+
 ## Coordinates
 
 The file's (x, y) are its own metres. x runs along the front from the west wall; y runs towards the sea. The map's are
