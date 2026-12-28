@@ -9,15 +9,16 @@
 /// The place, the grounds and the materials are read again whenever their files change, without closing anything.
 ///
 /// --script FILE plays without a window and says what happened: see docs/HARNESS.md. --shot FILE takes one picture from outside.
-/// Other flags: --place, --grounds, --materials FILE; --keep FILE to start where the last run ended; --open to leave the top
+/// Other flags: --place, --grounds, --materials FILE; --keep FILE to start where the last run ended; --pace FILE to
+/// write down how fast it runs as you play (`Pace`); --open to leave the top
 /// ceilings off; --level NAME for the highest storey; --x --y --z for where you stand (or what a picture looks at), --yaw --pitch
 /// --dist in radians and metres; --size WxH; --hour N for the time of day, 0 to 24; --sharp N for the pixels a point gets (1 is fastest).
 namespace town
 
-priv struct Options { place: str, grounds: str, materials: str, keep: str, script: str, level: str, shot: str, open: bool, x: f32, y: f32, z: f32, yaw: f32, pitch: f32, dist: f32, sharp: f32, hour: f32, width: u32, height: u32 }
+priv struct Options { place: str, grounds: str, materials: str, keep: str, pace: str, steady: bool, script: str, level: str, shot: str, open: bool, x: f32, y: f32, z: f32, yaw: f32, pitch: f32, dist: f32, sharp: f32, hour: f32, width: u32, height: u32 }
 
 priv fn options(args: [str]) -> Option<Options> {
-    let o = Options { place: "assets/world/hospital.txt", grounds: "assets/world/grounds.txt", materials: "assets/materials.txt", keep: "", script: "", level: "", shot: "", open: false, x: 52.0, y: 0.0, z: 93.0, yaw: 0.0, pitch: 0.0, dist: -1.0, sharp: 1.0, hour: 15.5, width: 1440, height: 900 }
+    let o = Options { place: "assets/world/hospital.txt", grounds: "assets/world/grounds.txt", materials: "assets/materials.txt", keep: "", pace: "", steady: true, script: "", level: "", shot: "", open: false, x: 52.0, y: 0.0, z: 93.0, yaw: 0.0, pitch: 0.0, dist: -1.0, sharp: 1.0, hour: 15.5, width: 1440, height: 900 }
     let i: u64 = 0
     let grounded = false
     while i < args.len() {
@@ -31,6 +32,7 @@ priv fn options(args: [str]) -> Option<Options> {
         else if a == "--grounds" { o.grounds = v; grounded = true }
         else if a == "--materials" { o.materials = v }
         else if a == "--keep" { o.keep = v }
+        else if a == "--pace" { o.pace = v }
         else if a == "--script" { o.script = v }
         else if a == "--level" { o.level = v }
         else if a == "--shot" { o.shot = v }
@@ -151,9 +153,12 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
     let pack = try { std.sys.Fs.read("assets/sound/steps.bin")? } catch { std.sys.IoError { path, kind } => none }
     let feet = be.sound.Feet.new(pack)
     let day = Day.at(o.hour.to_f64())
+    let pace = Pace {}
+    let share = if r.still { DRAWN } else { 1.0 }
     while true {
         let now = std.perf.now_ns()
         let dt = be.core.min((now - last).to_f32() / 1.0e9, 0.1)
+        pace.add((now - last).to_f32() / 1.0e6, be.gfx.Gpu.stats().gpu_ms.to_f32())
         last = now
         be.gfx.Gpu.poll(mut input)
         if input.closed { break }
@@ -208,6 +213,7 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
         be.sound.Speaker.room(wet, size)
         for step in p.steps { feet.down(step.on, step.loud, step.hurry, if step.hurry > 1.0 { 0.0 } else if step.left { -0.14 } else { 0.14 }) }
         p.steps = []
+        pace.world((std.perf.now_ns() - now).to_f32() / 1.0e6)
         r.frame(shown.scene, camera)?
 
         // Twice a second: has someone changed the world's files?
@@ -215,6 +221,13 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
         if looked < 0.5 { continue }
         looked = 0.0
         if !o.keep.is_empty() { keep(o.keep, p, quick) }
+        if o.steady {
+            let k = sharpness_for(share, pace.takes, pace.calm)
+            pace.calm += 1
+            if k != share { share = k; pace.calm = 0; pace.takes = 0.0; r.scale(k)? }
+        }
+        pace.close("$share ${p.body.at.x} ${p.body.at.y} ${p.body.at.z} ${p.yaw}")
+        if !o.pace.is_empty() { try { std.sys.Fs.write_atomic(o.pace, std.bytes.of_str(pace.text()))? } catch { _ => {} } }
         let g = try { files(o)? } catch {
             // Half written, or gone for a moment while it's replaced.
             std.sys.IoError { path, kind } => continue

@@ -68,3 +68,10 @@ docs/CROWD.md not written; tools/human/build.sh not edited (add `python tools/hu
 4. Planted-bug study (8 bugs), add tests for misses.
 5. Edit build.sh, write docs/CROWD.md (British English, no em dashes), clean lint.
 6. Run full gates: blood check, blood lint, tests of be.render, be.crowd, crowd_demo, viewer.
+
+## The public (`apps/town/passersby.blood`)
+
+Up to 32 people walk the pavements within 95 m of the player, fewer at night. They keep to what the survey paved for feet, steer
+round trees, posts, each other and the player, stop now and then, and one in three walks with a friend. They come and go out of
+sight. Not there yet: crossing the road, shops and doors to go to, sitting, phones, carrying things, being hit by a car, the
+promenade at Windsor.

@@ -2,6 +2,7 @@
 // Original code (no third-party source). Handles are small ints; 0 is "none" and failures return 0 or -1.
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -202,19 +203,20 @@ static MTLPixelFormat pf(int f) {
     case 1: return MTLPixelFormatRGBA8Unorm; case 2: return MTLPixelFormatRGBA8Unorm_sRGB;
     case 3: return MTLPixelFormatBGRA8Unorm_sRGB; case 4: return MTLPixelFormatRGBA16Float;
     case 5: return MTLPixelFormatDepth32Float; case 6: return MTLPixelFormatR32Float;
+    case 7: return MTLPixelFormatRG16Float;
     }
     return MTLPixelFormatInvalid;
 }
 static int bpp(int f) { return f == 4 ? 8 : 4; }
 
-// usage: 1 sampled, 2 render target, 4 readable
+// usage: 1 sampled, 2 render target, 4 readable, 16 written by a kernel
 int bg_texture(int w, int h, int fmt, int usage, int samples) {
     if (!bg_init()) return 0;
     if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || pf(fmt) == MTLPixelFormatInvalid) { fail(@"bad texture size or format"); return 0; }
     // Colours that we write get smaller copies of themselves, for drawing them from afar.
     BOOL mips = (usage == 1 || (usage & 8)) && samples <= 1 && fmt <= 4;
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf(fmt) width:w height:h mipmapped:mips];
-    d.usage = ((usage & 1) ? MTLTextureUsageShaderRead : 0) | ((usage & 2) ? MTLTextureUsageRenderTarget : 0);
+    d.usage = ((usage & 1) ? MTLTextureUsageShaderRead : 0) | ((usage & 2) ? MTLTextureUsageRenderTarget : 0) | ((usage & 16) ? MTLTextureUsageShaderWrite : 0);
     if (samples > 1) { d.textureType = MTLTextureType2DMultisample; d.sampleCount = samples; }
     d.storageMode = (usage & 2) ? MTLStorageModePrivate : MTLStorageModeShared;
     id<MTLTexture> t = [dev newTextureWithDescriptor:d];
@@ -525,4 +527,33 @@ int bg_png(const unsigned char *path, const void *rgba, int w, int h) {
 
 // Timing: the last finished frame's time on the card, and the total time CPU calls spent waiting for the card or the
 // window, both in milliseconds.
+// One clean, full-size picture out of many small, shaky ones: MetalFX's temporal scaler. `jx`, `jy` are how far this picture was
+// moved, in its own pixels; `motion` holds how far each pixel has come since the last one, as a share of the picture.
+static id<MTLFXTemporalScaler> scaler;
+static int scaler_is[4];
+int bg_can_steady(void) { return bg_init() && [MTLFXTemporalScalerDescriptor supportsDevice:dev]; }
+int bg_steady(int color, int depth, int motion, int out, float jx, float jy, int reset) {
+    BgTex *c = gettex(color), *d = gettex(depth), *m = gettex(motion), *o = gettex(out);
+    if (!c || !d || !m || !o) { fail(@"steady: a missing texture"); return 0; }
+    if (enc) { fail(@"steady: a pass is open"); return 0; }
+    if (!scaler || scaler_is[0] != c.w || scaler_is[1] != c.h || scaler_is[2] != o.w || scaler_is[3] != o.h) {
+        MTLFXTemporalScalerDescriptor *q = [MTLFXTemporalScalerDescriptor new];
+        q.colorTextureFormat = pf(c.fmt); q.depthTextureFormat = pf(d.fmt); q.motionTextureFormat = pf(m.fmt); q.outputTextureFormat = pf(o.fmt);
+        q.inputWidth = c.w; q.inputHeight = c.h; q.outputWidth = o.w; q.outputHeight = o.h;
+        scaler = [q newTemporalScalerWithDevice:dev];
+        if (!scaler) { fail(@"steady: no scaler for these sizes"); return 0; }
+        scaler_is[0] = c.w; scaler_is[1] = c.h; scaler_is[2] = o.w; scaler_is[3] = o.h;
+        reset = 1;
+    }
+    need_cb();
+    scaler.colorTexture = c.tex; scaler.depthTexture = d.tex; scaler.motionTexture = m.tex; scaler.outputTexture = o.tex;
+    scaler.inputContentWidth = c.w; scaler.inputContentHeight = c.h;
+    scaler.jitterOffsetX = jx; scaler.jitterOffsetY = jy;
+    scaler.motionVectorScaleX = c.w; scaler.motionVectorScaleY = c.h;
+    scaler.depthReversed = NO; scaler.reset = reset != 0;
+    [scaler encodeToCommandBuffer:cb];
+    if (timing && cb) { time_commit("steady"); label[0] = 0; }
+    return 1;
+}
+
 void bg_stats(double *out) { out[0] = gpu_ms_last; out[1] = wait_ms_total; }

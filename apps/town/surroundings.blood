@@ -1,0 +1,162 @@
+namespace town
+
+/// What the ground shader knows about the eye's surroundings: a window of 5 by 5 tiles of 32 m, wrapping round (the square for the
+/// point (x, z) is at (x mod 160, z mod 160), as in `be.render.Mask`), kept in step as the eye moves. Per square of a metre: the
+/// road, the pavement and the other paving it holds (red, green, blue), the trunks of trees (alpha), and the height of the ground.
+struct Window {
+    u: Vec<i32> = []
+    v: Vec<i32> = []
+    map: Vec<u8> = []
+    high: Vec<u8> = []
+    /// What the trunks were last stamped from.
+    stamped: u64 = 1
+    dirty: bool = false
+}
+
+priv const WIDE: u64 = 160
+
+fn Window.start() -> Window {
+    Window { u: Vec.filled(25, -99999), v: Vec.filled(25, -99999), map: Vec.filled(WIDE * WIDE * 4, 0u8), high: Vec.filled(WIDE * WIDE * 4, 0u8) }
+}
+
+/// Whether anything is laid or stands on the metre square about (x, z), in the place's own frame: a floor, a slab, paving, a wall, a
+/// foundation. `laid` is the survey of those (`be.place.Bare`), cleared where something is; it is looked at nine times a square, since
+/// a blade may stand anywhere in it and must not come up through the edge of a slab.
+fn covered(laid: be.place.Bare, x: f32, z: f32) -> bool {
+    let b = laid
+    if x < b.x0 || z < b.z0 || x > b.x0 + b.nx.to_f32() * b.cell || z > b.z0 + b.nz.to_f32() * b.cell { return false }
+    for j in 0..3 { for i in 0..3 {
+        if b.is_bare(x + (i.to_f32() - 1.0) * 0.4, z + (j.to_f32() - 1.0) * 0.4) { return true }
+    } }
+    false
+}
+
+/// Whether the metre square holding (x, z) is paved, laid or built over, as the blades' vertex shader reads it: no blade roots there.
+/// The square's tile has to be in the window.
+fn Window.blocked(w: Window, x: f32, z: f32) -> bool {
+    let k = (((z.floor().to_i32() + 16000) % 160).to_u64() * WIDE + ((x.floor().to_i32() + 16000) % 160).to_u64()) * 4
+    w.map[k].to_u64() + w.map[k + 1].to_u64() + w.map[k + 2].to_u64() > 127
+}
+
+/// Puts the tile holding (x, z) in the window.
+fn Window.admit(mut w: Window, l: Landscape, laid: be.place.Bare, x: f32, z: f32) {
+    if w.u.is_empty() { w = Window.start() }
+    let u = (x / 32.0).floor().to_i32()
+    let v = (z / 32.0).floor().to_i32()
+    let i = ((v + 5000) % 5 * 5 + (u + 5000) % 5).to_u64()
+    if w.u[i] != u || w.v[i] != v {
+        l.fill_tile(mut w, u, v, laid)
+        w.u[i] = u
+        w.v[i] = v
+    }
+}
+
+/// Everything laid or standing on the ground of the place: the ground floor, the grounds' roads, paths and roofs, and its blocks
+/// (the front's promenade and cycle path, the campus paving, foundations, lane edges).
+fn Town.bare(t: Town) -> be.place.Bare {
+    let bare = be.place.Bare.new(-300.0, -230.0, 340.0, 270.0, 0.2)
+    if !t.built.is_empty() { bare.clear_blocks(t.built[0].floors) }
+    bare.clear_flats(t.grounds)
+    bare.clear_blocks(t.grounds.blocks)
+    bare.clear_blocks(t.grounds.covers)
+    bare
+}
+
+/// How far the nearest water is from (x, z), as a byte: 255 is the farthest the search goes (SEARCH metres) or more.
+priv const SEARCH: f32 = 240.0
+
+fn Landscape.water_near(l: Landscape, x: f32, z: f32) -> u8 {
+    let best = SEARCH
+    for r in [24.0f32, 50.0, 85.0, 130.0, 185.0, 240.0] {
+        if r >= best { break }
+        for a in 0..12u64 {
+            let t = a.to_f32() * 0.5235988
+            if l.height(x + r * be.core.cos(t), z + r * be.core.sin(t)) + l.altitude() < 0.25 { best = r; break }
+        }
+    }
+    (best / SEARCH * 255.0).to_u64().to_u8()
+}
+
+/// The paving, and the ground's height, in one tile, and how near the sea is: found at the corners of squares of 8 m and spread.
+priv fn Landscape.fill_tile(l: Landscape, mut w: Window, u: i32, v: i32, laid: be.place.Bare) {
+    let ox = ((u + 5000) % 5).to_u64() * 32
+    let oz = ((v + 5000) % 5).to_u64() * 32
+    let wet: Vec<f32> = []
+    for b in 0..25u64 {
+        wet.push(l.water_near(u.to_f32() * 32.0 + (b % 5).to_f32() * 8.0, v.to_f32() * 32.0 + (b / 5).to_f32() * 8.0).to_f32())
+    }
+    for j in 0..32u64 { for i in 0..32u64 {
+        let x = u.to_f32() * 32.0 + i.to_f32() + 0.5
+        let z = v.to_f32() * 32.0 + j.to_f32() + 0.5
+        let k = ((oz + j) * WIDE + ox + i) * 4
+        let q = l.world(x, z)
+        let kind = l.paving.contact(q.x, q.z)
+        w.map[k] = if kind == .Some(0) { 255 } else { 0 }
+        w.map[k + 1] = if kind == .Some(1) { 255 } else { 0 }
+        w.map[k + 2] = if (kind is .Some(c) && c != 0 && c != 1) || (kind == .None && covered(laid, x, z)) { 255 } else { 0 }
+        w.map[k + 3] = 0
+        let h = be.core.clamp((l.height(x, z) + 300.0) / 1024.0, 0.0, 1.0) * 65535.0
+        let n = h.to_u64()
+        w.high[k] = (n >> 8).to_u8()
+        w.high[k + 1] = (n & 255).to_u8()
+        let gx = (i.to_f32() + 0.5) / 8.0
+        let gz = (j.to_f32() + 0.5) / 8.0
+        let cx = be.core.min(gx.floor(), 3.0)
+        let cz = be.core.min(gz.floor(), 3.0)
+        let fx = gx - cx
+        let fz = gz - cz
+        let b0 = (cz * 5.0 + cx).to_u64()
+        let near = (wet[b0] * (1.0 - fx) + wet[b0 + 1] * fx) * (1.0 - fz) + (wet[b0 + 5] * (1.0 - fx) + wet[b0 + 6] * fx) * fz
+        w.high[k + 2] = near.to_u64().to_u8()
+        w.high[k + 3] = 255
+    } }
+}
+
+/// Brings the window to the eye (at most one tile of paving each call unless `all`) and stamps the trunks of the grove's trees.
+@overflow(wrap)
+fn Outside.surroundings(mut o: Outside, l: Landscape, p: be.core.Vec3, all: bool, mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if o.window.u.is_empty() { o.window = Window.start() }
+    let x = (p.x / 32.0).floor().to_i32()
+    let z = (p.z / 32.0).floor().to_i32()
+    let made: u64 = 0
+    for j in 0..25 {
+        let u = x + j.to_i32() % 5 - 2
+        let v = z + j.to_i32() / 5 - 2
+        let i = ((v + 5000) % 5 * 5 + (u + 5000) % 5).to_u64()
+        if o.window.u[i] != u || o.window.v[i] != v {
+            if !all && made >= 1 { continue }
+            l.fill_tile(mut o.window, u, v, o.bare ?? be.place.Bare.new(1.0e7, 1.0e7, 1.0e7 + 1.0, 1.0e7 + 1.0, 1.0))
+            o.window.u[i] = u
+            o.window.v[i] = v
+            o.window.dirty = true
+            made += 1
+        }
+    }
+    // The trees: stamped afresh whenever there are others, or the window has moved.
+    let sum: u64 = 7
+    for g in o.grove { sum = sum * 31 + (g.x + 100000).to_u64() * 7 + (g.z + 100000).to_u64() + g.plants.len() }
+    for u in o.window.u { sum = sum * 31 + (u + 100000).to_u64() }
+    for u in o.window.v { sum = sum * 31 + (u + 100000).to_u64() }
+    if sum != o.window.stamped && made == 0 {
+        for k in 0..WIDE * WIDE { o.window.map[k * 4 + 3] = 0 }
+        for g in o.grove { for t in g.plants {
+            if t.diameter < 0.1 || t.height < 2.5 { continue }
+            let tu = (t.at.x / 32.0).floor().to_i32()
+            let tv = (t.at.z / 32.0).floor().to_i32()
+            let s = ((tv + 5000) % 5 * 5 + (tu + 5000) % 5).to_u64()
+            if o.window.u[s] != tu || o.window.v[s] != tv { continue }
+            let cx = t.at.x.floor().to_i32()
+            let cz = t.at.z.floor().to_i32()
+            for dz in -1..2i32 { for dx in -1..2i32 {
+                let k = (((cz + dz + 5000) % 160).to_u64() * WIDE + ((cx + dx + 5000) % 160).to_u64()) * 4 + 3
+                o.window.map[k] = if dx == 0 && dz == 0 { 255 } else if o.window.map[k] < 150 { 150 } else { o.window.map[k] }
+            } }
+        } }
+        o.window.stamped = sum
+        o.window.dirty = true
+    }
+    if o.window.dirty {
+        if scene.mask is .Some(m) { m.write(o.window.map, o.window.high)? }
+        o.window.dirty = false
+    }
+}
