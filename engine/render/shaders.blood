@@ -22,7 +22,7 @@ struct Frame {
     float4 params;      // exposure, shadow texel in metres, fog density, sun angular radius
     float4 shadow;      // light depth range in metres, shadow map size, floor pattern offset x and z
     float4 contact;     // x, z, radius and strength of the soft dark patch under a standing figure
-    float4 floor_p;     // checker strength, and how far the clouds have moved since the sky map was drawn, over their height
+    float4 floor_p;     // checker strength, how far the clouds have moved since the sky map was drawn, over their height, and how much of it shows
     float4 room_light;  // and how many rooms there are
     float4 rooms[24];   // three each: middle and softness, half its size and brightness, its turn
     float4 screen;      // one over its width and height, whether there's soft shade to read, and whether there's a sky map
@@ -30,7 +30,7 @@ struct Frame {
     float4x4 cube_vp[6];       // the six faces of the environment cube: +x, -x, +y, -y, +z, -z
     float4 refl;        // reflections on, drawing the cube (so: light out, no tone), the last picture can be read, and the cube's proxy radius
     float4 cube_at;     // where the cube is centred, and whether it's been drawn
-    float4 proj;        // the camera's near and far
+    float4 proj;        // the camera's near and far, and how far the clouds have moved since the sky map before was drawn
     float4 lie;         // the land's turn, and where the scene's zero is on it
     float4 lie_map;     // one over how wide its picture is, where its zero is there, and whether there's one
 };
@@ -163,7 +163,14 @@ fragment float4 fs_enlarge(SkyOut in [[stage_in]], texture2d<float> img [[textur
     return float4(max(col / wsum, 0.0), 1.0);
 }
 
-fragment float4 fs_sky(SkyOut in [[stage_in]], constant Frame& f [[buffer(0)]], texture2d<float> heaven [[texture(3)]]) {
+// Five looks, which hide the grain that the clouds were sampled with.
+float4 sky_look(float3 d, float2 moved, texture2d<float> heaven) {
+    float3 g = normalize(d + float3(moved.x, 0.0, moved.y) * d.y);
+    float2 uv = 0.5 + 0.48 * g.xz / (1.0 + g.y), px = float2(0.8 / float(heaven.get_width()), 0.0);
+    return heaven.sample(sky_s, uv) * 0.28 + (heaven.sample(sky_s, uv + px.xx) + heaven.sample(sky_s, uv - px.xx) + heaven.sample(sky_s, uv + px.xx * float2(1, -1)) + heaven.sample(sky_s, uv + px.xx * float2(-1, 1))) * 0.18;
+}
+
+fragment float4 fs_sky(SkyOut in [[stage_in]], constant Frame& f [[buffer(0)]], texture2d<float> heaven [[texture(3)]], texture2d<float> older [[texture(4)]]) {
     float3 d = ray_dir(in.ndc, f);
     if (f.refl.y > 0.5) {
         // For the environment cube: light, not tone, with no sun (its glints are worked out on their own) and ground below.
@@ -173,10 +180,9 @@ fragment float4 fs_sky(SkyOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
     }
     if (f.screen.w > 0.0) {
         d = normalize(float3(d.x, max(d.y, 0.003), d.z));
-        // Five looks, which hide the grain that the clouds were sampled with.
-        float3 g = normalize(d + float3(f.floor_p.y, 0.0, f.floor_p.z) * d.y);
-        float2 uv = 0.5 + 0.48 * g.xz / (1.0 + g.y), px = float2(0.8 / float(heaven.get_width()), 0.0);
-        float4 s = heaven.sample(sky_s, uv) * 0.28 + (heaven.sample(sky_s, uv + px.xx) + heaven.sample(sky_s, uv - px.xx) + heaven.sample(sky_s, uv + px.xx * float2(1, -1)) + heaven.sample(sky_s, uv + px.xx * float2(-1, 1))) * 0.18;
+        // The new map fades in over the one before: what flies higher than the low clouds moves otherwise, and would jump.
+        float4 s = sky_look(d, f.floor_p.yz, heaven);
+        if (f.floor_p.w < 1.0) s = mix(sky_look(d, f.proj.zw, older), s, f.floor_p.w);
         float edge = acos(clamp(dot(d, f.sun_dir.xyz), -1.0, 1.0)) / 0.00465;
         // The sun is darker towards its rim.
         float disc = edge < 1.0 ? 0.4 + 0.6 * sqrt(1.0 - edge * edge) : 0.0;

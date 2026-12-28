@@ -38,6 +38,7 @@ everything held and 1 if not.
 | `streetdrive` | Time 600 CPU terrain and paving steps east at 70 m/s, without GPU upload |
 | `street FILE` | CPU eye-height PPM of the architecture. See [SHAPES](SHAPES.md). |
 | `shot FILE` | A picture through the player's eyes, as PNG. Needs a graphics card, and no window |
+| `lasting 1` | Keeps the sky going from picture to picture, as in play, where each picture draws it anew otherwise: for faults that only show in motion |
 | `reflect 0` or `reflect 1` | Turns reflections off or on for the pictures that follow (on to begin with) |
 | `scale S` | Draws the pictures that follow at S (0.5 to 1) times their size and enlarges them with a cubic filter; 1 to begin with |
 | `shot FILE face D` | A picture of the player from D metres ahead, looking back at them |
