@@ -10,7 +10,7 @@ using namespace metal;
 constant float PI = 3.14159265;
 
 struct Frame {
-    float4x4 view_proj;
+    float4x4 view_proj;     // from places from the eye: see `on_screen`
     float4x4 inv_view_proj; // to places from the eye
     float4x4 light_view_proj;
     float4 cam;
@@ -36,6 +36,10 @@ struct Frame {
     float4 still;       // steady pictures: how far the grain has moved on, whether a pixel is one sample, and the jitter of the view
 };
 
+// Where a place shows. It is taken from the eye before anything else: kilometres from the middle of the map the matrix's own large
+// move would leave depth wrong by centimetres, and a road's paint would sink into the road.
+float4 on_screen(constant Frame& f, float3 world) { return f.view_proj * float4(world - f.cam.xyz, 1.0); }
+
 // What `mirror` looks at: the last picture, the picture's depth (half size), the environment cube, and the sky map.
 struct Maps { texture2d<float> past; depth2d<float> depth; texture2d<float> cube; texture2d<float> sky; };
 
@@ -51,7 +55,7 @@ vertex VOut vs_main(VIn v [[stage_in]], constant Frame& f [[buffer(4)]], constan
     o.n = (model * float4(v.nrm, 0.0)).xyz;
     o.local = v.pos;
     o.ln = v.nrm;
-    o.clip = f.view_proj * w;
+    o.clip = on_screen(f, w.xyz);
     return o;
 }
 
@@ -145,6 +149,22 @@ fragment float2 fs_motion(SkyOut in [[stage_in]], constant Frame& f [[buffer(0)]
     if (was.w <= 0.0) return float2(0.0);
     float2 old = float2(was.x / was.w * 0.5 + 0.5, 0.5 - was.y / was.w * 0.5);
     return old - (uv - float2(f.still.z, -f.still.w) * 0.5);
+}
+
+// The same for what moves by itself, drawn over that: `model` is where it was in the last picture, and `past` as above.
+struct Moved { float4x4 model; float4x4 past; };
+struct MovedOut { float4 clip [[position]]; float4 was; };
+MovedOut moved(float4 now, float4 before, constant Frame& f, constant Moved& m) {
+    return MovedOut{ on_screen(f, now.xyz), m.past * float4(before.xyz - f.cam.xyz, 1.0) };
+}
+struct MovedIn { float3 pos [[attribute(0)]]; };
+vertex MovedOut vs_moved(MovedIn v [[stage_in]], constant Frame& f [[buffer(4)]], constant float4x4& model [[buffer(5)]], constant Moved& m [[buffer(6)]]) {
+    return moved(model * float4(v.pos, 1.0), m.model * float4(v.pos, 1.0), f, m);
+}
+fragment float2 fs_moved(MovedOut in [[stage_in]], constant Frame& f [[buffer(0)]]) {
+    if (in.was.w <= 0.0) return float2(0.0);
+    float2 old = float2(in.was.x / in.was.w * 0.5 + 0.5, 0.5 - in.was.y / in.was.w * 0.5);
+    return old - (in.clip.xy * f.screen.xy - float2(f.still.z, -f.still.w) * 0.5);
 }
 
 // Half the size, each pixel the mean of four: the source of what reflections read.
@@ -362,8 +382,8 @@ float3 cube_direction(float3 world, float3 r, constant Frame& f) {
 // "Efficient GPU Screen-Space Ray Tracing", 2014); a few halvings pin the hit.
 float4 trace(float3 world, float3 r, float rough, float2 frag, constant Frame& f, Maps mp) {
     float2 size = float2(mp.depth.get_width(), mp.depth.get_height());
-    float4 c0 = f.view_proj * float4(world, 1.0);
-    float4 c1 = f.view_proj * float4(world + r * 90.0, 1.0);
+    float4 c0 = on_screen(f, world);
+    float4 c1 = on_screen(f, world + r * 90.0);
     if (c0.w < 0.05) return float4(0.0);
     if (c1.w < 0.1) c1 = mix(c0, c1, (c0.w - 0.1) / (c0.w - c1.w));
     float k0 = 1.0 / c0.w, k1 = 1.0 / c1.w;
@@ -717,7 +737,7 @@ fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], c
         }
         float threshold = fract(52.982 * fract(dot(floor(in.clip.xy) + f.still.x, float2(0.06711056, 0.00583715))));
         if (distant ? threshold < m.base.x : threshold >= m.base.x) discard_fragment();
-        if ((length(ln) - 1.0) * 128.0 >= 47.999 && threshold >= 1.0 - smoothstep(125.0, 165.0, far)) discard_fragment();
+        if ((length(ln) - 1.0) * 128.0 >= 47.999 && threshold >= 1.0 - smoothstep(150.0, 165.0, far)) discard_fragment();
     }
     else if (kind >= 25) paint(kind, in.local, in.world, length(f.cam.xyz - in.world), base, rough, n, lk);
     else {

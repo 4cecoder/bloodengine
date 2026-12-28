@@ -13,9 +13,6 @@ struct Pace {
     card: f32 = 0.0
     works: f32 = 0.0
     work_worst: f32 = 0.0
-    /// What the card takes for a picture, evened out, and for how many half seconds the size has stayed.
-    takes: f32 = 0.0
-    calm: u64 = 0
 }
 
 const PACE_HEAD: str = "fps worst_ms card_ms world_ms world_worst_ms sharp x y z yaw"
@@ -26,7 +23,6 @@ fn Pace.add(mut p: Pace, ms: f32, card: f32) {
     p.sum += ms
     p.worst = be.core.max(p.worst, ms)
     p.card = be.core.max(p.card, card)
-    p.takes = if p.takes == 0.0 { card } else { p.takes + (card - p.takes) * 0.08 }
 }
 
 /// What everything before the drawing took, for the same picture.
@@ -37,23 +33,56 @@ fn Pace.world(mut p: Pace, ms: f32) {
 
 priv fn tenth(x: f32) -> f32 { (x * 10.0 + 0.5).floor() / 10.0 }
 
-/// How many of the picture's own pixels are drawn, as a share of its width, for the card to keep up: `takes` is what a picture took
-/// it at `now`. It comes down at once when pictures would be missed, and goes up only when there's plenty to spare.
-fn sharpness_for(now: f32, takes: f32, calm: u64) -> f32 {
-    // Under 15 ms fits in a sixtieth of a second with a little over for the window system.
-    if takes > 15.0 { return be.core.max((now * std.f32.sqrt(13.0 / takes) * 20.0).floor() / 20.0, 0.5) }
-    if now < 1.0 && calm >= 6 && takes * ((now + 0.05) / now) * ((now + 0.05) / now) < 13.0 { return be.core.min(now + 0.05, 1.0) }
-    now
+/// How many of the picture's own pixels are drawn, as a share of its width, to keep sixty pictures a second and spend the rest on
+/// sharpness. The card's own time can't say how much room is left (its clock slows down when there's little to do), so a sharper
+/// picture is tried, and given up if pictures come late.
+struct Sharp {
+    now: f32
+    /// Tried and found too much, and how many half seconds until it may be tried again.
+    much: f32 = 9.0
+    until: u64 = 0
+    /// Half seconds since the last change; loading a place at the start says nothing.
+    calm: u64 = 0
+    settled: bool = false
 }
 
-test "a card that can't keep up draws fewer pixels at once, and more again only with room to spare" {
-    assert sharpness_for(1.0, 14.0, 9) == 1.0
-    let down = sharpness_for(1.0, 22.0, 0)
-    assert down < 0.8 && down >= 0.7
-    // What that leaves it with is kept: no going up and down.
-    assert sharpness_for(down, 22.0 * down * down, 9) == down
-    assert sharpness_for(0.7, 6.0, 2) == 0.7 && sharpness_for(0.7, 6.0, 6) > 0.7
-    assert sharpness_for(0.6, 90.0, 0) == 0.5
+/// Half a second has gone by with a picture `every` so many milliseconds, `world` of them the processor's. True if `now` has changed.
+fn Sharp.step(mut s: Sharp, every: f32, world: f32) -> bool {
+    s.calm += 1
+    if !s.settled { if s.calm < 8 { return false }; s.settled = true; s.calm = 2 }
+    if s.until > 0 { s.until -= 1; if s.until == 0 { s.much = 9.0 } }
+    // The half second in which it changed has the change's own hitch in it.
+    if s.calm < 2 { return false }
+    let was = s.now
+    if every > 17.6 && world < 10.0 {
+        s.much = s.now
+        s.until = 120
+        s.now = be.core.max(be.core.min((s.now * std.f32.sqrt(16.0 / every) * 20.0 + 0.01).floor() / 20.0, s.now - 0.05), 0.5)
+    } else if every < 17.2 && s.calm >= 4 && s.now + 0.05 < s.much - 0.01 { s.now = be.core.min(s.now + 0.05, 1.0) }
+    if s.now == was { return false }
+    s.calm = 0
+    true
+}
+
+test "the picture gets as sharp as sixty a second allows, stays there, and isn't blurred for what isn't the card's fault" {
+    // A card that takes 14 ms at 0.8 behind a screen that shows sixty a second.
+    let s = Sharp { now: 0.67 }
+    let changes: u64 = 0
+    let seen: Vec<f32> = []
+    for k in 0..240u64 {
+        let takes = 5.0 + 15.0 * s.now * s.now
+        if s.step(if takes > 16.7 { takes + 2.0 } else { 16.7 }, 2.0) && k > 60 { changes += 1 }
+        seen.push(s.now)
+    }
+    assert s.now > 0.78 && s.now < 0.92
+    // Now and then it tries again, and no more than that.
+    assert changes <= 6
+    let slow = Sharp { now: 0.67 }
+    for _ in 0..40u64 { let _ = slow.step(30.0, 25.0) }
+    assert slow.now > 0.66
+    let poor = Sharp { now: 0.67 }
+    for _ in 0..40u64 { let _ = poor.step(40.0, 2.0) }
+    assert poor.now == 0.5
 }
 
 /// Ends the half second. After an hour it starts again.
