@@ -27,3 +27,9 @@ No palm: Poly Haven has no CC0 palm model (only a palm bark texture), so palms s
 `tools/scan/picture.py`. Used for the trunks of the engine's own palms. No CC0 palm model exists; fronds are the engine's geometry.
 
 `tools/scan/plant.py FILE --check` tests a shipped `.plant`: no wood hangs from nothing and every leaf stalk is on wood.
+
+## Wall material atlases
+
+`walls_atlas.pic` (4096 x 2048: eight tiles of 1024, colour, height in alpha) and `walls_atlas_n.pic` (2048 x 1024: eight tiles of 512, normal x and y, roughness, dirt mask), baked by `tools/material/bake.py` from Poly Haven scans, all CC0:
+Painted Plaster Wall (Amal Kumar), Damaged Plaster (Amal Kumar), Brick Wall 001 (Rob Tuytel, Dimitrios Savva), Concrete Block Wall 03 (Charlotte Baglioni),
+Floor Tiles 08 (Rob Tuytel, glaze mottling only), Concrete Wall 007 (Dario Barresi, Charlotte Baglioni, Rico Cilliers), Clay Roof Tiles 02 (Amal Kumar). See tools/material/README.md.
