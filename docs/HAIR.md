@@ -112,3 +112,55 @@ Permissive code only, with attribution:
 - IBGE, Censo 2022, cor ou raca.
 - Trichoscopy of hair density by ancestry, PMC7187942; Thai adult study PMC7035527; Lasisi 2016, "Quantifying variation in human scalp hair".
 - Google Patents pages for the patents in section 3.
+
+## 7. Research for real strands, and the design chosen
+
+Written 28 December 2026. "From memory" means the paper or talk is known to me but was not re-read here; the Frostbite numbers, the TressFX and
+Frostbitten licences, and the hair-mesh patent were read in this study. Licences: `reference/tressfx/license.txt` is MIT (AMD, 2020) and
+`reference/strand-hair/LICENSE` is MIT (2024); neither is vendored or adapted so far, only read for ideas, so no licence file is added to `licenses/`
+yet; if code is adapted, `licenses/` gets the text and `README.md` a row.
+
+**How a strand thinner than a pixel is drawn without shimmer.** Three working ways. (1) Widen it to a pixel and carry the true width as
+coverage: the strand is a ribbon at least one pixel wide, whose alpha is its real width over the pixel's, taken by hashed or stochastic
+coverage and settled by MSAA or the temporal filter (Frostbite does it with a visibility buffer and MSAA, Tafuri 2019, read; TressFX widens
+and keeps a thin tip, MIT, read; Cook et al., "Stochastic simplification of aggregate detail", SIGGRAPH 2007, from memory, is the origin of
+"fewer, wider strands with the same total coverage"). (2) A compute rasteriser with analytic coverage and order-independent transparency
+(Matuszczyk's Frostbitten WebGPU, MIT, read; Lipp et al. 2026, arXiv 2607.04230, software rasterisation of strands, found, not read).
+(3) Hair meshes (patented, excluded). We use (1): it is in `hair_shader.blood` (vertex expansion to 0.6 pixel each side, hashed coverage, early
+discard so that nothing is shaded for what is not taken). What still shimmers: no velocity-aware handling, and the hash is screen-space, so fast
+head turns show grain until the upscaler settles.
+
+**Self-shadow and light between strands, cheaply.** Deep opacity maps (Yuksel and Keyser, I3D 2008, from memory): a shadow map from the light
+that stores, per texel, the depth of the first strand, then accumulates opacity in a few layers behind it, so the transmittance at a point is
+read in one lookup; about a millisecond for a head. Dual scattering (Zinke et al. 2008, from memory; Frostbite uses it, read): multiple
+scattering as a forward part from the density between the light and the point plus a back-scattered part, from a voxel density or from the
+strand's depth in the hair. Voxelised density is Unreal's route (from memory, Epic's page could not be fetched). Cheapest of all, and what the
+shader does now: absorption by the strand's layer (`depth`, 0 against the scalp to 1 outermost) and by distance from the root. A deep
+opacity map is the next step if depth alone looks flat in the sun behind the head.
+
+**Thousands of strands from a few guides.** Guide and follower: simulate 1 to 10 percent and interpolate the rest at the strand's root
+(TressFX does it, MIT, read; Frostbite measured a 5x gain simulating a tenth, read). Followers keep an offset in the guide's frame, clump
+towards it (a clump radius) and take a per-strand curl. Dynamic follow-the-leader (Müller, Kim, Chentanez, SCA 2012, "Fast simulation of
+inextensible hair and fur", from memory) is the cheap solver for inextensible hair: each point is moved to keep its segment length to the one
+before it, after the root is pinned to the skinned head. That is what step 6 uses; no code is taken.
+
+**Strands to cards to a shell without a visible change.** The rule from all three: keep the *same strands* and the same colour at every level, and
+change only how many are drawn and how wide (stochastic simplification), then merge the rest into a few cards whose alpha is the
+coverage the strands had, then into the shell whose paint is their average colour (Unreal's groom LODs are strands, cards, meshes; from
+memory). Ours: the shell is already the average colour with the grey share; the cards use the same ids and colour; strands exist only at the
+nearest level. The change from strands to cards is the thing not done: it needs the cards to be built from the strands' own guides.
+
+**Memory of a head.** Ours now: 9,000 to 15,000 strands of 8 points is 72,000 to 120,000 points, two vertices each, at 72 bytes (position 12,
+normal 12, hair data 48) plus 12 bytes a triangle: about 10 to 17 MB for the nearest head. Ways down, in order: pack the hair data to half
+floats and drop the normal (32 bytes: 45 percent less); one vertex per point with the ribbon made in the vertex shader from vertex_id
+(half again); 6 points a strand; fewer strands for the second head. These reach under 6 MB a head. TressFX 4 documents about 64 bytes a point
+for simulation data (from memory), so 100,000 strands is out for the card as well as the time; Frostbite renders 10,000 to 15,000 (read).
+
+**Chosen design** (to build next, in the order set): strands for the nearest one or two heads only, as now, with their data packed and the
+ribbon made from one vertex per point; two lobes from the existing Marschner and Karis terms plus the sky seen in each strand's own surface
+(done), with light through the thin ends by a TT term that grows when the sun is behind (partly done); self-shadow by layer now, a deep opacity
+map if it is not enough; a fade from strands to cards between 1.2 and 2.2 m by thinning strands and thickening the cards' coverage, so the
+total share of cover stays; movement by follow-the-leader on about 400 guides, followers interpolated in the vertex shader. Expected: the
+nearest head under 1.5 ms is likely (the strand pass measured at no more than the noise of 1 ms on the Mac); 20 people at 0.8 ms for all hair
+is only possible if the others stay on cards and shell, as planned. Neither is measured well yet: `time against` has a spread of 1 to 2 ms on
+this machine in a street frame.
