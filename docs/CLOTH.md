@@ -104,3 +104,15 @@ Never run NeDO's own scripts into `reference/`.
    30 rounds will not run at 60 fps there; fewer rounds and fewer sub-steps are the plan), tested against this port.
 3. `apps/cloth_demo`, then cloth on the walking person with capsules fitted to the skeleton.
 4. NeDO runs 5 sub-steps of 30 rounds for a 60 fps frame; how few the checkpoint tolerates is a measurement to make.
+
+## Quick panels in town
+
+The separate CPU solver in `quick.blood` uses Macklin et al., *XPBD* (2016) and *Small Steps in Physics Simulation* (2019).
+After contacts it solves a quadratic for each stretched edge and takes the smallest allowed fraction of the displacement
+from the target. The bound is 1.049 times rest length. This limits extension, not compression. An already overstretched
+target falls back to translated rest geometry, so incompatible pins can slip. The projection can also give up some
+contact clearance. Town skirts use rigid hip space and keep opaque trousers underneath.
+
+`blood run --release looks.main` times four runs of 300 frames at each size and samples the final strain of each run.
+The crowd test checks every edge on every step of a separate 120-step sequence with a swinging capsule and gusts.
+Removing the limiter fails that test. Changing the age gate and the twelve-panel limit also failed the crowd tests.

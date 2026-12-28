@@ -13,6 +13,8 @@ pub struct Quick {
     pub damping:f32 = 0.95
     priv previous:Vec<be.core.Vec3>
     priv weights:Vec<f32>
+    priv rest:Vec<be.core.Vec3>
+    priv first_edge:u64
     priv ties:Vec<Tie>
     priv anchors:Vec<(u64,f32)>
     priv heads:Vec<u32>
@@ -41,6 +43,7 @@ pub fn Quick.new(c:Cloth) -> Quick {
         let l = len(sub(c.rest[a],c.rest[b]))
         if l>0.00001 { ties.push(Tie {a:a.to_u32(),b:b.to_u32(),wa:weights[a],wb:weights[b],rest:l,compliance:0.002,limit:1.0}) }
     }
+    let first_edge=ties.len()
     let shortest:Vec<f32> = Vec.filled(c.rest.len(),1.0e8)
     for i in 0..c.edge_count() {
         let a=c.edges[2*i].to_u64()
@@ -55,11 +58,11 @@ pub fn Quick.new(c:Cloth) -> Quick {
         let b = c.edges[2*i+1].to_u64()
         let rest=len(sub(c.rest[a],c.rest[b]))
         let shear=rest>1.28*hi(shortest[a],shortest[b])
-        let t=Tie {a:a.to_u32(),b:b.to_u32(),wa:weights[a],wb:weights[b],rest,compliance:if shear { 0.00001 } else { 0.000001 },limit:0.065}
+        let t=Tie {a:a.to_u32(),b:b.to_u32(),wa:weights[a],wb:weights[b],rest,compliance:if shear { 0.00001 } else { 0.000001 },limit:0.035}
         if shear { ties.push(t) } else { warp.push(t) }
     }
     for t in warp { ties.push(t) }
-    Quick {points:c.rest.clone(),velocity:Vec.filled(c.rest.len(),ZERO),previous:c.rest.clone(),weights,ties,anchors,
+    Quick {rest:c.rest.clone(),first_edge,points:c.rest.clone(),velocity:Vec.filled(c.rest.len(),ZERO),previous:c.rest.clone(),weights,ties,anchors,
         heads:Vec.filled(8192,0),next:Vec.filled(c.rest.len(),0)}
 }
 
@@ -142,6 +145,40 @@ priv fn Quick.separate(mut s:Quick) {
     }
 }
 
+/// After contacts, intersect the line from the skinned pose to the trial
+/// pose with every edge's admissible ball. One fraction for the whole
+/// panel keeps later corrections from stretching earlier edges again.
+priv fn Quick.limit(mut s:Quick,target:[be.core.Vec3],fallback:bool) {
+    let fraction:f32=1.0
+    for k in s.first_edge..s.ties.len() {
+        let t=s.ties[k]
+        let a=t.a.to_u64()
+        let b=t.b.to_u64()
+        let trial=sub(s.points[a],s.points[b])
+        let bound=t.rest*1.049
+        let base=sub(target[a],target[b])
+        let room=bound*bound-len_sq(base)
+        if room<0.0 && !fallback {
+            // A deformed target can itself be too long. Preserve the first
+            // attachment when the requested pins are incompatible.
+            let pin=s.anchors[0].0
+            let shift=sub(target[pin],s.rest[pin])
+            let flat:Vec<be.core.Vec3> = []
+            for v in s.rest { flat.push(add(v,shift)) }
+            s.limit(flat,true)
+            return
+        }
+        if len_sq(trial)<=bound*bound { continue }
+        let d=sub(trial,base)
+        let aa=len_sq(d)
+        let bb=base.dot(d)
+        if aa>0.0 { fraction=lo(fraction,(sqrt(hi(0.0,bb*bb+aa*room))-bb)/aa) }
+    }
+    if fraction<1.0 {
+        for i in 0..s.points.len() { s.points[i]=mad(target[i],sub(s.points[i],target[i]),fraction) }
+    }
+}
+
 pub fn Quick.advance(mut s:Quick,target:[be.core.Vec3],body:[Shape],wind:be.core.Vec3,dt:f32) {
     if dt<=0.0 { return }
     assert target.len()==s.points.len()
@@ -165,7 +202,7 @@ pub fn Quick.advance(mut s:Quick,target:[be.core.Vec3],body:[Shape],wind:be.core
             }
             s.separate()
         }
-        if step==1 { s.contact(body) }
+        if step==1 { s.contact(body); s.limit(target,false) }
         for i in 0..s.points.len() { s.velocity[i]=mul(sub(s.points[i],s.previous[i]),1.0/h) }
     }
 }

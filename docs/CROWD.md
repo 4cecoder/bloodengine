@@ -3,6 +3,22 @@
 `engine/crowd` (`be.crowd`) draws many people: skinned on the graphics card, in three levels of detail. About half of the first
 milestone is done. Try `blood run --release crowd_demo.main -- --people 20` on a Mac.
 
+## Town crossing
+
+The six campus walkers and the player share one crowd. Missing body assets leave the old block figures in place.
+The same seed picks a GNM resident, hair, shirt, trousers and shoes. Under-18s always wear the complete street outfit.
+Only some adults get an extra skirt, with the nearest twelve visible skirts using [Quick](CLOTH.md).
+Hair cards sit over a closed scalp surface, follow the head matrix and cast a shadow even in first person.
+The resident sampling uses the IBGE 2022 municipal counts in `engine/human/resident.blood` (SIDRA 9514 and 9605).
+The town uses the GNM identity basis directly. The separate people.benet projection is optional in tests.
+
+Run `blood run --release looks.main` with the body assets. The CPU raster writes `out/crossing.ppm`.
+Rows show the six heads, their outfits at rest, then the middle and far hair on the full heads.
+The preview uses flat eye colours. The initial cards floated above the temples and showed scalp.
+The underlayer closes the gaps, though very short cuts still look like caps and the far strands are broad.
+Age affects facial details, hair and clothing. The skeleton remains adult-sized.
+Metal, walking intersections and first-person shadows still need Mac review. Older timings below predate these changes.
+
 ## What works (measured on the Mac, release, 1280x800, 120 frames, after 3 s warm-up)
 | people | drawn L0/L1/L2 | processor ms | card ms | one after the other |
 |---|---|---|---|---|
@@ -15,7 +31,7 @@ Step 1 picture test: out/crowd_posed_cpu.png vs out/crowd_posed_card.png (358 of
 LOD errors (mm, vs full body): 12k largest 1.82, mean 0.20; 3k largest 6.31, mean 0.86 (tool: tools/human/lod.py --measure; asset assets/human/body_lod.belod in the project, gitignored). No code ported from meshoptimizer, method only followed.
 
 ## Clothes, feet and your own body
-- `wear.blood` cuts a shirt and trousers from the body's own surface (straight hems, more ease towards the ankles) and lofts shoes round the feet. One pattern is cut per level from the average body, and sewn for each person's shape. Skin that's covered isn't drawn. Clothes follow the joints only: no cloth simulation yet.
+- `wear.blood` cuts a shirt and trousers from the body's own surface (straight hems, more ease towards the ankles) and lofts shoes round the feet. One pattern is cut per level from the average body, and sewn for each person's shape. Skin that's covered isn't drawn. The shirt, trousers and shoes follow the joints. A separate skirt moves over them.
 - `stand.blood` puts each person's own soles on the floor and straightens the legs of an idle clip. Both feet share one height, so on stairs and slopes one still hangs or sinks.
 - `Crowd.self_` is whoever the camera looks out of: always full detail, and their head isn't drawn. `apps/town/body.blood` uses it.
 
@@ -35,7 +51,7 @@ docs/CROWD.md not written; tools/human/build.sh not edited (add `python tools/hu
 - Level choice by pixel height of a 1.8 m person: full 450, middle 260, 20 percent hysteresis margin. Skin and eye shaders only below `skin_below`/`eyes_below` = 1 (full body only); others use flat colour from `skin_colour`.
 - Far people move every 2 or 4 frames with matrix lerp; life is run ahead by the interval. Culled people lose their pose (`have_pose` false) and re-sample on return. L0 meshes freed after 4 s far.
 - Mesh of level 2 is made for every person who casts a shadow (shared as shadow caster).
-- Brows and lashes are not drawn for crowd people. IK look-at only at L0. No foot IK on uneven ground.
+- Brows and lashes move with the head. IK look-at only at L0. No foot IK on uneven ground.
 - Demo flags: --people --bench --shot --frames --size --dist --yaw --pitch --look --time --shoulders --novsync --no-shadows --skin N --eyes N --full-px --middle-px.
 
 ## Known bugs and doubts

@@ -1,0 +1,152 @@
+namespace be.crowd
+
+/// The preview and the town use the same resident, including the eye-height search.
+pub struct Street {
+    pub person: be.human.Resident
+    pub cut: be.human.Cut
+    pub seed: u32
+    pub skirt: bool
+    pub colours: [u32; 4]
+}
+
+pub fn street(m: be.human.Model, seed: i64) -> Street {
+    let random = be.core.Random.seeded(seed)
+    let id = random.next()
+    let person = be.human.resident(m, id, id, id)
+    let clothes = summer_outfit(id, id, person.age, Setting {})
+    let cut = be.human.CUTS[(id % 13).to_u64()]
+    if cut == .Bald && (person.age < 47 || person.feminine) { cut = .Fade }
+    let pants = if clothes.pants == clothes.shirt { 0x29425c } else { clothes.pants }
+    let skirt = person.age >= 18 && clothes.bottom == .Skirt
+    Street { person, skirt, cut, seed: id, colours: [clothes.shirt, pants, if id%2 == 0 { 0xece3cc } else { 0x332925 }, 0xc9bda7] }
+}
+
+priv fn dyed(c: u32, roughness: f32) -> be.render.Material {
+    be.render.Material.srgb((c >> 16).to_f32()/255.0, ((c >> 8)&255).to_f32()/255.0, (c&255).to_f32()/255.0, roughness, 0.0)
+}
+
+/// Batch the cards by tint so the number of draws is independent of strand count.
+priv fn haircut(s: Shared, p: Person, level: u64) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let g = be.human.groom(s.m, p.neutral, p.look.person, p.look.cut, level, p.look.seed)
+    let colours: Vec<u32> = []
+    for col in g.colours {
+        let found = for c in colours { if c == col { break true } } else { false }
+        if !found { colours.push(col) }
+    }
+    let indices: Vec<u32> = []
+    let parts: Vec<be.render.Part> = []
+    for col in colours {
+        let first = indices.len().to_u32()
+        for i in 0..g.colours.len() {
+            if g.colours[i] == col { for k in 0..3u64 { indices.push(g.indices[i*3+k]) } }
+        }
+        parts.push(be.render.Part { first, count: indices.len().to_u32()-first, material: dyed(col, 0.64) })
+    }
+    be.render.Mesh.new(g.points, vertex_normals(g.points, indices), indices, parts, false)?
+}
+
+priv fn joint_matrix(m: [f32], joint: u64) -> be.core.Float4x4 {
+    let k = joint*12
+    let r = be.core.Float3x3 {
+        c0: xyz(m[k], m[k+4], m[k+8])
+        c1: xyz(m[k+1], m[k+5], m[k+9])
+        c2: xyz(m[k+2], m[k+6], m[k+10])
+    }
+    be.core.Float4x4.from_rotation(r, xyz(m[k+3], m[k+7], m[k+11]))
+}
+
+priv struct Drape {
+    panel: Panel
+    solver: be.cloth.Quick
+    mesh: be.render.Mesh
+}
+
+/// The waist is rigid in hip space. Legs swing through it in that same frame.
+/// Keep the opaque trousers underneath, including during wide strides.
+priv fn drape(s: Shared, mut p: Person, dt: f32, active: bool) -> (be.render.Mesh, be.core.Float4x4) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let hip = s.m.joint("hips") ?? 0
+    let pose = joint_matrix(p.shown, s.sk.skin_of(hip) ?? 0)
+    if p.drapes.is_empty() {
+        let panel = skirt_pattern(p.neutral.joints[hip], false)
+        let solver = panel.solver() catch { be.cloth.BadMesh { why } => fail be.gfx.GpuError { why } }
+        let part = be.render.Part { first: 0, count: panel.faces.len().to_u32(), material: p.wears[SHIRT] }
+        let mesh = be.render.Mesh.new(panel.points, vertex_normals(panel.points, panel.faces), panel.faces, [part], true)?
+        p.drapes.push(Drape { panel, solver, mesh })
+    }
+    if active {
+        let local = pose.inverse()
+        let joints = p.neutral.joints.clone()
+        for name in ["left_leg", "left_knee", "right_leg", "right_knee"] {
+            let j = s.m.joint(name) ?? continue
+            joints[j] = local.transform(through(p.shown, s.sk.skin_of(j) ?? continue, joints[j], true))
+        }
+        let gust = xyz(0.8, 0.0, -p.intent.speed*2.0)
+        p.drapes[0].solver.advance(p.drapes[0].panel.points, legs(s.m, joints), gust, dt)
+    }
+    let d = p.drapes[0]
+    let points = if active { d.solver.points } else { d.panel.points }
+    d.mesh.update(points, vertex_normals(points, d.panel.faces))?
+    (d.mesh.clone(), pose)
+}
+
+/// After the GPU has finished, discard cached levels too, including the
+/// off-screen ones whose meshes are absent from the last frame.
+pub fn Crowd.free(mut c: Crowd, mut scene: be.render.Scene) needs { be.gfx.Gpu } {
+    c.leave(mut scene)
+    for i in 0..c.people.len() {
+        for level in 0..LEVELS {
+            if !c.people[i].have[level] { continue }
+            c.people[i].meshes[level].free()
+            c.people[i].clothes[level].free()
+            c.people[i].hair[level].free()
+        }
+        if !c.people[i].drapes.is_empty() { c.people[i].drapes[0].mesh.free() }
+    }
+    for r in c.shared.rigs { r.free() }
+    for r in c.shared.cloth { r.free() }
+    c.shared.palette.free()
+    c.shared.nothing.free()
+}
+
+test "hair and skirts use the same transform as the posed body" {
+    let m = [0.0f32,0.0,1.0,0.25, 0.0,1.0,0.0,-0.1, -1.0,0.0,0.0,0.37]
+    let p = xyz(0.14,1.5,0.1)
+    let posed = joint_matrix(m,0).transform(p)
+    assert posed.sub(through(m,0,p,true)).length() < 0.000001
+    assert joint_matrix(m,0).inverse().transform(posed).sub(p).length() < 0.000001
+}
+
+test "the crossing has six different residents and every young resident wears street clothes" {
+    provide { std.sys.Host } {
+        let path = "assets/human/body.behuman"
+        let real = std.sys.Fs.exists(path)?
+        let m = be.human.Model.load(std.sys.Fs.read(if real { path } else { "engine/human/fixtures/body.behuman" })?)?
+        let children: u64 = 0
+        let ids: Vec<u32> = []
+        for seed in 1100..1200i64 {
+            let a = street(m,seed)
+            if seed < 1106 {
+                for id in ids { assert id != a.seed }
+                ids.push(a.seed)
+                if real {
+                    let s = a.person.shape(m)
+                    for level in 0..LEVELS {
+                        let g = be.human.groom(m,s,a.person,a.cut,level,a.seed)
+                        assert g.indices.len() > 0 && g.colours.len()*3 == g.indices.len()
+                        if a.cut != .Bald {
+                            let eye = s.joints[m.joint("left_eye") ?? 0]
+                            let crown = for v in g.points { if v.y > eye.y+0.075 { break true } } else { false }
+                            assert crown
+                        }
+                    }
+                }
+            }
+            if a.person.age < 18 {
+                children += 1
+                assert !a.skirt && a.cut != .Bald
+                for col in a.colours { assert col != 0 }
+            }
+        }
+        assert children > 0
+    }
+}
