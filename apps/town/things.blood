@@ -1,0 +1,238 @@
+/// The scanned things people leave about a city: cabinets, chairs, crates, sacks at the kerb, air conditioners on the walls
+/// (`tools/scan/things.py`, CC0). They stand in for the alley solver's plain models, and every house puts some of its own out.
+namespace town
+
+const THINGS:[str;23]=["hydrant","hydrant_old","cabinet","signal","manhole","ac","chair","crate","carton","sack","bench","pot_low","pot_small","pot_clay","ball",
+    "bottle","cctv","table","covered_car","barrier","cement","old_tyre","ladder"]
+/// How far each level is drawn to, and how much all of them may cost in a picture.
+const THING_NEAR:[f32;3]=[6.0,17.0,70.0]
+const THING_TRIANGLES:u64=70000
+const THING_DRAWS:u64=40
+
+/// Which scan stands in for one of the alley solver's models, if any.
+fn scan_of(name:str,n:u64) -> u64 {
+    match name {
+        "hydrant" => n%3/2, "cabinet" => 2, "signal" => 3, "manhole" => 4, "ac" => 5, "chair" => 6, "crate" => 7, "carton" => 8, "sack" => 9, "bench" => 10,
+        "pot" => 11+n%3, "ball" => 14, "bottle" => 15, "cctv" => 16, "table" => 17, "tyre" => 21
+        _ => NONE
+    }
+}
+
+@derive(Copy)
+struct Thing { at:be.core.Vec3,c:f32,s:f32,size:f32,kind:u64 }
+
+struct Things {
+    /// By kind and level, the first of its two batches (leaves, and the rest) in the scene; none until loaded.
+    slots:Vec<u64> = []
+    /// What the houses of a 64 m square have put out, worked out when one comes near.
+    out:Map<u64,Vec<Thing>> = Map.new()
+    /// Whether all that's near must be there at once.
+    whole:bool = false
+}
+
+/// Loads the scans, if their files are there.
+fn Things.prepare(mut t:Things,mut scene:be.render.Scene) needs { be.gfx.Gpu, std.sys.Fs } fails { be.gfx.GpuError } {
+    let pics:Vec<Vec<u8>>=[]
+    for name in ["things","things_n","things_r"] { pics.push(std.sys.Fs.read("assets/scans/things/${name}.pic") catch { _ => [] }) }
+    for p in pics { if p.len()<16 { return } }
+    let maps=be.render.ScanTree.pictures(pics.view_of())?
+    for name in THINGS {
+        let file=std.sys.Fs.read("assets/scans/things/${name}.plant") catch { _ => [] }
+        if file.len()<16 { t.slots=[]; return }
+        let scan=be.render.ScanTree.new(file,maps.view_of())?
+        for level in 0..3 {
+            t.slots.push(scene.foliage.len())
+            // The leaves and the rest; a thing has no twigs.
+            for g in [0u64,2] {
+                let b=scan.batches[3*level+g]
+                b.plain=true
+                b.twin=false
+                scene.foliage.push(b)
+            }
+            scan.batches[3*level+1].free()
+        }
+    }
+}
+
+/// The house with its front wall first.
+fn Parcel.fronted(p:Parcel,l:Landscape) -> Parcel {
+    let front=p.front(l)
+    let q=p.clone()
+    if front!=0 {
+        q.ring=[]
+        for j in 0..p.ring.len() { q.ring.push(p.ring[(j+front)%p.ring.len()]) }
+    }
+    q
+}
+
+/// What one house has put out: its air conditioners on the upper walls, pots by the door, chairs and crates where there's a shop, and
+/// what goes to the kerb. Always the same for the same house.
+fn Parcel.belongings(whole:Parcel,l:Landscape,near:[u64]) -> Vec<Thing> {
+    let out:Vec<Thing>=[]
+    let p=whole.fronted(l)
+    let core=p.inset(p.recess())
+    if core.is_empty() || p.style==.Church { return out }
+    let n=p.seed
+    let roll:u64=n*2654435761%4294967291
+    // Air conditioners hang between the windows, more of them the older and fuller the house is. A tower's balconies leave no room.
+    let storey=p.storey()
+    let share=match p.style { .Hillside => 40u64, .House => 22, .Shop => 34, _ => 0 }
+    if p.levels>1 && p.style!=.Tower {
+        for e in 0..core.len() {
+            let a=level_at(core[e],0.0)
+            let d=level_at(core[(e+1)%core.len()],0.0).sub(a)
+            let long=d.length()
+            let bay=p.bay()
+            let bays=((long-0.9)/bay).floor()
+            if long<1.0 || bays<1.0 { continue }
+            let axis=d.scale(1.0/long)
+            let away=be.shape.left(axis).scale(-1.0)
+            // On the wall between two windows, as `Parcel.field` sets them out.
+            for f in 1..std.num.min(p.levels,9) {
+                for k in 1..=bays.to_u64() {
+                    roll=(roll*48271+11)%2147483647
+                    if roll/7%100>=share || out.len()>60 { continue }
+                    let at=a.add(axis.scale((long-bays*bay)*0.5+k.to_f32()*bay)).add(away.scale(0.01))
+                    out.push(Thing { at:level_at(at,p.top-(p.levels-f).to_f32()*storey+0.55),c:away.z,s: -away.x,size:0.85,kind:5 })
+                }
+            }
+        }
+    }
+    let a=core[0]
+    let b=core[1%core.len()]
+    let long=b.sub(a).length()
+    if long<2.4 { return out }
+    let axis=b.sub(a).normalize()
+    let away=be.shape.left(axis).scale(-1.0)
+    let mid=a.add(b).scale(0.5)
+    let door=Doorstep { mid:a.add(b).scale(0.5),axis,away }
+    // A few houses out of ten have something of each sort; a shop far more, for its tables are its trade.
+    let half=long*0.5
+    if roll%10<6 {
+        let side=if roll%2==0 { 1.0f32 } else { -1.0 }
+        for k in 0..1+roll/16%3 {
+            door.put(l,near,p.seed,11+(roll/64+k)%3,side*(1.15+0.42*k.to_f32()),0.32,(roll%628).to_f32()*0.01+k.to_f32()*2.0,1.0,mut out)
+        }
+    }
+    if p.style==.Shop && roll/3%10<7 {
+        for k in 0..2+roll/32%2 {
+            let u= -half+1.4+k.to_f32()*2.1
+            if u>half-0.8 { break }
+            door.put(l,near,p.seed,17,u,1.25,0.2*k.to_f32(),1.0,mut out)
+            // Chairs drawn up to the table, one of them pushed back.
+            door.put(l,near,p.seed,6,u-0.62,1.22,-1.45,1.0,mut out)
+            door.put(l,near,p.seed,6,u+0.66+0.12*(k%2).to_f32(),1.33,1.75,1.0,mut out)
+        }
+        for k in 0..roll/128%4 { door.put(l,near,p.seed,7,half-0.4,0.35+0.02*k.to_f32(),0.05*k.to_f32(),1.0,mut out); out_lift(mut out,7,k) }
+    }
+    if roll/5%10<3 {
+        for k in 0..1+roll/256%4 { door.put(l,near,p.seed,9,half-0.5-0.47*k.to_f32(),2.1+0.17*(k%2).to_f32(),1.7*k.to_f32()+0.4,0.85+0.1*(k%3).to_f32(),mut out) }
+        if roll/9%2==0 { door.put(l,near,p.seed,8,half-0.9,2.62,0.5,1.0,mut out) }
+    }
+    if roll/7%10<2 { door.put(l,near,p.seed,15,-half+0.4,0.3,0.0,1.0,mut out); door.put(l,near,p.seed,15,-half+0.86,0.32,1.9,1.0,mut out) }
+    // Somebody's building: sacks of cement, a ladder.
+    if roll/11%12==0 && p.style!=.Tower {
+        for k in 0..5 { door.put(l,near,p.seed,20,-half+1.6+0.5*(k%2).to_f32(),0.6,0.1*k.to_f32(),1.0,mut out); out_lift(mut out,20,k/2) }
+        door.put(l,near,p.seed,22,-half+3.0,0.9,0.3,1.0,mut out)
+    }
+    if roll/13%14==0 { door.put(l,near,p.seed,21,half-1.4,0.5,0.0,1.0,mut out) }
+    if roll/17%9==0 { door.put(l,near,p.seed,10,0.0-half*0.55,0.45,0.0,1.0,mut out) }
+    out
+}
+
+/// Where a house's front meets the pavement: the middle of its wall, along it, and out from it.
+@derive(Copy)
+struct Doorstep { mid:be.core.Vec3,axis:be.core.Vec3,away:be.core.Vec3 }
+
+/// Puts a thing on the ground `u` along the front from its middle and `v` out from the wall, unless the road or another house is there.
+priv fn Doorstep.put(d:Doorstep,l:Landscape,near:[u64],seed:u64,kind:u64,u:f32,v:f32,turn:f32,size:f32,mut out:Vec<Thing>) {
+    let q=d.mid.add(d.axis.scale(u)).add(d.away.scale(v))
+    let w=l.world(q.x,q.z)
+    if l.paving.contact(w.x,w.z)==.Some(0) || l.map.on_site(w.x,w.z) || l.map.rivers.near(w.x,w.z) is .Some(_) { return }
+    for k in near { if l.city.lots[k].seed!=seed && l.city.lots[k].over(q.x,q.z) { return } }
+    let yaw=be.core.atan2(-d.away.x,d.away.z)+turn
+    out.push(Thing { at:level_at(q,l.height(q.x,q.z)),c:be.core.cos(yaw),s:be.core.sin(yaw),size,kind })
+}
+
+/// The last thing put out, if it's of this kind, on top of `k` others like it.
+priv fn out_lift(mut out:Vec<Thing>,kind:u64,k:u64) {
+    if out.is_empty() || out[out.len()-1].kind!=kind { return }
+    out[out.len()-1].at.y+=k.to_f32()*(if kind==7 { 0.245 } else { 0.165 })
+}
+
+/// Draws what's near, the nearest first, each at the level its distance asks.
+fn Things.follow(mut t:Things,l:Landscape,eye:be.core.Vec3,mut scene:be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if t.slots.is_empty() { return }
+    let seen:Vec<(u64,Thing)> = []
+    let far=THING_NEAR[2]
+    let a=l.alleys
+    let centre=district(eye.x,eye.z)
+    for i in 0..25u64 {
+        let group=a.cells.get(centre+i/5*512+i%5-1026) ?? continue
+        for f in a.groups[group] {
+            let kind=scan_of(a.names[f.model],f.node)
+            let d=f.at.distancesq(eye)
+            if kind==NONE || d>far*far { continue }
+            seen.push(((d*100.0).to_u64(),Thing { at:f.at,c:f.c,s:f.s,size:f.scale,kind }))
+        }
+    }
+    // One new square a picture is worked out, unless one waits for all of them: the rest wait their turn.
+    let fresh=true
+    for i in 0..l.city.blocks.len() {
+        let c=l.city.centres[i]
+        if be.core.abs(c.x-eye.x)>far+64.0 || be.core.abs(c.z-eye.z)>far+64.0 { continue }
+        if !t.out.contains(i) {
+            if !fresh { continue }
+            fresh=t.whole
+            let list:Vec<Thing>=[]
+            for k in l.city.blocks[i] { for q in l.city.lots[k].belongings(l,l.city.blocks[i].view_of()) { list.push(q) } }
+            t.out.insert(i,list)
+        }
+        for q in (t.out.get(i) ?? continue) {
+            let d=q.at.distancesq(eye)
+            if d<far*far { seen.push(((d*100.0).to_u64(),q)) }
+        }
+    }
+    seen.sort_by_key({ s => s.0 })
+    let poses=Vec.filled<Vec<f32>>(t.slots.len(),[])
+    let left=THING_TRIANGLES
+    let draws=THING_DRAWS
+    for (d2,q) in seen {
+        let d=std.f32.sqrt(d2.to_f32()*0.01)
+        let first:u64=if d<THING_NEAR[0] { 0 } else if d<THING_NEAR[1] { 1 } else { 2 }
+        for level in first..3 {
+            let k=q.kind*3+level
+            let slot=t.slots[k]
+            let cost=(scene.foliage[slot].count+scene.foliage[slot+1].count).to_u64()/3
+            if cost>left || poses[k].len()>=be.render.MAX_STEMS*8 { continue }
+            if poses[k].is_empty() { if draws==0 { continue }; draws-=1 }
+            for v in [q.at.x,q.at.y,q.at.z,q.size,q.c,q.s,0.0,1.0] { poses[k].push(v) }
+            left-=cost
+            break
+        }
+    }
+    for k in 0..t.slots.len() {
+        scene.foliage[t.slots[k]].place(poses[k])?
+        scene.foliage[t.slots[k]+1].place(poses[k])?
+    }
+}
+
+/// Everything of one name within 700 m, by its scan or by the alley solver's model, the nearest first.
+fn Landscape.things_named(l:Landscape,name:str,eye:be.core.Vec3) -> Vec<Thing> {
+    let found:Vec<(u64,Thing)> = []
+    for group in l.alleys.groups {
+        for f in group {
+            if f.at.distancesq(eye)>490000.0 { continue }
+            let kind=scan_of(l.alleys.names[f.model],f.node)
+            if l.alleys.names[f.model]==name || kind!=NONE && THINGS[kind]==name { found.push((f.at.distancesq(eye).to_u64(),Thing { at:f.at,c:f.c,s:f.s,size:f.scale,kind })) }
+        }
+    }
+    for i in 0..l.city.blocks.len() {
+        if l.city.centres[i].distancesq(eye)>90000.0 { continue }
+        for k in l.city.blocks[i] { for q in l.city.lots[k].belongings(l,l.city.blocks[i].view_of()) { if THINGS[q.kind]==name { found.push((q.at.distancesq(eye).to_u64(),q)) } } }
+    }
+    found.sort_by_key({ f => f.0 })
+    let out:Vec<Thing>=[]
+    for (_,q) in found { out.push(q) }
+    out
+}
