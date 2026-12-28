@@ -1,0 +1,91 @@
+namespace town
+
+/// What the ground shader knows about the eye's surroundings: a window of 5 by 5 tiles of 32 m, wrapping round (the square for the
+/// point (x, z) is at (x mod 160, z mod 160), as in `be.render.Mask`), kept in step as the eye moves. Per square of a metre: the
+/// road, the pavement and the other paving it holds (red, green, blue), the trunks of trees (alpha), and the height of the ground.
+struct Window {
+    u: Vec<i32> = []
+    v: Vec<i32> = []
+    map: Vec<u8> = []
+    high: Vec<u8> = []
+    /// What the trunks were last stamped from.
+    stamped: u64 = 1
+    dirty: bool = false
+}
+
+priv const WIDE: u64 = 160
+
+fn Window.start() -> Window {
+    Window { u: Vec.filled(25, -99999), v: Vec.filled(25, -99999), map: Vec.filled(WIDE * WIDE * 4, 0u8), high: Vec.filled(WIDE * WIDE * 4, 0u8) }
+}
+
+/// The paving, and the ground's height, in one tile.
+priv fn Landscape.fill_tile(l: Landscape, mut w: Window, u: i32, v: i32) {
+    let ox = ((u + 5000) % 5).to_u64() * 32
+    let oz = ((v + 5000) % 5).to_u64() * 32
+    for j in 0..32u64 { for i in 0..32u64 {
+        let x = u.to_f32() * 32.0 + i.to_f32() + 0.5
+        let z = v.to_f32() * 32.0 + j.to_f32() + 0.5
+        let k = ((oz + j) * WIDE + ox + i) * 4
+        let q = l.world(x, z)
+        let kind = l.paving.contact(q.x, q.z)
+        w.map[k] = if kind == .Some(0) { 255 } else { 0 }
+        w.map[k + 1] = if kind == .Some(1) { 255 } else { 0 }
+        w.map[k + 2] = if kind is .Some(c) && c != 0 && c != 1 { 255 } else { 0 }
+        w.map[k + 3] = 0
+        let h = be.core.clamp((l.height(x, z) + 20.0) / 160.0, 0.0, 1.0) * 65535.0
+        let n = h.to_u64()
+        w.high[k] = (n >> 8).to_u8()
+        w.high[k + 1] = (n & 255).to_u8()
+        w.high[k + 2] = 0
+        w.high[k + 3] = 255
+    } }
+}
+
+/// Brings the window to the eye (at most one tile of paving each call unless `all`) and stamps the trunks of the grove's trees.
+fn Outside.surroundings(mut o: Outside, l: Landscape, p: be.core.Vec3, all: bool, mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if o.window.u.is_empty() { o.window = Window.start() }
+    let x = (p.x / 32.0).floor().to_i32()
+    let z = (p.z / 32.0).floor().to_i32()
+    let made: u64 = 0
+    for j in 0..25 {
+        let u = x + j.to_i32() % 5 - 2
+        let v = z + j.to_i32() / 5 - 2
+        let i = ((v + 5000) % 5 * 5 + (u + 5000) % 5).to_u64()
+        if o.window.u[i] != u || o.window.v[i] != v {
+            if !all && made >= 1 { continue }
+            l.fill_tile(mut o.window, u, v)
+            o.window.u[i] = u
+            o.window.v[i] = v
+            o.window.dirty = true
+            made += 1
+        }
+    }
+    // The trees: stamped afresh whenever there are others, or the window has moved.
+    let sum: u64 = 7
+    for g in o.grove { sum = sum * 31 + (g.x + 100000).to_u64() * 7 + (g.z + 100000).to_u64() + g.plants.len() }
+    for u in o.window.u { sum = sum * 31 + (u + 100000).to_u64() }
+    for u in o.window.v { sum = sum * 31 + (u + 100000).to_u64() }
+    if sum != o.window.stamped && made == 0 {
+        for k in 0..WIDE * WIDE { o.window.map[k * 4 + 3] = 0 }
+        for g in o.grove { for t in g.plants {
+            if t.diameter < 0.1 || t.height < 2.5 { continue }
+            let tu = (t.at.x / 32.0).floor().to_i32()
+            let tv = (t.at.z / 32.0).floor().to_i32()
+            let s = ((tv + 5000) % 5 * 5 + (tu + 5000) % 5).to_u64()
+            if o.window.u[s] != tu || o.window.v[s] != tv { continue }
+            let cx = t.at.x.floor().to_i32()
+            let cz = t.at.z.floor().to_i32()
+            for dz in -1..2i32 { for dx in -1..2i32 {
+                let k = (((cz + dz + 5000) % 160).to_u64() * WIDE + ((cx + dx + 5000) % 160).to_u64()) * 4 + 3
+                o.window.map[k] = if dx == 0 && dz == 0 { 255 } else if o.window.map[k] < 150 { 150 } else { o.window.map[k] }
+            } }
+        } }
+        o.window.stamped = sum
+        o.window.dirty = true
+    }
+    if o.window.dirty {
+        if scene.mask is .Some(m) { m.write(o.window.map, o.window.high)? }
+        o.window.dirty = false
+    }
+}
