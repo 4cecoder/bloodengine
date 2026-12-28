@@ -231,6 +231,9 @@ float arrival_at(texture2d<float> tau, constant Waves& b, float2 p) {
     return tau.sample(fld, uv, level(0)).x;
 }
 
+// 1 on a lagoon or up a river's mouth, which the swell never reaches, and 0 on the open sea.
+float lagoon_at(texture2d<float> tau, constant Waves& b, float2 p) { return smoothstep(0.01, 0.5, arrival_at(tau, b, p) * 1.0e-9); }
+
 float swell_eta(constant Waves& b, texture2d<float> field, texture2d<float> tau, constant SeaP& s, float2 p, float t) {
     SwellAt q = swell_at(b, p, t, depth_at(field, s, p), arrival_at(tau, b, p), 0.0);
     return q.eta + q.swash;
@@ -264,12 +267,15 @@ vertex SOut vs_sea(uint vid [[vertex_id]], constant Frame& f [[buffer(4)]], cons
     float vsize = max(1.0, distance(p, s.b.zw) / 24.0);
     L = float4(0); sl = float2(0);
     if ((fl & 4) == 0) L = big_lift(b, p, t, depth, vsize, sl, jac);
+    // A lagoon's waves have a kilometre to grow in, not an ocean.
+    float calm = 1.0 - 0.88 * lagoon_at(tau, b, p);
+    L *= calm; sl *= calm; jac = mix(1.0, jac, calm);
     // Foam where the surface is squeezed now, and still where it was 1.6 s ago in the same place.
     foam_big = saturate((0.62 - jac) * 2.4);
     if ((fl & 2) == 0) {
         float2 sl2; float j2 = 1.0;
         big_lift(b, p, t - 1.6, depth, vsize, sl2, j2);
-        foam_big = max(foam_big, saturate((0.62 - j2) * 2.4) * 0.65);
+        foam_big = max(foam_big, saturate((0.62 - j2) * 2.4) * 0.65 * calm);
     }
     float arr = arrival_at(tau, b, p);
     // Out where it's deep the swell has no shore to show itself against: one wave of it, no slopes to take.
@@ -370,6 +376,7 @@ fragment float4 fs_sea(SOut in [[stage_in]], constant Frame& f [[buffer(0)]], co
     float lost;
     float2 sm = float2(0); lost = 0.0;
     if ((int(b.i3.y) & 8) == 0 && away < 400.0) sm = small_slope(b, in.wxz, t, foot, lost);
+    sm *= 1.0 - 0.45 * lagoon_at(tauf, b, in.wxz);
     float2 sl = in.slope + sslope + sm * (1.0 - smoothstep(80.0, 700.0, away) * 0.6);
     float3 nw = normalize(float3(-sl.x, 1.0, -sl.y));
     float3 n = normalize(float3(s.c.x * nw.x + s.c.y * nw.z, nw.y, s.c.z * nw.x + s.c.w * nw.z));
@@ -380,12 +387,17 @@ fragment float4 fs_sea(SOut in [[stage_in]], constant Frame& f [[buffer(0)]], co
     Maps mp = { past, hdepth, cube, heaven };
     float3 mirrored = water_mirror(in.world, n, v, rough, in.clip.xy, f, mp, b);
 
-    float3 shallow = float3(0.02, 0.42, 0.40), deep = float3(0.006, 0.10, 0.22);
+    // The open sea is green over sand and blue beyond, and where waves break it's thick with the sand they lift. A lagoon, which no swell
+    // comes to, is still, olive brown and so thick that its bed is gone within half a metre.
+    float still_ = lagoon_at(tauf, b, in.wxz);
+    float3 shallow = float3(0.030, 0.290, 0.265), deep = float3(0.007, 0.080, 0.165);
     float3 body = mix(shallow, deep, smoothstep(0.5, 16.0, depth));
+    body = mix(body, float3(0.26, 0.225, 0.150), 0.55 * saturate(sq.breaking + sq.foam) * smoothstep(3.0, 0.6, depth));
+    body = mix(body, float3(0.066, 0.068, 0.036) * (0.85 + 0.3 * noise2(in.wxz * 0.013)), still_);
     float3 amb = ambient_light(float3(0, 1, 0), f);
     float3 lit = amb * 0.9 + f.sun_color.rgb * 0.10 * saturate(f.sun_dir.y);
     float edge = smoothstep(0.0, 0.06, film);
-    float a_body = (1.0 - exp(-film * 0.85)) * edge;
+    float a_body = (1.0 - exp(-film * mix(0.85, 4.2, still_))) * edge;
     // Foam: whitecaps, the surf's bore and trail, a lace of froth in the thin water at the shore.
     // The swell's foam per pixel, so that its edges aren't the mesh's.
     float surf = max(in.foam.x, sq.foam);

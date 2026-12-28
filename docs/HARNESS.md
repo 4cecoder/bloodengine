@@ -83,3 +83,6 @@ Run `--script assets/scripts/clinical_day.txt` on a fresh town for the [clinical
 `site windsor` and `site hospital` load the named plan and its own surroundings, resetting that simulation.
 `alleycost` measures 100 instance selections at the eye and prints their mean in microseconds. It excludes uploads.
 For CPU-only runs, replace the shot lines with `alleycost`. See [Alleys](ALLEYS.md).
+
+- `light` says what the sun and sky give now, and how many times darker open shade is than flat ground in the sun (5 to 8 on a clear day).
+- `time start` does what the windowed game does before play to find how sharp this computer can draw.
