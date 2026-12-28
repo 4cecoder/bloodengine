@@ -1,0 +1,288 @@
+namespace town
+
+// The traffic audit: every lane of the city's network, every two metres, against the surface a car or a walker stands on there.
+// It asks what a road must be (the survey's decks, and bores, set the height of the road they carry; elsewhere it is the ground) and
+// whether the world agrees. See docs/BRIDGES.md. `stood` is the one place that names what is stood on: the land's floor.
+
+@derive(Copy)
+struct Cut { x0: f32, z0: f32, y0: f32, x1: f32, z1: f32, y1: f32, half: f32, bore: bool, way: u64 }
+
+struct Spans {
+    cuts: Vec<Cut> = []
+    grid: Vec<Vec<u64>> = []
+    ways: u64 = 0
+    decks: u64 = 0
+    bores: u64 = 0
+}
+
+priv const CELL: f32 = 32.0
+priv const SIDE: u64 = 400
+
+priv fn grid_at(v: f32) -> u64 { be.core.clamp(be.core.floor(v / CELL) + 200.0, 0.0, 399.0).to_u64() }
+
+fn Spans.read(text: str) -> Spans {
+    let s = Spans { grid: Vec.filled(SIDE * SIDE, []) }
+    let rows: Vec<(u64, bool, f32, f32, f32, f32)> = []
+    let first = true
+    for line in text.lines() {
+        if first { first = false; continue }
+        if line.trim().is_empty() { continue }
+        let w: Vec<str> = []
+        for f in line.split(",") { w.push(f.clone()) }
+        if w.len() < 7 { continue }
+        let way = std.num.parse_u64(w[0]) ?? continue
+        rows.push((way, w[1] == "bore", (std.num.parse_f64(w[3]) ?? 3.0).to_f32(), (std.num.parse_f64(w[4]) ?? 0.0).to_f32(), (std.num.parse_f64(w[5]) ?? 0.0).to_f32(), (std.num.parse_f64(w[6]) ?? 0.0).to_f32()))
+    }
+    let k: u64 = 0
+    while k + 1 < rows.len() {
+        let (wa, bore, width, xa, ya, za) = rows[k]
+        let (wb, _, _, xb, yb, zb) = rows[k + 1]
+        k += 1
+        if wa != wb { continue }
+        let id = s.cuts.len()
+        s.cuts.push(Cut { x0: xa, z0: za, y0: ya, x1: xb, z1: zb, y1: yb, half: width * 0.5, bore, way: wa })
+        for gz in grid_at(be.core.min(za, zb) - width)..=grid_at(be.core.max(za, zb) + width) {
+            for gx in grid_at(be.core.min(xa, xb) - width)..=grid_at(be.core.max(xa, xb) + width) { s.grid[gz * SIDE + gx].push(id) }
+        }
+    }
+    let last: u64 = 0
+    for c in s.cuts { if c.way != last { last = c.way; s.ways += 1; if c.bore { s.bores += 1 } else { s.decks += 1 } } }
+    s
+}
+
+/// What the survey says about a point: the height of the road that a deck or bore carries there, how far from its line, which way
+/// the line runs, and which cut it is.
+@derive(Copy)
+struct OnSpan { y: f32, off: f32, dx: f32, dz: f32, bore: bool, way: u64 }
+
+fn Spans.at(s: Spans, x: f32, z: f32, reach: f32) -> Option<OnSpan> {
+    let best: Option<OnSpan> = .None
+    let near = 1.0e9
+    for id in s.grid[grid_at(z) * SIDE + grid_at(x)] {
+        let c = s.cuts[id]
+        let ex = c.x1 - c.x0
+        let ez = c.z1 - c.z0
+        let len2 = ex * ex + ez * ez
+        if len2 < 0.01 { continue }
+        let t = ((x - c.x0) * ex + (z - c.z0) * ez) / len2
+        if t < -0.001 || t > 1.001 { continue }
+        let px = c.x0 + ex * t
+        let pz = c.z0 + ez * t
+        let d = std.f32.sqrt((x - px) * (x - px) + (z - pz) * (z - pz))
+        if d > c.half + reach || d >= near { continue }
+        near = d
+        let len = std.f32.sqrt(len2)
+        best = .Some(OnSpan { y: c.y0 + (c.y1 - c.y0) * t, off: d, dx: ex / len, dz: ez / len, bore: c.bore, way: c.way })
+    }
+    best
+}
+
+priv struct Worst { score: f32, text: str }
+
+struct Count {
+    name: str
+    bad: u64 = 0
+    of: u64 = 0
+    worst: Vec<Worst> = []
+}
+
+fn Count.note(mut c: Count, bad: bool, score: f32, text: str) {
+    c.of += 1
+    if !bad { return }
+    c.bad += 1
+    c.worst.push(Worst { score, text: text.clone() })
+    c.worst.sort_by_key({ w => -(w.score * 1000.0).to_i64() })
+    if c.worst.len() > 10 { let _ = (try c.worst.pop()).ok() }
+}
+
+struct Audit {
+    a: Count = Count { name: "a  road height = surface stood on" }
+    b: Count = Count { name: "b  4.5 m clear under every deck" }
+    c: Count = Count { name: "c  no step over 0.1 m, grade within 12 percent" }
+    d: Count = Count { name: "d  roads cross only at a junction or at different heights" }
+    e: Count = Count { name: "e  no lane over water or a gap without a deck" }
+    f: Count = Count { name: "f  every deck has supports reaching the ground" }
+    g: Count = Count { name: "g  walkers on a deck stand on it" }
+    lanes: u64 = 0
+    samples: u64 = 0
+    spans: u64 = 0
+}
+
+fn Count.text(c: Count) -> str {
+    let out = "${c.name}: ${c.bad} of ${c.of}\n"
+    for w in c.worst { out.push("    ${w.score} ${w.text}\n") }
+    out
+}
+
+fn Audit.text(a: Audit) -> str {
+    let out = "lanes ${a.lanes} samples ${a.samples} deck-or-bore ways ${a.spans}\n"
+    out.push(a.a.text())
+    out.push(a.b.text())
+    out.push(a.c.text())
+    out.push(a.d.text())
+    out.push(a.e.text())
+    out.push(a.f.text())
+    out.push(a.g.text())
+    out
+}
+
+/// Everything the audit looks at, as the town loads it.
+struct World {
+    map: be.land.Terrain
+    plan: StreetPlan
+    net: be.traffic.Network
+    spans: Spans
+}
+
+fn World.read() -> World needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, be.land.BadMap, be.traffic.BadMap } {
+    World {
+        map: graded_land(std.sys.Fs.read("assets/world/land.bin")?, std.sys.Fs.read("assets/world/streets.grade")?)?,
+        plan: street_plan(std.sys.Fs.read("assets/world/streets.bin")?)?,
+        net: be.traffic.load(std.sys.Fs.read("assets/world/traffic.bin")?)?,
+        spans: Spans.read(std.sys.Fs.read_text("assets/world/street-spans.csv")?)
+    }
+}
+
+fn World.lift(w: World, x: f32, z: f32) -> f32 {
+    if w.plan.contact(x, z) is .Some(k) { return street_lift(k) }
+    0.0
+}
+
+/// The surface a car or a walker stands on at x, z with feet at `y`.
+fn World.stood(w: World, x: f32, z: f32, y: f32) -> f32 { w.floor_of(x, z, y) + w.lift(x, z) }
+
+/// Water at a point: its level, or `NOWHERE` if dry.
+const NOWHERE: f32 = -1.0e6
+
+fn World.water(w: World, x: f32, z: f32) -> f32 {
+    if w.map.on_site(x, z) { return NOWHERE }
+    if w.map.rivers.near(x, z) is .Some(n) && n.r < n.half { return n.level }
+    if w.map.height(x, z) <= 0.05 { return 0.0 }
+    NOWHERE
+}
+
+priv fn cross_at(ax: f32, az: f32, bx: f32, bz: f32, cx: f32, cz: f32, dx: f32, dz: f32) -> Option<(f32, f32, f32, f32)> {
+    let r_x = bx - ax
+    let r_z = bz - az
+    let s_x = dx - cx
+    let s_z = dz - cz
+    let den = r_x * s_z - r_z * s_x
+    if be.core.abs(den) < 1.0e-4 { return .None }
+    let t = ((cx - ax) * s_z - (cz - az) * s_x) / den
+    let u = ((cx - ax) * r_z - (cz - az) * r_x) / den
+    if t < 0.02 || t > 0.98 || u < 0.02 || u > 0.98 { return .None }
+    .Some((ax + r_x * t, az + r_z * t, t, u))
+}
+
+fn World.audit(w: World) -> Audit {
+    let a = Audit {}
+    a.spans = w.spans.ways
+    let n = w.net
+    for ei in 0..n.edges.len() {
+        let e = n.edges[ei]
+        let pa = n.points[e.a]
+        let steps = be.core.max(1.0, be.core.ceil(e.length / 2.0)).to_u64()
+        let ds = e.length / steps.to_f32()
+        for lane in 0..e.lanes {
+            let off = be.traffic.offset(e, lane)
+            a.lanes += 1
+            let s1 = 0.0f32
+            let s2 = 0.0f32
+            let d1 = 0.0f32
+            let d2 = 0.0f32
+            for i in 0..=steps {
+                let al = ds * i.to_f32()
+                let x = pa.x + e.dx * al + e.dz * off
+                let z = pa.z + e.dz * al - e.dx * off
+                a.samples += 1
+                let ground = w.map.height(x, z) + w.lift(x, z)
+                let on = w.spans.at(x, z, 1.5)
+                let aligned = false
+                let design = ground
+                if on is .Some(o) {
+                    aligned = be.core.abs(o.dx * e.dx + o.dz * e.dz) > 0.9
+                    if aligned { design = o.y }
+                }
+                let s = w.stood(x, z, design)
+                let where_ = "edge $ei lane $lane at ${x.to_i32()},${z.to_i32()}"
+                if aligned {
+                    let err = be.core.abs(design - s)
+                    a.a.note(err > 0.15, err, "$where_ road ${design} stands ${s}")
+                    a.g.note(err > 0.15, err, "$where_ walker road ${design} stands ${s}")
+                } else { a.a.note(false, 0.0, "") }
+                if on is .Some(o) && !aligned && !o.bore && o.y > s + 0.5 && w.spans.at(x, z, 0.0) is .Some(_) {
+                    let clear = o.y - s
+                    a.b.note(clear < 4.5, 4.5 - clear, "$where_ under way ${o.way}: ${clear} m clear")
+                }
+                let wet = w.water(x, z)
+                if wet > NOWHERE + 1.0 { a.e.note(s < wet + 0.05, wet + 0.05 - s, "$where_ over water ${wet} stands ${s}") } else { a.e.note(false, 0.0, "") }
+                if i >= 2 {
+                    let kink = be.core.abs(s - 2.0 * s1 + s2)
+                    let kd = be.core.abs(design - 2.0 * d1 + d2)
+                    let grade = be.core.abs(s - s1) / ds
+                    let worst = be.core.max(kink, be.core.max(kd, (grade - 0.12) * 4.0))
+                    a.c.note(kink > 0.1 || kd > 0.1 || grade > 0.12, worst, "$where_ kink ${kink} design kink ${kd} grade ${grade}")
+                }
+                s2 = s1
+                s1 = s
+                d2 = d1
+                d1 = design
+            }
+        }
+    }
+    a.cross(w)
+    a.supports(w)
+    a
+}
+
+/// Where road lines meet in plan: the same height is a crash, a junction the network knows is shared nodes.
+fn Audit.cross(mut a: Audit, w: World) {
+    let n = w.net
+    let cells: Vec<Vec<u64>> = Vec.filled(SIDE * SIDE, [])
+    for ei in 0..n.edges.len() {
+        let e = n.edges[ei]
+        let p = n.points[e.a]
+        let q = n.points[e.b]
+        for gz in grid_at(be.core.min(p.z, q.z))..=grid_at(be.core.max(p.z, q.z)) {
+            for gx in grid_at(be.core.min(p.x, q.x))..=grid_at(be.core.max(p.x, q.x)) { cells[gz * SIDE + gx].push(ei) }
+        }
+    }
+    for cell in 0..cells.len() {
+        let list = cells[cell]
+        for i in 0..list.len() {
+            for j in (i + 1)..list.len() {
+                let e = n.edges[list[i]]
+                let f = n.edges[list[j]]
+                if e.a == f.a || e.a == f.b || e.b == f.a || e.b == f.b { continue }
+                let p = n.points[e.a]
+                let q = n.points[e.b]
+                let r = n.points[f.a]
+                let s = n.points[f.b]
+                let hit = cross_at(p.x, p.z, q.x, q.z, r.x, r.z, s.x, s.z) ?? continue
+                let (x, z, _, _) = hit
+                // Each pair once: in the square that holds the crossing.
+                if grid_at(z) * SIDE + grid_at(x) != cell { continue }
+                let ground = w.map.height(x, z)
+                let d0 = ground
+                let d1 = ground
+                if w.spans.at(x, z, 0.0) is .Some(o) {
+                    if be.core.abs(o.dx * e.dx + o.dz * e.dz) > 0.9 { d0 = o.y } else if be.core.abs(o.dx * f.dx + o.dz * f.dz) > 0.9 { d1 = o.y }
+                }
+                let s0 = w.stood(x, z, d0)
+                let s1 = w.stood(x, z, d1)
+                let gap = be.core.abs(s0 - s1)
+                a.d.note(gap < 4.5, 4.5 - gap, "edges ${list[i]} and ${list[j]} at ${x.to_i32()},${z.to_i32()} stand ${s0} and ${s1}")
+            }
+        }
+    }
+}
+
+/// Every deck needs supports reaching the ground, standing in no lane or river.
+fn Audit.supports(mut a: Audit, w: World) {
+    let last: u64 = 0
+    for c in w.spans.cuts {
+        if c.way == last || c.bore { continue }
+        last = c.way
+        a.f.note(!w.supported(c.way), 1.0, "deck way ${c.way} at ${c.x0.to_i32()},${c.z0.to_i32()} has none")
+    }
+}
