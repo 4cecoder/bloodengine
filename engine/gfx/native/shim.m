@@ -144,7 +144,9 @@ void bg_poll(float *st, unsigned char *keys) {
             [NSApp sendEvent:e];
         }
     }
-    if (held && !win.isKeyWindow) hold(0);
+    // Whoever turns to another window has let go of the keys, whether or not we're told.
+    if (!win.isKeyWindow) { hold(0); memset(down, 0, sizeof down); buttons = 0; }
+    else down[59] = (NSEvent.modifierFlags & NSEventModifierFlagControl) != 0;
     float s = MIN((float)win.backingScaleFactor, sharpness);
     NSSize b = view.bounds.size;
     layer.contentsScale = s;

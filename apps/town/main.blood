@@ -1,7 +1,7 @@
 /// The first playable: the hospital, to walk about in. `blood run --release town.main`.
 ///
-/// Click to look with the mouse, Escape to let it go; close the window to quit. W A S D to walk, Shift to run, C to crouch and
-/// stand up, Space to jump, the right button to look closer, E to use what you look at: the buttons on a landing and in a
+/// Click to look with the mouse, Escape to let it go, - and = to make it turn slower or faster; close the window to quit. W A S D to
+/// walk, Shift to run, Control held or C to crouch, Space to jump, the right button to look closer, a click or E to use what you look at: the buttons on a landing and in a
 /// lift, or else the nearest door (corridor doors give when you walk into them, and the front door opens by itself). The up and down
 /// arrows in a lift press the next floor, the left and right arrows turn, V flies, B looks at
 /// yourself from outside and back, T hails a taxi, and N held makes the day go by.
@@ -118,8 +118,10 @@ priv const KEY_C: u64 = 8
 priv const KEY_V: u64 = 9
 priv const KEY_W: u64 = 13
 priv const KEY_B: u64 = 11
+priv const KEY_MINUS: u64 = 27
+priv const KEY_EQUAL: u64 = 24
 /// Radians a point of the mouse's travel turns, as shooters have it by default, near enough.
-priv const MOUSE: f32 = 0.0022
+priv const MOUSE: f32 = 0.0026
 
 priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.render.Material>) -> u8 needs { be.gfx.Gpu, be.sound.Speaker, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError, std.sys.IoError } {
     be.gfx.Gpu.sharpness(o.sharp)
@@ -129,7 +131,9 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
     let r = be.render.Renderer.new(input.width, input.height, false)?
     let shown = show(town, kit, o.open)?
     let p = Player.at(be.core.Vec3.new(o.x, o.y, o.z), o.yaw, o.pitch)
-    if !o.keep.is_empty() { p = kept(o.keep) ?? p }
+    // How much more or less than usual the mouse turns, as set with - and =.
+    let quick: f32 = 1.0
+    if !o.keep.is_empty() { if kept(o.keep) is .Some((was, q)) { p = was; quick = q } }
     if embody(p)? is .Some(me) { shown.self_.push(me) }
     be.gfx.Gpu.hold_mouse(true)
     let last = std.perf.now_ns()
@@ -137,7 +141,10 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
     let closer: f32 = 0.0
     let crouch = false
     let outside = false
-    let feet = be.sound.Feet.new()
+    let clicked = false
+    let none: Vec<u8> = []
+    let pack = try { std.sys.Fs.read("assets/sound/steps.bin")? } catch { std.sys.IoError { path, kind } => none }
+    let feet = be.sound.Feet.new(pack)
     let day = Day.at(o.hour.to_f64())
     while true {
         let now = std.perf.now_ns()
@@ -146,19 +153,26 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
         be.gfx.Gpu.poll(mut input)
         if input.closed { break }
         r.resize(input.width, input.height)?
-        if input.pressed(be.gfx.KEY_ESCAPE) { be.gfx.Gpu.hold_mouse(false) } else if input.left && !input.held { be.gfx.Gpu.hold_mouse(true) }
+        // The first click takes the mouse; after that a click uses what you look at, as E does.
+        let click = input.left && !clicked
+        clicked = input.left
+        if input.pressed(be.gfx.KEY_ESCAPE) { be.gfx.Gpu.hold_mouse(false) } else if input.left && !input.held { be.gfx.Gpu.hold_mouse(true); click = false }
         if input.pressed(KEY_C) { crouch = !crouch }
+        // Whoever jumps or runs gets up for it.
+        if crouch && (input.pressed(be.gfx.KEY_SPACE) || input.shift && input.down(KEY_W)) { crouch = false }
+        if input.pressed(KEY_MINUS) { quick = be.core.max(quick / 1.15, 0.2) }
+        if input.pressed(KEY_EQUAL) { quick = be.core.min(quick * 1.15, 5.0) }
         if input.pressed(KEY_V) && town.pool.seated==NONE { p.fly = !p.fly; crouch = false }
         if input.pressed(KEY_B) { outside = !outside }
         closer += ((if input.right { 1.0 } else { 0.0 }) - closer) * be.core.min(12.0 * dt, 1.0)
-        let aim = MOUSE * (1.0 - 0.6 * closer)
+        let aim = MOUSE * quick * (1.0 - 0.6 * closer)
         let c = Controls {
             ahead: axis(input, KEY_W, KEY_S), side: axis(input, KEY_D, KEY_A),
-            turn: axis(input, be.gfx.KEY_LEFT, be.gfx.KEY_RIGHT) * 1.8 * dt, run: input.shift, crouch, jump: input.down(be.gfx.KEY_SPACE),
+            turn: axis(input, be.gfx.KEY_LEFT, be.gfx.KEY_RIGHT) * 1.8 * dt, run: input.shift, crouch: crouch || input.down(be.gfx.KEY_CONTROL), jump: input.down(be.gfx.KEY_SPACE),
             // macOS virtual key codes H, L, T, Q and R.
             horn:input.down(4),light:input.pressed(37),hail:input.pressed(17),
             signal:if input.pressed(12) { 1 } else if input.pressed(15) { -1 } else { 0 },
-            use_: input.pressed(be.gfx.KEY_E), up: input.pressed(be.gfx.KEY_UP), down: input.pressed(be.gfx.KEY_DOWN),
+            use_: input.pressed(be.gfx.KEY_E) || click, up: input.pressed(be.gfx.KEY_UP), down: input.pressed(be.gfx.KEY_DOWN),
         }
         if input.held { c.turn -= input.mouse_dx * aim; c.nod = input.mouse_dy * aim }
         // Short steps, however slow the drawing is; what's pressed or turned counts once.
@@ -191,7 +205,7 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
         looked += dt
         if looked < 0.5 { continue }
         looked = 0.0
-        if !o.keep.is_empty() { keep(o.keep, p) }
+        if !o.keep.is_empty() { keep(o.keep, p, quick) }
         let g = try { files(o)? } catch {
             // Half written, or gone for a moment while it's replaced.
             std.sys.IoError { path, kind } => continue
@@ -213,23 +227,24 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
         std.sys.Stdio.eprintln("read the world again")
     }
     be.gfx.Gpu.hold_mouse(false)
-    if !o.keep.is_empty() { keep(o.keep, p) }
+    if !o.keep.is_empty() { keep(o.keep, p, quick) }
     0
 }
 
-priv fn keep(file: str, p: Player) needs { std.sys.Fs, std.sys.Stdio } {
-    try { std.sys.Fs.write_atomic(file, std.bytes.of_str("${p.body.at.x} ${p.body.at.y} ${p.body.at.z} ${p.yaw} ${p.pitch}"))? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("$path: could not be written") }
+priv fn keep(file: str, p: Player, quick: f32) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.write_atomic(file, std.bytes.of_str("${p.body.at.x} ${p.body.at.y} ${p.body.at.z} ${p.yaw} ${p.pitch} $quick"))? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("$path: could not be written") }
 }
 
-priv fn kept(file: str) -> Option<Player> needs { std.sys.Fs } {
+priv fn kept(file: str) -> Option<(Player, f32)> needs { std.sys.Fs } {
     let text = try { std.sys.Fs.read_text(file)? } catch {
         std.sys.IoError { path, kind } => return .None
         std.Malformed { .. } => return .None
     }
     let v: Vec<f32> = []
     for w in text.split(" ") { v.push((std.num.parse_f64(w.trim()) ?? return .None).to_f32()) }
-    if v.len() != 5 { return .None }
-    .Some(Player.at(be.core.Vec3.new(v[0], v[1], v[2]), v[3], v[4]))
+    if v.len() == 5 { v.push(1.0) }
+    if v.len() != 6 { return .None }
+    .Some((Player.at(be.core.Vec3.new(v[0], v[1], v[2]), v[3], v[4]), v[5]))
 }
 
 priv fn axis(i: be.gfx.Input, up: u64, down: u64) -> f32 {

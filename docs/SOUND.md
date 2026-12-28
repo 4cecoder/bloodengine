@@ -11,3 +11,12 @@ In the town, `Ground.under` says which material is under the feet. Echo comes fr
 The idea of synthesised steps in two parts comes from Light Speed Mars, by the same author. The grains follow Cook, "Physically Informed Sonic Modeling" (1997).
 
 Missing: other people's steps, doors, lifts, wind, rain, traffic, voices; sound that walls muffle; wet floors. Nobody has compared the steps with recordings.
+
+## Recorded steps
+
+Feet in the town sound from `assets/sound/steps.bin`: public domain (CC0 1.0) recordings from opengameart.org, thanks to
+TinyWorlds (["Different steps on wood, stone, leaves, gravel and mud"](https://opengameart.org/content/different-steps-on-wood-stone-leaves-gravel-and-mud)),
+Fantozzi (["Fantozzi's Footsteps"](https://opengameart.org/content/fantozzis-footsteps-grasssand-stone)) and
+HaelDB (["Footsteps Leather, Cloth, Armor"](https://opengameart.org/content/footsteps-leather-cloth-armor)).
+`tools/sound/steps.py` trims, levels and packs them. Vinyl is the stone set with its highs taken off. A floor that has no
+recording sounds from numbers, as above. No step sounds twice in a row; pitch and loudness vary a little each time.
