@@ -128,20 +128,81 @@ def trunk_mesh(P,N,T,I,cell,uvcell):
     ymean=P[I][:,:,1].mean(1);ny=N[I][:,:,1].mean(1)
     ok&=~((ymean<0.06)&(ny>0.5))
     tri=tri[ok]
+    # Pieces not joined to the trunk (root fragments, the odd shard of the scan) are dropped: join by 3D cell, keep the big ones.
+    ct=cell_of[tri]
+    lab=components(len(k3),ct)
+    tl=lab[ct[:,0]];u,cnt=np.unique(tl,return_counts=True)
+    big=u[cnt>=0.25*cnt.max()]
+    tri=tri[np.isin(tl,big)]
     used=np.unique(tri);remap=-np.ones(len(ku),np.int64);remap[used]=np.arange(len(used))
     return pos[cell_of[used]],nor[cell_of[used]],uvm[used],remap[tri]
 
-LEVELS=[  # twig share, leaves wanted, leaf growth, trunk cell
-    (0.12,6500,2.2,0.045),
-    (0.03,1800,4.2,0.12),
-    (0.0,500,8.0,0.28),
+SINK=0.16   # metres of the scan that go under the ground, so that the foot always meets it, slopes too
+LEVELS=[  # twig share, leaves wanted, leaf growth, trunk cell. Leaves times growth squared stay about the same, so the crown keeps its mass
+    (0.12,11000,3.0,0.045),
+    (0.03,3500,5.3,0.12),
+    (0.0,900,10.5,0.28),
+    (0.0,230,21.0,0.45),
 ]
+
+def load_meshes(path,ids):
+    """Several of the scan's meshes joined into one: points, normals, picture coordinates, triangles."""
+    g=json.load(open(path));base=path.rsplit('/',1)[0]+'/'
+    blob={}
+    def acc(i):
+        a=g['accessors'][i];v=g['bufferViews'][a['bufferView']]
+        if v['buffer'] not in blob: blob[v['buffer']]=open(base+g['buffers'][v['buffer']]['uri'],'rb').read()
+        n={'VEC3':3,'VEC2':2,'SCALAR':1}[a['type']];dt={5126:'<f4',5125:'<u4',5123:'<u2'}[a['componentType']]
+        x=np.frombuffer(blob[v['buffer']],dt,a['count']*n,v.get('byteOffset',0)+a.get('byteOffset',0))
+        return x.reshape(-1,n) if n>1 else x
+    P,N,T,I,at=[],[],[],[],0
+    for k in ids:
+        for p in g['meshes'][k]['primitives']:
+            a=p['attributes'];pp=acc(a['POSITION']).astype('f8')
+            P.append(pp);N.append(acc(a['NORMAL']).astype('f8'));T.append(acc(a['TEXCOORD_0']).astype('f8'))
+            I.append(acc(p['indices']).reshape(-1,3).astype(np.int64)+at);at+=len(pp)
+    if not P: return np.zeros((0,3)),np.zeros((0,3)),np.zeros((0,2)),np.zeros((0,3),np.int64)
+    return np.vstack(P),np.vstack(N),np.vstack(T),np.vstack(I)
+
+RAW_LEVELS=[(1.0,1.0,0.012),(0.45,1.5,0.05),(0.2,2.2,0.14),(0.07,3.7,0.3)]  # share of the leaf pieces kept, how much each is grown, trunk cell
+def build_raw(path,bark_ids,leaf_ids):
+    """Scans whose leaves are modelled as they are (pachira, shrubs): every piece of the leaf mesh is kept whole, with the scan's own
+    picture coordinates; the smaller levels keep fewer pieces, each grown about its middle."""
+    bp,bn,bt,bi=load_meshes(path,bark_ids);lp,ln,lt,li=load_meshes(path,leaf_ids)
+    pieces=split(lp,ln,lt,li);cent=np.array([lp[x].mean(0) for x in pieces])
+    top=max(lp[:,1].max(),bp[:,1].max() if len(bp) else 0.0)
+    centre=np.array([lp[:,0].mean(),np.median(lp[:,1]),lp[:,2].mean()])
+    radius=np.linalg.norm((lp[::7]-centre)*np.array([1,1.4,1]),axis=1).max()
+    levels=[]
+    for lv,(keep,grow,cell) in enumerate(RAW_LEVELS):
+        chosen=[i for i in range(len(pieces)) if hash01(i,11)<keep]
+        rows=[];tris=[]
+        for i in chosen:
+            pts=pieces[i];c=cent[i];ph=hash01(i,3);base=len(rows)
+            for j in pts: rows.append((c+(lp[j]-c)*grow,ln[j],lt[j,0],lt[j,1],ph))
+            m=np.full(len(lp),-1,np.int64);m[pts]=np.arange(len(pts))+base
+            sel=np.isin(li[:,0],pts)
+            tris+=m[li[sel]].tolist()
+        groups=[('leaf',rows,tris),('twig',[],[])]
+        if len(bp):
+            pos,nor,uv,idx=trunk_mesh(bp,bn,bt,bi,cell,1/48)
+            trows=[(pos[i],nor[i],uv[i,0],uv[i,1],0.0) for i in range(len(pos))]
+            groups.append(('trunk',trows,idx.tolist()))
+        else: groups.append(('trunk',[],[]))
+        levels.append(groups)
+        print('level',lv,[(g[0],len(g[1]),len(g[2])) for g in groups])
+    return levels,centre,radius,top
 
 def build(path,scale):
     (tp,tn,tt,ti),(lp,ln,lt,li),(bp,bn,bt,bi)=load(path)
     # prim order in the scan: trunk, leaves, twigs
     leaf_pts=split(lp,ln,lt,li);twig_pts=split(bp,bn,bt,bi)
     lcent=np.array([lp[x].mean(0) for x in leaf_pts])
+    # Short thin twigs only: the long thick ones read as bare sticks (and their leaves are there anyway).
+    twig_ok=[]
+    for pts in twig_pts:
+        p=bp[pts];c,f=frame(p);proj=(p-c)@f[0];q=p-c;perp=q-np.outer(q@f[0],f[0])
+        twig_ok.append(proj.max()-proj.min()<0.22 and np.linalg.norm(perp,axis=1).mean()<0.006)
     top=max(tp[:,1].max(),lp[:,1].max())
     allp=np.vstack([lp[::40]]);centre=np.array([allp[:,0].mean(),np.median(allp[:,1]),allp[:,2].mean()])
     radius=np.linalg.norm((allp-centre)*np.array([1,1.4,1]),axis=1).max()
@@ -149,7 +210,7 @@ def build(path,scale):
     for lv,(ft,nleaf,grow,cell) in enumerate(LEVELS):
         groups=[]
         # twigs first, then the leaves that sit on them
-        kept=[i for i in range(len(twig_pts)) if hash01(i,7)<ft]
+        kept=[i for i in range(len(twig_pts)) if hash01(i,7)<ft and twig_ok[i]]
         near=set()
         for i in kept:
             for q in np.floor(bp[twig_pts[i]][::4]/0.04).astype(np.int64): near.add((q[0],q[1],q[2]))
@@ -159,7 +220,18 @@ def build(path,scale):
             if ft==0 or any((q[0]+a,q[1]+b,q[2]+d) in near for a in (-1,0,1) for b in (-1,0,1) for d in (-1,0,1)): cand.append(i)
         if len(cand)>nleaf: cand=sorted(cand,key=lambda i:hash01(i,11))[:nleaf]
         rows=[];tris=[]
-        for i in cand: leaf_mesh(lp,leaf_pts[i],lt,centre,grow,rows,tris,hash01(i,3))
+        for i in cand:
+            first=len(rows)
+            leaf_mesh(lp,leaf_pts[i],lt,centre,grow,rows,tris,hash01(i,3))
+            # The scan's crown is open and lopsided. Half of the leaves are turned about the trunk's line by a random angle, which
+            # fills the gaps without adding any: same count, same size, an even crown.
+            if hash01(i,17)<0.5:
+                a=(hash01(i,19)-0.5)*3.0;ca,sa=np.cos(a),np.sin(a)
+                def turn(v):
+                    x,z=v[0]-centre[0],v[2]-centre[2]
+                    return np.array([centre[0]+ca*x-sa*z,v[1],centre[2]+sa*x+ca*z])
+                for k in range(first,len(rows)):
+                    w,nw,u,vv,ph=rows[k];rows[k]=(turn(w),turn(nw+centre)-centre,u,vv,ph)
         groups.append(('leaf',rows,tris))
         rows=[];tris=[]
         have=set()
@@ -191,12 +263,16 @@ def write(out,levels,centre,radius,top,scale):
                     if name=='leaf':
                         n=n if n[1]>=0 else -n
                         n=n+(w-centre)/(np.linalg.norm(w-centre)+1e-9)*1.4;n/=np.linalg.norm(n)+1e-9
-                    p=(w-np.array([centre[0],0.0,centre[2]]))*scale
+                    p=(w-np.array([centre[0],SINK,centre[2]]))*scale
                     v[i]=[p[0],p[1],p[2],1.0 if name=='leaf' else 0.0,n[0],n[1],n[2],ph,u,vv,inside,max(w[1],0)/top]
                 idx=np.array(tris,'<u4').ravel()
                 f.write(struct.pack('<II',len(v),len(idx)));f.write(v.tobytes());f.write(idx.tobytes())
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser();ap.add_argument('out');ap.add_argument('source');ap.add_argument('--scale',type=float,default=1.0)
+    ap.add_argument('--bark',default='');ap.add_argument('--leaves',default='')   # mesh numbers: whole-mesh scans
     o=ap.parse_args()
-    lv,c,r,t=build(o.source,o.scale);write(o.out,lv,c,r,t,o.scale)
+    if o.leaves:
+        lv,c,r,t=build_raw(o.source,[int(x) for x in o.bark.split(',') if x],[int(x) for x in o.leaves.split(',')])
+    else: lv,c,r,t=build(o.source,o.scale)
+    write(o.out,lv,c,r,t,o.scale);print('height',t*o.scale)
