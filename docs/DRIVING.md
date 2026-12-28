@@ -96,3 +96,16 @@ edge. Pay once parked in integer centavos. Fares are fictional.
 5. Draw the same Local.car for every driver. Forward is (sin yaw,0,cos yaw), town camera yaw is yaw + π,
    place.Car.turn is π/2 − yaw. Render wheel angle and travel, lamps, blink and horn from state.
    Replace corresponding static car blocks in the walking collision list. Town has no wiring yet.
+
+## Town saloon
+
+`be.body.saloon` samples original cubic profiles in metres. No external mesh or code was used.
+The waist joins the side panels to the glass and lids. Each grid shares normals inside its boundary.
+A separate return behind the arch hides the road. The door hinges stay at x = 0.70 and −0.28 m.
+
+`be.place.Vehicle.mesh` takes doors, bonnet and boot in radians. Town operates the doors.
+The lids can be posed by the caller. Dents deform the shell before it swings about its hinges.
+The triangle order stays fixed across poses so town can update just the vertices.
+
+The saloon still has the original wheels and cabin, one detail level and simple under-bonnet shapes.
+The static `cars` batch still uses the old model.

@@ -1,0 +1,380 @@
+/// Saloon in metres, nose along +X. Each patch has its own vertices at a shut line.
+namespace be.body
+
+@derive(Copy, Eq)
+pub enum Finish { Paint, Glass, Black, Bright, Plate, Lens }
+
+@derive(Copy)
+pub struct Pose {
+    pub doors: [f32;4] = [0.0,0.0,0.0,0.0]
+    pub bonnet: f32 = 0.0
+    pub boot: f32 = 0.0
+    pub dent: be.core.Vec3 = be.core.Vec3.ZERO
+}
+
+pub struct Skin {
+    pub points: Vec<be.core.Vec3> = []
+    pub normals: Vec<be.core.Vec3> = []
+    pub indices: Vec<u32> = []
+    pub runs: Vec<(Finish,u64,u32,u32)> = []
+}
+
+priv fn xyz(x: f32,y: f32,z: f32) -> be.core.Vec3 { be.core.Vec3.new(x,y,z) }
+
+priv fn cubic(a: f32,b: f32,c: f32,d: f32,t: f32) -> f32 {
+    let u = 1.0-t
+    u*u*(a*u+3.0*b*t)+t*t*(3.0*c*u+d*t)
+}
+
+priv fn side(i: u64) -> f32 { if i%2==0 { -1.0 } else { 1.0 } }
+
+// Parts 0..3 are doors, 4 and 5 are lids, 6 is the fixed shell.
+priv fn Skin.panel(mut s: Skin,pose: Pose,part: u64,finish: Finish,cols: u64,rows: u64,flip: bool) {
+    let start = s.points.len()-cols*rows
+    let first = s.indices.len().to_u32()
+    let axis = xyz(0.0,0.0,1.0)
+    let pivot = be.core.Vec3.ZERO
+    let a: f32 = 0.0
+    if part<4 {
+        let sign = side(part)
+        pivot = xyz(0.7-0.98*(part/2).to_f32(),0.0,sign*0.86)
+        axis = xyz(0.0,1.0,0.0)
+        a = sign*pose.doors[part]
+    } else if part==4 {
+        pivot = xyz(0.99,0.89,0.0)
+        a = pose.bonnet
+    } else if part==5 {
+        pivot = xyz(-1.58,0.96,0.0)
+        a = -pose.boot
+    }
+    let q = be.core.Quat.axis_angle(axis,a)
+    for i in start..s.points.len() {
+        let p = s.points[i]
+        let d = pose.dent
+        let end: f32 = if d.x<0.0 { -1.0 } else { 1.0 }
+        let weight = be.core.saturate((end*p.x-1.14)*0.94)*be.core.saturate(0.62+p.z*d.z)
+        p.x -= end*d.y*weight
+        p.y += d.y*weight*(0.64-p.y)*0.42
+        s.points[i] = if a==0.0 { p } else { pivot.add(q.rotate(p.sub(pivot))) }
+        s.normals.push(be.core.Vec3.ZERO)
+    }
+    for j in 0..rows-1 {
+        for i in 0..cols-1 {
+            let b = start+j*cols+i
+            let r = b+(if flip { cols } else { 1 })
+            let u = b+(if flip { 1 } else { cols })
+            let e = b+cols+1
+            for k in [b,r,u,u,r,e] { s.indices.push(k.to_u32()) }
+            let n = s.points[e].sub(s.points[b]).cross(s.points[u].sub(s.points[r]))
+            for k in [b,r,u,e] { s.normals[k] = s.normals[k].add(n) }
+        }
+    }
+    for i in start..s.points.len() { s.normals[i] = s.normals[i].normalize() }
+    let count = s.indices.len().to_u32()-first
+    s.runs.push((finish,part,first,count))
+    if part<6 && finish==.Paint {
+        let n = cols*rows
+        for j in start..start+n {
+            s.points.push(s.points[j].sub(s.normals[j].scale(0.006)))
+            s.normals.push(s.normals[j].scale(-1.0))
+        }
+        s.runs.push((.Black,part,first+count,count))
+        for j in 0..count { s.indices.push(s.indices[(first+count-1-j).to_u64()]+n.to_u32()) }
+    }
+}
+
+priv fn width(x: f32) -> f32 {
+    let t = be.core.abs(x)/2.14
+    cubic(0.892,0.895,0.955,0.772,t)
+}
+
+priv fn belt(x: f32) -> f32 {
+    if x>0.99 { return cubic(0.87,0.847,0.81,0.704,(x-0.99)/1.15) }
+    if x< -1.58 { return cubic(0.94,0.94,0.925,0.87,(-x-1.58)/0.56) }
+    cubic(0.94,0.934,0.886,0.87,(x+1.58)/2.57)
+}
+
+priv fn arch(x: f32) -> f32 {
+    let t = (be.core.abs(x)-1.364)/0.405
+    if be.core.abs(t)>=1.0 { return 0.21 }
+    0.21+0.53*std.f32.sqrt(1.0-t*t)
+}
+
+priv fn flank(x: f32,t: f32,sign: f32) -> be.core.Vec3 {
+    let y = be.core.lerp(arch(x),belt(x),t)
+    let bulge = cubic(-0.042,0.036,0.043,-0.023,t)
+    let end: f32 = if x<0.0 { -1.0 } else { 1.0 }
+    xyz(x-end*0.07056*be.core.saturate((be.core.abs(x)-1.6)/0.54),y,sign*(width(x)+bulge+0.033*be.core.saturate((arch(x)-0.21)*5.0)*(1.0-t)))
+}
+
+priv fn sides(mut s: Skin,p: Pose,i: u64) {
+    let sign = side(i)
+    for x in [-1.364f32,1.364] {
+        for y in [0.21f32,0.76] {
+            for dx in [-0.423f32,0.423] { s.points.push(xyz(x+dx,y,sign*0.696)) }
+        }
+        s.panel(p,6,.Black,2,2,sign<0.0)
+    }
+    for (lo,hi,part) in [(-2.14f32,-1.26f32,6u64),(-1.26,-0.28,i+2),(-0.28,0.7,i),(0.7,2.14,6)] {
+        let count: u64 = if part==6 || part>=2 { 48 } else { 12 }
+        for j in 0..9u64 {
+            for k in 0..count+1 {
+                let x = be.core.lerp(lo,hi,k.to_f32()/count.to_f32())
+                s.points.push(flank(x,j.to_f32()/8.0,sign))
+            }
+        }
+        s.panel(p,part,.Paint,count+1,9,sign<0.0)
+        if part<4 {
+            for edge in [lo,hi] {
+                for j in 0..9u64 {
+                    for dx in [-0.004f32,0.004] {
+                        s.points.push(flank(edge+dx,j.to_f32()/8.0,sign).add(xyz(0.0,0.003,sign*0.003)))
+                    }
+                }
+                s.panel(p,part,.Black,2,9,sign<0.0)
+            }
+        }
+        // A return into the wheel well and the rolled lip above it.
+        for lip in [false,true] {
+            for j in 0..3u64 {
+                for k in 0..count+1 {
+                    let x = be.core.lerp(lo,hi,k.to_f32()/count.to_f32())
+                    let t = j.to_f32()*0.5
+                    let a = flank(x,0.0,sign)
+                    if lip {
+                        let b = flank(x,0.22*t,sign)
+                        b.z += sign*(0.004+0.049*(1.0-t)*(1.0+t))
+                        s.points.push(b)
+                    } else {
+                        s.points.push(a.add(xyz(0.0,0.0,sign*(0.053-0.3*t))))
+                    }
+                }
+            }
+            s.panel(p,part,if lip { .Paint } else { .Black },count+1,3,sign<0.0)
+        }
+    }
+}
+
+priv fn deck(x: f32,z: f32) -> be.core.Vec3 {
+    let nose = be.core.saturate((be.core.abs(x)-1.6)/0.54)
+    let bow: f32 = if x<0.0 { -0.126 } else { 0.126 }
+    xyz(x+bow*nose*(0.44-z*z*z*z),belt(x)+0.045*(1.0-z*z),z*(width(x)-0.023))
+}
+
+priv fn roof(t: f32,z: f32) -> be.core.Vec3 {
+    xyz(be.core.lerp(-0.97,0.32,t),cubic(1.383,1.488,1.486,1.385,t)+0.047*(1.0-z*z),z*cubic(0.647,0.692,0.692,0.651,t))
+}
+
+priv fn screen(end: f32,t: f32,z: f32) -> be.core.Vec3 {
+    let a = deck(if end>0.0 { 0.99 } else { -1.58 },z)
+    let b = roof(if end>0.0 { 1.0 } else { 0.0 },z)
+    xyz(be.core.lerp(a.x,b.x,t)+end*t*(1.0-t)*(0.06+0.12*(1.0-z*z)),
+        be.core.lerp(a.y,b.y,t)+0.07*t*(1.0-t),be.core.lerp(a.z,b.z,t)+0.055*z*t*(1.0-t))
+}
+
+priv fn canopy(mut s: Skin,p: Pose) {
+    for j in 0..13u64 {
+        for k in 0..17u64 { s.points.push(roof(j.to_f32()/12.0,k.to_f32()/8.0-1.0)) }
+    }
+    s.panel(p,6,.Paint,17,13,false)
+    for end in [-1.0f32,1.0] {
+        for (lo,hi,finish) in [(-1.0f32,-0.926f32,Finish.Paint),(-0.926,0.926,.Glass),(0.926,1.0,.Paint)] {
+            for j in 0..11u64 {
+                for k in 0..17u64 { s.points.push(screen(end,j.to_f32()/10.0,be.core.lerp(lo,hi,k.to_f32()/16.0))) }
+            }
+            s.panel(p,6,finish,17,11,end>0.0)
+        }
+    }
+    for i in 0..2u64 {
+        let sign = side(i)
+        for (lo,hi,part) in [(-1.58f32,-1.26f32,6u64),(-1.26,-0.28,i+2),(-0.28,0.7,i),(0.7,0.99,6)] {
+            for j in 0..11u64 {
+                let t = j.to_f32()/10.0
+                let left = screen(-1.0,t,sign)
+                let right = screen(1.0,t,sign)
+                for k in 0..9u64 {
+                    let x = be.core.lerp(lo,hi,k.to_f32()/8.0)
+                    let f = (x+1.58)/2.57
+                    let a = deck(x,sign)
+                    let b = roof(f,sign)
+                    let h = t*(1.0-t)
+                    s.points.push(xyz(be.core.lerp(left.x,right.x,f),be.core.lerp(a.y,b.y,t)+0.07*h,
+                        be.core.lerp(a.z,b.z,t)+sign*0.055*h))
+                }
+            }
+            let start = s.points.len()-99
+            s.panel(p,part,if part==6 { .Paint } else { .Glass },9,11,sign<0.0)
+            if part<4 {
+                for j in [0u64,10] {
+                    for dy in [-0.011f32,0.011] {
+                        for k in 0..9u64 {
+                            let v = s.points[start+j*9+k]
+                            s.points.push(v.add(xyz(0.0,dy,sign*0.006)))
+                        }
+                    }
+                    s.panel(Pose {},6,.Black,9,2,sign<0.0)
+                }
+                for edge in [0u64,8] {
+                    for j in 0..11u64 {
+                        for dx in [-0.018f32,0.018] {
+                            let v = s.points[start+j*9+edge]
+                            s.points.push(v.add(xyz(dx,0.0,sign*0.005)))
+                        }
+                    }
+                    // Points are already in the door's frame.
+                    s.panel(Pose {},6,.Black,2,11,sign<0.0)
+                }
+            }
+        }
+    }
+}
+
+priv fn face(end: f32,z: f32,t: f32,depth: f32) -> be.core.Vec3 {
+    let a = flank(end*2.14,t,z)
+    let b = deck(end*2.14,z)
+    xyz(b.x+end*depth,a.y+t*(b.y-belt(end*2.14)),a.z)
+}
+
+priv fn ends(mut s: Skin,p: Pose,end: f32) {
+    let front = end>0.0
+    let lid: u64 = if front { 4 } else { 5 }
+    let hinge: f32 = if front { 0.99 } else { -1.58 }
+    for (lo,hi,part) in [(-1.0f32,-0.772f32,6u64),(-0.772,0.772,lid),(0.772,1.0,6)] {
+        for j in 0..13u64 {
+            for k in 0..13u64 {
+                let x = be.core.lerp(hinge,end*2.14,j.to_f32()/12.0)
+                s.points.push(deck(x,be.core.lerp(lo,hi,k.to_f32()/12.0)))
+            }
+        }
+        s.panel(p,part,.Paint,13,13,!front)
+    }
+    for j in 0..2u64 {
+        for k in 0..17u64 {
+            let a = deck(hinge,k.to_f32()/8.0-1.0)
+            if j==0 { a.y = 0.24 }
+            s.points.push(a)
+        }
+    }
+    s.panel(p,6,.Black,17,2,front)
+    // Inner wings keep the road out of sight when a lid is up.
+    for sign in [-1.0f32,1.0] {
+        for h in [0.0f32,1.0] {
+            for j in 0..13u64 {
+                let x = be.core.lerp(hinge,end*2.14,j.to_f32()/12.0)
+                let a = deck(x,sign*0.78)
+                a.y = be.core.lerp(0.28,a.y-0.002,h)
+                s.points.push(a)
+            }
+        }
+        s.panel(p,6,.Black,13,2,sign==end)
+        for j in 0..13u64 {
+            for z in [0.765f32,0.779] {
+                let x = be.core.lerp(hinge,end*2.14,j.to_f32()/12.0)
+                s.points.push(deck(x,z*sign).add(xyz(0.0,0.002,0.0)))
+            }
+        }
+        s.panel(p,6,.Black,2,13,sign!=end)
+    }
+    for y in [0.982f32,1.0] {
+        for k in 0..17u64 { s.points.push(face(end,(k.to_f32()/8.0-1.0)*0.772,y,0.003)) }
+    }
+    s.panel(p,6,.Black,17,2,front)
+    for (lo,hi,depth,finish) in [(0.0f32,1.0f32,0.0f32,Finish.Paint),(0.14,0.33,0.012,.Black),(0.33,0.48,0.009,.Paint)] {
+        for j in 0..9u64 {
+            for k in 0..25u64 {
+                let t = j.to_f32()/8.0
+                s.points.push(face(end,k.to_f32()/12.0-1.0,be.core.lerp(lo,hi,t),depth*(1.0+2.0*t*(1.0-t))))
+            }
+        }
+        s.panel(p,6,finish,25,9,front)
+    }
+    if front {
+        for j in 0..8u64 {
+            for k in 0..13u64 {
+                let t = j.to_f32()/7.0
+                let z = (k.to_f32()/6.0-1.0)*(0.42+0.107*t)
+                s.points.push(face(end,z,0.46+t*0.4,0.012))
+            }
+        }
+        s.panel(p,6,.Black,13,8,true)
+        for j in 0..4u64 {
+            let t = 0.51+j.to_f32()*0.1
+            for y in [t,t+0.018] {
+                for k in 0..13u64 { s.points.push(face(end,(k.to_f32()/6.0-1.0)*(0.29+t*0.26),y,0.018)) }
+            }
+            s.panel(p,6,.Bright,13,2,true)
+        }
+    }
+    for y in [0.28f32,0.485] {
+        for z in [-0.31f32,0.31] { s.points.push(face(end,z,y,0.031)) }
+    }
+    s.panel(p,6,.Plate,2,2,front)
+    for i in 0..2u64 {
+        let sign = side(i)
+        for lens in [false,true] {
+            let inset: f32 = if lens { 0.036 } else { 0.0 }
+            for j in 0..5u64 {
+                for k in 0..11u64 {
+                    let t = be.core.lerp(inset,1.0-inset,k.to_f32()/10.0)
+                    let y = be.core.lerp(inset*2.0,1.0-inset*2.0,j.to_f32()/4.0)
+                    let a = face(end,sign*(0.48+0.49*t),0.595+t*0.19+y*(0.25-0.13*t),if lens { 0.026 } else { 0.014 })
+                    s.points.push(a)
+                }
+            }
+            s.panel(p,7+i+(if front { 0 } else { 2 }),if lens { .Lens } else { .Black },11,5,sign==end)
+        }
+    }
+}
+
+pub fn saloon(p: Pose) -> Skin {
+    let s = Skin {}
+    canopy(mut s,p)
+    for i in 0..2u64 { sides(mut s,p,i) }
+    for end in [-1.0f32,1.0] { ends(mut s,p,end) }
+    s
+}
+
+test "saloon shut lines stay together and leave space over the tyres" {
+    for sign in [-1.0f32,1.0] {
+        assert arch(1.364*sign)>0.71
+        assert arch(1.364*sign+0.48)<0.23
+        for x in [-2.14f32,-1.58,0.99,2.14] {
+            assert deck(x,sign).sub(flank(x,1.0,sign)).length()<0.0001
+        }
+    }
+    assert roof(0.5,0.0).y>roof(0.5,1.0).y+0.04
+    assert screen(1.0,0.5,0.0).x>screen(1.0,0.5,1.0).x+0.02
+}
+
+test "moving each skin keeps vertex order and outward normals" {
+    let a = saloon(Pose {})
+    let b = saloon(Pose { bonnet:1.0,boot:1.0,doors:[1.0,1.0,1.0,1.0] })
+    let c = saloon(Pose { dent:xyz(1.0,0.28,1.0) })
+    let motion: [f32;6] = [0.0,0.0,0.0,0.0,0.0,0.0]
+    let crush: f32 = 0.0
+    for (finish,part,first,count) in a.runs {
+        for j in first..first+count {
+            let k = j.to_u64()
+            assert a.indices[k]==b.indices[k] && a.indices[k]==c.indices[k]
+            let i = a.indices[k].to_u64()
+            let p = a.points[i]
+            let delta = b.points[i].sub(p)
+            assert be.core.abs(a.normals[i].length()-1.0)<0.001
+            if part<6 && finish==.Paint {
+                motion[part] = be.core.max(motion[part],if part<4 { delta.z*side(part) } else { delta.y })
+            }
+            if finish==.Lens { assert delta.length()<0.0001 }
+            if p.x<0.0 { assert c.points[i].x==p.x }
+            crush = be.core.max(crush,p.x-c.points[i].x)
+        }
+    }
+    for d in motion { assert d>0.39 }
+    assert crush>0.21
+    for t in 0..a.indices.len()/3 {
+        let i = a.indices[3*t].to_u64()
+        let j = a.indices[3*t+1].to_u64()
+        let k = a.indices[3*t+2].to_u64()
+        let n = a.points[j].sub(a.points[i]).cross(a.points[k].sub(a.points[i]))
+        assert n.dot(a.normals[i].add(a.normals[j]).add(a.normals[k]))>0.0
+    }
+}
