@@ -494,7 +494,8 @@ void beach(float2 p, float sea, float far, float w, float mid, float small, thre
 
 
 struct GroundMaps { texture2d<float> grass_a; texture2d<float> grass_b; texture2d<float> soil; texture2d<float> path; texture2d<float> litter;
-    texture2d<float> asphalt; texture2d<float> asphalt_n; texture2d<float> paving; texture2d<float> paving_n; texture2d<float> far; texture2d<float> mask; texture2d<float> high; };
+    texture2d<float> asphalt; texture2d<float> asphalt_n; texture2d<float> paving; texture2d<float> paving_n; texture2d<float> far; texture2d<float> mask; texture2d<float> high;
+    texture2d<float> plots; texture2d<float> grass_n; texture2d<float> soil_n; texture2d<float> path_n; texture2d<float> yard; texture2d<float> yard_n; texture2d<float> slabs; texture2d<float> slabs_n; texture2d<float> pavers; texture2d<float> pavers_n; };
 // Steady pictures are gathered from smaller ones, which would choose blurrier sizes of a photograph than the whole deserves.
 constant float FINER = -0.6;
 constexpr sampler ground_sampler(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
@@ -520,7 +521,13 @@ float4 street_about(GroundMaps gm, float2 xz, float3 eye, float r) {
 }
 
 // Grass, soil, a path and leaf litter, from photographs, where the ground is flat enough to be a lawn.
-float3 lawn(float3 p, float far, float w, float big, float mid, float small, GroundMaps gm, float3 eye, thread float& rough) {
+// One surface's second picture: lean along x and z, roughness, height.
+float4 lies_at(texture2d<float> t, float2 uv) { float4 q = t.sample(ground_sampler, uv, bias(FINER)); return float4(q.xy * 2.0 - 1.0, q.zw); }
+
+// How much of what lies over a surface covers it, for `much` of it about: the hollows fill first, the tops last.
+float settled(float much, float high) { return smoothstep(-0.14, 0.14, much * 1.3 - 0.15 - high); }
+
+float3 lawn(float3 p, float far, float w, float big, float mid, float small, float earthy, GroundMaps gm, float3 eye, thread float& rough, thread float2& lean) {
     float2 xz = p.xz;
     float3 colour = float3(0.10, 0.12, 0.05);
     // Measured on photographs of Rio's verges in the sun: more olive than one remembers.
@@ -546,12 +553,29 @@ float3 lawn(float3 p, float far, float w, float big, float mid, float small, Gro
         float line = abs(noise2(xz * 0.021 + 7.0) - 0.5) + 0.01 * (noise2(xz * 0.7) - 0.5);
         float worn = (1.0 - smoothstep(0.004, 0.017, line)) * smoothstep(0.35, 0.55, mid);
         float dry = smoothstep(0.72, 0.9, cloud2(xz * 0.13 + 21.0)) * 0.12;
-        float bare = saturate(verge * 0.85 + worn * 0.25 + dry * 0.4);
+        float close = 1.0 - smoothstep(14.0, 40.0, far);
+        float4 turf = lies_at(gm.grass_n, xz / 2.4);
+        lean = turf.xy * 0.9 * close;
+        rough = mix(0.96, 0.80 + 0.16 * turf.z, close);
+        // Between the tufts it's dark and damp.
+        colour *= mix(1.0, 0.62 + 0.62 * turf.w, close * 0.8);
+        // A plot of bare earth keeps some weeds along its edges and in patches.
+        float weeds = smoothstep(0.46, 0.62, noise2(xz * 0.55 + 31.0) * 0.6 + rag * 0.4);
+        float bare = saturate(verge * 0.85 + worn * 0.25 + dry * 0.4 + earthy * (1.12 - 0.75 * weeds));
         if (bare > 0.02 || trunk > 0.15) {
-            float3 soil = gm.soil.sample(ground_sampler, xz / 1.8, bias(FINER)).rgb * 0.7 * float3(0.78, 0.9, 0.7);
+            // Rio's earth is red-brown, from the granite of its hills.
+            float3 soil = gm.soil.sample(ground_sampler, xz / 2.2, bias(FINER)).rgb * float3(0.50, 0.44, 0.40) * (0.78 + 0.44 * mid);
+            float4 clod = lies_at(gm.soil_n, xz / 2.2), stone = lies_at(gm.path_n, xz / 1.2);
             float3 gravel = gm.path.sample(ground_sampler, xz / 1.2, bias(FINER)).rgb * float3(0.85, 0.92, 0.85);
-            float3 earth = mix(soil, gravel, saturate(smoothstep(0.45, 0.75, rag) * verge + 0.2 * worn));
-            colour = mix(colour, earth, bare);
+            float stony = settled(saturate(smoothstep(0.45, 0.75, rag) * verge + 0.2 * worn + 0.3 * earthy * small), 1.0 - stone.w);
+            float3 earth = mix(soil * (0.75 + 0.4 * clod.w), gravel * (0.7 + 0.5 * stone.w), stony);
+            float4 rest = mix(clod, stone, stony);
+            float t = mix(bare, settled(bare, turf.w), close);
+            // Damp patches, darker and smoother.
+            float damp = smoothstep(0.55, 0.75, noise2(xz * 0.23 + 3.0)) * earthy;
+            colour = mix(colour, earth * (1.0 - 0.38 * damp), t);
+            lean = mix(lean, rest.xy * 1.1 * close, t);
+            rough = mix(rough, mix(0.93, 0.62, damp * 0.8), t);
             if (trunk > 0.15) {
                 float3 litter = gm.litter.sample(ground_sampler, xz / 1.0, bias(FINER)).rgb * 0.78;
                 colour = mix(colour, litter, smoothstep(0.15, 0.45, trunk) * 0.9);
@@ -561,11 +585,41 @@ float3 lawn(float3 p, float far, float w, float big, float mid, float small, Gro
         colour = mix(colour, farc, smoothstep(25.0, 45.0, far) * 0.4);
         // The blades thin out and the ground takes over, by the same colour, with no line between.
         if (far > 34.0) colour = mix(colour, mix(gm.grass_a.sample(ground_sampler, xz / 6.0, bias(FINER)).g * green * 1.15, farc, 0.4), smoothstep(34.0, 48.0, far));
-        rough = 0.96;
     } else {
         colour = mix(photo(gm.grass_a, xz, 6.0).g * green * 1.15, farc, 0.4);
+        colour = mix(colour, photo_mean(gm.soil) * float3(0.50, 0.44, 0.40) * (0.8 + 0.4 * small), earthy * 0.8);
     }
     return colour;
+}
+
+// A yard: slabs, old cement that has cracked, or mossy pavers, with stains, damp and dirt that gathers along its edges. `inside` is how
+// many metres from its edge, `own` the plot's number, `sort` its kind.
+void yard(float2 xz, float far, float inside, float own, float sort, GroundMaps gm, thread float3& c, thread float2& lean, thread float& rough) {
+    float2 across = float2(cos(own * 40.0), sin(own * 40.0));
+    float2 q = float2(dot(xz, across), dot(xz, float2(-across.y, across.x)));
+    float wide = sort < 0.25 ? 2.4 : (sort < 0.75 ? 4.2 : 1.7);
+    float2 uv = q / wide, dx = dfdx(xz), dy = dfdy(xz);
+    // The plot's turn changes from one to the next: the size of the pixel is taken before it.
+    float2 gx = float2(dot(dx, across), dot(dx, float2(-across.y, across.x))) / wide * 0.66, gy = float2(dot(dy, across), dot(dy, float2(-across.y, across.x))) / wide * 0.66;
+    float4 s;
+    if (sort < 0.25) { c = gm.slabs.sample(ground_sampler, uv, gradient2d(gx, gy)).rgb; s = gm.slabs_n.sample(ground_sampler, uv, gradient2d(gx, gy)); }
+    else if (sort < 0.75) { c = gm.yard.sample(ground_sampler, uv, gradient2d(gx, gy)).rgb; s = gm.yard_n.sample(ground_sampler, uv, gradient2d(gx, gy)); }
+    else { c = gm.pavers.sample(ground_sampler, uv, gradient2d(gx, gy)).rgb; s = gm.pavers_n.sample(ground_sampler, uv, gradient2d(gx, gy)); }
+    // Cement greys in the sun and blackens in the damp.
+    float grey = dot(c, float3(0.3, 0.55, 0.15));
+    c = mix(c, float3(grey), sort > 0.75 ? 0.15 : 0.55) * (0.85 + 0.55 * fract(own * 7.3));
+    float stain = cloud2(xz * 0.38 + own * 90.0), fine = noise2(xz * 3.3);
+    float black = smoothstep(0.50, 0.78, stain + 0.22 * (fine - 0.5)) * 0.55;
+    c *= 1.0 - 0.6 * black;
+    float2 l = s.xy * 2.0 - 1.0;
+    lean = float2(across.x * l.x - across.y * l.y, across.y * l.x + across.x * l.y) * 0.9 * (1.0 - smoothstep(18.0, 45.0, far));
+    rough = clamp(0.62 + 0.36 * s.z - 0.22 * black, 0.35, 1.0);
+    // Dirt and moss in the joints and along the edges.
+    float edge = 1.0 - smoothstep(0.0, 1.3, inside + 0.5 * (fine - 0.5));
+    float silt = settled(0.10 + 0.55 * edge + 0.25 * black, s.w);
+    float3 dirt = mix(float3(0.085, 0.066, 0.045), float3(0.050, 0.062, 0.024), smoothstep(0.45, 0.7, noise2(xz * 0.7 + 12.0)));
+    c = mix(c, dirt * (0.7 + 0.6 * fine), silt * 0.85);
+    rough = mix(rough, 0.95, silt);
 }
 
 // Asphalt and sidewalk made of photographs, on top of what the procedural surface found: where the age and patches lie.
@@ -592,13 +646,17 @@ void street(bool walk, float3 p, float far, float3 eye, thread float3& base, thr
         float3 pv = photo(gm.paving, xz, 2.0);
         float3 pm = photo_mean(gm.paving);
         base = mix(base, base * (pv / max(pm, 0.02)) * 1.0, seen);
-        float3 nm = gm.paving_n.sample(ground_sampler, xz / 2.0, bias(FINER)).rgb * 2.0 - 1.0;
+        float4 nm = lies_at(gm.paving_n, xz / 2.0);
         slope = nm.xy * seen * 0.9;
+        // Joints hold dirt, and the tops are worn smooth.
+        base *= mix(1.0, 0.55 + 0.6 * nm.w, seen * 0.6);
+        rough = mix(rough, 0.58 + 0.38 * nm.z, seen);
     } else {
         base = mix(base, base * clamp(ph / max(mean, 0.02), 0.35, 2.6), seen);
         // Streaks of polish and dirt along the road where wheels run.
-        float3 nm = gm.asphalt_n.sample(ground_sampler, xz / 4.5, bias(FINER)).rgb * 2.0 - 1.0;
+        float4 nm = lies_at(gm.asphalt_n, xz / 4.5);
         slope = nm.xy * seen * 0.9;
+        rough = mix(rough, 0.60 + 0.38 * nm.z, seen);
         // The road's direction: where the paving changes most across a few metres is across it.
         float txx = 0.0, tzz = 0.0, txz = 0.0;
         for (int i = 0; i < 4; i++) {
@@ -624,7 +682,7 @@ void street(bool walk, float3 p, float far, float3 eye, thread float3& base, thr
 
 // Open country, by how steep it is: bare rock with water stains, earth where rock begins, forest seen as crowns, and grass on the flat.
 // `v` is towards the eye and `far` how far off it is. Heights are over the sea.
-void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread float& rough, thread float3& n, SandMaps sm, GroundMaps gm, float3 eye, float4 lie) {
+void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread float& rough, thread float3& n, SandMaps sm, GroundMaps gm, float3 eye, float4 lie, float lot) {
     float w = max(length(dfdx(p)), length(dfdy(p)));
     n = normalize(n);
     float steep = 1.0 - n.y;
@@ -678,7 +736,21 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
     leaf *= 0.82 + 0.36 * big;
     float3 grass = mix(float3(0.062, 0.088, 0.024), float3(0.145, 0.135, 0.058), smoothstep(0.38, 0.68, mid * 0.5 + big * 0.5)) * (0.75 + 0.5 * small);
 
-    if (gm.grass_a.get_width() > 4 && steep < 0.2) { float gr = 0.95; grass = lawn(p, far, w, big, mid, small, gm, eye, gr); }
+    // What the plots are laid with: from the metre map close by, from the land's own map beyond it.
+    float hard = 0.0, earthy = 0.0, inside = 0.0, turfy = 0.95;
+    float2 lean = float2(0);
+    bool pictured = gm.grass_a.get_width() > 4;
+    float4 plot = float4(0), plot_own = float4(0);
+    if (pictured) {
+        float out_there = smoothstep(52.0, 62.0, distance(p.xz, eye.xz));
+        plot = gm.plots.sample(mask_sampler, p.xz / 160.0);
+        plot_own = gm.plots.read(uint2(fmod(floor(p.xz) + 16000.0, 160.0)));
+        inside = (plot.r - 0.5) * 4.0;
+        hard = mix(smoothstep(-0.05, 0.05, inside + 0.16 * (noise2(p.xz * 5.0) - 0.5)), smoothstep(0.62, 0.85, lot), out_there);
+        earthy = mix(plot.g, smoothstep(0.15, 0.45, lot), out_there);
+        if (out_there > 0.99) plot_own = float4(0, 0, noise2(floor(p.xz / 18.0) * 7.7), 0.5);
+    }
+    if (pictured && steep < 0.2 && hard < 0.999) grass = lawn(p, far, w, big, mid, small, earthy, gm, eye, turfy, lean);
     float bare = smoothstep(0.31, 0.40, steep + 0.18 * (mid - 0.5) + 0.12 * (slab - 0.5));
     // Bushes hold on in the ledges.
     bare *= 1.0 - 0.8 * smoothstep(0.56, 0.66, cloud2(p.xz * 0.075 + 3.0)) * (1.0 - smoothstep(0.42, 0.62, steep));
@@ -693,8 +765,21 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
     sand = saturate(sand + 0.35 * smoothstep(0.55, 0.8, noise2(p.xz * 0.35 + 11.0)) * (1.0 - smoothstep(3.6, 5.5, sea)));
     // Low ground well inland of the water is lawn, not beach: the town fills in how far the sea is (blue of the heights map).
     if (sand > 0.01 && gm.grass_a.get_width() > 4) sand *= 1.0 - smoothstep(1.8, 3.0, sea) * smoothstep(0.2, 0.35, gm.high.sample(mask_sampler, p.xz / 160.0).b);
-    base = c;
     rough = 0.95;
+    if (pictured) {
+        float flat_ = (1.0 - woods) * (1.0 - bare);
+        rough = mix(0.95, turfy, flat_);
+        lean *= flat_;
+        if (hard > 0.001 && bare < 0.999) {
+            float3 yc; float2 yl; float yr;
+            yard(p.xz, far, far > 60.0 ? 2.0 : inside, plot_own.b, plot_own.a, gm, yc, yl, yr);
+            float k = hard * (1.0 - bare);
+            c = mix(c, yc, k); rough = mix(rough, yr, k); lean = mix(lean, yl, k);
+            woods *= 1.0 - k;
+        }
+        n = normalize(n + float3(lean.x, 0.0, lean.y));
+    }
+    base = c;
     if (sand > 0.01) {
         float3 sb = base; float sr = rough; float3 sn = n;
         beach(p.xz, sea, far, w, mid, small, sb, sr, sn, sm, lie);
