@@ -20,3 +20,5 @@ Fantozzi (["Fantozzi's Footsteps"](https://opengameart.org/content/fantozzis-foo
 HaelDB (["Footsteps Leather, Cloth, Armor"](https://opengameart.org/content/footsteps-leather-cloth-armor)).
 `tools/sound/steps.py` trims, levels and packs them. Vinyl is the stone set with its highs taken off. A floor that has no
 recording sounds from numbers, as above. No step sounds twice in a row; pitch and loudness vary a little each time.
+
+[Loose objects](PROPS.md) emit contact events with both materials, force and voice. Town records them for scripts. Playback is pending.

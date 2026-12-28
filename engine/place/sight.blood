@@ -1,0 +1,368 @@
+/// Which rooms of a building can be seen from where someone stands: worked out from the plan, so that rooms behind walls are not drawn.
+///
+/// Each storey is cut into cells (its rooms) and portals (the ways between them and to the open air, found where the plan's room edges
+/// have no wall block in the way at some height). From an eye, a beam is sent through each portal in turn, and narrows as it goes
+/// through more of them: a room is seen when a beam reaches it. Beams are worked out in plan, with the heights they could be at
+/// kept as a range of slopes, so that a window seen from the street shows the room behind it but not the one past that room's
+/// ceiling. Everything is conservative: a room that might be seen is counted as seen.
+namespace be.place
+
+/// A way from room `a` to room `b` (`NO_ROOM` for the open air): the line of it in plan, which way is from `a` to `b`, and the heights
+/// over the storey's floor between which the eye can pass.
+@derive(Copy)
+pub struct Portal { pub x0: f32, pub z0: f32, pub x1: f32, pub z1: f32, pub nx: f32, pub nz: f32, pub low: f32, pub high: f32, pub a: u32, pub b: u32 }
+
+/// What is seen through some portals: the two edges of the beam in plan (from the eye, the left one turned clockwise of the right
+/// one) and the range of slopes (height over distance) the rays in it can have. `all` is for a beam with no limit in plan.
+@derive(Copy)
+pub struct Beam { pub lx: f32, pub lz: f32, pub rx: f32, pub rz: f32, pub lo: f32, pub hi: f32, pub all: bool }
+
+pub struct Cells {
+    pub floor: f32
+    pub height: f32
+    pub rooms: Vec<be.mind.Room>
+    pub portals: Vec<Portal>
+    /// For each room, the portals that touch it.
+    pub of: Vec<Vec<u64>>
+    /// Rooms that are the open air, and rooms that carry on up or down through a floor or a ceiling.
+    pub open: Vec<bool>
+    pub vertical: Vec<bool>
+    pub boxes: Vec<Box2>
+    pub area: Vec<f32>
+    /// Which `look` last found each room, and by what beam.
+    pub mark: Vec<u64>
+    pub wide: Vec<Beam>
+}
+
+pub struct Sight {
+    pub storeys: Vec<Cells>
+    pub looked: u64
+}
+
+priv fn open_room(kind: str) -> bool { in_the_open(kind) || kind == "road" || kind == "grass" }
+
+priv fn rises(kind: str) -> bool { kind == "void" || kind == "skylight" || kind == "stairs" || kind == "escalator" || kind == "lift" || kind == "shaft" }
+
+/// What glass lets the eye through, and what is too thin to stop it.
+priv fn clear(stuff: Stuff) -> bool { stuff == .Pane || stuff == .Frosted || stuff == .Glass || stuff == .Sheer || stuff == .Skylight }
+
+/// The walls of a storey that stop the eye, in a grid of squares a few metres wide.
+priv struct Stoppers {
+    x0: f32
+    z0: f32
+    nx: u64
+    nz: u64
+    cell: f32
+    blocks: Vec<Block>
+    grid: Vec<Vec<u64>>
+}
+
+priv fn Stoppers.new(b: Building, rooms: [be.mind.Room]) -> Stoppers {
+    let x0: f32 = 1.0e9
+    let z0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    let z1: f32 = -1.0e9
+    for r in rooms {
+        let q = bounds(r)
+        x0 = be.core.min(x0, q.x0 - 1.0)
+        z0 = be.core.min(z0, q.y0 - 1.0)
+        x1 = be.core.max(x1, q.x1 + 1.0)
+        z1 = be.core.max(z1, q.y1 + 1.0)
+    }
+    let cell: f32 = 3.0
+    let nx = be.core.max((x1 - x0) / cell, 1.0).to_u64() + 1
+    let nz = be.core.max((z1 - z0) / cell, 1.0).to_u64() + 1
+    let s = Stoppers { x0, z0, nx, nz, cell, blocks: [], grid: [] }
+    for _ in 0..nx * nz { s.grid.push([]) }
+    for i in 0..b.walls {
+        let k = b.blocks[i]
+        if clear(k.stuff) || be.core.min(k.size.x, k.size.z) < 0.06 || k.size.y < 0.3 { continue }
+        let r = 0.5 * std.f32.sqrt(k.size.x * k.size.x + k.size.z * k.size.z)
+        let id = s.blocks.len()
+        s.blocks.push(k)
+        let lo_x = ((k.at.x - r - x0) / cell).floor()
+        let hi_x = ((k.at.x + r - x0) / cell).floor()
+        let lo_z = ((k.at.z - r - z0) / cell).floor()
+        let hi_z = ((k.at.z + r - z0) / cell).floor()
+        for gx in be.core.max(lo_x, 0.0).to_u64()..=be.core.min(hi_x, (nx - 1).to_f32()).to_u64() {
+            for gz in be.core.max(lo_z, 0.0).to_u64()..=be.core.min(hi_z, (nz - 1).to_f32()).to_u64() { s.grid[gz * nx + gx].push(id) }
+        }
+    }
+    s
+}
+
+priv fn Stoppers.stops(s: Stoppers, x: f32, y: f32, z: f32) -> bool {
+    let gx = ((x - s.x0) / s.cell).floor()
+    let gz = ((z - s.z0) / s.cell).floor()
+    if gx < 0.0 || gz < 0.0 || gx >= s.nx.to_f32() || gz >= s.nz.to_f32() { return false }
+    let p = be.core.Vec3.new(x, y, z)
+    for k in s.grid[gz.to_u64() * s.nx + gx.to_u64()] { if s.blocks[k].holds(p) { return true } }
+    false
+}
+
+/// How far a point is from the nearest edge of a room.
+priv fn edge_distance(r: be.mind.Room, x: f32, z: f32) -> f32 {
+    let best: f32 = 1.0e9
+    let n = r.xs.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        let dx = r.xs[j] - r.xs[i]
+        let dz = r.ys[j] - r.ys[i]
+        let long2 = be.core.max(dx * dx + dz * dz, 1.0e-9)
+        let t = be.core.clamp(((x - r.xs[i]) * dx + (z - r.ys[i]) * dz) / long2, 0.0, 1.0)
+        let ex = r.xs[i] + dx * t - x
+        let ez = r.ys[i] + dz * t - z
+        best = be.core.min(best, std.f32.sqrt(ex * ex + ez * ez))
+    }
+    best
+}
+
+/// One stretch of an edge that is open, found by sampling along it.
+priv struct Sample { t: f32, other: u32, low: f32, high: f32 }
+
+fn Cells.build(s: Storey, b: Building) -> Cells {
+    let p = s.place
+    let n = p.rooms.len()
+    let c = Cells { floor: s.floor, height: s.height, rooms: p.rooms.clone(), portals: [], of: [], open: [], vertical: [], boxes: [], area: [], mark: [], wide: [] }
+    for r in p.rooms {
+        let q = bounds(r)
+        c.boxes.push(q)
+        c.area.push((q.x1 - q.x0) * (q.y1 - q.y0))
+        c.open.push(open_room(r.kind))
+        c.vertical.push(rises(r.kind))
+        c.of.push([])
+        c.mark.push(0)
+        c.wide.push(Beam { lx: 0.0, lz: 0.0, rx: 0.0, rz: 0.0, lo: 0.0, hi: 0.0, all: true })
+    }
+    let walls = Stoppers.new(b, p.rooms)
+    let levels = be.core.max((s.height / 0.3).round(), 1.0).to_u64()
+    for ai in 0..n {
+        if c.open[ai] { continue }
+        let r = p.rooms[ai]
+        let m = r.xs.len()
+        for e in 0..m {
+            let x0 = r.xs[e]
+            let z0 = r.ys[e]
+            let x1 = r.xs[(e + 1) % m]
+            let z1 = r.ys[(e + 1) % m]
+            let long = std.f32.sqrt((x1 - x0) * (x1 - x0) + (z1 - z0) * (z1 - z0))
+            if long < 0.3 { continue }
+            let ux = (x1 - x0) / long
+            let uz = (z1 - z0) / long
+            let nx = uz
+            let nz = -ux
+            // The way out of the room, found by trying a point either side of the middle.
+            if r.contains((x0 + x1) * 0.5 + nx * 0.2, (z0 + z1) * 0.5 + nz * 0.2) { nx = -nx; nz = -nz }
+            let steps = be.core.max((long / 0.15).ceil(), 1.0).to_u64()
+            let samples: Vec<Sample> = []
+            for i in 0..steps {
+                let t = (i.to_f32() + 0.5) * long / steps.to_f32()
+                let sx = x0 + ux * t
+                let sz = z0 + uz * t
+                // Who is on the far side: the smallest room there, or the open air.
+                let other = be.mind.NO_ROOM
+                let best: f32 = 1.0e12
+                for j in 0..n {
+                    if j == ai || !p.rooms[j].contains(sx + nx * 0.2, sz + nz * 0.2) { continue }
+                    if c.open[j] { continue }
+                    if c.area[j] < best { best = c.area[j]; other = j.to_u32() }
+                }
+                // A neighbour that has the same edge writes the portal itself.
+                if other != be.mind.NO_ROOM && other.to_u64() < ai && edge_distance(p.rooms[other.to_u64()], sx, sz) < 0.15 { continue }
+                let low: f32 = 1.0e9
+                let high: f32 = -1.0e9
+                for k in 0..levels {
+                    let h = (k.to_f32() + 0.5) * s.height / levels.to_f32()
+                    let y = s.floor + h
+                    let shut = walls.stops(sx, y, sz) || walls.stops(sx + nx * 0.1, y, sz + nz * 0.1) || walls.stops(sx - nx * 0.1, y, sz - nz * 0.1)
+                    if !shut { low = be.core.min(low, h - 0.15); high = be.core.max(high, h + 0.15) }
+                }
+                if high > low { samples.push(Sample { t, other, low, high }) }
+            }
+            // Runs of open samples to the same room, joined over gaps no wider than a frame's bar.
+            let k: u64 = 0
+            while k < samples.len() {
+                let first = samples[k]
+                let last = first
+                let lo = first.low
+                let hi = first.high
+                let j = k + 1
+                while j < samples.len() && samples[j].other == first.other && samples[j].t - last.t < 0.4 {
+                    last = samples[j]
+                    lo = be.core.min(lo, last.low)
+                    hi = be.core.max(hi, last.high)
+                    j += 1
+                }
+                let a = first.t - 0.08
+                let z = last.t + 0.08
+                c.portals.push(Portal { x0: x0 + ux * a, z0: z0 + uz * a, x1: x0 + ux * z, z1: z0 + uz * z, nx, nz, low: be.core.max(lo, 0.0), high: be.core.min(hi, s.height), a: ai.to_u32(), b: first.other })
+                k = j
+            }
+        }
+    }
+    for i in 0..c.portals.len() {
+        c.of[c.portals[i].a.to_u64()].push(i)
+        if c.portals[i].b != be.mind.NO_ROOM { c.of[c.portals[i].b.to_u64()].push(i) }
+    }
+    c
+}
+
+/// Plan-view cross product.
+priv fn cross(ax: f32, az: f32, bx: f32, bz: f32) -> f32 { ax * bz - az * bx }
+
+/// The beam that goes on from `beam` through a portal, or none if none of it fits.
+priv fn through(beam: Beam, eye: be.core.Vec3, q: Portal, floor: f32) -> Option<Beam> {
+    let ux = q.x0 - eye.x
+    let uz = q.z0 - eye.z
+    let vx = q.x1 - eye.x
+    let vz = q.z1 - eye.z
+    let flip = cross(ux, uz, vx, vz) < 0.0
+    if flip { let t = (ux, uz); ux = vx; uz = vz; vx = t.0; vz = t.1 }
+    let out = beam
+    if beam.all {
+        out.lx = ux
+        out.lz = uz
+        out.rx = vx
+        out.rz = vz
+    } else {
+        if cross(beam.lx, beam.lz, ux, uz) > 0.0 { out.lx = ux; out.lz = uz }
+        if cross(beam.rx, beam.rz, vx, vz) < 0.0 { out.rx = vx; out.rz = vz }
+    }
+    out.all = false
+    // Nothing is left when the right edge has come round to the left of the left.
+    let scale = std.f32.sqrt((out.lx * out.lx + out.lz * out.lz) * (out.rx * out.rx + out.rz * out.rz))
+    if cross(out.lx, out.lz, out.rx, out.rz) < -0.0005 * scale { return .None }
+    let near = segment_distance(q, eye.x, eye.z)
+    let far = be.core.max(std.f32.sqrt(ux * ux + uz * uz), std.f32.sqrt(vx * vx + vz * vz))
+    near = be.core.max(near, 0.05)
+    let down = floor + q.low - eye.y
+    let up = floor + q.high - eye.y
+    let lo = down / (if down >= 0.0 { far } else { near })
+    let hi = up / (if up >= 0.0 { near } else { far })
+    out.lo = be.core.max(beam.lo, lo)
+    out.hi = be.core.min(beam.hi, hi)
+    if out.lo > out.hi + 0.0005 { return .None }
+    .Some(out)
+}
+
+priv fn segment_distance(q: Portal, x: f32, z: f32) -> f32 {
+    let dx = q.x1 - q.x0
+    let dz = q.z1 - q.z0
+    let t = be.core.clamp(((x - q.x0) * dx + (z - q.z0) * dz) / be.core.max(dx * dx + dz * dz, 1.0e-9), 0.0, 1.0)
+    let ex = q.x0 + dx * t - x
+    let ez = q.z0 + dz * t - z
+    std.f32.sqrt(ex * ex + ez * ez)
+}
+
+/// Whether `new` is inside `old`.
+priv fn covers(old: Beam, new: Beam) -> bool {
+    if old.all { return true }
+    if new.all { return false }
+    let scale = std.f32.sqrt((new.lx * new.lx + new.lz * new.lz) * (old.lx * old.lx + old.lz * old.lz)) + 1.0e-9
+    let scale2 = std.f32.sqrt((new.rx * new.rx + new.rz * new.rz) * (old.rx * old.rx + old.rz * old.rz)) + 1.0e-9
+    cross(old.lx, old.lz, new.lx, new.lz) >= -0.0005 * scale && cross(old.rx, old.rz, new.rx, new.rz) <= 0.0005 * scale2 && new.lo >= old.lo - 0.0005 && new.hi <= old.hi + 0.0005
+}
+
+priv fn widen(old: Beam, new: Beam) -> Beam {
+    if old.all || new.all { return old }
+    let out = old
+    if cross(old.lx, old.lz, new.lx, new.lz) < 0.0 { out.lx = new.lx; out.lz = new.lz }
+    if cross(old.rx, old.rz, new.rx, new.rz) > 0.0 { out.rx = new.rx; out.rz = new.rz }
+    out.lo = be.core.min(old.lo, new.lo)
+    out.hi = be.core.max(old.hi, new.hi)
+    out
+}
+
+priv struct Step { st: u64, room: u32, via: u64, beam: Beam, depth: u64 }
+
+/// Plans a building's storeys for seeing into.
+pub fn Sight.new(all: [Storey], built: [Building]) -> Sight {
+    let s = Sight { storeys: [], looked: 0 }
+    for i in 0..built.len() { s.storeys.push(Cells.build(all[i], built[i])) }
+    s
+}
+
+/// The smallest room that holds a point of storey `st`, or `NO_ROOM` where it's open air.
+pub fn Sight.room_at(s: Sight, st: u64, x: f32, z: f32) -> u32 {
+    let best: f32 = 1.0e12
+    let out = be.mind.NO_ROOM
+    for j in 0..s.storeys[st].rooms.len() {
+        let q = s.storeys[st].boxes[j]
+        if x < q.x0 || x > q.x1 || z < q.y0 || z > q.y1 { continue }
+        if s.storeys[st].area[j] < best && s.storeys[st].rooms[j].contains(x, z) { best = s.storeys[st].area[j]; out = j.to_u32() }
+    }
+    if out != be.mind.NO_ROOM && s.storeys[st].open[out.to_u64()] { return be.mind.NO_ROOM }
+    out
+}
+
+/// Whether the last `look` found a room.
+pub fn Sight.seen(s: Sight, st: u64, room: u32) -> bool { s.storeys[st].mark[room.to_u64()] == s.looked }
+
+/// Finds the rooms that can be seen from `eye` that are within `reach` metres.
+pub fn Sight.look(mut s: Sight, eye: be.core.Vec3, reach: f32) {
+    s.looked += 1
+    let gen = s.looked
+    let stack: Vec<Step> = []
+    let every = Beam { lx: 0.0, lz: 0.0, rx: 0.0, rz: 0.0, lo: -1.0e9, hi: 1.0e9, all: true }
+    for st in 0..s.storeys.len() {
+        let floor = s.storeys[st].floor
+        let here = eye.y >= floor - 0.3 && eye.y <= floor + s.storeys[st].height
+        // In a room: all ways out of it. Over or under a way that goes through floors: all ways out of that.
+        for r in 0..s.storeys[st].rooms.len() {
+            if s.storeys[st].open[r] || !(here || s.storeys[st].vertical[r]) { continue }
+            let bx = s.storeys[st].boxes[r]
+            if eye.x < bx.x0 || eye.x > bx.x1 || eye.z < bx.y0 || eye.z > bx.y1 || !s.storeys[st].rooms[r].contains(eye.x, eye.z) { continue }
+            stack.push(Step { st, room: r.to_u32(), via: std.u64.MAX, beam: every, depth: 0 })
+        }
+        // From the open air: each way in that faces the eye.
+        for i in 0..s.storeys[st].portals.len() {
+            let q = s.storeys[st].portals[i]
+            if q.b != be.mind.NO_ROOM { continue }
+            let mx = (q.x0 + q.x1) * 0.5 - eye.x
+            let mz = (q.z0 + q.z1) * 0.5 - eye.z
+            if mx * q.nx + mz * q.nz > 0.0 || segment_distance(q, eye.x, eye.z) > reach { continue }
+            let open = through(every, eye, q, floor) ?? continue
+            stack.push(Step { st, room: q.a, via: i, beam: open, depth: 1 })
+        }
+    }
+    while !stack.is_empty() {
+        let step = stack.pop() ?? break
+        let r = step.room.to_u64()
+        if step.depth > 40 { continue }
+        let floor = s.storeys[step.st].floor
+        let bx = s.storeys[step.st].boxes[r]
+        let dx = be.core.max(be.core.max(bx.x0 - eye.x, eye.x - bx.x1), 0.0)
+        let dz = be.core.max(be.core.max(bx.y0 - eye.z, eye.z - bx.y1), 0.0)
+        let near = std.f32.sqrt(dx * dx + dz * dz)
+        if near > reach { continue }
+        if !step.beam.all {
+            let fx = be.core.max(be.core.abs(bx.x0 - eye.x), be.core.abs(bx.x1 - eye.x))
+            let fz = be.core.max(be.core.abs(bx.y0 - eye.z), be.core.abs(bx.y1 - eye.z))
+            let far = std.f32.sqrt(fx * fx + fz * fz)
+            let lowest = be.core.min(be.core.min(eye.y + step.beam.lo * near, eye.y + step.beam.lo * far), be.core.min(eye.y + step.beam.hi * near, eye.y + step.beam.hi * far))
+            let highest = be.core.max(be.core.max(eye.y + step.beam.lo * near, eye.y + step.beam.lo * far), be.core.max(eye.y + step.beam.hi * near, eye.y + step.beam.hi * far))
+            if highest < floor - 0.1 || lowest > floor + s.storeys[step.st].height + 0.1 { continue }
+        }
+        if s.storeys[step.st].mark[r] == gen {
+            if covers(s.storeys[step.st].wide[r], step.beam) { continue }
+            s.storeys[step.st].wide[r] = widen(s.storeys[step.st].wide[r], step.beam)
+        } else {
+            s.storeys[step.st].mark[r] = gen
+            s.storeys[step.st].wide[r] = step.beam
+        }
+        for k in 0..s.storeys[step.st].of[r].len() {
+            let i = s.storeys[step.st].of[r][k]
+            if i == step.via { continue }
+            let q = s.storeys[step.st].portals[i]
+            let forward = if q.a == step.room { 1.0f32 } else { -1.0 }
+            let to = if q.a == step.room { q.b } else { q.a }
+            if to == be.mind.NO_ROOM { continue }
+            // The eye has to be behind the portal as it's passed through.
+            let ahead = ((q.x0 - eye.x) * q.nx + (q.z0 - eye.z) * q.nz) * forward
+            let ahead2 = ((q.x1 - eye.x) * q.nx + (q.z1 - eye.z) * q.nz) * forward
+            if ahead <= 0.0 && ahead2 <= 0.0 { continue }
+            let on = through(step.beam, eye, q, floor) ?? continue
+            stack.push(Step { st: step.st, room: to, via: i, beam: on, depth: step.depth + 1 })
+        }
+    }
+}

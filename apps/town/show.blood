@@ -4,7 +4,17 @@ namespace town
 /// The lawn lies a little lower than roads, or they'd flicker into each other from afar.
 priv const LAWN: f32 = -0.05
 
+/// Furniture, fittings and ceiling lights of some rooms of one storey: drawn when one of those rooms can be seen.
+struct Group { object: u64, storey: u64, rooms: Vec<u32> }
+
+/// How far from an eye rooms are drawn: past it what's in them is under a pixel.
+priv const ROOMS_REACH: f32 = 170.0
+priv const SIGHTED: bool = false
+
 struct Shown {
+    city: CityView = CityView {}
+    props: Vec<u64> = []
+    last_props: Vec<u64> = []
     self_: Vec<Me> = []
     outside: Outside = Outside {}
     motors: MotorView = MotorView {}
@@ -16,6 +26,17 @@ struct Shown {
     neighbourhood: Neighbourhood
     first_door: u64
     first_car: u64
+    /// What a building's storeys are seen to be made of: where the room groups start, and the grounds after them.
+    contents_from: u64
+    grounds_from: u64
+    sight: be.place.Sight
+    groups: Vec<Group>
+    /// Everything is drawn, whether it could be seen or not.
+    everything: bool = false
+    /// Where homes, the air and then people start in the scene's objects.
+    neighbourhood_from: u64
+    air_from: u64
+    people_from: u64
     /// How each lift's signs looked when they were made, and what of.
     looks: Vec<str>
     kit: Vec<be.render.Material>
@@ -49,6 +70,37 @@ priv fn layered(blocks: [be.place.Block], casts: bool, kit: [be.render.Material]
     o
 }
 
+/// The loose things of a storey sorted by the rooms they stand in, and the rooms into groups of a few near each other.
+priv struct Furnished {
+    find: Map<u64, u64>
+    members: Vec<Vec<u32>>
+    lists: Vec<Vec<be.place.Block>>
+}
+
+/// How wide a group of rooms is, in metres, at most.
+priv const GROUP: f32 = 16.0
+
+/// Files a block under the room it stands in; one that isn't in a room, or that goes out of it, is part of the shell.
+priv fn Furnished.put(mut f: Furnished, sight: be.place.Sight, storey: u64, b: be.place.Block, mut shell: Vec<be.place.Block>) {
+    let room = sight.room_at(storey, b.at.x, b.at.z)
+    let whole = room != be.mind.NO_ROOM
+    if whole && be.core.max(b.size.x, b.size.z) > 0.5 {
+        let a = b.axes()
+        for (u, v) in [(0.5f32, 0.5f32), (0.5, -0.5), (-0.5, 0.5), (-0.5, -0.5)] {
+            let p = b.at.add(a[0].scale((b.size.x * 0.5 - 0.05) * u * 2.0)).add(a[2].scale((b.size.z * 0.5 - 0.05) * v * 2.0))
+            if sight.room_at(storey, p.x, p.z) != room { whole = false; break }
+        }
+    }
+    if !whole { shell.push(b); return }
+    let q = sight.storeys[storey].boxes[room.to_u64()]
+    let key = ((q.x0 + q.x1) * 0.5 / GROUP).floor().to_i64() * 100000 + ((q.y0 + q.y1) * 0.5 / GROUP).floor().to_i64()
+    let k = f.find.get(key.to_u64()) ?? f.lists.len()
+    if k == f.lists.len() { f.lists.push([]); f.members.push([]); f.find.insert(key.to_u64(), k) }
+    f.lists[k].push(b)
+    for m in f.members[k] { if m == room { return } }
+    f.members[k].push(room)
+}
+
 /// The boxes in tiles, an object each, so that only those in view are drawn.
 priv fn tiled(blocks: [be.place.Block], casts: bool, tile: f32, kit: [be.render.Material], mut out: Vec<be.render.Object>) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let where_: Map<u64, u64> = Map.new()
@@ -60,6 +112,16 @@ priv fn tiled(blocks: [be.place.Block], casts: bool, tile: f32, kit: [be.render.
         tiles[k].push(b)
     }
     for t in tiles { out.push(layered(t, casts, kit)?) }
+}
+
+/// A shape of triangles with plainer ones of itself for afar: points a quarter of a metre apart are joined from 60 m, and 70 cm apart from 140.
+fn far_off(s: be.place.Solid, casts: bool, kit: [be.render.Material]) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let o = mesh_of(s, casts, kit)?
+    for (from, cell) in [(60.0f32, 0.25f32), (140.0, 0.7)] {
+        let some = be.place.coarsen(s, cell)
+        if !some.indices.is_empty() && some.indices.len() * 4 < s.indices.len() * 3 { o.coarse.push((from, mesh_of(some, casts, kit)?.mesh)) }
+    }
+    o
 }
 
 fn mesh_of(s: be.place.Solid, casts: bool, kit: [be.render.Material]) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
@@ -80,20 +142,39 @@ fn placed(at: be.core.Vec3, turn: f32) -> be.core.Float4x4 {
 fn show(t: Town, kit: [be.render.Material], open: bool) -> Shown needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let scene = be.render.Scene.new()
     if !t.land.is_empty() { t.land[0].features(mut scene)? }
+    let city = if !t.land.is_empty() { t.land[0].city.show(mut scene)? } else { CityView {} }
     if t.grounds.grade.nx == 0 {
         let (gp, gn, gi) = be.render.plane(900.0, 900.0)
         scene.objects.push(be.render.Object { mesh: be.render.Mesh.new(gp, gn, gi, [be.render.Part { first: 0, count: gi.len().to_u32(), material: kit[number_of(.Grass)] }], false)?, model: placed(be.core.Vec3.new(0.0, LAWN, 0.0), 0.0), casts_shadow: false, floor: true })
     }
     let bare = be.place.Bare.new(-300.0, -230.0, 340.0, 270.0, 0.2)
     let from: Vec<u64> = []
+    let sight = be.place.Sight.new(t.all, t.built)
+    let pending: Vec<(u64, Vec<u32>, Vec<be.place.Block>)> = []
     for i in 0..t.built.len() {
-        if i == 0 { bare.clear_blocks(t.built[i].floors) }
+        let b = t.built[i]
+        if i == 0 { bare.clear_blocks(b.floors) }
         from.push(scene.objects.len())
-        tiled(t.built[i].floors, false, 40.0, kit, mut scene.objects)?
-        tiled(t.built[i].blocks, true, 24.0, kit, mut scene.objects)?
-        if !(open && i + 1 == t.built.len()) { tiled(t.built[i].ceilings, true, 40.0, kit, mut scene.objects)? }
+        // What a building looks like from outside, and what holds it up: walls, floors and ceilings.
+        let shell: Vec<be.place.Block> = []
+        for k in 0..b.walls { shell.push(b.blocks[k]) }
+        for k in b.floors { shell.push(k) }
+        let rooms = Furnished { find: Map.new(), members: [], lists: [] }
+        for k in b.ceilings {
+            if k.size.y > 0.1 { if !(open && i + 1 == t.built.len()) { shell.push(k) } } else { rooms.put(sight, i, k, mut shell) }
+        }
+        for k in b.walls..b.blocks.len() { rooms.put(sight, i, b.blocks[k], mut shell) }
+        tiled(shell, true, 48.0, kit, mut scene.objects)?
+        for k in 0..rooms.lists.len() { pending.push((i, rooms.members[k].clone(), rooms.lists[k].clone())) }
     }
     from.push(scene.objects.len())
+    let contents_from = scene.objects.len()
+    let groups: Vec<Group> = []
+    for (storey, members, blocks) in pending {
+        groups.push(Group { object: scene.objects.len(), storey, rooms: members.clone() })
+        scene.objects.push(layered(blocks, true, kit)?)
+    }
+    let grounds_from = scene.objects.len()
     let g = t.grounds
     for f in g.floors(64.0) { scene.objects.push(mesh_of(f, false, kit)?) }
     tiled(g.blocks, true, 48.0, kit, mut scene.objects)?
@@ -120,6 +201,7 @@ fn show(t: Town, kit: [be.render.Material], open: bool) -> Shown needs { be.gfx.
     }
     for c in g.covers { scene.indoors.push(be.render.Indoors { low: c.at.add(be.core.Vec3.new(c.size.x * -0.5, 0.0, c.size.z * -0.5)), high: c.at.add(be.core.Vec3.new(c.size.x * 0.5, c.size.y, c.size.z * 0.5)), turn: c.turn, soft: 7.0, light: 0.62 }) }
 
+    let neighbourhood_from = scene.objects.len()
     let neighbourhood = show_homes(t.homes, kit, mut scene)?
     let first_door = scene.objects.len()
     let looks: Vec<str> = []
@@ -133,18 +215,21 @@ fn show(t: Town, kit: [be.render.Material], open: bool) -> Shown needs { be.gfx.
         scene.objects.push(object(c.landing_signs(0), false, kit)?)
         looks.push("")
     }
+    let air_from = scene.objects.len()
     let air = AirShow {}
     air.add(mut scene, t.flight,t.grounds.grade,t.land,kit)?
+    let people_from = scene.objects.len()
     let casts: Vec<bool> = []
     for k in scene.objects { casts.push(k.casts_shadow) }
     let outside = Outside {}
-    if !t.land.is_empty() { outside.bare=.Some(bare) }
-    Shown { air, outside,scene, from, casts, neighbourhood, first_door, first_car, looks, kit: kit.to_vec() }
+    if !t.land.is_empty() { outside.bare=.Some(bare); outside.canopy.prepare(mut scene)? }
+    Shown { city, air, outside,scene, from, casts, neighbourhood, first_door, first_car, contents_from, grounds_from, sight, groups, neighbourhood_from, air_from, people_from, looks, kit: kit.to_vec() }
 }
 
 fn Shown.free(mut s: Shown) needs { be.gfx.Gpu } {
     if !s.self_.is_empty() { s.self_[0].crowd.free(mut s.scene) }
     s.outside.free()
+    for batch in s.scene.foliage { batch.free() }
     for i in 0..s.scene.objects.len() { s.scene.objects[i].free() }
     if s.scene.lawn is .Some(l) { l.free() }
 }
@@ -155,12 +240,17 @@ fn Shown.follow(mut s: Shown, t: Town, at: be.core.Vec3, everything: bool) needs
     if !s.self_.is_empty() { s.self_[0].crowd.leave(mut s.scene) }
     s.neighbourhood.follow(t.homes, at, mut s.scene)?
     if !t.land.is_empty() { s.outside.follow(t.land[0],at,mut s.scene)? }
+    if !t.land.is_empty() { let _=s.city.follow(t.land[0],at,mut s.scene)? }
     s.vehicles(t.pool,at)?
+    s.loose_objects(t.props,at)?
     if !s.self_.is_empty() && !t.rounds.is_empty() {
         let sit = s.self_[0].sit
         let talk = s.self_[0].talk
-        for i in 0..t.rounds[0].plans.len() {
-            s.self_[0].crowd.set(1+t.pool.people.len()+i,t.rounds[0].intent(i,sit,talk))
+        for i in 0..t.rounds[0].count() {
+            let it=t.rounds[0].intent(i,sit,talk)
+            let first=t.rounds[0].plans.len()
+            if i>=first { t.rounds[0].care[0].animate(i-first,s.self_[0].clinical,mut it) }
+            s.self_[0].crowd.set(1+t.pool.people.len()+i,it)
         }
     }
     s.air.follow(mut s.scene, t.flight, at)?
@@ -192,6 +282,7 @@ fn Shown.follow(mut s: Shown, t: Town, at: be.core.Vec3, everything: bool) needs
         s.scene.objects[k].casts_shadow = seen
         if seen { let (hinge, turn) = t.doors[i].leaf.place(t.doors[i].now); s.scene.objects[k].model = placed(hinge, turn) }
     }
+    s.everything = everything
     // From inside, only the storeys that could be seen are drawn.
     let mine = t.storey(at.y)
     let r = t.room(at)
@@ -216,10 +307,26 @@ fn Shown.lit(mut s: Shown, t: Town, d: Day) {
     let g = t.grounds.grade
     let hotel = g.nx > 0 && g.datum == 5.0
     d.light(mut s.scene, be.core.radians(if hotel { 12.7 } else { -75.0 }), if g.nx > 0 { g.datum } else { 5.0 })
+    d.sea(mut s.scene)
+}
+
+/// Draws the rooms that can be seen from `eye`, and the shadows of those, and no others.
+fn Shown.rooms(mut s: Shown, eye: be.core.Vec3) {
+    // Off until it has been shown to lose nothing: it took desks, signs and lamps out of the lobby one stood in.
+    let all = s.everything || !SIGHTED
+    if !all { s.sight.look(eye, ROOMS_REACH) }
+    for gi in 0..s.groups.len() {
+        let seen = all
+        if !seen { for r in s.groups[gi].rooms { if s.sight.seen(s.groups[gi].storey, r) { seen = true; break } } }
+        let k = s.groups[gi].object
+        s.scene.objects[k].visible = seen
+        s.scene.objects[k].casts_shadow = seen
+    }
 }
 
 /// Moves the player's own body on by `dt`, and draws it unless they fly. Call it last: it goes after all other objects.
 fn Shown.embodied(mut s: Shown, t: Town, p: Player, camera: be.render.Camera, width: u32, height: u32, outside: bool, dt: f32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    s.rooms(camera.position())
     if s.self_.is_empty() { return }
     let it = s.self_[0].follow(p, outside, dt)
     if p.fly && !outside { it.at.y = -1000.0 }
@@ -257,4 +364,18 @@ fn Shown.see(mut s: Shown, p: Player, closer: f32) -> be.render.Camera {
     s.scene.shadow_radius = 34.0
     s.scene.focus = p.body.at.add(ahead.scale(12.0))
     camera
+}
+
+/// A still has no subsequent frames in which to finish the neighbourhood.
+/// Use the lens position here because an orbit may be far from its target.
+fn Shown.settle(mut s:Shown,l:Landscape,eye:be.core.Vec3) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    while s.city.follow(l,eye,mut s.scene)? {}
+    if l.overlay { while s.outside.surfaces.follow(l,eye,mut s.scene)? {} }
+    grow_near(mut s.outside.grove,l,eye,0)
+    loop {
+        let before=s.scene.foliage.len()
+        s.outside.canopy.follow(l,s.outside.grove,eye,mut s.scene)?
+        s.outside.fittings.follow(l.alleys,eye,mut s.scene)?
+        if s.scene.foliage.len()==before { break }
+    }
 }

@@ -47,7 +47,7 @@ priv fn Street.face(mut s:Street,a:be.core.Vec3,b:be.core.Vec3,c:be.core.Vec3,n:
             let k = y*W+x
             if z<=s.depth[k] { continue }
             s.depth[k]=z
-            s.pixels[k]=if glass { be.shape.mix(s.pixels[k],s.sky,0.19) } else { be.shape.mix(col,s.sky,be.core.min(0.78,0.002/z)) }
+            s.pixels[k]=if glass { be.shape.mix(s.pixels[k],s.sky,0.19) } else { be.shape.mix(col,s.sky,be.core.min(0.78,0.0009/z)) }
         }
     }
 }
@@ -60,7 +60,7 @@ priv fn Street.draw(mut s:Street,mesh:be.place.Solid,glass:bool) {
             let a = mesh.indices[k].to_u64()
             let b = mesh.indices[k+1].to_u64()
             let c = mesh.indices[k+2].to_u64()
-            s.face(s.screen(mesh.points[a]),s.screen(mesh.points[b]),s.screen(mesh.points[c]),mesh.normals[a],stuff)
+            s.world_face(mesh.points[a],mesh.points[b],mesh.points[c],mesh.normals[a],stuff)
         }
     }
 }
@@ -73,6 +73,7 @@ fn street(s:Script,path:str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let sky = if dark { be.shape.xyz(21.0,29.0,56.0) } else { be.shape.xyz(165.0,207.0,239.0) }
     let view = Street {eye:p.eye(),right,up:right.cross(ahead),forward:ahead,sky,dark,colours:[],pixels:Vec.filled<be.core.Vec3>(W*H,sky),depth:Vec.filled<f32>(W*H,0.0)}
     for m in s.kit { view.colours.push(be.shape.xyz(std.f32.sqrt(m.base.x),std.f32.sqrt(m.base.y),std.f32.sqrt(m.base.z)).scale(255.0)) }
+    if !s.town.land.is_empty() && !s.town.land[0].inside(view.eye.x,view.eye.z) { view.district(s.town.land[0]) }
     for (stuff,a,b,c) in s.town.grounds.flats {
         view.face(view.screen(a),view.screen(b),view.screen(c),be.shape.up(1.0),stuff)
     }
@@ -103,4 +104,94 @@ fn street(s:Script,path:str) needs { std.sys.Fs } fails { std.sys.IoError } {
     out.push_str("P6\n$W $H\n255\n")
     for col in view.pixels { for c in [col.x,col.y,col.z] { out.push_byte(be.core.clamp(c,0.0,255.0).to_u8()) } }
     std.sys.Fs.write(path,out.into_vec())?
+}
+
+/// Clip the nearby ground in world space before reciprocal projection.
+priv fn Street.world_face(mut s:Street,a:be.core.Vec3,b:be.core.Vec3,c:be.core.Vec3,n:be.core.Vec3,stuff:be.place.Stuff) {
+    let u=s.screen(a)
+    let v=s.screen(b)
+    let w=s.screen(c)
+    if u.z>0.0 && v.z>0.0 && w.z>0.0 { s.face(u,v,w,n,stuff); return }
+    if u.z+v.z+w.z==0.0 { return }
+    let poly:Vec<be.core.Vec3> = []
+    let last=c
+    let h=last.sub(s.eye).dot(s.forward)-0.06
+    for p in [a,b,c] {
+        let d=p.sub(s.eye).dot(s.forward)-0.06
+        if (h<0.0)!=(d<0.0) { poly.push(s.screen(be.shape.mix(last,p,h/(h-d)))) }
+        if d>=0.0 { poly.push(s.screen(p)) }
+        h=d
+        last=p
+    }
+    for i in 2..poly.len() { s.face(poly[0],poly[i-1],poly[i],n,stuff) }
+}
+
+priv fn district_colour(n:be.core.Vec3) -> be.place.Stuff {
+    let k=((n.length()-1.0)*128.0+0.5).to_u64()
+    if k>=48 { return match k { 48 => .Rubber,49 => .PaintWhite,50 => .PaintBlue,51 => .PaintBlue,53 => .PaintBlue,_ => .PaintRed } }
+    if k/8==3 { return .Brick }
+    if k/8==4 { return .Concrete }
+    if n.y>0.5 { return if k/8==1 || k/8==5 { .Terracotta } else { .Concrete } }
+    if k%3==1 { .Outside } else if k%3==2 { .PaintWhite } else { .Plaster }
+}
+
+priv fn Street.district(mut s:Street,l:Landscape) {
+    let city=l.city
+    let v=CityView { detailed:Vec.filled(city.blocks.len(),false) }
+    v.plan(city,s.eye)
+    let left=DETAIL_LIMIT
+    for i in v.target {
+        let job=FitTile { index:i }
+        while !job.build(l) {}
+        if job.mesh.indices.len()/3>left { continue }
+        left-=job.mesh.indices.len()/3
+        v.detailed[i]=true
+        s.shell(job.mesh,job.first_far)
+    }
+    for i in 0..city.blocks.len() {
+        if v.detailed[i] { continue }
+        let m=be.land.Mesh {}
+        city.skyline(city.blocks[i],mut m)
+        s.shell(m,m.positions.len())
+    }
+    for instance in l.local_yards(s.eye) {
+        let model=yard_model(instance.key-100)
+        for j in 0..model.points.len() {
+            let a=be.shape.axis(instance.angle)
+            let b=be.shape.left(a)
+            let q=model.points[j]
+            model.points[j]=instance.at.add(a.scale(q.x)).add(b.scale(q.z)).add(be.shape.up(q.y))
+        }
+        s.draw(model,false)
+    }
+    let x=(s.eye.x/512.0).floor()*512.0
+    let z=(s.eye.z/512.0).floor()*512.0
+    for i in 0..7 { for j in 0..7 {
+        let g=sheet(x+(i.to_f32()-3.0)*512.0,z+(j.to_f32()-3.0)*512.0,s.eye)
+        while !g.advance(l,1024) {}
+        for group in 0..g.groups.len() {
+            let stuff:be.place.Stuff=match group { 4 => .Road,0 => .Stone,2 => .Paving,5 => .PaintBlue,1 => .Leaf,_ => .Grass }
+            for k in 0..g.groups[group].len()/3 {
+                let a=g.groups[group][3*k].to_u64()
+                s.world_face(g.mesh.positions[a],g.mesh.positions[a+1],g.mesh.positions[a+2],g.mesh.normals[a],stuff)
+            }
+        }
+    } }
+    let ribbon=l.map.ribbons()
+    for j in 0..ribbon.indices.len()/3 {
+        let a=l.local(ribbon.positions[ribbon.indices[j*3].to_u64()])
+        if a.sub(s.eye).length()>1200.0 { continue }
+        let b=l.local(ribbon.positions[ribbon.indices[j*3+1].to_u64()])
+        let c=l.local(ribbon.positions[ribbon.indices[j*3+2].to_u64()])
+        s.world_face(a,b,c,be.shape.up(1.0),.PaintBlue)
+    }
+}
+
+priv fn Street.shell(mut s:Street,m:be.land.Mesh,limit:u64) {
+    for j in 0..m.indices.len()/3 {
+        let k=m.indices[3*j].to_u64()
+        if k>=limit { break }
+        let n=m.normals[k]
+        s.world_face(m.positions[k],m.positions[m.indices[3*j+1].to_u64()],m.positions[m.indices[3*j+2].to_u64()],n.normalize(),district_colour(n))
+    }
 }

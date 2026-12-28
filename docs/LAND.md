@@ -202,3 +202,81 @@ scene in 1.47 s. Exterior triangles including water and bridges numbered
 157,026 at the hospital and 134,814 at Windsor Tower. Over 600 moving frames
 at each site, exterior CPU time peaked at 1.50 and 1.01 ms respectively.
 These samples exclude Metal. M1 startup, visibility and transitions need a Mac check.
+
+## Walking through Rio
+
+Town checks the 15,416 candidates in `city.bin` against the carved river network and
+the final slope. 14,716 remain on the hospital map. Walls stream with the walker,
+independently of rendering. The hospital, Windsor Tower and BarraShopping retain
+their own sites. Generated buildings have solid exteriors and no playable interiors.
+
+The adapted database is © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
+under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
+Save the [BBBike Rio extract](https://download.bbbike.org/osm/bbbike/RiodeJaneiro/RiodeJaneiro.osm.pbf)
+as `out/rio.pbf`. The 2026-12-26 input had SHA-256
+`663cb043c53279b32035f28295c857c8a7ebde828bc9ae39e62da6dd2f4b9c12`.
+Use Python with osmium, NumPy and Shapely 2.1 or newer.
+
+```
+python3 tools/world/city.py out/rio.pbf assets/world/city.bin
+python3 tools/world/city_test.py out/rio.pbf
+```
+
+The second command checks whole footprints against streets, commuter routes, terrain
+masks and the hospital, Windsor Tower and mall reserves. Without the extract it skips
+the separate OSM street check.
+
+Eight families use three profiles each. The seed chooses a house, slab, tower,
+hillside stack, shop, school, warehouse or church treatment within the mapped use.
+Schools and the 1950s slab treatment are inferred. Concave footprints can retain the
+simple silhouette. Bloodshot's MIT bevel and extrusion routines supply corner offsets
+and profile strips. Near glazing uses the sash layouts in `be.place`.
+
+Build `yards.bin` with `python3 tools/world/yards.py out/rio.pbf` after clearance.
+Yards, walls, roadside trees, lamps, cars, shelters, plazas and small football
+pitches are visual instances. Their locations are inferred from open ground.
+For ten pedestrian views and three aerial views, run the town script
+`assets/scripts/city_views.txt` with an `out` directory. CPU views use flat
+material colours and tree proxies. They omit shader windows and forest scatter.
+
+## Street surfaces
+
+`python3 tools/world/streets.py out/rio.pbf assets/world/streets.bin` uses the same
+extract and licence as the buildings. Run `python3 tools/world/streets_test.py` to
+check winding, tile bounds and continuous pavement from the graded hill to the
+hospital entrance. The approach uses the alignment in `grade.py`. Other streets
+stop at the reserved patches and the water mask. The bake unions carriageways
+before cutting the footways back at junctions.
+
+The release fallback colours nearby terrain faces directly. Separate paving is
+disabled because it can intersect the terrain. Campus paving is unchanged.
+
+## City cost
+
+The skyline uses 67 shared buffers of 64 m cells and 176,530 triangles. At most
+24 cells add detail, six lots per update, with a ten-frame dither. Retirements
+keep their budget until the last frame. Dense blocks can keep simple roofs or
+wait for a nearer slot. Outdoor budgets total 248,530 triangles and 145 draws
+including 50,000 detail triangles and 22,000 for instanced yards and vegetation.
+These limits exclude terrain, other systems and the authored sites.
+
+Three 1,800-frame CPU replays along the coast at 70 m/s peaked at 0.21–0.31 ms
+for city streaming and yard placement. Peak submissions before view culling were
+205,184 triangles and 110 draws. The probe used no-op buffer writes, no forest
+generation and no Metal. Skyline and roadside mesh preparation took 20–30 ms.
+A headless town launch took 1.67–1.86 s and peaked around 192 MiB RSS for the
+whole process. Mac uploads, transition quality and GPU time remain unmeasured.
+
+## Near vegetation
+
+Rebuild `assets/world/clearance.bin` after the two geometry bakes with
+`python3 tools/world/clearance.py` (also needs Pillow). It marks two-metre cells
+over the building and street polygons and one extra cell around them. Town checks
+it for both visible plants and pedestrian trunk collision.
+
+Town grows one missing `be.plants` prototype per frame and submits indexed instances
+by species and level within 150 m. The closest placements get priority within
+the outdoor instance budget. The campus retains its own triangle allowance. Dense stands can lose distant plants. Wind uses
+the gust harmonics and trunk response in Bloodshot's MIT `tree_wind.blood` at
+4 m/s. The CPU pictures show placement only. Check swaying and leaf lighting on
+Metal. A still capture waits for nearby building, paving and plant batches.

@@ -15,6 +15,9 @@ priv fn car_of(cars: [be.place.Lift], l: be.place.Leaf) -> Option<(u64, u64)> {
 /// What a player asks for in one step. Looking is in radians, moving is from -1 to 1.
 @derive(Copy)
 struct Controls {
+    grab: bool = false
+    toss: bool = false
+    shove: bool = false
     ahead: f32 = 0.0
     side: f32 = 0.0
     turn: f32 = 0.0
@@ -88,6 +91,9 @@ priv const CROUCHED: f32 = 1.15
 const CRAWLING: f32 = 0.82
 
 struct Town {
+    props: be.props.Room
+    prop_time: f32 = 0.0
+    impacts: Vec<be.props.Event> = []
     rounds: Vec<Rounds> = []
     pool: MotorPool
     flight: Flight = Flight {}
@@ -112,12 +118,21 @@ fn Town.read(files: Files, last: str) -> Town fails { be.mind.PlaceError } {
     let sites: Vec<(u64,str)> = []
     let g = be.place.Grounds.parse(split_sites(grounds,campus,mut sites))?
     let all = be.place.storeys(if campus && has_canopy(front) { place.replace("thing 1.canopy1 ", "# old canopy ") } else { place })?
+    let props = be.props.Room.new()
     let built: Vec<be.place.Building> = []
     let solids: Vec<be.place.Block> = []
     let doors: Vec<Door> = []
     let cars = be.place.lifts(all)
     for i in 0..all.len() {
-        let b = be.place.build_storey(all, i)
+        let items = all[i].place.items.clone()
+        all[i].place.items = []
+        for item in items {
+            if be.props.kind(item.kind) is .Some(k) {
+                let _ = props.add(item.name,k,be.core.Vec3.new(item.x,all[i].floor,item.y),be.core.radians(item.heading))
+            } else { all[i].place.items.push(item.clone()) }
+        }
+        let b = be.place.build_storey(all,i)
+        all[i].place.items = items
         // Linings and frames are too thin to matter.
         for k in b.blocks { if be.core.min(k.size.x, k.size.z) >= 0.05 || k.stuff == .Pane { solids.push(k) } }
         for k in b.floors { solids.push(k) }
@@ -126,9 +141,12 @@ fn Town.read(files: Files, last: str) -> Town fails { be.mind.PlaceError } {
         built.push(b)
         if all[i].name == last { break }
     }
+    if campus && place.contains("room 1.store ") { stock(mut props) }
     let pit = entrances(all,mut g)
+    if campus && g.grade.nx>0 { pit=.Some(culvert(mut g)) }
     for (line,row) in sites { homes.site(row,line,g.grade,mut solids,mut doors)? }
     if campus { homes.hospital(front,mut solids)? }
+    if campus && g.grade.nx>0 { lane_edges(g.grade,mut solids) }
     for k in g.blocks { if be.core.min(k.size.x, k.size.z) >= 0.05 && k.size.y > 0.01 { solids.push(k) } }
     let pool = MotorPool.new(g,solids)
     let flight = hangar(all,built.len(),g.grade,[])
@@ -138,12 +156,27 @@ fn Town.read(files: Files, last: str) -> Town fails { be.mind.PlaceError } {
         assert day.bank.doors.len() <= doors.len()
         for i in 0..day.bank.doors.len() { assert day.bank.doors[i].leaf.name == doors[i].leaf.name }
         day.commute(homes,g.grade,solids,doors)
+        if built.len()>=7 {
+            let h = hospital(all)?
+            h.bank.external=true
+            // Town also has cubicle leaves at the end of each floor.
+            let index=0u64
+            for d in h.bank.doors {
+                while index<doors.len() && doors[index].leaf.make==.Stall { index+=1 }
+                if index>=doors.len() || doors[index].leaf.name!=d.leaf.name { fail be.mind.PlaceError {line:0,why:"missing clinical door ${d.leaf.name}"} }
+                h.leaves.push(index)
+                index+=1
+            }
+            h.stories=stories(files.rounds)?
+            if h.stories.is_empty() { let _=h.admit(0,0.3,false) }
+            day.care.push(h)
+        }
         residents.push(day)
     }
     let ground = be.place.Ground.new(solids)
     ground.excavation = pit
     ground.grade = g.grade.clone()
-    Town { rounds: residents, flight, pool, all, built, homes, grounds: g, doors, cars, ground }
+    Town { props, rounds: residents, flight, pool, all, built, homes, grounds: g, doors, cars, ground }
 }
 
 /// Which storey someone at height `y` is on.
@@ -155,6 +188,9 @@ fn Town.storey(t: Town, y: f32) -> u64 {
 
 /// The name of the room at a place, or empty.
 fn Town.room(t: Town, p: be.core.Vec3) -> str {
+    if p.y< -0.5 && t.grounds.grade.datum>70.0 && p.x>32.0 && p.x<36.0 && p.z> -14.0 && p.z<18.0 {
+        return if p.z<0.0 { "storm" } else { "service" }
+    }
     let home = t.homes.room(p)
     if !home.is_empty() { return home }
     let s = t.all[t.storey(p.y)].place
@@ -220,7 +256,18 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
     let ahead = be.core.Vec3.new(-be.core.sin(p.yaw), 0.0, -be.core.cos(p.yaw))
     let right = be.core.Vec3.new(-ahead.z, 0.0, ahead.x)
     let here = p.body.at
-    if !t.rounds.is_empty() { t.rounds[0].advance(dt,here,mut t.doors) }
+    if !t.rounds.is_empty() {
+        let before=t.rounds[0].last
+        t.rounds[0].advance(dt,here,mut t.doors)
+        if before!=t.rounds[0].last && !t.rounds[0].care.is_empty() {
+            let staff=t.rounds[0].staff.feet.clone()
+            let rain=t.rounds[0].rain
+            t.rounds[0].care[0].company(staff,here,rain,t.pool.calls.len())
+            t.rounds[0].care[0].direct(here)
+            t.rounds[0].care[0].live(mut t.doors,mut t.cars)
+        }
+    }
+    t.loose(p,c,dt)
     let flying = t.pool.seated==NONE && t.flight.advance(mut p,c,dt,t.grounds.grade,t.land,t.ground)
     if !flying && c.use_ && t.pool.seated==NONE && t.pool.nearest(here,0)==NONE && t.pool.nearest(here,1)==NONE { let _ = t.use_(p) }
 
@@ -253,6 +300,11 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
         if attended {
             for feet in t.rounds[0].staff.feet { if feet.sub(at).lengthsq()<4.0 { nearby = true; break } }
         }
+        if !t.rounds.is_empty() && !t.rounds[0].care.is_empty() && t.doors[i].now.goal!=0.0 {
+            for j in 0..4u64 {
+                if t.rounds[0].care[0].people.feet[j].sub(at).lengthsq()<16.0 { nearby=true; break }
+            }
+        }
         if !nearby && (far > 45.0 || be.core.abs(at.y - here.y) > 6.0) { t.doors[i].now = t.doors[i].leaf.at_rest(); continue }
         t.doors[i].since += dt
         let now = t.doors[i].now
@@ -267,6 +319,9 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
             let who: Vec<be.core.Vec3> = []
             if !p.fly { who.push(here) }
             if nearby { for feet in t.rounds[0].staff.feet { who.push(feet) } }
+            if nearby && !t.rounds[0].care.is_empty() {
+                for j in 0..4u64 { who.push(t.rounds[0].care[0].people.feet[j]) }
+            }
             now = t.doors[i].leaf.swing(now, who, dt)
             if !p.fly { back = back.add(t.doors[i].leaf.presses(now, here)) }
         }
@@ -276,6 +331,7 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
 
     if flying { return }
     t.flight.blocks(mut more)
+    if !t.rounds.is_empty() { t.rounds[0].bodies(here,mut more) }
     if t.pool.step(mut p,c,dt,t.ground,mut more) { return }
     let wish = ahead.scale(c.ahead).add(right.scale(c.side)).add(back.scale(0.7))
     if wish.length() > 1.0 { wish = wish.normalize() }
@@ -319,6 +375,7 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
         let next = here.add(stride)
         if !t.land[0].inside(next.x,next.z) { soil = .Some(t.land[0].height(next.x,next.z)) }
     }
+    t.bump(p,stride,mut more)
     let fell = p.body.falling
     p.body = t.ground.walk_on(p.body,stride,more,dt,soil)
     let wound = p.air.step(p.body.at.y,p.body.falling,p.speed.dot(ahead),dt)

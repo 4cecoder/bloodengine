@@ -1,0 +1,78 @@
+/// Wind adapted from Bloodshot, MIT, src/sim/organic/tree_wind.blood
+namespace be.render
+
+/// One immutable indexed plant shared by all the placements of a species and level.
+@derive(Copy)
+pub struct Foliage {
+    points:be.gfx.Buffer
+    indices:be.gfx.Buffer
+    copies:be.gfx.Buffer
+    pub count:u32
+    pub live:u32 = 0
+}
+
+pub const MAX_STEMS:u64=512
+
+/// Three float4s per corner, two per placement. The placement buffer rotates
+/// through the frames in flight and is filled again before every draw.
+pub fn Foliage.new(vertices:[f32],indices:[u32]) -> Foliage needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if vertices.is_empty() || vertices.len()%12!=0 || indices.is_empty() || indices.len()%3!=0 {
+        fail be.gfx.GpuError { why:"invalid foliage geometry" }
+    }
+    for k in indices { if k.to_u64()>=vertices.len()/12 { fail be.gfx.GpuError { why:"missing foliage vertex" } } }
+    let points=be.gfx.Gpu.buffer(vertices.len()*4,false)?
+    be.gfx.Gpu.write_f32(points,0,vertices)?
+    let elements=be.gfx.Gpu.buffer(indices.len()*4,false)?
+    be.gfx.Gpu.write_u32(elements,0,indices)?
+    let copies=be.gfx.Gpu.buffer(MAX_STEMS*32,true)?
+    Foliage { points,indices:elements,copies,count:indices.len().to_u32() }
+}
+
+pub fn Foliage.place(mut b:Foliage,poses:[f32]) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if poses.len()%8!=0 || poses.len()>MAX_STEMS*8 { fail be.gfx.GpuError { why:"invalid plant placements" } }
+    b.live=(poses.len()/8).to_u32()
+    if b.live>0 { be.gfx.Gpu.write_f32(b.copies,0,poses)? }
+}
+
+fn Foliage.draw(b:Foliage,time:f32) needs { be.gfx.Gpu } {
+    if b.live==0 { return }
+    be.gfx.Gpu.set_vertices(0,b.points,0)
+    be.gfx.Gpu.set_vertices(1,b.copies,0)
+    be.gfx.Gpu.vertex_constants(1,[time,0.0,0.0,0.0])
+    be.gfx.Gpu.instances(b.indices,b.count,b.live)
+}
+
+pub fn Foliage.free(b:Foliage) needs { be.gfx.Gpu } {
+    for buf in [b.points,b.indices,b.copies] { be.gfx.Gpu.free_buffer(buf) }
+}
+
+const FOLIAGE_MSL:str = """
+struct PlantVertex { float4 point; float4 normal; float4 colour; };
+struct PlantPose { float4 root; float4 turn; };
+vertex GOut vs_foliage(uint vid [[vertex_id]], uint iid [[instance_id]],
+                       device const PlantVertex* corners [[buffer(0)]], device const PlantPose* places [[buffer(1)]],
+                       constant Frame& f [[buffer(4)]], constant float4& clock_p [[buffer(5)]]) {
+    PlantVertex v = corners[vid];
+    PlantPose p = places[iid];
+    float2x2 rot = float2x2(p.turn.xy, float2(-p.turn.y,p.turn.x));
+    float3 q = v.point.xyz * p.root.w;
+    q.xz = rot * q.xz;
+    // Bloodshot's two gust harmonics and trunk response at 4 m/s. The
+    // height fraction fixes the root. Per-leaf bending moves the tips.
+    float a = clock_p.x * 1.257, ph = p.turn.z;
+    float gust = 1.0 + 0.4*(0.65*sin(1.4*a+ph) + 0.35*sin(2.94*a+ph+1.73));
+    float sway = sin(a+ph+0.37);
+    float along = 0.04*(0.60*gust + 0.40*(0.5+0.5*sway) + 0.25*sway);
+    float crosswind = 0.01375*sin(2.7*a+ph+2.11)*gust;
+    q.xz += float2(along,crosswind)*max(q.y,0.0)*v.colour.w;
+    q.y += 0.028*v.point.w*sin(11.0*clock_p.x+ph+6.283*v.normal.w);
+    GOut o;
+    o.world = q + p.root.xyz;
+    o.clip = f.view_proj * float4(o.world,1.0);
+    o.n = v.normal.xyz;
+    o.n.xz = rot * o.n.xz;
+    o.colour = v.colour.xyz * p.turn.w;
+    o.up = 0.55 + 0.45*v.colour.w;
+    return o;
+}
+"""

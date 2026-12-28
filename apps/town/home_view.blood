@@ -3,6 +3,9 @@ namespace town
 struct Layer {
     object:u64
     tile:u64
+    /// The box round the house whose blocks these are: how near someone has to be for them to show.
+    low:be.core.Vec3
+    high:be.core.Vec3
     limit:f32
     full:be.place.Solid
     amount:f32 = 1.0
@@ -14,8 +17,10 @@ struct Neighbourhood {
     circuits:Vec<(u64,u64)> = []
 }
 
-fn detail(tile:HomeTile,at:be.core.Vec3,limit:f32) -> f32 {
-    let d = at.max(tile.low).min(tile.high).sub(at).length()
+fn detail(tile:HomeTile,at:be.core.Vec3,limit:f32) -> f32 { reach(tile.low,tile.high,at,limit) }
+
+fn reach(low:be.core.Vec3,high:be.core.Vec3,at:be.core.Vec3,limit:f32) -> f32 {
+    let d = at.max(low).min(high).sub(at).length()
     let t = be.core.saturate((limit-d)/(limit*0.28))
     t*t*(3.0-2.0*t)
 }
@@ -32,21 +37,37 @@ fn reduced(points:[be.core.Vec3],amount:f32) -> Vec<be.core.Vec3> {
     out
 }
 
+/// How wide a piece of a layer is, in metres.
+priv const PIECE:f32 = 18.0
+
 fn show_homes(h:Homes,kit:[be.render.Material],mut scene:be.render.Scene) -> Neighbourhood needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let view = Neighbourhood {}
     for i in 0..h.tiles.len() {
         let tile = h.tiles[i]
-        scene.objects.push(mesh_of(tile.shell,true,kit)?)
+        scene.objects.push(far_off(tile.shell,true,kit)?)
         if !tile.fixed.is_empty() { scene.objects.push(object(tile.fixed,true,kit)?) }
         for near in [false,true] {
             let blocks = if near { tile.near.view_of() } else { tile.middle.view_of() }
-            if blocks.is_empty() { continue }
-            let s = be.place.solid(blocks)
-            let parts:Vec<be.render.Part> = []
-            for (stuff,first,count) in s.runs { parts.push(be.render.Part {first,count,material:kit[number_of(stuff)]}) }
-            let mesh = be.render.Mesh.new(s.points,s.normals,s.indices,parts,true)?
-            view.layers.push(Layer {object:scene.objects.len(),tile:i,limit:if near { 42.0 } else { 118.0 },full:s})
-            scene.objects.push(be.render.Object {mesh,model:be.core.Float4x4.IDENTITY,casts_shadow:false,floor:false})
+            // In pieces about a house wide, so that what's behind or far off is neither drawn nor moved.
+            let where_:Map<u64,u64> = Map.new()
+            let pieces:Vec<Vec<be.place.Block>> = []
+            for b in blocks {
+                let key = ((b.at.x/PIECE).floor()+5000.0).to_u64()*10000*100+((b.at.z/PIECE).floor()+5000.0).to_u64()*100+((b.at.y/PIECE).floor()+50.0).to_u64()
+                let k = where_.get(key) ?? pieces.len()
+                if k==pieces.len() { pieces.push([]); where_.insert(key,k) }
+                pieces[k].push(b)
+            }
+            for piece in pieces {
+                let s = be.place.solid(piece)
+                let parts:Vec<be.render.Part> = []
+                for (stuff,first,count) in s.runs { parts.push(be.render.Part {first,count,material:kit[number_of(stuff)]}) }
+                let mesh = be.render.Mesh.new(s.points,s.normals,s.indices,parts,true)?
+                // Quads only close in on their own centres, so the full shape's ball always holds it.
+                mesh.ball = .Some(be.render.ball_of(s.points))
+                // Pieces of a house show and fade together, as the whole did, so that nothing of it comes and goes by itself.
+                view.layers.push(Layer {object:scene.objects.len(),tile:i,low:tile.low,high:tile.high,limit:if near { 42.0 } else { 118.0 },full:s})
+                scene.objects.push(be.render.Object {mesh,model:be.core.Float4x4.IDENTITY,casts_shadow:false,floor:false})
+            }
         }
         for circuit in 0..4u64 {
             let lights:Vec<be.place.Block> = []
@@ -62,7 +83,7 @@ fn show_homes(h:Homes,kit:[be.render.Material],mut scene:be.render.Scene) -> Nei
 fn Neighbourhood.follow(mut view:Neighbourhood,h:Homes,at:be.core.Vec3,mut scene:be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     for i in 0..view.layers.len() {
         let k = view.layers[i].object
-        let amount = (detail(h.tiles[view.layers[i].tile],at,view.layers[i].limit)*24.0).round()/24.0
+        let amount = (reach(view.layers[i].low,view.layers[i].high,at,view.layers[i].limit)*24.0).round()/24.0
         scene.objects[k].visible = amount>0.0
         if amount!=view.layers[i].amount { view.layers[i].owed=be.render.FRAMES }
         if view.layers[i].owed==0 { continue }

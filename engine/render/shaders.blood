@@ -98,9 +98,34 @@ float3 ray_dir(float2 ndc, constant Frame& f) {
     return normalize(b.xyz / b.w - a.xyz / a.w);
 }
 
+// AgX view transform (Sobotka's, as in Blender): inset the primaries, log-encode, a sigmoid, outset. The constants and the sigmoid's
+// polynomial are from Bloodshot's `cinema_math.blood` (MIT, see licenses/Bloodshot-MIT.txt), adapted to the card. The outset matrix is
+// the inverse of the inset one. It desaturates highlights gently instead of clipping them to a hue, which is what film does.
+constant float3x3 AGX_IN = float3x3(float3(0.84247906, 0.04232824, 0.04237565), float3(0.07843360, 0.87846864, 0.07843360), float3(0.07922375, 0.07916613, 0.87914297));
+constant float3x3 AGX_OUT = float3x3(float3(1.196879, -0.05289685, -0.05297164), float3(-0.09802088, 1.151903, -0.09804345), float3(-0.09902974, -0.09896118, 1.151074));
+
+float3 agx_sigmoid(float3 x) {
+    float3 x2 = x * x, x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+// Display-linear colour for scene light `x` (already exposed). `look` lifts contrast around middle grey (the log pivot) and saturation.
+float3 agx(float3 x) {
+    const float slope = 1.32, pivot = 10.0 / 16.5;
+    float3 e = AGX_IN * max(x, 0.0);
+    float3 l = saturate((log2(max(e, 1e-7)) + 12.47393) / 16.5);
+    l = saturate((l - pivot) * slope + pivot);
+    float3 s = saturate(AGX_OUT * agx_sigmoid(l));
+    // A real black point, and an S in display space that leaves middle grey alone: deeper shadows, brighter lights.
+    s = saturate((s - 0.012) * 1.012);
+    s = mix(s, s * s * (3.0 - 2.0 * s), 0.5);
+    float g = dot(s, float3(0.2126, 0.7152, 0.0722));
+    s = saturate(mix(float3(g), s, 1.10));
+    return pow(s, 2.2);
+}
+
 float3 finish(float3 hdr, float2 frag, constant Frame& f) {
-    float3 x = hdr * f.params.x;
-    float3 c = saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+    float3 c = agx(hdr * f.params.x);
     // A little noise before 8-bit rounding, so smooth gradients do not band.
     float n = fract(52.9829189 * fract(dot(frag, float2(0.06711056, 0.00583715))));
     float n2 = fract(n * 7.31 + 0.37);
@@ -116,6 +141,24 @@ fragment float4 fs_down(SkyOut in [[stage_in]], texture2d<float> img [[texture(0
 
 fragment float4 fs_present(SkyOut in [[stage_in]], texture2d<float> img [[texture(0)]]) {
     return img.read(uint2(in.clip.xy));
+}
+
+// The picture enlarged to `size` pixels: a Catmull-Rom cubic read with five bilinear taps (the corners dropped), which keeps edges
+// sharper than a plain bilinear one. Light is kept from going below nothing, where the cubic's tails would take it.
+fragment float4 fs_enlarge(SkyOut in [[stage_in]], texture2d<float> img [[texture(0)]], constant float2& size [[buffer(0)]]) {
+    constexpr sampler lin(filter::linear, address::clamp_to_edge);
+    float2 dim = float2(img.get_width(), img.get_height());
+    float2 pos = (in.clip.xy / size) * dim;
+    float2 c = floor(pos - 0.5) + 0.5, t = pos - c;
+    float2 w0 = t * (-0.5 + t * (1.0 - 0.5 * t)), w1 = 1.0 + t * t * (-2.5 + 1.5 * t);
+    float2 w3 = t * t * (-0.5 + 0.5 * t), w2 = 1.0 - w0 - w1 - w3;
+    float2 s12 = w1 + w2, off12 = w2 / s12;
+    float2 p0 = (c - 1.0) / dim, p3 = (c + 2.0) / dim, p12 = (c + off12) / dim;
+    float3 col = img.sample(lin, float2(p12.x, p0.y)).rgb * (s12.x * w0.y) + img.sample(lin, float2(p0.x, p12.y)).rgb * (w0.x * s12.y)
+        + img.sample(lin, p12).rgb * (s12.x * s12.y) + img.sample(lin, float2(p3.x, p12.y)).rgb * (w3.x * s12.y)
+        + img.sample(lin, float2(p12.x, p3.y)).rgb * (s12.x * w3.y);
+    float wsum = s12.x * w0.y + w0.x * s12.y + s12.x * s12.y + w3.x * s12.y + s12.x * w3.y;
+    return float4(max(col / wsum, 0.0), 1.0);
 }
 
 fragment float4 fs_sky(SkyOut in [[stage_in]], constant Frame& f [[buffer(0)]], texture2d<float> heaven [[texture(3)]]) {
@@ -225,12 +268,30 @@ constexpr sampler lin_s(filter::linear, mip_filter::linear, address::clamp_to_ed
 
 float ign(float2 p) { return fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715)))); }
 
-// The tone curve's inverse (Narkowicz's fit), for reading back a finished picture as light.
+// The tone curve's inverse, for reading back a finished picture as light: undo the display gamma, the saturation, the outset, the
+// sigmoid (Newton's steps on its polynomial, which only rises) and the log, then the inset. The saturation step is undone roughly.
 float3 untone(float3 y, float exposure) {
-    y = clamp(y, 0.0, 0.996);
-    float3 a = 2.43 * y - 2.51, b = 0.59 * y - 0.03, c = 0.14 * y;
-    float3 x = (-b - sqrt(max(b * b - 4.0 * a * c, 0.0))) / (2.0 * a);
-    return max(x, 0.0) / max(exposure, 0.01);
+    const float slope = 1.32, pivot = 10.0 / 16.5;
+    y = clamp(y, 0.0005, 0.97);
+    float3 s = pow(y, 1.0 / 2.2);
+    float g = dot(s, float3(0.2126, 0.7152, 0.0722));
+    s = saturate(mix(float3(g), s, 1.0 / 1.10));
+    // The S, undone by a few steps of Newton, and the black point.
+    float3 t = s;
+    for (int i = 0; i < 4; i++) { float3 v = mix(t, t * t * (3.0 - 2.0 * t), 0.5) - s; t = clamp(t - v / (1.0 + 0.5 * (6.0 * t * (1.0 - t) - 1.0)), 0.0, 1.0); }
+    s = t / 1.012 + 0.012;
+    // The outset matrix is the inset's inverse and the inset the outset's.
+    s = AGX_IN * s;
+    float3 l = float3(0.5);
+    for (int i = 0; i < 6; i++) {
+        float3 l2 = l * l, l4 = l2 * l2;
+        float3 v = agx_sigmoid(l) - s;
+        float3 d = 93.0 * l4 * l - 200.7 * l4 + 127.84 * l2 * l - 20.604 * l2 + 0.8596 * l + 0.1191;
+        l = clamp(l - v / max(d, 0.05), 0.0, 1.0);
+    }
+    l = (l - pivot) / slope + pivot;
+    float3 e = exp2(l * 16.5 - 12.47393);
+    return max(AGX_OUT * e, 0.0) / max(exposure, 0.01);
 }
 
 float eye_depth(float d, constant Frame& f) { return f.proj.x * f.proj.y / (f.proj.y - d * (f.proj.y - f.proj.x)); }
@@ -444,7 +505,9 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
         coat_direct = ggx_d(saturate(dot(nc, h)), acl) * (ac * ac) / (acl * acl) * ggx_v(ndlc, ndvc, ac) * frc * ndlc * cs;
     }
     float3 diffuse = base * (1.0 - metal) * (1.0 - fr) / PI * keep;
-    float3 direct = (diffuse + dsp * vsp * fr * comp * keep) * ndl * sh * f.sun_color.rgb * PI;
+    // Dry rough stuff (road, plaster) throws back less of a low sun than the smooth-surface lobe says.
+    float dull = 1.0 - 0.6 * saturate((rough - 0.6) * 2.5) * (1.0 - metal);
+    float3 direct = (diffuse + dsp * vsp * fr * comp * keep * dull) * ndl * sh * f.sun_color.rgb * PI;
     direct += coat_direct * sh * f.sun_color.rgb * PI;
     // Flakes: each a small mirror at its own angle, so a few catch the sun while the rest hold the sky.
     float3 flake_light = float3(0.0);
@@ -462,7 +525,9 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     float occl = mix(1.0, saturate(0.4 + 0.6 * sh), 0.5) * ao;
     // Under a coat the paint's own gloss is dull, and the coat's is what's sharp.
     float3 env = mirror(world, bent, v, cs > 0.0 ? max(rough, 0.72) : rough, occl, frag, f, mp);
-    float3 amb_spec = env * (f0 * ab.x + ab.y) * comp * keep;
+    // Rough dielectrics seen very aslant (a road under a low sun) mirror less than the fit says: their own relief hides the rest.
+    float aslant = mix(1.0, saturate(0.3 + 2.0 * ndv), saturate((rough - 0.55) * 2.5) * (1.0 - metal));
+    float3 amb_spec = env * (f0 * ab.x + ab.y) * comp * keep * aslant;
     if (cs > 0.0) amb_spec += mirror(world, nc, v, lk.coat_rough, occl, frag, f, mp) * (0.04 * abc.x + abc.y) * cs;
     return direct + amb + amb_spec + flake_light;
 }
@@ -578,6 +643,15 @@ fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], c
         wild(in.world, (f.cam.xyz - in.world) / max(far, 0.01), in.world.y + f.screen.w, far, base, rough, n);
         // The soft shade looks a metre or so about, which on a far hill is less than its own depth's grain.
         ao = mix(ao, 1.0, smoothstep(40.0, 160.0, far)) * open;
+    }
+    else if (kind == 30) {
+        // The city from afar: two levels cross over by a dither, and the plainer one's normals are twice as long to tell it.
+        bool distant = dot(in.ln, in.ln) > 3.0;
+        float3 ln = distant ? 0.5 * in.ln : in.ln;
+        dress(30, in.local, ln, in.world, base, rough, n, lk.tangent);
+        float threshold = fract(52.982 * fract(dot(floor(in.clip.xy), float2(0.06711056, 0.00583715))));
+        if (distant ? threshold < m.base.x : threshold >= m.base.x) discard_fragment();
+        if (dot(ln, ln) > 1.88 && threshold >= 1.0 - smoothstep(125.0, 165.0, far)) discard_fragment();
     }
     else if (kind >= 25) paint(kind, in.local, in.world, length(f.cam.xyz - in.world), base, rough, n, lk);
     else dress(kind, in.local, in.ln, in.world, base, rough, n, lk.tangent);

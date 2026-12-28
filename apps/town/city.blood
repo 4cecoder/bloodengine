@@ -1,0 +1,387 @@
+/// OSM outlines and inferred street lots in the active place's frame.
+namespace town
+
+@derive(Copy,Eq)
+enum Style { Tower, House, Shop, Hillside, Shed, Church }
+
+struct Parcel {
+    seed:u64
+    style:Style
+    levels:u64
+    ring:Vec<be.core.Vec3>
+    cap:Vec<be.core.Vec3>
+    base:f32
+    top:f32
+}
+
+const DETAIL_LIMIT:u64=50000
+const ACTIVE_LIMIT:u64=24
+
+struct City {
+    yards:Vec<Vec<Shoot>> = []
+    lots:Vec<Parcel> = []
+    batches:Vec<Vec<u64>> = []
+    owner:Vec<u64> = []
+    centres:Vec<be.core.Vec3> = []
+    blocks:Vec<Vec<u64>> = []
+}
+
+fn short_city(b:[u8],i:u64) -> u64 { b[i].to_u64()+256*b[i+1].to_u64() }
+fn city_word(b:[u8],i:u64) -> u64 { short_city(b,i)+65536*short_city(b,i+2) }
+fn metres(b:[u8],i:u64) -> f32 {
+    let v = city_word(b,i).to_i64()
+    (if v>=2147483648 { v-4294967296 } else { v }).to_f32()*0.01
+}
+
+priv fn Landscape.survey(l:Landscape,b:[u8],i:u64) -> be.core.Vec3 fails { be.land.BadMap } {
+    let x = metres(b,i)
+    let z = metres(b,i+4)
+    if be.core.abs(x)>6000.0 || be.core.abs(z)>6000.0 { fail be.land.BadMap {} }
+    l.local(be.core.Vec3.new(x,l.map.height(x,z),z))
+}
+
+fn level_at(p:be.core.Vec3,y:f32) -> be.core.Vec3 { be.core.Vec3.new(p.x,y,p.z) }
+
+fn Landscape.parcels(l:Landscape,b:[u8]) -> City fails { be.land.BadMap } {
+    if b.len()<14 || city_word(b,0)!=0x334f4952 { fail be.land.BadMap {} }
+    let city = City {}
+    let batch:Map<u64,u64> = Map.new()
+    let groups:Map<u64,u64> = Map.new()
+    let i:u64 = 4
+    while i<b.len() {
+        if b.len()-i<9 { fail be.land.BadMap {} }
+        let seed = city_word(b,i)
+        let style:Style = match b[i+4] {
+            0 => .Tower
+            1 => .House
+            2 => .Shop
+            3 => .Hillside
+            4 => .Shed
+            5 => .Church
+            _ => fail be.land.BadMap {}
+        }
+        let levels = b[i+5].to_u64()
+        let n = b[i+6].to_u64()
+        let count = short_city(b,i+7)
+        i+=9
+        if levels==0 || levels>38 || n<3 || count==0 || count%3!=0 || b.len()-i<n*8+count*10 { fail be.land.BadMap {} }
+        let ring:Vec<be.core.Vec3> = []
+        let base:f32 = 1.0e6
+        let high:f32 = -1.0e6
+        let x:f32 = 0.0
+        let z:f32 = 0.0
+        for _ in 0..n {
+            let p = l.survey(b,i)?
+            base=be.core.min(base,p.y)
+            high=be.core.max(high,p.y)
+            x+=metres(b,i)
+            z+=metres(b,i+4)
+            ring.push(p)
+            i+=8
+        }
+        let storey:f32 = match style { .Church => 8.5, .Shed => 7.5, .Shop => 3.85, .Hillside => 2.85, _ => 3.1 }
+        let top=high+storey*levels.to_f32()
+        let cap:Vec<be.core.Vec3> = []
+        for _ in 0..count {
+            cap.push(level_at(l.survey(b,i)?,top+short_city(b,i+8).to_f32()*0.01))
+            i+=10
+        }
+        if !l.buildable(ring,style,high-base) { continue }
+        // Ownership uses world metres so that both places load the same tiles.
+        let key=((x/n.to_f32()/64.0).floor()+128.0).to_u64()*256+((z/n.to_f32()/64.0).floor()+128.0).to_u64()
+        let k=groups.get(key) ?? city.blocks.len()
+        if k==city.blocks.len() { groups.insert(key,k); city.blocks.push([])
+            let cell=((key/256-32)/16)*12+(key%256-32)/16
+            let id=batch.get(cell) ?? city.batches.len()
+            if id==city.batches.len() { batch.insert(cell,id); city.batches.push([]) }
+            city.batches[id].push(k)
+            city.owner.push(id)
+            city.centres.push(l.local(be.core.Vec3.new(((key/256).to_f32()-127.5)*64.0,0.0,((key%256).to_f32()-127.5)*64.0)))
+        }
+        city.blocks[k].push(city.lots.len())
+        city.lots.push(Parcel { seed,style,levels,ring,cap,base:base-4.0,top })
+    }
+    city
+}
+
+fn Parcel.tone(p:Parcel) -> f32 {
+    let family:u64 = match p.style { .Tower => 0, .House => 1, .Shop => 2, .Hillside => 3, .Shed => 4, .Church => 5 }
+    let variant = be.core.hash_end(p.seed)%8
+    1.0+(8*family+variant).to_f32()/128.0
+}
+
+/// The skyline material unpacks a constant per face from the normal length.
+/// Lighting uses its unit direction. No extra streams or material runs.
+priv fn wall_face(mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3,top:f32,tone:f32) {
+    let n=be.shape.left(a.sub(b)).normalize().scale(tone)
+    if n.lengthsq()<0.5 { return }
+    let i=m.positions.len().to_u32()
+    for p in [a,level_at(a,top),level_at(b,top),b] {
+        m.positions.push(p)
+        m.normals.push(n)
+    }
+    m.triangle(i,i+1,i+2)
+    m.triangle(i,i+2,i+3)
+}
+
+fn Parcel.volume(p:Parcel,mut m:be.land.Mesh) {
+    let tone=p.tone()
+    for i in 0..p.ring.len() {
+        wall_face(mut m,level_at(p.ring[i],p.base),level_at(p.ring[(i+1)%p.ring.len()],p.base),p.top,tone)
+    }
+    // A four-sided roof at skyline distance needs only one diagonal.
+    if p.ring.len()==4 && p.inset(0.01).len()==4 {
+        let k=m.positions.len().to_u32()
+        for q in p.ring {
+            m.positions.push(level_at(q,p.top))
+            m.normals.push(be.shape.up(tone))
+        }
+        m.triangle(k,k+2,k+1)
+        m.triangle(k,k+3,k+2)
+    } else { p.roof(mut m,tone) }
+}
+
+fn Parcel.roof(p:Parcel,mut m:be.land.Mesh,tone:f32) {
+    for j in 0..p.cap.len()/3 {
+        let a=p.cap[3*j]
+        let b=p.cap[3*j+1]
+        let c=p.cap[3*j+2]
+        let n=b.sub(a).cross(c.sub(a))
+        if be.core.abs(n.y)<0.00001 { continue }
+        let i=m.positions.len().to_u32()
+        let normal=n.normalize().scale(if n.y>0.0 { tone } else { -tone })
+        for q in [a,b,c] { m.positions.push(q); m.normals.push(normal) }
+        if n.y>0.0 { m.triangle(i,i+1,i+2) } else { m.triangle(i,i+2,i+1) }
+    }
+}
+
+fn City.skyline(city:City,ids:[u64],mut mesh:be.land.Mesh) {
+    for i in ids { city.lots[i].volume(mut mesh) }
+}
+
+priv fn facade() -> be.render.Material {
+    be.render.Material.srgb(1.0,0.82,0.76,0.78,0.0).with(.Skyline)
+}
+
+fn city_mesh(m:be.land.Mesh) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let part=be.render.Part { first:0,count:m.indices.len().to_u32(),material:facade() }
+    be.render.Mesh.new(m.positions,m.normals,m.indices,[part],false)?
+}
+
+struct CityView {
+    first:u64 = 0
+    ends:Vec<u32> = []
+    slot:Vec<u64> = []
+    spare:Vec<u64> = []
+    detailed:Vec<bool> = []
+    live:Vec<u64> = []
+    target:Vec<u64> = []
+    pending:Vec<u64> = []
+    centre:be.core.Vec3 = be.shape.xyz(0.0,-50000.0,0.0)
+    used:u64 = 0
+    work:Vec<FitTile> = []
+}
+
+fn City.show(city:City,mut scene:be.render.Scene) -> CityView needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let view=CityView { first:scene.objects.len(), detailed:Vec.filled(city.blocks.len(),false) }
+    view.ends=Vec.filled(city.blocks.len(),0)
+    view.slot=Vec.filled(city.blocks.len(),0)
+    for batch in city.batches {
+        let m=be.land.Mesh {}
+        for tile in batch {
+            city.skyline(city.blocks[tile],mut m)
+            view.ends[tile]=m.indices.len().to_u32()
+        }
+        scene.objects.push(be.render.Object { mesh:city_mesh(m)?,
+            model:be.core.Float4x4.IDENTITY,casts_shadow:false,floor:false })
+    }
+    view
+}
+
+/// Only reconsider the working set after crossing a ten-metre band.
+/// An incumbent keeps a small lead over a similarly distant candidate.
+fn CityView.plan(mut v:CityView,city:City,at:be.core.Vec3) {
+    if at.sub(v.centre).lengthsq()<100.0 { return }
+    v.centre=at
+    let order:Vec<(u64,u64)> = []
+    for i in 0..city.centres.len() {
+        let d=level_at(city.centres[i],at.y).sub(at).lengthsq()
+        if d>380.0*380.0 { continue }
+        order.push(((if v.detailed[i] { d*0.80 } else { d }).to_u64(),i))
+    }
+    order.sort_by_key({ pair => pair.0 })
+    v.target=[]
+    v.pending=[]
+    for (_,i) in order {
+        if v.target.len()>=ACTIVE_LIMIT { break }
+        v.target.push(i)
+        if !v.detailed[i] { v.pending.push(i) }
+    }
+}
+
+struct FitTile {
+    index:u64
+    done:u64 = 0
+    first_far:u64 = 0
+    mesh:be.land.Mesh = be.land.Mesh {}
+}
+
+/// Stop between lots. Keep the current GPU mesh live until the replacement
+/// has uploaded successfully, even after a jump to another viewpoint.
+fn FitTile.build(mut job:FitTile,l:Landscape) -> bool {
+    let ids=l.city.blocks[job.index]
+    let start=job.mesh.indices.len()
+    let first=job.done
+    while job.done<ids.len() && job.done-first<6 && job.mesh.indices.len()-start<18000 {
+        let p=l.city.lots[ids[job.done]]
+        let front=p.front(l)
+        if front!=0 {
+            let ring:Vec<be.core.Vec3> = []
+            for j in 0..p.ring.len() { ring.push(p.ring[(j+front)%p.ring.len()]) }
+            p.ring=move ring
+        }
+        p.middle(mut job.mesh)
+        p.trim(l,mut job.mesh)
+        job.done+=1
+    }
+    if job.done!=ids.len() { return false }
+    job.first_far=job.mesh.normals.len()
+    l.city.transition(ids,mut job.mesh)
+    true
+}
+
+/// Adjacent 64 m meshes share far buffers. Split the index ranges only
+/// where a detailed tile has taken over. The far buffers never move.
+fn CityView.ranges(v:CityView,tiles:[u64]) -> Vec<be.render.Part> {
+    let parts:Vec<be.render.Part> = []
+    let first:u32=0
+    let end:u32=0
+    for i in tiles {
+        if v.detailed[i] {
+            if first<end { parts.push(be.render.Part { first,count:end-first,material:facade() }) }
+            first=v.ends[i]
+        }
+        end=v.ends[i]
+    }
+    if first<end { parts.push(be.render.Part { first,count:end-first,material:facade() }) }
+    parts
+}
+
+fn CityView.replace(mut v:CityView,city:City,i:u64,m:be.land.Mesh,mut scene:be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let active=!m.indices.is_empty()
+    if active {
+        let fresh=city_mesh(m)?
+        if !v.detailed[i] { v.slot[i]=v.spare.pop() ?? scene.objects.len() }
+        let k=v.slot[i]
+        if k==scene.objects.len() {
+            scene.objects.push(be.render.Object { mesh:fresh,model:be.core.Float4x4.IDENTITY,casts_shadow:false,floor:false })
+        } else {
+            scene.objects[k].mesh.free()
+            scene.objects[k].mesh=fresh
+            scene.objects[k].visible=true
+        }
+    } else if v.detailed[i] {
+        scene.objects[v.slot[i]].visible=false
+        v.spare.push(v.slot[i])
+    }
+    if active!=v.detailed[i] {
+        v.detailed[i]=active
+        let id=city.owner[i]
+        let parts=v.ranges(city.batches[id])
+        scene.objects[v.first+id].visible=!parts.is_empty()
+        scene.objects[v.first+id].mesh.parts=parts
+    }
+}
+
+/// The spare draw already contains the far silhouette. A newly ready tile
+/// starts there and trades pixels with the detailed geometry over ten frames.
+fn CityView.follow(mut v:CityView,l:Landscape,at:be.core.Vec3,mut scene:be.render.Scene) -> bool needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    v.plan(l.city,at)
+    let waiting=false
+    for j in 0..v.live.len() {
+        let i=v.live[j]
+        let k=v.slot[i]
+        let old=scene.objects[k].mesh.parts[0].material.base.x
+        let keep=v.target.contains(i)
+        let next=be.core.clamp(old+if keep { 0.1 } else { -0.1 },0.0,1.0)
+        scene.objects[k].mesh.parts[0].material.base.x=next
+        if next<1.0 { waiting=true }
+        if !keep && next==0.0 {
+            v.used-=scene.objects[k].mesh.indices.to_u64()/3
+            v.replace(l.city,i,be.land.Mesh {},mut scene)?
+            v.live[j]=v.live[v.live.len()-1]
+            let _=(try v.live.pop()).ok()
+            return true
+        }
+    }
+    if v.work.is_empty() {
+        if v.pending.is_empty() { return waiting }
+        let i=v.pending[0]
+        v.pending=v.pending[1..].to_vec()
+        if v.detailed[i] { return true }
+        v.work.push(FitTile { index:i })
+    }
+    let i=v.work[0].index
+    if !v.target.contains(i) || v.detailed[i] { v.work=[]; return true }
+    if v.work[0].done<l.city.blocks[i].len() && !v.work[0].build(l) { return true }
+    let cost=v.work[0].mesh.indices.len()/3
+    if v.live.len()>=ACTIVE_LIMIT || v.used+cost>DETAIL_LIMIT {
+        for id in v.live { if !v.target.contains(id) { return true } }
+        // A closer request can displace an expensive distant tile.
+        let rank=v.target.len()
+        for j in 0..v.target.len() {
+            if v.target[j]==i { rank=j }
+        }
+        for j in 0..v.target.len() {
+            let r=v.target.len()-j-1
+            if r<=rank { break }
+            if v.detailed[v.target[r]] {
+                v.target[r]=l.city.blocks.len()
+                return true
+            }
+        }
+        v.work=[]
+        return true
+    }
+    v.replace(l.city,i,v.work[0].mesh,mut scene)?
+    scene.objects[v.slot[i]].mesh.parts[0].material.base.x=0.0
+    v.used+=cost
+    v.live.push(i)
+    v.work=[]
+    true
+}
+
+/// The river network is smoothed after the OSM bake. Sample the actual
+/// carved banks, including the middle of long facades and the pad interior.
+fn Landscape.buildable(l:Landscape,ring:[be.core.Vec3],style:Style,rise:f32) -> bool {
+    let hill=style==.Hillside
+    if rise>if hill { 4.5 } else { 3.0 } { return false }
+    let lo=ring[0]
+    let hi=ring[0]
+    for i in 0..ring.len() {
+        let a=ring[i]
+        lo=lo.min(a)
+        hi=hi.max(a)
+        let b=ring[(i+1)%ring.len()]
+        let length=level_at(a,b.y).sub(b).length()
+        if be.core.abs(a.y-b.y)>0.14+length*(if hill { 0.53 } else { 0.31 }) { return false }
+        let n=1+(length*0.5).to_u64()
+        for j in 0..n {
+            let q=be.shape.mix(a,b,j.to_f32()/n.to_f32())
+            let w=l.world(q.x,q.z)
+            if l.map.rivers.near(w.x,w.z) is .Some(r) && r.r<r.half+5.5 { return false }
+            if l.map.height(w.x,w.z)<0.9 || l.map.on_site(w.x,w.z) || l.map.ground(w.x,w.z)==.Road { return false }
+        }
+    }
+    let x=lo.x+2.0
+    while x<hi.x {
+        let z=lo.z+2.0
+        while z<hi.z {
+            let w=l.world(x,z)
+            if l.map.rivers.near(w.x,w.z) is .Some(r) && r.r<r.half+4.0 { return false }
+            z+=5.0
+        }
+        x+=5.0
+    }
+    true
+}

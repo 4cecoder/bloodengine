@@ -1,0 +1,185 @@
+/// Waves meeting a beach. One swell (a period and a height from the day's weather) runs in from the open sea. Its crests are the
+/// contours of an arrival time found by solving the eikonal equation |grad T| = 1 / c(depth) over the sea's depth map (fast
+/// sweeping, Zhao 2005), so they slow, bend and turn to the beach by themselves. Height follows Green's law (energy flux of the
+/// group is kept: a ~ sqrt(cg0 / cg)) until a crest is as high as 0.4 of the depth, where it breaks: the front steepens into a
+/// bore, foam trails behind it, and what is left runs up the sand and drains back. Dispersion is Hunt's (1979) approximation to
+/// w^2 = g k tanh(k d). The state is a function of position and time only, so every player sees the same surf.
+namespace be.water
+
+/// A grid of numbers: row by row from (x0, z0), `step` metres apart.
+pub struct Field {
+    pub x0: f32
+    pub z0: f32
+    pub step: f32
+    pub nx: u64
+    pub nz: u64
+    pub data: Vec<f32>
+}
+
+/// Bilinear, with the edges extended.
+pub fn Field.at(f: Field, x: f32, z: f32) -> f32 {
+    let u = be.core.clamp((x - f.x0) / f.step, 0.0, (f.nx - 1).to_f32() - 0.001)
+    let v = be.core.clamp((z - f.z0) / f.step, 0.0, (f.nz - 1).to_f32() - 0.001)
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let (a, b) = (u - i.to_f32(), v - j.to_f32())
+    let k = j * f.nx + i
+    be.core.lerp(be.core.lerp(f.data[k], f.data[k + 1], a), be.core.lerp(f.data[k + f.nx], f.data[k + f.nx + 1], a), b)
+}
+
+/// Every `n`th number each way.
+pub fn Field.coarse(f: Field, n: u64) -> Field {
+    let nx = (f.nx - 1) / n + 1
+    let nz = (f.nz - 1) / n + 1
+    let out: Vec<f32> = Vec.with_capacity(nx * nz)
+    for j in 0..nz { for i in 0..nx { out.push(f.data[j * n * f.nx + i * n]) } }
+    Field { x0: f.x0, z0: f.z0, step: f.step * n.to_f32(), nx, nz, data: out }
+}
+
+/// Wave number from angular frequency and depth (Hunt 1979, a rational fit good to 0.1%).
+pub fn wave_number(omega: f32, depth: f32) -> f32 {
+    let d = be.core.max(depth, 0.02)
+    let y = omega * omega * d / G
+    let kd2 = y * y + y / (1.0 + y * (0.6522 + y * (0.4622 + y * y * y * (0.0864 + 0.0675 * y))))
+    std.f32.sqrt(kd2) / d
+}
+
+/// Phase speed in m/s.
+pub fn phase_speed(omega: f32, depth: f32) -> f32 { omega / wave_number(omega, depth) }
+
+/// Group speed over phase speed: a half in deep water, one in the shallows.
+pub fn group_ratio(omega: f32, depth: f32) -> f32 {
+    let kd = wave_number(omega, depth) * be.core.max(depth, 0.02)
+    let e = be.core.exp(2.0 * be.core.min(kd, 40.0))
+    // sinh(2kd) = (e - 1/e) / 2
+    0.5 * (1.0 + 2.0 * kd / ((e - 1.0 / e) * 0.5))
+}
+
+/// Arrival time of a crest at every point, from the open edge `from_south` of the map. Land that is not a beach is never reached
+/// (a big number), which is how a lagoon is sheltered.
+pub fn arrival(depth: Field, omega: f32) -> Field {
+    let n = depth.nx * depth.nz
+    let big: f32 = 1.0e9
+    let tau: Vec<f32> = Vec.filled(n, big)
+    let slow: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n { slow[i] = depth.step / phase_speed(omega, depth.data[i]) }
+    // The open edge: water on the last row, where the swell comes in.
+    for i in 0..depth.nx { let k = (depth.nz - 1) * depth.nx + i; if depth.data[k] > 2.0 { tau[k] = 0.0 } }
+    // Water that has no open view of the sea (a lagoon, a river's mouth, a cove behind a spit) is not reached by the swell: from
+    // each shallow square, 12 rays of 20 squares must find water for at least 3 of them.
+    let sheltered: Vec<bool> = Vec.filled(n, false)
+    for j in 0..depth.nz {
+        for i in 0..depth.nx {
+            let k = j * depth.nx + i
+            if depth.data[k] > 6.0 || depth.data[k] < -1.5 { continue }
+            let open = 0u64
+            for a in 0..12u64 {
+                let ang = be.core.TAU * a.to_f32() / 12.0
+                let (dx, dz) = (be.core.cos(ang), be.core.sin(ang))
+                let clear = true
+                for r in 1..21u64 {
+                    let x = (i.to_f32() + dx * r.to_f32()).round()
+                    let z = (j.to_f32() + dz * r.to_f32()).round()
+                    if x < 0.0 || z < 0.0 || x >= depth.nx.to_f32() || z >= depth.nz.to_f32() { break }
+                    if depth.data[z.to_u64() * depth.nx + x.to_u64()] < 0.0 { clear = false; break }
+                }
+                if clear { open += 1 }
+            }
+            if open < 3 { sheltered[k] = true }
+        }
+    }
+    for sweep in 0..8u64 {
+        let rev_x = sweep % 2 == 1
+        let rev_z = (sweep / 2) % 2 == 1
+        for jj in 0..depth.nz {
+            let j = if rev_z { depth.nz - 1 - jj } else { jj }
+            for ii in 0..depth.nx {
+                let i = if rev_x { depth.nx - 1 - ii } else { ii }
+                let k = j * depth.nx + i
+                // A beach is passable down to 1.5 m above the water, which takes the swash, rock and dry land are not.
+                if depth.data[k] < -1.5 || sheltered[k] { continue }
+                let a = if i > 0 { tau[k - 1] } else { big }
+                if i + 1 < depth.nx && tau[k + 1] < a { a = tau[k + 1] }
+                let b = if j > 0 { tau[k - depth.nx] } else { big }
+                if j + 1 < depth.nz && tau[k + depth.nx] < b { b = tau[k + depth.nx] }
+                let lo = be.core.min(a, b)
+                if lo >= big { continue }
+                let f = slow[k]
+                let t = if be.core.abs(a - b) >= f { lo + f } else { 0.5 * (a + b + std.f32.sqrt(2.0 * f * f - (a - b) * (a - b))) }
+                if t < tau[k] { tau[k] = t }
+            }
+        }
+    }
+    Field { x0: depth.x0, z0: depth.z0, step: depth.step, nx: depth.nx, nz: depth.nz, data: tau }
+}
+
+/// The swell of a day.
+@derive(Copy)
+pub struct Swell {
+    /// Height of the crest above the mean level in deep water, metres.
+    pub amp: f32
+    pub omega: f32
+    pub seed: u64
+}
+
+/// 0.35 to 0.9 m amplitude from the day; the period (8 to 12 s) belongs to the seed alone, since the arrival map depends on it.
+pub fn swell_of(seed: u64, day: u64) -> Swell {
+    Swell { amp: 0.35 + 0.55 * unit(seed, day, 11), omega: be.core.TAU / (8.0 + 4.0 * unit(seed, 0, 12)), seed }
+}
+
+/// A wave's shape as a function of where it is in its cycle, 0 to 1 with the crest at 0: a smooth ramp up and a longer fall, the
+/// ramp shorter the nearer it is to breaking (`front` is the share of the cycle the rise takes). Mean zero. Returns -1 to 1.
+pub fn crest(u: f32, front: f32) -> f32 {
+    let v = if u < 1.0 - front { 1.0 - be.core.smoothstep(0.0, 1.0, u / (1.0 - front)) } else { be.core.smoothstep(0.0, 1.0, (u - (1.0 - front)) / front) }
+    2.0 * v - 1.0
+}
+
+/// Four phases, radians, that make this day's swell crooked in its own way.
+pub fn Swell.phases(s: Swell) -> (f32, f32, f32, f32) {
+    (be.core.TAU * unit(s.seed, 21, 0), be.core.TAU * unit(s.seed, 22, 0), be.core.TAU * unit(s.seed, 23, 0), be.core.TAU * unit(s.seed, 24, 0))
+}
+
+/// What the surf does at a point.
+@derive(Copy)
+pub struct Surf {
+    /// Height of the surface above the mean level, metres.
+    pub eta: f32
+    /// 0 to 1: how far the wave there has begun to break.
+    pub breaking: f32
+    /// 0 to 1: foam left behind a breaking crest.
+    pub foam: f32
+    /// The run-up of water over the sand, metres above the mean level (0 where there's none).
+    pub swash: f32
+    pub phase: f32
+}
+
+/// The swell at (x, z) at time t, given the depth there and the arrival time of its crests.
+pub fn Swell.at(s: Swell, x: f32, z: f32, t: f32, depth: f32, arrival: f32) -> Surf {
+    // The card samples arrival times bilinearly, so the share of sheltered cells (1e9) fades the swell: the same here.
+    let reach = 1.0 - be.core.smoothstep(0.01, 0.5, arrival * 1.0e-9)
+    if reach <= 0.0 { return Surf { eta: 0.0, breaking: 0.0, foam: 0.0, swash: 0.0, phase: 0.0 } }
+    let arrival = be.core.min(arrival, 5.0e4)
+    let deep = 200.0
+    let d = be.core.max(depth, 0.02)
+    // Green's law with the group speed ratio: the group carries a constant energy flux.
+    let shoal = std.f32.sqrt((0.5 * phase_speed(s.omega, deep)) / (group_ratio(s.omega, d) * phase_speed(s.omega, d)))
+    // Crests in sets, and a little crooked along the shore. Sums of sines, so that the card can do the same sums.
+    let (pa, pb, pc, pd) = s.phases()
+    let wobble = 0.3 * (0.6 * be.core.sin(0.0061 * x + 0.0043 * z + pa) + 0.4 * be.core.sin(-0.0037 * x + 0.0071 * z + pb))
+    let cycle = (t - arrival) * s.omega / be.core.TAU + wobble
+    let set = 0.72 + 0.28 * be.core.sin((t - arrival) * s.omega / 6.0 + 6.0 * (0.6 * be.core.sin(0.0021 * x + 0.0017 * z + pc) + 0.4 * be.core.sin(-0.0013 * x + 0.0023 * z + pd)))
+    let a0 = s.amp * reach * set * shoal
+    let limit = 0.4 * d
+    let ratio = a0 / be.core.max(limit, 0.02)
+    let breaking = be.core.smoothstep(0.55, 1.0, ratio) * be.core.smoothstep(0.0, 0.1, depth)
+    let a = be.core.min(a0, limit) * be.core.smoothstep(0.0, 0.15, depth)
+    let u = be.core.frac(cycle)
+    let eta = a * crest(u, be.core.lerp(0.5, 0.12, breaking))
+    let foam = breaking * be.core.exp(-u * 5.0)
+    // The run-up: a bore that arrives with each crest, climbs and drains back.
+    let reach = be.core.smoothstep(1.4, 0.25, depth)
+    let run = (0.18 + 0.5 * a0) * reach
+    let tongue = if u < 0.92 { (1.0 - u / 0.92) * (1.0 - u / 0.92) } else { be.core.smoothstep(0.92, 1.0, u) }
+    Surf { eta, breaking, foam, swash: run * tongue, phase: u }
+}
+

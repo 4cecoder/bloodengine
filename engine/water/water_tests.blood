@@ -1,0 +1,78 @@
+namespace be.water.tests
+
+test "the waves carry the energy of the spectrum and the sea is as high as the wind says" {
+    // A fully developed sea at 12 m/s: Hs is 0.0246 U^2 = 3.5 m for Pierson and Moskowitz, and JONSWAP peaks higher.
+    let b = be.water.bank(7, 12.0, 0.0, 1.0e7, 40, 24)
+    let hs = 4.0 * std.f32.sqrt(b.variance())
+    assert hs > 3.0 && hs < 5.2
+    // The sum matches the spectrum integrated over the same band.
+    let (wp, alpha) = be.water.peak(12.0, 1.0e7)
+    let total: f32 = 0.0
+    let w = 0.62 * wp
+    while w < 14.0 { total += be.water.jonswap(w, wp, alpha) * 0.001; w += 0.001 }
+    assert be.core.abs(b.variance() - total) < 0.2 * total
+    // Calm air makes small waves; the same seed gives the same waves.
+    let calm = be.water.bank(7, 3.0, 0.0, 1.0e5, 40, 24)
+    assert calm.variance() < b.variance() * 0.1
+    let again = be.water.bank(7, 12.0, 0.0, 1.0e7, 40, 24)
+    assert again.waves[5].kx == b.waves[5].kx && again.waves[39].phase == b.waves[39].phase
+}
+
+test "the surface a boat feels is the one that is drawn: undoing the carry lands on the same point" {
+    let b = be.water.bank(3, 8.0, 0.4, 5.0e4, 24, 16)
+    for i in 0..40 {
+        let x = i.to_f32() * 13.7 - 200.0
+        let z = i.to_f32() * 7.1
+        let h = b.height(x, z, 12.5, 30.0)
+        let (x0, z0) = (x, z)
+        for _ in 0..8 { let l = b.lift(x0, z0, 12.5, 30.0); x0 = x - l.dx; z0 = z - l.dz }
+        let l = b.lift(x0, z0, 12.5, 30.0)
+        assert be.core.abs(x0 + l.dx - x) < 0.002 && be.core.abs(z0 + l.dz - z) < 0.002
+        assert be.core.abs(l.dy - h) < 0.02
+    }
+}
+
+test "waves die out in the shallows and on land, and the Jacobian is 1 on a flat sea" {
+    let b = be.water.bank(3, 10.0, 0.0, 5.0e4, 24, 16)
+    assert b.lift(5.0, 5.0, 1.0, -0.5).dy == 0.0
+    assert be.core.abs(b.lift(5.0, 5.0, 1.0, 60.0).dy) > 0.0
+    let flat = be.water.Bank {}
+    assert flat.lift(1.0, 2.0, 3.0, 20.0).jacobian == 1.0
+}
+
+test "Hunt's wave number matches deep and shallow water, and the group slows into the shallows" {
+    let w = 0.7
+    // Deep: k = w^2 / g. Shallow: c = sqrt(g d).
+    assert be.core.abs(be.water.wave_number(w, 500.0) - w * w / be.water.G) < 0.0005
+    assert be.core.abs(be.water.phase_speed(w, 0.3) - std.f32.sqrt(be.water.G * 0.3)) < 0.05
+    assert be.water.group_ratio(w, 500.0) < 0.52 && be.water.group_ratio(w, 0.3) > 0.98
+}
+
+test "crests arrive later on the beach side, the swell grows shoaling and breaks at 0.4 of the depth" {
+    // A uniform slope: depth falls from 20 m at the open edge (last row) to -0.5 m, 1 in 50, over 41 rows of 25 m.
+    let nx: u64 = 6
+    let nz: u64 = 41
+    let data: Vec<f32> = []
+    for j in 0..nz { for _ in 0..nx { data.push(20.0 - 0.5 * (nz - 1 - j).to_f32() * 0.0 - (nz - 1 - j).to_f32() * 0.5) } }
+    let depth = be.water.Field { x0: 0.0, z0: 0.0, step: 25.0, nx, nz, data }
+    let s = be.water.Swell { amp: 0.6, omega: 0.65, seed: 5 }
+    let tau = be.water.arrival(depth, s.omega)
+    // Time grows going shorewards (smaller row index), and slower than in deep water.
+    assert tau.at(50.0, 25.0 * 40.0) < 0.1
+    assert tau.at(50.0, 25.0 * 30.0) > 0.0
+    assert tau.at(50.0, 25.0 * 5.0) > tau.at(50.0, 25.0 * 20.0)
+    // Far out the wave is at its deep-water height, near the beach it breaks and is limited by the depth.
+    let far = s.at(50.0, 1000.0, 10.0, 20.0, tau.at(50.0, 1000.0))
+    assert far.breaking == 0.0
+    let broke = false
+    for k in 0..400 {
+        let t = 100.0 + k.to_f32() * 0.1
+        let near = s.at(50.0, 25.0 * 2.0, t, depth.at(50.0, 25.0 * 2.0), tau.at(50.0, 25.0 * 2.0))
+        assert near.eta <= 0.4 * 1.0 + 0.001
+        if near.breaking > 0.5 { broke = true }
+    }
+    assert broke
+    // Dry land and sheltered water get nothing.
+    let lagoon = s.at(0.0, 0.0, 5.0, 2.0, 1.0e9)
+    assert lagoon.eta == 0.0 && lagoon.swash == 0.0
+}

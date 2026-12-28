@@ -1,0 +1,115 @@
+/// adapted from Bloodshot, MIT, src/sim/fracture/cleave.blood
+/// adapted from Bloodshot, MIT, src/sim/fracture/ceramic.blood
+/// adapted from Bloodshot, MIT, src/sim/rigid/solver.blood
+namespace be.props
+
+priv fn noise(i:u64) -> f32 {
+    let z=(i+1813).wrapping_mul(0x9e3779b97f4a7c15)
+    z=(z^(z>>30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z=(z^(z>>27)).wrapping_mul(0x94d049bb133111eb)
+    ((z^(z>>31))>>40).to_f32()/16777216.0
+}
+
+priv fn signed(i:u64) -> f32 { 2.0*noise(i)-1.0 }
+
+priv fn thrust(i:u64, small:f32, y:f32, escape:f32) -> (f32,f32) {
+    let k=9371+i*97
+    let boost=if y>0.0 { 10.89*escape } else { 4.297*escape }
+    let speed=5.147+5.668*noise(k+5)+boost+5.114*small*noise(k+6)
+    let drop=7.79*be.core.saturate(1.7*y-0.316)
+    let lift=1.016+4.276*signed(k+7)+2.949*small-drop
+    (speed,lift)
+}
+
+test "ceramic ejection agrees with Bloodshot thrust sample three" {
+    let (speed,lift) = thrust(3,1.0,0.0,1.0)
+    assert be.core.abs(speed-11.248642)<0.00001 && be.core.abs(lift-0.41478443)<0.00001
+}
+
+/// Elastic strain energy at failure, sigma squared over twice E, for the loaded part of the stock.
+pub fn threshold(s: Spec) -> f32 {
+    let m = be.place.properties(s.stuff)
+    let fraction: f32 = match m.failure {
+        .Splinter => 0.042
+        .Shatter => 0.12
+        .Chip => 0.16
+        .Crumble => 0.22
+        _ => return 1.0e30
+    }
+    500.0*m.mpa*m.mpa/m.gpa*s.size.x*s.size.y*s.size.z*s.fill*fraction
+}
+
+priv fn velocity(r: Room, body: u64, arm: be.core.Vec3) -> be.core.Vec3 {
+    if body >= r.loaded.len() { return be.core.Vec3.ZERO }
+    let item = r.items[r.loaded[body]]
+    item.v.add(item.spin.cross(arm))
+}
+
+@derive(Copy)
+struct Hit { a: u64, b: u64, speed: f32, impulse: f32, at: be.core.Vec3 }
+
+fn Room.hits(r: Room) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    for c in r.solver.contacts {
+        if !c.live || c.manifold.point_count == 0 || c.set_index != be.physics.SET_AWAKE { continue }
+        let j: f32 = 0.0
+        let speed: f32 = 0.0
+        for i in 0..c.manifold.point_count {
+            let p = c.manifold.points[i]
+            j += p.total_normal_impulse
+            let relative = velocity(r,c.body_a,p.anchor_a).sub(velocity(r,c.body_b,p.anchor_b))
+            speed = be.core.max(speed,relative.dot(c.manifold.normal))
+        }
+        if speed < 0.24 || j < 0.0001 { continue }
+        let at = r.solver.body_position(c.body_a).add(c.manifold.points[0].anchor_a)
+        hits.push(Hit { a:c.body_a,b:c.body_b,speed,impulse:j,at })
+    }
+    hits
+}
+
+fn Room.fracture(mut r: Room,hit: Hit) {
+    for body in [hit.a,hit.b] {
+        if body >= r.loaded.len() { continue }
+        let id = r.loaded[body]
+        if r.items[id].broken || r.items[id].kind == .Piece { continue }
+        let s = r.items[id].spec
+        let energy = 0.5*hit.speed*be.core.min(hit.impulse,s.mass()*hit.speed)
+        if energy < threshold(s) { continue }
+        r.unlink(id)
+        r.items[id].broken = true
+        r.items[id].awake = false
+        let at = r.items[id].at
+        let q = r.items[id].q
+        let v = r.items[id].v
+        r.items[id].v = be.core.Vec3.ZERO
+        r.items[id].spin = be.core.Vec3.ZERO
+        // Split along the grain for long splinters, into thin flakes for plaster.
+        let failure = be.place.properties(s.stuff).failure
+        let (nx,ny,nz) = match failure {
+            .Splinter => (1u64,2u64,3u64)
+            .Crumble => (3u64,2u64,1u64)
+            .Shatter => (2u64,3u64,2u64)
+            _ => (2u64,2u64,2u64)
+        }
+        let cell = be.core.Vec3.new(s.size.x/nx.to_f32(),s.size.y/ny.to_f32(),s.size.z/nz.to_f32())
+        for n in 0..nx*ny*nz {
+            let j = id*37+n
+            let offset = be.core.Vec3.new((n%nx).to_f32()+0.5,((n/nx)%ny).to_f32()+0.5,(n/(nx*ny)).to_f32()+0.5)
+            let local = be.core.Vec3.new(offset.x*cell.x,offset.y*cell.y,offset.z*cell.z).sub(s.size.scale(0.5))
+            let centre = at.add(q.rotate(local))
+            let radial = centre.sub(hit.at).normalize()
+            let (speed,lift) = thrust(j,be.core.saturate(1.381-1.246*cell.length()),radial.y,be.core.saturate(1.0-local.length()))
+            let size = cell.scale(0.94)
+            let piece = Spec { size,stuff:s.stuff,fill:s.fill/(0.94*0.94*0.94),wheels:false }
+            let kick = radial.scale(speed).add(UP.scale(lift)).scale(0.017*be.core.min(10.0,hit.speed))
+            let spin = be.core.Vec3.new(signed(j+8),signed(j+9),signed(j+10)).scale(9.0)
+            let child = r.items.len()
+            r.items.push(Item { name:"piece.$id.$n",kind:.Piece,spec:piece,at:centre,q,v:v.add(kick),spin })
+            r.insert(child)
+            r.wake(child)
+        }
+        let remaining: Vec<u64> = []
+        for i in r.live { if i != id { remaining.push(i) } }
+        r.live = remaining
+    }
+}

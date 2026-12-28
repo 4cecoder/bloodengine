@@ -1,0 +1,162 @@
+/// adapted from Bloodshot, MIT, src/geometry/mesh/mesh3d_bevel.blood
+/// adapted from Bloodshot, MIT, src/geometry/mesh/mesh3d_extrude.blood
+namespace town
+
+/// Bloodshot's bevel_sector_corner in the horizontal plane. Reject an inset
+/// reaching across another edge instead of splitting a surveyed footprint.
+fn Parcel.inset(p:Parcel,width:f32) -> Vec<be.core.Vec3> {
+    let out:Vec<be.core.Vec3> = []
+    let n=p.ring.len()
+    for i in 0..n {
+        let v=level_at(p.ring[i],0.0)
+        let a=v.sub(level_at(p.ring[(i+n-1)%n],0.0))
+        let b=level_at(p.ring[(i+1)%n],0.0).sub(v)
+        if a.cross(b).y>=0.0 { return [] }
+        let inward=be.shape.left(a).normalize()
+        let bis=inward.add(be.shape.left(b).normalize()).normalize()
+        let shift=width/be.core.max(bis.dot(inward),0.25)
+        if shift>0.42*be.core.min(a.length(),b.length()) { return [] }
+        out.push(v.add(bis.scale(shift)))
+    }
+    for i in 0..n {
+        let a=level_at(p.ring[i],0.0)
+        let b=level_at(p.ring[(i+1)%n],0.0)
+        let normal=be.shape.left(b.sub(a)).normalize()
+        for q in out {
+            if q.sub(a).dot(normal)<width-0.005 { return [] }
+        }
+    }
+    out
+}
+
+/// push_ring_strip with Y up and a face palette in place of UVs.
+fn profile_strip(mut m:be.land.Mesh,lo:[be.core.Vec3],y:f32,hi:[be.core.Vec3],top:f32,tone:f32) {
+    for i in 0..lo.len() {
+        let j=(i+1)%lo.len()
+        let a=level_at(lo[i],y)
+        let b=level_at(hi[i],top)
+        let c=level_at(hi[j],top)
+        let d=level_at(lo[j],y)
+        let normal=b.sub(a).cross(c.sub(a)).normalize().scale(tone)
+        let k=m.positions.len().to_u32()
+        for q in [a,b,c,d] { m.positions.push(q); m.normals.push(normal) }
+        m.triangle(k,k+1,k+2)
+        m.triangle(k,k+2,k+3)
+    }
+}
+
+/// Three plans in each family. Wide ribbon-window slabs alternate with
+/// balcony towers. The commercial strip also supplies courtyard schools.
+fn Parcel.form(p:Parcel) -> u64 {
+    match p.style {
+        .Tower => if p.seed%6<3 { 0 } else { 1 }
+        .House => 2
+        .Hillside => 3
+        .Shop => if p.seed%6<3 { 4 } else { 5 }
+        .Shed => 6
+        .Church => 7
+    }
+}
+
+fn Parcel.recess(p:Parcel) -> f32 {
+    let depth:[f32;8] = [1.05,0.69,0.78,0.24,0.92,1.31,0.38,0.57]
+    depth[p.form()]+0.11*(p.seed%3).to_f32()
+}
+
+fn Parcel.middle(p:Parcel,mut m:be.land.Mesh) {
+    let core=p.inset(p.recess())
+    if core.is_empty() { p.volume(mut m); return }
+    let kind=p.form()
+    let v=(p.seed%3).to_f32()
+    let tone=p.tone()
+    let plain:f32=1.0+(33.0+v)/128.0
+    let sill=p.top-(p.levels.to_f32()*(if kind==3 { 2.85 } else if kind==6 { 7.5 } else if kind==7 { 8.5 } else if kind>=4 { 3.85 } else { 3.1 }))
+    let plinth=be.core.max(p.base+0.2,sill+0.18)
+    profile_strip(mut m,core,p.base,core,plinth,plain)
+    let cornice=p.top-(0.18+0.07*v)
+    let start=plinth
+    if kind<=1 && p.levels>3 {
+        let lobby=sill+3.1
+        start=lobby+3.1
+        profile_strip(mut m,core,plinth,core,lobby,plain)
+        profile_strip(mut m,core,lobby,p.ring,lobby,plain)
+        profile_strip(mut m,p.ring,lobby,p.ring,start,tone)
+        profile_strip(mut m,p.ring,start,core,start,plain)
+    }
+    if kind==3 && p.levels>1 {
+        // One unfinished storey above a wider brick base.
+        let deck=p.top-2.85
+        profile_strip(mut m,p.ring,p.base,p.ring,deck,tone)
+        profile_strip(mut m,p.ring,deck,core,deck,plain)
+        start=deck
+    }
+    profile_strip(mut m,core,start,core,cornice,tone)
+    profile_strip(mut m,core,cornice,p.ring,cornice,plain)
+    profile_strip(mut m,p.ring,cornice,p.ring,p.top,plain)
+    p.roof(mut m,tone)
+    let a=core[0]
+    let b=core[1]
+    let axis=b.sub(a).normalize()
+    let out=be.shape.left(axis).scale(-1.0)
+    let width=b.sub(a).length()
+    let mid=a.add(b).scale(0.5)
+    if kind<=1 {
+        for floor in 1..p.levels {
+            let y=p.top-floor.to_f32()*3.1
+            if y<start+0.5 { continue }
+            // The older slabs have continuous horizontal sun shades.
+            let span=if kind==1 { 0.98 } else { 0.58+v*0.16 }
+            let depth=if kind==1 { 0.43 } else { p.recess() }
+            for edge in [0u64,core.len()/2] {
+                let u=core[edge]
+                let w=core[(edge+1)%core.len()]
+                let d=w.sub(u)
+                let normal=be.shape.left(d).normalize().scale(-depth)
+                let centre=level_at(u.add(w).scale(0.5),y)
+                panel(mut m,centre.add(normal.scale(0.5)),d.scale(span*0.5),normal.scale(0.5),plain)
+                panel(mut m,centre.add(normal).add(be.shape.up(0.12)),be.shape.up(0.12),d.scale(span*0.5),plain)
+            }
+        }
+    } else if kind==2 || kind==4 || kind==5 {
+        // Veranda, shop awning, or the shaded gallery of a school.
+        let h=plinth+if kind==2 { 2.34 } else { 2.95 }
+        let span=if kind==2 { 0.69 } else { 0.98 }
+        let depth=p.recess()*0.88
+        panel(mut m,level_at(mid.add(out.scale(depth*0.5)),h),axis.scale(width*span*0.5),out.scale(depth*0.5),plain)
+        panel(mut m,level_at(mid.add(out.scale(depth)),h-0.12),be.shape.up(0.12),axis.scale(width*span*0.5),if kind==4 { 1.08 } else { plain })
+        let count=if kind==5 { 6u64 } else { 2 }
+        for j in 0..count {
+            let q=mid.add(axis.scale(width*span*(j.to_f32()/(count-1).to_f32()-0.5))).add(out.scale(depth-0.1))
+            panel(mut m,level_at(q,(p.base+h)*0.5),be.shape.up((h-p.base)*0.5),axis.scale(0.105),plain)
+        }
+    } else if kind==7 || kind==6 {
+        let w=be.core.min(width*0.36,if kind==7 { 1.2 } else { 3.0 })
+        let centre=if kind==7 { be.shape.mix(a,b,0.22) } else { mid }
+        let h=if kind==7 { p.top+3.4+v } else { plinth+4.5+v*0.4 }
+        let tower:Vec<be.core.Vec3> = []
+        for (u,z) in [(-1.0f32,0.0f32),(1.0,0.0),(1.0,1.0),(-1.0,1.0)] {
+            tower.push(centre.add(axis.scale(u*w)).add(out.scale(p.recess()*0.85-z*0.35)))
+        }
+        profile_strip(mut m,tower,if kind==7 { plinth } else { h-0.55 },tower,h,plain)
+        panel(mut m,level_at(centre.add(out.scale(p.recess()*0.85-0.175)),h),axis.scale(w),out.scale(0.175),plain)
+    }
+}
+
+fn panel(mut m:be.land.Mesh,p:be.core.Vec3,u:be.core.Vec3,v:be.core.Vec3,tone:f32) {
+    let n=u.cross(v).normalize().scale(tone)
+    let i=m.positions.len().to_u32()
+    for q in [p.sub(u).sub(v),p.add(u).sub(v),p.add(u).add(v),p.sub(u).add(v)] {
+        m.positions.push(q)
+        m.normals.push(n)
+    }
+    m.triangle(i,i+1,i+2)
+    m.triangle(i,i+2,i+3)
+}
+
+fn City.transition(city:City,ids:[u64],mut m:be.land.Mesh) {
+    // Only middle tiles need a second silhouette. The extra factor of two
+    // marks these faces for the complementary dither in the same draw.
+    let first=m.normals.len()
+    city.skyline(ids,mut m)
+    for i in first..m.normals.len() { m.normals[i]=m.normals[i].scale(2.0) }
+}

@@ -1,0 +1,166 @@
+/// Wind waves. A random sea is a sum of sinusoids whose energy follows a spectrum (Tessendorf, "Simulating Ocean Water", 2001, who
+/// draws them on a regular grid of wave vectors and sums them by FFT). Here each sinusoid has a wave vector of its own, so the sum is
+/// evaluated directly: it never repeats, needs no cascades to hide a tile, and the card and the CPU run the same few lines, which
+/// is why the height a boat feels is the height that is drawn. Each is carried sideways at a crest (Gerstner's trochoid, as
+/// Tessendorf's choppy displacement) and where the surface folds on itself (the Jacobian below 0.6) there is foam.
+///
+/// The spectrum is JONSWAP (Hasselmann et al. 1973): S(w) = a g^2 w^-5 exp(-1.25 (wp/w)^4) gamma^r, a and wp from the wind and fetch,
+/// spread over directions by cos^2s (Mitsuyasu et al. 1975, as in Horvath's "Empirical directional wave spectra for computer
+/// graphics", 2015). The Donelan-Banner spread and the finite-depth factor are adapted from Bloodshot, MIT, src/sim/waves/ocean_fft.blood.
+namespace be.water
+
+pub const G: f32 = 9.81
+/// Surface tension over density, m3/s2: it matters below a few centimetres.
+priv const CAPILLARY: f32 = 7.4e-5
+
+@derive(Copy)
+pub struct Wave {
+    pub kx: f32
+    pub kz: f32
+    pub amp: f32
+    pub omega: f32
+    pub phase: f32
+}
+
+/// The waves a wind makes. `big` of them (longer than eight metres) move the surface, the rest only shape its slope.
+pub struct Bank {
+    pub waves: Vec<Wave> = []
+    pub big: u64 = 0
+    /// How far a crest is carried along its direction, 0 for a sine and about 1 for the sharpest.
+    pub choppy: f32 = 1.0
+    pub wind: f32 = 0.0
+    /// Where the waves go, radians from +x towards +z.
+    pub heading: f32 = 0.0
+}
+
+/// A number from 0 to 1 that depends only on the arguments.
+pub fn unit(seed: u64, a: u64, b: u64) -> f32 {
+    let h = be.core.hash_end(be.core.hash_word(be.core.hash_word(be.core.hash_word(be.core.HASH_START, seed), a), b))
+    (h >> 40).to_f32() / 16777216.0
+}
+
+/// Peak angular frequency (rad/s) and Phillips' constant from wind speed at ten metres and the fetch in metres (Hasselmann 1973).
+pub fn peak(wind: f32, fetch: f32) -> (f32, f32) {
+    let u = be.core.max(wind, 1.0)
+    // Past x = g F / U^2 of about 22,000 the sea is fully developed and more fetch adds nothing.
+    let f = be.core.clamp(fetch, 1000.0, 22000.0 * u * u / G)
+    let x = G * f / (u * u)
+    (22.0 * be.core.pow(G * G / (u * f), 0.33333334), 0.076 * be.core.pow(x, -0.22))
+}
+
+/// JONSWAP spectral density, m2 s/rad.
+pub fn jonswap(w: f32, wp: f32, alpha: f32) -> f32 {
+    if w <= 0.0 { return 0.0 }
+    let sigma: f32 = if w <= wp { 0.07 } else { 0.09 }
+    let r = be.core.exp(-(w - wp) * (w - wp) / (2.0 * sigma * sigma * wp * wp))
+    alpha * G * G * be.core.pow(w, -5.0) * be.core.exp(-1.25 * be.core.pow(wp / w, 4.0)) * be.core.pow(3.3, r)
+}
+
+/// The angular frequency of a gravity-capillary wave of wave number k.
+pub fn omega_of(k: f32) -> f32 { std.f32.sqrt(G * k + CAPILLARY * k * k * k) }
+
+/// Builds the waves for a wind: speed in m/s, the direction the waves go, the fetch in metres. `big` and `small` count the waves
+/// of each kind; each frequency band holds two, in different directions drawn from the spread.
+pub fn bank(seed: u64, wind: f32, heading: f32, fetch: f32, big: u64, small: u64) -> Bank {
+    let b = Bank { big, wind, heading, choppy: be.core.clamp(0.55 + 0.05 * wind, 0.6, 1.0) }
+    let (wp, alpha) = peak(wind, fetch)
+    let split = std.f32.sqrt(G * be.core.TAU / 8.0)
+    let lo = 0.62 * wp
+    let hi: f32 = 14.0
+    for kind in 0..2u64 {
+        let count = if kind == 0 { big } else { small }
+        let a = if kind == 0 { lo } else { split }
+        let z = if kind == 0 { split } else { hi }
+        let bands = count / 2
+        let ratio = be.core.pow(z / a, 1.0 / bands.to_f32())
+        for j in 0..bands {
+            let w0 = a * be.core.pow(ratio, j.to_f32() + 0.5 + 0.6 * (unit(seed, kind * 1000 + j, 1) - 0.5))
+            let dw = w0 * (ratio - 1.0) / std.f32.sqrt(ratio)
+            let energy = jonswap(w0, wp, alpha) * dw
+            let beta = be.core.max(donelan_banner_beta(w0 / wp), 1.0e-3)
+            for d in 0..2u64 {
+                // The direction is drawn from the Donelan-Banner spread by inverting its cumulative sum, which is a tanh.
+                let u = (d.to_f32() + unit(seed, kind * 1000 + j, 2 + d)) / 2.0
+                let angle = atanh_f((2.0 * u - 1.0) * tanh_f(beta * be.core.PI)) / beta
+                let k = w0 * w0 / G
+                let dir = heading + angle
+                b.waves.push(Wave { kx: k * be.core.cos(dir), kz: k * be.core.sin(dir), amp: std.f32.sqrt(2.0 * energy * 0.5), omega: omega_of(k),
+                    phase: be.core.TAU * unit(seed, kind * 1000 + j, 5 + d) })
+            }
+        }
+    }
+    b
+}
+
+/// The variance of the surface the waves carry: the sum of amp^2 / 2. Four times its root is the significant wave height.
+pub fn Bank.variance(b: Bank) -> f32 {
+    let v: f32 = 0.0
+    for w in b.waves { v += w.amp * w.amp * 0.5 }
+    v
+}
+
+/// How much of a wave of wave number k still stands in water of this depth: all where the water is deep, and a little ripple
+/// remains in the shallows; none on dry land.
+pub fn standing(k: f32, depth: f32) -> f32 {
+    be.core.smoothstep(0.0, 0.25, depth) * (0.12 + 0.88 * be.core.smoothstep(0.15, 1.4, k * depth))
+}
+
+/// Where a point of the surface that rests at (x, z) is at time t: its displacement east, up and south, and the Jacobian of the
+/// horizontal map (1 for a flat sea, below 0.6 where crests fold into foam). Only the big waves, as the card's vertices do.
+@derive(Copy)
+pub struct Lift { pub dx: f32, pub dy: f32, pub dz: f32, pub jacobian: f32, pub slope_x: f32, pub slope_z: f32 }
+
+pub fn Bank.lift(b: Bank, x: f32, z: f32, t: f32, depth: f32) -> Lift {
+    let (dx, dy, dz): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    let (jxx, jzz, jxz, sx, sz): (f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    for i in 0..b.big {
+        let w = b.waves[i]
+        let k = std.f32.sqrt(w.kx * w.kx + w.kz * w.kz)
+        let a = w.amp * standing(k, depth)
+        let th = w.kx * x + w.kz * z - w.omega * t + w.phase
+        let s = be.core.sin(th)
+        let c = be.core.cos(th)
+        let (ux, uz) = (w.kx / k, w.kz / k)
+        dy += a * c
+        dx += b.choppy * ux * a * s
+        dz += b.choppy * uz * a * s
+        jxx += b.choppy * ux * w.kx * a * c
+        jzz += b.choppy * uz * w.kz * a * c
+        jxz += b.choppy * ux * w.kz * a * c
+        sx -= w.kx * a * s
+        sz -= w.kz * a * s
+    }
+    Lift { dx, dy, dz, jacobian: (1.0 + jxx) * (1.0 + jzz) - jxz * jxz, slope_x: sx, slope_z: sz }
+}
+
+/// The height of the surface above the point (x, z) itself, which is where a boat floats: the rest point is found by undoing the
+/// sideways carry in three steps.
+pub fn Bank.height(b: Bank, x: f32, z: f32, t: f32, depth: f32) -> f32 {
+    let (x0, z0) = (x, z)
+    for _ in 0..4 {
+        let l = b.lift(x0, z0, t, depth)
+        x0 = x - l.dx
+        z0 = z - l.dz
+    }
+    b.lift(x0, z0, t, depth).dy
+}
+
+priv fn tanh_f(x: f32) -> f32 { let e = be.core.exp(2.0 * be.core.clamp(x, -20.0, 20.0)); (e - 1.0) / (e + 1.0) }
+priv fn atanh_f(y: f32) -> f32 { 0.5 * be.core.log((1.0 + y) / (1.0 - y)) }
+
+/// Donelan and Banner (1985): how sharply the spread narrows, from w / wp. Adapted from Bloodshot, MIT, src/sim/waves/ocean_fft.blood.
+priv fn donelan_banner_beta(ratio: f32) -> f32 {
+    if ratio < 0.95 { return 2.61 * be.core.pow(be.core.max(ratio, 1.0e-4), 1.3) }
+    if ratio < 1.6 { return 2.28 * be.core.pow(ratio, -1.3) }
+    be.core.pow(10.0, -0.4 + 0.8393 * be.core.exp(-0.567 * be.core.log(ratio * ratio)))
+}
+
+/// Kitaigorodskii's finite-depth factor of the TMA spectrum (Bouws et al. 1985): 1 in deep water, falling to 0.5 (wh)^2 in shallows.
+/// Adapted from Bloodshot, MIT, src/sim/waves/ocean_fft.blood.
+pub fn kitaigorodskii(w: f32, depth: f32) -> f32 {
+    let wh = w * std.f32.sqrt(be.core.max(depth, 0.0) / G)
+    if wh <= 1.0 { return 0.5 * wh * wh }
+    if wh >= 2.0 { return 1.0 }
+    let d = 2.0 - wh
+    1.0 - 0.5 * d * d
+}

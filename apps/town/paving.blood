@@ -1,0 +1,112 @@
+/// The road and footway polygons meet on identical plan edges, including at
+/// intersections. Only the surrounding tiles acquire heights and GPU buffers.
+namespace town
+
+@derive(Copy)
+struct Paving {
+    x:f32
+    z:f32
+    offset:u64
+    road:u64
+    walk:u64
+}
+
+struct StreetPlan {
+    data:Vec<u8> = []
+    tiles:Vec<Paving> = []
+}
+
+fn street_plan(move b:Vec<u8>) -> StreetPlan fails { be.land.BadMap } {
+    if b.len()<14 || city_word(b,0)!=0x31525453 { fail be.land.BadMap {} }
+    let tiles:Vec<Paving> = []
+    let seen=Vec.filled(48*48,false)
+    let pos:u64=4
+    while pos<b.len() {
+        if b.len()-pos<10 { fail be.land.BadMap {} }
+        let x=b[pos].to_u64()
+        let z=b[pos+1].to_u64()
+        let road=city_word(b,pos+2)
+        let walk=city_word(b,pos+6)
+        pos+=10
+        if x>=48 || z>=48 || seen[x*48+z] || road+walk==0 || (road+walk)*12>b.len()-pos { fail be.land.BadMap {} }
+        seen[x*48+z]=true
+        tiles.push(Paving { x:(x.to_f32()-24.0)*256.0,z:(z.to_f32()-24.0)*256.0,offset:pos,road,walk })
+        pos+=(road+walk)*12
+    }
+    StreetPlan { data:move b, tiles }
+}
+
+fn Paving.point(t:Paving,b:[u8],i:u64) -> be.core.Vec3 {
+    let k=t.offset+4*i
+    be.shape.point(t.x+short_city(b,k).to_f32()*0.02,t.z+short_city(b,k+2).to_f32()*0.02)
+}
+
+fn Paving.mesh(t:Paving,l:Landscape) -> be.land.Mesh {
+    let m=be.land.Mesh {}
+    let corners:Map<u64,u32> = Map.new()
+    for i in 0..(t.road+t.walk)*3 {
+        let foot=i>=t.road*3
+        let key=city_word(l.paving.data,t.offset+i*4)+(if foot { 4294967296 } else { 0 })
+        if (try corners.get(key)).ok() is .Some(id) { m.indices.push(id); continue }
+        let w=t.point(l.paving.data,i)
+        let pos=l.local(w)
+        let y=l.height(pos.x,pos.z)
+        let q=level_at(pos,y+if foot { 0.135 } else { 0.045 })
+        let id=m.positions.len().to_u32()
+        corners.insert(key,id)
+        m.positions.push(q)
+        m.normals.push(l.normal(q,q))
+        m.indices.push(id)
+    }
+    m
+}
+
+fn Paving.object(t:Paving,l:Landscape) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let m=t.mesh(l)
+    let parts:Vec<be.render.Part> = []
+    if t.road>0 { parts.push(be.render.Part { first:0,count:(t.road*3).to_u32(),material:be.render.Material.srgb(0.29,0.30,0.31,0.93,0.0).with(.Asphalt) }) }
+    if t.walk>0 { parts.push(be.render.Part { first:(t.road*3).to_u32(),count:(t.walk*3).to_u32(),material:be.render.Material.srgb(0.63,0.61,0.55,0.87,0.0).with(.Sidewalk) }) }
+    be.render.Object { mesh:be.render.Mesh.new(m.positions,m.normals,m.indices,parts,false)?,model:be.core.Float4x4.IDENTITY,casts_shadow:false,floor:false }
+}
+
+@derive(Copy)
+struct StreetSlot { tile:u64,slot:u64 }
+
+struct StreetView { live:Vec<StreetSlot> = [] }
+
+fn Paving.range(t:Paving,w:be.core.Vec3) -> f32 {
+    let x=be.core.max(0.0,be.core.abs(t.x+128.0-w.x)-128.0)
+    let z=be.core.max(0.0,be.core.abs(t.z+128.0-w.z)-128.0)
+    x*x+z*z
+}
+
+fn StreetView.follow(mut v:StreetView,l:Landscape,p:be.core.Vec3,mut scene:be.render.Scene) -> bool needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let w=l.world(p.x,p.z)
+    let tiles=l.paving.tiles
+    let vacant=v.live.len()
+    for i in 0..v.live.len() {
+        let entry=v.live[i]
+        let seen=tiles[entry.tile].range(w)<420.0*420.0
+        scene.objects[entry.slot].visible=seen
+        if !seen { vacant=i }
+    }
+    let pick=tiles.len()
+    let closest:f32=330.0*330.0
+    for i in 0..tiles.len() {
+        let d=tiles[i].range(w)
+        if d>=closest { continue }
+        for entry in v.live { if entry.tile==i { break } } else { pick=i; closest=d }
+    }
+    if pick==tiles.len() { return false }
+    let fresh=tiles[pick].object(l)?
+    if vacant==v.live.len() {
+        v.live.push(StreetSlot { tile:pick,slot:scene.objects.len() })
+        scene.objects.push(fresh)
+    } else {
+        let slot=v.live[vacant].slot
+        scene.objects[slot].mesh.free()
+        scene.objects[slot]=fresh
+        v.live[vacant].tile=pick
+    }
+    true
+}

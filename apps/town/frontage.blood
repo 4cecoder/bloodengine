@@ -1,0 +1,209 @@
+/// adapted from Bloodshot, MIT, src/geometry/mesh/mesh3d_bevel.blood
+namespace town
+
+/// Bloodshot's bevel_arc_point for an upright edge, with both end points at
+/// the same height. Two chords suffice for the return on a balcony rail.
+fn rail_corner(a:be.core.Vec3,b:be.core.Vec3,corner:be.core.Vec3) -> be.core.Vec3 {
+    let centre=a.add(b).sub(corner)
+    centre.add(a.sub(centre).add(b.sub(centre)).scale(0.70710678))
+}
+
+priv fn rail_path(ring:[be.core.Vec3]) -> Vec<be.core.Vec3> {
+    let path:Vec<be.core.Vec3> = []
+    let n=ring.len()
+    for i in 0..n {
+        let q=ring[i]
+        let a=ring[(i+n-1)%n].sub(q).normalize()
+        let b=ring[(i+1)%n].sub(q).normalize()
+        if be.core.abs(a.dot(b))>0.12 { path.push(q); continue }
+        let u=q.add(a.scale(0.33))
+        let v=q.add(b.scale(0.33))
+        path.push(u)
+        path.push(rail_corner(u,v,q))
+        path.push(v)
+    }
+    path
+}
+
+/// The near palette begins at 48. Its fragments thin out between 125 and 165 m.
+fn finish_tone(id:u64) -> f32 { 1.0+(48+id).to_f32()/128.0 }
+
+fn trim_face(mut m:be.land.Mesh,p:be.core.Vec3,u:be.core.Vec3,v:be.core.Vec3,id:u64) {
+    panel(mut m,p,u,v,finish_tone(id))
+}
+
+priv fn fitting(mut m:be.land.Mesh,p:be.core.Vec3,along:be.core.Vec3,w:f32,h:f32,d:f32,id:u64) {
+    let u=along.scale(w*0.5)
+    let v=be.shape.up(h*0.5)
+    let z=be.shape.left(along).scale(d*0.5)
+    trim_face(mut m,p.sub(z),v,u,id)
+    trim_face(mut m,p.add(z),u,v,id)
+    trim_face(mut m,p.add(u),v,z,id)
+    trim_face(mut m,p.sub(u),z,v,id)
+    trim_face(mut m,p.add(v),z,u,id)
+    trim_face(mut m,p.sub(v),u,z,id)
+}
+
+priv fn Parcel.equipment(p:Parcel,mut m:be.land.Mesh,core:[be.core.Vec3]) {
+    if p.style!=.Tower && p.style!=.Hillside && p.style!=.Shop { return }
+    let centre=be.core.Vec3.ZERO
+    for q in core { centre=centre.add(q) }
+    centre=centre.scale(1.0/core.len().to_f32())
+    for i in 0..core.len() {
+        let along=core[(i+1)%core.len()].sub(core[i]).normalize()
+        if centre.sub(core[i]).dot(be.shape.left(along))<1.45 { return }
+    }
+    // Keep both the coping and service access on the flat roof.
+    if p.style==.Tower && p.seed%3==1 {
+        let axis=core[1].sub(core[0]).normalize()
+        let across=be.shape.left(axis)
+        let clear=true
+        for i in 0..core.len() {
+            let n=be.shape.left(core[(i+1)%core.len()].sub(core[i])).normalize()
+            if centre.sub(core[i]).dot(n)<5.0*be.core.abs(axis.dot(n))+2.6*be.core.abs(across.dot(n))+0.75 { clear=false }
+        }
+        if clear {
+            fitting(mut m,level_at(centre,p.top+0.18),axis,10.0,0.36,5.2,1)
+            trim_face(mut m,level_at(centre,p.top+0.39),across.scale(2.32),axis.scale(4.72),5)
+            return
+        }
+    }
+    let h=if p.style==.Tower { 2.1 } else { 1.05 }
+    let ring:Vec<be.core.Vec3> = []
+    for i in 0..10u64 { ring.push(centre.add(be.shape.axis(i.to_f32()*0.62831853).scale(0.81))) }
+    profile_strip(mut m,ring,p.top,ring,p.top+h,finish_tone(3))
+    let k=m.positions.len().to_u32()
+    for q in ring {
+        m.positions.push(level_at(q,p.top+h))
+        m.normals.push(be.shape.up(finish_tone(3)))
+    }
+    for i in 1..9u32 { m.triangle(k,k+i+1,k+i) }
+}
+
+/// Pick the edge facing the nearest graded road. A short search suffices
+/// for the frontage lots. Prefer a longer usable wall if no road is close.
+fn Parcel.front(p:Parcel,l:Landscape) -> u64 {
+    let best:u64=0
+    let score:f32=1.0e6
+    for i in 0..p.ring.len() {
+        let a=level_at(p.ring[i],0.0)
+        let b=level_at(p.ring[(i+1)%p.ring.len()],0.0)
+        let length=b.sub(a).length()
+        if length<2.6 { continue }
+        let out=be.shape.left(a.sub(b)).normalize()
+        let centre=a.add(b).scale(0.5)
+        let cost=60.0-be.core.min(15.0,length)
+        for step in 1..12u64 {
+            let q=centre.add(out.scale(step.to_f32()*2.5))
+            let w=l.world(q.x,q.z)
+            if l.map.ground(w.x,w.z)==.Road { cost=step.to_f32(); break }
+        }
+        if cost<score { score=cost; best=i }
+    }
+    best
+}
+
+fn Parcel.trim(p:Parcel,l:Landscape,mut m:be.land.Mesh) {
+    let core=p.inset(p.recess())
+    if core.is_empty() { return }
+    p.equipment(mut m,core)
+    let tower=p.style==.Tower
+    let podium=tower && p.levels>3
+    let i:u64=0
+    let j=(i+1)%core.len()
+    let a=core[i]
+    let b=core[j]
+    let axis=b.sub(a).normalize()
+    let out=be.shape.left(axis).scale(-1.0)
+    let c=a.add(b).scale(0.5)
+    if podium {
+        let soffit=p.top-(p.levels-1).to_f32()*3.1
+        for edge in 0..core.len() {
+            let u=core[edge]
+            let v=core[(edge+1)%core.len()]
+            let along=v.sub(u).normalize()
+            let columns=2+2*(v.sub(u).length()/9.0).to_u64()
+            for k in 0..columns {
+                let pos=be.shape.mix(u,v,(k.to_f32()+0.5)/columns.to_f32()).sub(be.shape.left(along).scale(p.recess()-0.32))
+                fitting(mut m,level_at(pos,(soffit+p.base)*0.5),along,0.42,soffit-p.base,0.42,1)
+            }
+        }
+    }
+    let ground=if p.style==.Hillside && p.levels>1 { c.add(out.scale(p.recess())) } else { c }
+    let base=l.height(ground.x,ground.z)
+    let y=be.core.max(base+0.04,be.core.min(base+0.65,p.ring[i].y+0.17))
+    if b.sub(a).length()>2.2 {
+        let bay=p.style==.Shed || p.style==.Shop
+        let w=if bay { be.core.min(b.sub(a).length()*0.7,4.3) } else { 1.45 }
+        // Door leaf, transom, projecting canopy and handle.
+        fitting(mut m,level_at(ground.add(out.scale(0.045)),y+1.09),axis,w,2.18,0.1,0)
+        trim_face(mut m,level_at(ground.add(out.scale(0.11)),y+1.88),be.shape.up(0.19),axis.scale(w*0.43),2)
+        fitting(mut m,level_at(ground.add(out.scale(0.14)),y+1.04).add(axis.scale(0.39*w)),axis,0.045,0.32,0.075,1)
+        fitting(mut m,level_at(ground.add(out.scale(0.24)),y+2.36),axis,w+0.35,0.13,0.59,if bay { 4 } else { 1 })
+        let steps=1+((y-base)/0.18).to_u64()
+        for k in 0..steps {
+            let h=(y-base)*(steps-k).to_f32()/steps.to_f32()
+            let depth=be.core.min(p.recess()/steps.to_f32(),0.28)
+            let pos=ground.add(out.scale((k.to_f32()+0.5)*depth))
+            trim_face(mut m,level_at(pos,base+h),axis.scale(w*0.5),out.scale(depth*0.5),1)
+            trim_face(mut m,level_at(pos.add(out.scale(depth*0.5)),base+h*0.5),be.shape.up(h*0.5),axis.scale(w*0.5),1)
+        }
+        for sign in [-1.0f32,1.0] {
+            let room=(a.sub(b).length()-w)*0.5
+            if room<1.6 { continue }
+            let anchor=ground.add(axis.scale(sign*(room+w)*0.5))
+            let opening:be.place.Opening=match p.seed%3 { 0 => .Fixed, 1 => .Sliding, _ => .Hung }
+            // Keep the actual sash layout. At street distance its visible
+            // front faces suffice, without six faces per narrow bar.
+            for bar in be.place.glazing(opening,be.core.min(room-0.24,2.35),1.32,0.12,p.seed,.Pane) {
+                let centre=anchor.add(axis.scale(bar.at.x)).add(out.scale(0.12-bar.at.z+0.5*bar.size.z))
+                trim_face(mut m,level_at(centre,y+0.86+bar.at.y+bar.size.y*0.5),be.shape.up(bar.size.y*0.5),axis.scale(bar.size.x*0.5),if bar.stuff==.Pane { 2 } else { 1 })
+            }
+            if !podium {
+                let wall=anchor.add(out.scale(p.recess()-0.09))
+                trim_face(mut m,level_at(wall,y+0.18),be.shape.up(0.57),axis.scale(room*0.5),1)
+            }
+        }
+    }
+    if tower {
+        // Alternate continuous blue ribbon glazing with paired balcony doors.
+        for k in 0..p.levels {
+            let level=p.top-(k+1).to_f32()*3.1
+            if level<y+3.2 { continue }
+            let wide=b.sub(a).length()
+            if p.form()==1 {
+                trim_face(mut m,level_at(c.add(out.scale(0.055)),level+1.57),be.shape.up(0.72),axis.scale(wide*0.46),2)
+            } else {
+                for side in [-1.0f32,1.0] {
+                    let centre=c.add(axis.scale(side*wide*0.132)).add(out.scale(0.055))
+                    trim_face(mut m,level_at(centre,level+1.22),be.shape.up(1.08),axis.scale(wide*0.112),2)
+                }
+            }
+        }
+    }
+    if p.form()==0 {
+        let paths:Vec<Vec<be.core.Vec3>> = []
+        for edge in [0u64,core.len()/2] {
+            let u=core[edge]
+            let v=core[(edge+1)%core.len()]
+            let depth=be.shape.left(u.sub(v)).normalize().scale(p.recess()-0.04)
+            let half=v.sub(u).scale(0.29+(p.seed%3).to_f32()*0.08)
+            let mid=u.add(v).scale(0.5)
+            let left=mid.sub(half)
+            let right=mid.add(half)
+            paths.push(rail_path([left.add(depth),right.add(depth),right,left]))
+        }
+        for floor in 1..p.levels {
+            if podium && floor+2>=p.levels { continue }
+            let level=p.top-floor.to_f32()*3.1
+            if level-y>10.0 { continue }
+            for path in paths { profile_strip(mut m,path,level+0.24,path,level+0.91,finish_tone(2)) }
+        }
+    }
+    if b.sub(a).length()>3.6 && p.style!=.Church && p.style!=.Shed {
+        let box_at=be.shape.mix(a,b,0.22).add(out.scale(0.14))
+        let h=p.top-1.02
+        fitting(mut m,level_at(box_at,h),axis,0.83,0.53,0.31,1)
+        trim_face(mut m,level_at(box_at.add(out.scale(0.30)),h),be.shape.up(0.18),axis.scale(0.27),0)
+    }
+}

@@ -135,3 +135,12 @@ watchers, 50 near, 166 mid, 400 far and 384 out, 300 warm-up ticks and five
 consecutive blocks of 200. It does not measure a thousand simultaneous emergencies.
 On this Linux x86-64 machine the release binary measured 1,685 microseconds per
 tick at best and 1,739 microseconds on average.
+
+### Town situations
+
+`situation` selects nearby entrances from a seed and time slot. The town considers
+one draw every 45 seconds when quiet, with four in five draws silent, within
+36 metres on the ground floor. A case in progress suppresses further draws.
+The [town scenes](HARNESS.md) use short fixed care paths and the same urgency
+function. The text demo's task catalogue, save files and procedural surgery
+model remain separate.
