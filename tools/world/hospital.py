@@ -366,9 +366,13 @@ def join(l):
             u = a
             for g0, g1 in cut + [(b, b)]:
                 if g0 > u + EPS:
-                    if 'void' in (ks, kt) and not outer: walls.append((ax, p, u, g0, 1.1, .08))   # a balustrade
+                    inner = kt if ks == 'void' else ks
+                    if 'void' in (ks, kt) and inner in OPEN: walls.append((ax, p, u, g0, 1.1, .08))   # a balustrade
                     else: walls.append((ax, p, u, g0, l.h - .3, .3 if outer else .14))
                     ins = ks if kt in OUTSIDE | {'outside'} else kt
+                    if 'void' in (ks, kt) and inner == 'office':       # they look down into the hall
+                        n = int((g0 - u) // 3.0)
+                        for i in range(n): windows.append((ax, p, u + (g0 - u) / n * (i + .5), 2.2, .9, 1.8))
                     if outer and ins not in ('stairs', 'lift', 'shaft', 'plant', 'theatre', 'mri', 'ct', 'xray', 'toilet', 'cath', 'closet', 'store', 'trauma'):
                         glass = ins in OPEN | {'gym', 'void'}
                         n = int((g0 - u) // (3.0 if glass else 3.4)) or (1 if g0 - u > 2.2 else 0)

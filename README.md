@@ -30,7 +30,7 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `engine/life` | What makes people seem alive: moods, blinks, breathing, small eye movements, walk to sprint |
 | `engine/mind` | What people know, want, decide and say, alone and in teams; partly done: see [docs/MIND.md](docs/MIND.md) |
 | `engine/crowd` | Many people at once, skinned on the graphics card; partly done: see [docs/CROWD.md](docs/CROWD.md) |
-| `engine/place` | Buildings in 3D from a text file, storey on storey, and walking about in them |
+| `engine/place` | Buildings in 3D from a text file, storey on storey, with [doors, windows, blinds and lifts of many kinds](docs/BUILDING.md), and walking about in them |
 | `engine/light` | Sun, sky and lamps in real units, light that bounces through a building's rooms, and a path tracer to check them by: see [docs/LIGHTING.md](docs/LIGHTING.md) |
 | `engine/land` | The real land of Barra da Tijuca: heights, rock, forest, streams, bridges and water pipes: see [docs/LAND.md](docs/LAND.md) |
 | `engine/trees` | 406 kinds of tree, grown from a seed exactly as TreeGen grows them: see [docs/TREES.md](docs/TREES.md) |

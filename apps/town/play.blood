@@ -2,48 +2,15 @@
 /// no pictures and no clock here, so that a keyboard and a script drive the same thing.
 namespace town
 
-/// A leaf, the lift it belongs to, how it stands, and the seconds since someone opened it.
-struct Door { leaf: be.place.Leaf, car: Option<u64>, now: be.place.Swing, since: f32 }
+/// A leaf, the lift and stop it belongs to, how it stands, and the seconds since someone opened it.
+struct Door { leaf: be.place.Leaf, car: Option<(u64, u64)>, now: be.place.Swing, since: f32 }
 
-@derive(Copy)
-struct Car { shaft: be.place.Box2, y: f32, goal: f32 }
-
-priv const LIFT_SPEED: f32 = 2.0
-
-/// A car for every lift shaft that starts on the ground.
-priv fn lifts(s: be.place.Storey) -> Vec<Car> {
-    let out: Vec<Car> = []
-    for r in s.place.rooms { if r.kind == "lift" { out.push(Car { shaft: be.place.bounds(r), y: s.floor, goal: s.floor }) } }
-    out
-}
-
-/// Which lift a door belongs to.
-priv fn car_of(cars: [Car], p: be.mind.Place, door: u64) -> Option<u64> {
-    let d = p.doors[door]
-    for r in [d.a, d.b] {
-        if p.rooms[r.to_u64()].kind != "lift" { continue }
-        let b = be.place.bounds(p.rooms[r.to_u64()])
-        for i in 0..cars.len() { if be.core.abs(cars[i].shaft.x0 - b.x0) < 0.1 && be.core.abs(cars[i].shaft.y0 - b.y0) < 0.1 { return .Some(i) } }
-    }
+/// Which lift a door belongs to, and which of its stops.
+priv fn car_of(cars: [be.place.Lift], l: be.place.Leaf) -> Option<(u64, u64)> {
+    if l.make != .Lift { return .None }
+    for i in 0..cars.len() { for k in 0..cars[i].stops.len() { if cars[i].stops[k].door == l.name { return .Some((i, k)) } } }
     .None
 }
-
-priv fn holds(b: be.place.Box2, p: be.core.Vec3) -> bool { p.x > b.x0 && p.x < b.x1 && p.z > b.y0 && p.z < b.y1 }
-
-/// A lift car's floor, roof, and sides, about its shaft's middle.
-fn car_blocks(b: be.place.Box2) -> Vec<be.place.Block> {
-    let w = b.x1 - b.x0 - 0.2
-    let d = b.y1 - b.y0 - 0.2
-    let out: Vec<be.place.Block> = [be.place.block(0.0, -0.07, 0.0, w, 0.1, d, 0.0, .Carpet), be.place.block(0.0, 2.4, 0.0, w, 0.06, d, 0.0, .Lamp)]
-    for s in [-1.0f32, 1.0] {
-        out.push(be.place.block(s * (w * 0.5 - 0.02), 0.03, 0.0, 0.04, 2.4, d, 0.0, .Panel))
-        out.push(be.place.block(s * (w * 0.5 - 0.07), 0.9, 0.0, 0.03, 0.05, d - 0.2, 0.0, .Metal))
-    }
-    out
-}
-
-/// Goes from `a` towards `b` by at most `by`.
-fn towards(a: f32, b: f32, by: f32) -> f32 { a + be.core.clamp(b - a, -by, by) }
 
 /// What a player asks for in one step. Looking is in radians, moving is from -1 to 1.
 @derive(Copy)
@@ -90,7 +57,7 @@ struct Town {
     built: Vec<be.place.Building>
     grounds: be.place.Grounds
     doors: Vec<Door>
-    cars: Vec<Car>
+    cars: Vec<be.place.Lift>
     ground: be.place.Ground
 }
 
@@ -100,14 +67,14 @@ fn Town.read(place: str, grounds: str, last: str) -> Town fails { be.mind.PlaceE
     let built: Vec<be.place.Building> = []
     let solids: Vec<be.place.Block> = []
     let doors: Vec<Door> = []
-    let cars = lifts(all[0])
+    let cars = be.place.lifts(all)
     for i in 0..all.len() {
         let b = be.place.build_storey(all, i)
         // Linings and frames are too thin to matter.
-        for k in b.blocks { if be.core.min(k.size.x, k.size.z) >= 0.05 { solids.push(k) } }
+        for k in b.blocks { if be.core.min(k.size.x, k.size.z) >= 0.05 || k.stuff == .Pane { solids.push(k) } }
         for k in b.floors { solids.push(k) }
         for k in b.ceilings { if k.size.y > 0.1 { solids.push(k) } }
-        for l in b.leaves { doors.push(Door { leaf: l.clone(), car: car_of(cars, all[i].place, l.door), now: be.place.SHUT, since: 9.0 }) }
+        for l in b.leaves { doors.push(Door { leaf: l.clone(), car: car_of(cars, l), now: l.at_rest(), since: 9.0 }) }
         built.push(b)
         if all[i].name == last { break }
     }
@@ -131,23 +98,40 @@ fn Town.room(t: Town, p: be.core.Vec3) -> str {
     if r == be.mind.NO_ROOM { "" } else { s.rooms[r.to_u64()].name.clone() }
 }
 
-/// The nearest door within reach, both its leaves. A lift's opens once its car is there. Says which.
-priv fn Town.use_door(mut t: Town, p: be.core.Vec3) -> str {
+/// What a hand does: presses the lift button looked at, or else uses the nearest door within reach. A lift with no button looked at
+/// is called to go up, or down from the top. Says which door.
+priv fn Town.use_(mut t: Town, p: Player) -> str {
+    let at = p.body.at
+    let eye = at.add(be.core.Vec3.new(0.0, p.eyes, 0.0))
+    let c = be.core.cos(p.pitch)
+    let dir = be.core.Vec3.new(-be.core.sin(p.yaw) * c, -be.core.sin(p.pitch), -be.core.cos(p.yaw) * c)
+    for i in 0..t.cars.len() {
+        if be.core.abs(t.cars[i].stops[0].at.x - at.x) + be.core.abs(t.cars[i].stops[0].at.z - at.z) > 6.0 { continue }
+        if t.cars[i].looked_at(eye, dir) is .Some(b) { t.cars[i].press(b); return "" }
+        if t.cars[i].holds(at) { return "" }
+    }
     let best: Option<u64> = .None
     let near: f32 = 2.2
     for i in 0..t.doors.len() {
-        let far = t.doors[i].leaf.middle().sub(p).length()
+        if t.doors[i].leaf.bolted { continue }
+        let far = t.doors[i].leaf.middle().sub(at).length()
         if far < near { near = far; best = .Some(i) }
     }
     let i = best ?? return ""
+    if t.doors[i].car is .Some((c, k)) { t.cars[c].press(if k + 1 < t.cars[c].stops.len() { .Up(k) } else { .Down(k) }); return t.doors[i].leaf.name.clone() }
     let name = t.doors[i].leaf.name.clone()
     for k in 0..t.doors.len() {
-        if t.doors[k].leaf.name != name { continue }
-        t.doors[k].now = t.doors[k].leaf.use_from(t.doors[k].now, p)
+        if t.doors[k].leaf.name != name || t.doors[k].leaf.bolted { continue }
+        t.doors[k].now = t.doors[k].leaf.use_from(t.doors[k].now, at)
         t.doors[k].since = 0.0
-        if t.doors[k].car is .Some(c) { t.cars[c].goal = t.doors[k].leaf.hinge.y }
     }
     name
+}
+
+/// The lift that someone is in.
+fn Town.aboard(t: Town, at: be.core.Vec3) -> Option<u64> {
+    for i in 0..t.cars.len() { if t.cars[i].holds(at) && be.core.abs(at.y - t.cars[i].y) < 0.6 { return .Some(i) } }
+    .None
 }
 
 /// One step of everything. `dt` is short: a fiftieth of a second or less.
@@ -157,58 +141,53 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
     let ahead = be.core.Vec3.new(-be.core.sin(p.yaw), 0.0, -be.core.cos(p.yaw))
     let right = be.core.Vec3.new(-ahead.z, 0.0, ahead.x)
     let here = p.body.at
-    if c.use_ { let _ = t.use_door(here) }
+    if c.use_ { let _ = t.use_(p) }
 
     let more: Vec<be.place.Block> = []
+    let mine: Option<u64> = if p.fly { .None } else { t.aboard(here) }
     for i in 0..t.cars.len() {
-        let car = t.cars[i]
-        let aboard = holds(car.shaft, here) && be.core.abs(here.y - car.y) < 0.6 && !p.fly
-        if aboard && car.y == car.goal {
-            for k in 0..t.built.len() {
-                if t.all[k].floor != car.y { continue }
-                if c.up && k + 1 < t.built.len() { car.goal = t.all[k + 1].floor }
-                if c.down && k > 0 { car.goal = t.all[k - 1].floor }
-            }
+        let near = be.core.abs(t.cars[i].stops[0].at.x - here.x) + be.core.abs(t.cars[i].stops[0].at.z - here.z) < 9.0
+        if mine == .Some(i) && t.cars[i].here() is .Some(k) {
+            if c.up && k + 1 < t.cars[i].stops.len() { t.cars[i].press(.Floor(k + 1)) }
+            if c.down && k > 0 { t.cars[i].press(.Floor(k - 1)) }
         }
-        let clear = true
-        for d in t.doors { if d.car == .Some(i) && d.now.open > 0.02 && car.y != car.goal { clear = false } }
-        if clear { car.y = towards(car.y, car.goal, LIFT_SPEED * dt) }
-        if aboard { p.body.at.y = car.y + 0.03 }
-        t.cars[i] = car
-        let mx = (car.shaft.x0 + car.shaft.x1) * 0.5
-        let mz = (car.shaft.y0 + car.shaft.y1) * 0.5
-        if be.core.abs(mx - here.x) + be.core.abs(mz - here.z) < 8.0 { for b in car_blocks(car.shaft) { more.push(b.moved(mx, car.y, mz, 0.0)) } }
+        // Whoever stands between the doors is seen by them.
+        let sill = t.cars[i].sill()
+        let blocked = near && be.core.abs(here.y - sill.y) < 1.0 && be.core.abs(here.x - sill.x) + be.core.abs(here.z - sill.z) < 0.75
+        t.cars[i].step(blocked, dt)
+        if mine == .Some(i) { p.body.at.y = t.cars[i].y + 0.03 }
+        if !near { continue }
+        for b in t.cars[i].cabin() { more.push(b.moved(sill.x, t.cars[i].y, sill.z, t.cars[i].turn)) }
+        for g in 0..2u64 {
+            let (at, turn) = t.cars[i].gate_at(g)
+            for b in t.cars[i].gate() { more.push(b.moved(at.x, at.y, at.z, turn)) }
+        }
     }
+    let back = be.core.Vec3.ZERO
     for i in 0..t.doors.len() {
         let at = t.doors[i].leaf.middle()
         let far = at.sub(here).length()
-        if far > 45.0 || be.core.abs(at.y - here.y) > 6.0 { t.doors[i].now = be.place.SHUT; continue }
+        if far > 45.0 || be.core.abs(at.y - here.y) > 6.0 { t.doors[i].now = t.doors[i].leaf.at_rest(); continue }
         t.doors[i].since += dt
         let now = t.doors[i].now
-        if t.doors[i].car is .Some(k) {
-            // A lift's stay shut until the car is level, and open when it arrives.
-            let car = t.cars[k]
-            let level = car.y == t.doors[i].leaf.hinge.y && car.goal == car.y
-            if level && holds(car.shaft, here) && t.doors[i].since > 5.0 { t.doors[i].since = 0.0; now.goal = 1.0 }
-            if now.goal > 0.0 && t.doors[i].since > 4.5 && far > 1.3 { now.goal = 0.0 }
-            let wish = now.goal
-            if !level { now.goal = 0.0 }
-            now = t.doors[i].leaf.swing(now, [], dt)
-            now.goal = wish
+        if t.doors[i].car is .Some((k, stop)) {
+            // The car's doors take the landing's along.
+            now.open = if t.cars[k].here() == .Some(stop) { t.cars[k].gape() } else { 0.0 }
         } else {
             if t.doors[i].leaf.action == .Sliding { now.goal = if far < 3.6 { 1.0 } else { 0.0 } }
             // Let go of, a door shuts itself.
-            else if now.goal != 0.0 && t.doors[i].since > 2.5 && far > 1.4 { now.goal = 0.0 }
+            else if now.goal != 0.0 && t.doors[i].leaf.make != .Stall && t.doors[i].since > 2.5 && far > 1.4 { now.goal = 0.0 }
             if now.open == 0.0 && now.goal == 0.0 && now.speed == 0.0 && far > 3.0 { continue }
             let who: Vec<be.core.Vec3> = []
             if !p.fly { who.push(here) }
             now = t.doors[i].leaf.swing(now, who, dt)
+            if !p.fly { back = back.add(t.doors[i].leaf.presses(now, here)) }
         }
         t.doors[i].now = now
         if far < 4.0 { more.push(t.doors[i].leaf.body(now)) }
     }
 
-    let wish = ahead.scale(c.ahead).add(right.scale(c.side))
+    let wish = ahead.scale(c.ahead).add(right.scale(c.side)).add(back.scale(0.7))
     if wish.length() > 1.0 { wish = wish.normalize() }
     if p.fly {
         let nose = ahead.scale(be.core.cos(p.pitch)).add(be.core.Vec3.new(0.0, -be.core.sin(p.pitch), 0.0))

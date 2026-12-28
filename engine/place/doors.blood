@@ -6,9 +6,34 @@ namespace be.place
 @derive(Copy, Eq)
 pub enum Action { Latched, Swinging, Sliding }
 
+/// How a door is made. `Single` turns one way only, from a frame it stops against. `Uneven` has a second, narrow leaf that stays
+/// bolted until something wide comes through. `Pair` gives both ways, and the two leaves of an `Egress` open opposite ways, so
+/// that each side pushes its own right-hand leaf. `Lift` and `Pocket` leaves go into the wall. `Parting` ones run along the
+/// wall's face under a header with the motor in it, and `Hung` ones along a rail, all to one side, each past the next.
+@derive(Copy, Eq)
+pub enum Make { Single, Uneven, Pair, Egress, Lift, Parting, Hung, Pocket, Stall }
+
+pub const MAKES: [Make; 9] = [.Single, .Uneven, .Pair, .Egress, .Lift, .Parting, .Hung, .Pocket, .Stall]
+pub const MAKE_NAMES: [str; 9] = ["single", "uneven", "pair", "egress", "lift", "parting", "hung", "pocket", "stall"]
+
+pub fn make(name: str) -> Option<Make> {
+    for i in 0..MAKES.len() { if MAKE_NAMES[i] == name { return .Some(MAKES[i]) } }
+    .None
+}
+
 /// One leaf, shut. A wide door has two, that meet in the middle: `heading` goes from the hinge to where it meets the other
-/// leaf or the frame.
-pub struct Leaf { pub name: str, pub door: u64, pub hinge: be.core.Vec3, pub heading: f32, pub wide: f32, pub action: Action, pub blocks: Vec<Block> }
+/// leaf or the frame. `door` is its number in the place, or `NO_DOOR` for a stall's.
+pub struct Leaf { pub name: str, pub door: u64, pub hinge: be.core.Vec3, pub heading: f32, pub wide: f32, pub action: Action, pub blocks: Vec<Block>
+    pub make: Make = .Single
+    /// Which way it can turn: 1 is from +x towards +z, -1 the other, and 0 both.
+    pub way: f32 = 0.0
+    /// How far it slides, away from its heading.
+    pub travel: f32 = 0.0
+    /// Bolted at top and bottom: the half of a door that isn't used every day.
+    pub bolted: bool = false
+}
+
+pub const NO_DOOR: u64 = 0xFFFF_FFFF
 
 /// How far a leaf has turned, in radians, or slid, from 0 to 1; how fast it's going; and where its handle or closer takes it.
 @derive(Copy)
@@ -16,64 +41,274 @@ pub struct Swing { pub open: f32, pub speed: f32, pub goal: f32 }
 
 pub const SHUT: Swing = Swing { open: 0.0, speed: 0.0, goal: 0.0 }
 pub const WIDEST: f32 = 1.55
-priv const DOUBLE: f32 = 1.55
 priv const THICK: f32 = 0.045
+/// How far leaves that run along a wall reach past the opening, so that nobody sees round them.
+priv const LAP: f32 = 0.05
 
 priv fn level(heading: f32) -> be.core.Vec3 { be.core.Vec3.new(be.core.cos(heading), 0.0, be.core.sin(heading)) }
+
+/// The left of someone who looks from the hinge to the other end.
+priv fn left(heading: f32) -> be.core.Vec3 { be.core.Vec3.new(-be.core.sin(heading), 0.0, be.core.cos(heading)) }
+
+priv fn kind_at(p: be.mind.Place, x: f32, y: f32) -> str {
+    let r = p.room_at(x, y, 0)
+    if r == be.mind.NO_ROOM { "" } else { p.rooms[r.to_u64()].kind.clone() }
+}
+
+/// The thickness of the wall that a door is in.
+priv fn wall_of(p: be.mind.Place, d: be.mind.Door) -> f32 {
+    let (u, v) = far_side(d)
+    for w in p.walls {
+        if same(w.x1, w.y1, d.hinge_x, d.hinge_y) || same(w.x2, w.y2, d.hinge_x, d.hinge_y) || same(w.x1, w.y1, u, v) || same(w.x2, w.y2, u, v) || within(w, d.hinge_x, d.hinge_y, d.width, d.heading) is .Some(_) { return w.thick }
+    }
+    0.14
+}
+
+/// Whether leaves can run along the wall on side `n` of a door, `from` to `to` metres along from its hinge: no wall comes out
+/// there, no other door is there, and nothing stands against it.
+priv fn runs(p: be.mind.Place, door: u64, n: be.core.Vec3, from: f32, to: f32) -> bool {
+    let d = p.doors[door]
+    let u = level(be.core.radians(d.heading))
+    let k = (be.core.abs(to - from) / 0.1).ceil().to_u64()
+    for i in 0..=k {
+        let t = from + (to - from) * i.to_f32() / be.core.max(k.to_f32(), 1.0)
+        let x = d.hinge_x + u.x * t + n.x * 0.24
+        let y = d.hinge_y + u.z * t + n.z * 0.24
+        if p.room_at(x, y, 0) == be.mind.NO_ROOM { return false }
+        for w in p.walls { if within(w, x, y, 0.0, 0.0) is .Some(_) { return false } }
+        for q in p.items { if q.kind != "monitor" && q.kind != "drip" && (q.x - x) * (q.x - x) + (q.y - y) * (q.y - y) < 0.3 { return false } }
+        for j in 0..p.doors.len() {
+            if j == door { continue }
+            let o = p.doors[j]
+            let (ox, oy) = far_side(o)
+            for (px, py) in [(o.hinge_x, o.hinge_y), ((o.hinge_x + ox) * 0.5, (o.hinge_y + oy) * 0.5), (ox, oy)] { if be.core.abs(px - x) + be.core.abs(py - y) < 0.45 { return false } }
+        }
+    }
+    true
+}
+
+/// How readily a door opens into a room: out of small rooms where someone may lie behind it, into rooms and not into the way of
+/// a corridor, and always the way out, to the stairs and the street.
+priv fn welcome(kind: str) -> u8 {
+    if in_the_open(kind) { 4 } else if kind == "stairs" { 3 } else if kind == "bath" || kind == "closet" { 0 } else if kind == "corridor" || kind == "lounge" || kind == "waiting" || kind == "lobby" || kind == "foyer" || kind == "lift_lobby" || kind == "station" { 1 } else { 2 }
+}
+
+/// How a door is hung: what it is, on which side of the wall (along `left` of its heading, 1 or -1), and for `Hung`, whether
+/// its leaves run back past the hinge or on past the far end.
+@derive(Copy)
+struct Hanging { make: Make, side: f32, back: bool, thick: f32 }
+
+/// What the plan asks for, or else what's usual between two such rooms, if the walls beside it leave room for that.
+fn hanging(p: be.mind.Place, door: u64) -> Hanging {
+    let d = p.doors[door]
+    let a = p.rooms[d.a.to_u64()].kind.clone()
+    let b = p.rooms[d.b.to_u64()].kind.clone()
+    let thick = wall_of(p, d)
+    let u = level(be.core.radians(d.heading))
+    let n = left(be.core.radians(d.heading))
+    let mx = d.hinge_x + u.x * d.width * 0.5
+    let my = d.hinge_y + u.z * d.width * 0.5
+    let there = kind_at(p, mx + n.x * 0.4, my + n.z * 0.4)
+    // The side the door opens to, or its leaves run along.
+    let side: f32 = if welcome(there) >= welcome(if there == a { b } else { a }) { 1.0 } else { -1.0 }
+    let front = in_the_open(a) != in_the_open(b)
+    let clean = a == "theatre" || b == "theatre" || a == "cath" || b == "cath"
+    let want: Make = make(d.how) ?? if a == "lift" || b == "lift" { .Lift } else if front && d.width >= 1.55 || clean { .Parting } else if (a == "icu" || b == "icu") && d.width >= 1.4 { .Hung } else if a == "corridor" && b == "corridor" && d.width >= 1.55 { .Egress } else if d.width >= 1.55 { .Pair } else if d.width >= 1.2 { .Uneven } else { .Single }
+    let out = Hanging { make: want, side, back: false, thick }
+    if want == .Parting {
+        // Indoors, out of the rain.
+        let inside: f32 = if front { if in_the_open(there) { -1.0 } else { 1.0 } } else { side }
+        let half = d.width * 0.5
+        for s in [inside, -inside] {
+            if s != inside && front { break }
+            if runs(p, door, n.scale(s), -half, -0.12) && runs(p, door, n.scale(s), d.width + 0.12, d.width + half) { out.side = s; return out }
+        }
+        out.make = .Pair
+    }
+    if want == .Hung {
+        let half = d.width * 0.5
+        for s in [side, -side] {
+            for back in [true, false] {
+                if if back { runs(p, door, n.scale(s), -half, -0.12) } else { runs(p, door, n.scale(s), d.width + 0.12, d.width + half) } { out.side = s; out.back = back; return out }
+            }
+        }
+        out.make = if d.width >= 1.4 { .Pair } else { .Single }
+    }
+    out
+}
 
 /// The leaves of a door on the floor at `y`.
 pub fn leaves(p: be.mind.Place, door: u64, y: f32) -> Vec<Leaf> {
     let d = p.doors[door]
     let a = p.rooms[d.a.to_u64()].kind.clone()
     let b = p.rooms[d.b.to_u64()].kind.clone()
-    let lift = a == "lift" || b == "lift"
-    let double = d.width >= DOUBLE || lift
-    let front = double && (in_the_open(a) != in_the_open(b))
-    let action: Action = if lift || front { .Sliding } else if double { .Swinging } else { .Latched }
-    let wide = if double { d.width * 0.5 } else { d.width }
+    let g = hanging(p, door)
     let h = be.core.radians(d.heading)
-    let hinge = be.core.Vec3.new(d.hinge_x, y, d.hinge_y)
-    let out = [Leaf { name: d.name.clone(), door, hinge, heading: h, wide, action, blocks: panel(wide, action, front, lift) }]
-    if double { out.push(Leaf { name: d.name.clone(), door, hinge: hinge.add(level(h).scale(d.width)), heading: h + be.core.PI, wide, action, blocks: panel(wide, action, front, lift) }) }
+    let u = level(h)
+    let start = be.core.Vec3.new(d.hinge_x, y, d.hinge_y)
+    let end = start.add(u.scale(d.width))
+    let half = d.width * 0.5
+    let front = in_the_open(a) != in_the_open(b)
+    let look: Look = if g.make == .Lift { .Steel } else if front && d.width >= 1.55 || g.make == .Hung { .Glazed } else if g.make == .Pair || g.make == .Egress || g.make == .Parting || a == "stairs" || b == "stairs" || a == "treatment" || b == "treatment" { .Window } else { .Flush }
+    let one = Leaf { name: d.name.clone(), door, hinge: start, heading: h, wide: half, action: .Swinging, blocks: [], make: g.make }
+    let two = Leaf { name: d.name.clone(), door, hinge: end, heading: h + be.core.PI, wide: half, action: .Swinging, blocks: [], make: g.make }
+    // A leaf that turns one way lies in the wall's face on that side.
+    let face = left(h).scale(g.side * be.core.max(g.thick * 0.5 - THICK * 0.5 - 0.004, 0.0))
+    // One that runs along the wall is clear of its skirting and rails.
+    let beside = left(h).scale(g.side * (g.thick * 0.5 + 0.085))
+    match g.make {
+        .Single | .Stall => {
+            one.wide = d.width
+            one.action = .Latched
+            one.way = g.side
+            one.hinge = start.add(face)
+        }
+        .Uneven => {
+            one.wide = be.core.max(d.width * 0.72, 0.9)
+            two.wide = d.width - one.wide
+            one.action = .Latched
+            two.action = .Latched
+            one.way = g.side
+            two.way = -g.side
+            two.bolted = true
+            one.hinge = start.add(face)
+            two.hinge = end.add(face)
+        }
+        .Pair => {}
+        .Egress => { one.way = 1.0; two.way = 1.0 }
+        .Lift => { one.action = .Sliding; two.action = .Sliding; one.travel = half - 0.012; two.travel = half - 0.012 }
+        .Pocket => {
+            one.action = .Sliding
+            one.wide = d.width
+            one.travel = d.width - 0.06
+        }
+        .Parting => {
+            one.hinge = start.sub(u.scale(LAP)).add(beside)
+            two.hinge = end.add(u.scale(LAP)).add(beside)
+            one.slides(half + LAP, half - 0.05)
+            two.slides(half + LAP, half - 0.05)
+        }
+        .Hung => {
+            // Both to one side: the far one goes twice as far, past the near one.
+            let (near, far, head) = if g.back { (start, start.add(u.scale(half)), h) } else { (end, end.sub(u.scale(half)), h + be.core.PI) }
+            one.hinge = near.sub(level(head).scale(LAP)).add(beside)
+            two.hinge = far.sub(level(head).scale(LAP)).add(beside).add(left(h).scale(g.side * 0.058))
+            one.heading = head
+            two.heading = head
+            one.slides(half + LAP, half - 0.04)
+            two.slides(half + LAP, d.width - 0.08)
+        }
+    }
+    one.blocks = panel(one, look)
+    if g.make == .Single || g.make == .Pocket || g.make == .Stall { return [one.clone()] }
+    two.blocks = panel(two, look)
+    [one.clone(), two.clone()]
+}
+
+priv fn Leaf.slides(mut l: Leaf, wide: f32, travel: f32) {
+    l.action = .Sliding
+    l.wide = wide
+    l.travel = travel
+}
+
+/// What a door has that doesn't move: the header or rail that its leaves run on, as high as `high`.
+fn tracks(p: be.mind.Place, door: u64) -> Vec<Block> {
+    let g = hanging(p, door)
+    if g.make != .Parting && g.make != .Hung { return [] }
+    let d = p.doors[door]
+    let h = be.core.radians(d.heading)
+    let half = d.width * 0.5
+    let deep: f32 = if g.make == .Parting { 0.15 } else { 0.17 }
+    // Along the door from its hinge, and out from the middle of the wall.
+    let (from, to): (f32, f32) = if g.make == .Parting { (-half - 0.06, d.width + half + 0.06) } else if g.back { (-half - 0.1, d.width + 0.08) } else { (-0.08, d.width + half + 0.1) }
+    let z = g.side * (g.thick * 0.5 + 0.024 + deep * 0.5)
+    let out: Vec<Block> = [block((from + to) * 0.5, DOOR_HEIGHT - 0.012, z, to - from, if g.make == .Parting { 0.17 } else { 0.11 }, deep, 0.0, .Metal)]
+    // The eye that sees who's coming.
+    if g.make == .Parting { for s in [-1.0f32, 1.0] { out.push(block(half, DOOR_HEIGHT + 0.05, if s == g.side { z + s * (deep * 0.5 + 0.02) } else { s * (g.thick * 0.5 + 0.03) }, 0.22, 0.05, 0.04, 0.0, .Screen)) } }
+    let placed_: Vec<Block> = []
+    for b in out { placed_.push(b.moved(d.hinge_x, 0.0, d.hinge_y, h)) }
+    placed_
+}
+
+@derive(Copy, Eq)
+priv enum Look { Flush, Window, Glazed, Steel }
+
+/// A leaf's boxes, with the hinge at the origin and the leaf along +x.
+priv fn panel(l: Leaf, look: Look) -> Vec<Block> {
+    let wide = l.wide
+    let w = wide - 0.012
+    let m = wide * 0.5
+    let foot: f32 = 0.035
+    let up = DOOR_HEIGHT - 0.045
+    if look == .Steel { return [block(m, foot, 0.0, wide - 0.004, up, THICK, 0.0, .Metal)] }
+    let out: Vec<Block> = []
+    if look == .Glazed || look == .Window && w > 0.5 {
+        // Stiles and rails round an opening with glass in it: the whole leaf at the front door, a small window in a corridor's.
+        let stuff: Stuff = if look == .Glazed { .Metal } else { .Wood }
+        let side: f32 = if look == .Glazed { 0.07 } else { be.core.max(w * 0.5 - 0.11, 0.1) }
+        let low: f32 = if look == .Glazed { 0.16 } else { 1.05 }
+        let high: f32 = if look == .Glazed { 0.10 } else { 0.28 }
+        out.push(block(0.006 + side * 0.5, foot, 0.0, side, up, THICK, 0.0, stuff))
+        out.push(block(wide - 0.006 - side * 0.5, foot, 0.0, side, up, THICK, 0.0, stuff))
+        out.push(block(m, foot, 0.0, w - 2.0 * side, low, THICK - 0.001, 0.0, stuff))
+        out.push(block(m, foot + up - high, 0.0, w - 2.0 * side, high, THICK - 0.001, 0.0, stuff))
+        out.push(block(m, foot + low, 0.0, w - 2.0 * side, up - high - low, 0.008, 0.0, .Pane))
+    } else { out.push(block(m, foot, 0.0, w, up, THICK, 0.0, .Wood)) }
+    if l.bolted { return out }
+    for s in [-1.0f32, 1.0] {
+        if l.make == .Parting && look == .Glazed { continue }
+        if l.action == .Sliding && l.make != .Pocket {
+            // A long pull on the room's side of the leaf, a flat one on the wall's.
+            out.push(block(wide - 0.12, 0.85, s * 0.03, 0.03, 0.5, 0.012, 0.0, .Metal))
+        } else if l.make == .Pocket {
+            out.push(block(wide - 0.08, 0.95, s * 0.0235, 0.05, 0.16, 0.004, 0.0, .Metal))
+        } else if look == .Glazed {
+            out.push(block(wide - 0.12, 0.85, s * 0.055, 0.03, 0.5, 0.03, 0.0, .Metal))
+            for y in [0.87f32, 1.30] { out.push(block(wide - 0.12, y, s * 0.031, 0.02, 0.02, 0.02, 0.0, .Metal)) }
+        } else if l.action == .Swinging {
+            // Plates where hands and trolleys push.
+            out.push(block(wide - 0.14, 0.95, s * 0.024, 0.09, 0.32, 0.004, 0.0, .Metal))
+            out.push(block(m, 0.05, s * 0.024, w - 0.04, 0.32, 0.004, 0.0, .Metal))
+        } else {
+            // A lever on its rose, and a plate along the foot.
+            out.push(block(wide - 0.07, 0.98, s * 0.0245, 0.055, 0.055, 0.006, 0.0, .Metal))
+            out.push(block(wide - 0.07, 1.0, s * 0.045, 0.02, 0.02, 0.05, 0.0, .Metal))
+            out.push(block(wide - 0.12, 1.0, s * 0.065, 0.12, 0.02, 0.015, 0.0, .Metal))
+            if w > 0.7 { out.push(block(m, 0.05, s * 0.024, w - 0.05, 0.2, 0.003, 0.0, .Metal)) }
+        }
+    }
+    if l.action == .Latched && l.way != 0.0 {
+        // Three hinges, and the closer with its arm.
+        for y in [0.25f32, 1.05, 1.82] { out.push(block(0.004, y, l.way * 0.024, 0.016, 0.1, 0.016, 0.0, .Metal)) }
+        if w > 0.7 {
+            out.push(block(0.24, 1.96, l.way * 0.048, 0.24, 0.06, 0.05, 0.0, .Metal))
+            out.push(block(0.12, 2.03, l.way * 0.05, 0.22, 0.012, 0.02, 0.0, .Metal))
+        }
+    }
     out
 }
 
-/// A leaf's boxes, with the hinge at the origin and the leaf along +x.
-priv fn panel(wide: f32, action: Action, glazed: bool, lift: bool) -> Vec<Block> {
-    let w = wide - 0.012
-    let m = wide * 0.5
-    let up = DOOR_HEIGHT - 0.045
-    if lift { return [block(m, 0.035, 0.0, w, up, THICK, 0.0, .Metal)] }
-    if glazed || action == .Swinging {
-        // Stiles and rails round an opening: the whole leaf at the front door, a small window in a corridor's.
-        let stuff: Stuff = if glazed { .Metal } else { .Wood }
-        let side: f32 = if glazed { 0.07 } else { be.core.max(w * 0.5 - 0.11, 0.1) }
-        let low: f32 = if glazed { 0.16 } else { 1.05 }
-        let high: f32 = if glazed { 0.10 } else { 0.28 }
-        let out: Vec<Block> = [
-            block(0.006 + side * 0.5, 0.035, 0.0, side, up, THICK, 0.0, stuff), block(wide - 0.006 - side * 0.5, 0.035, 0.0, side, up, THICK, 0.0, stuff)
-            block(m, 0.035, 0.0, w, low, THICK, 0.0, stuff), block(m, 0.035 + up - high, 0.0, w, high, THICK, 0.0, stuff)
-        ]
-        for s in [-1.0f32, 1.0] {
-            if glazed { out.push(block(wide - 0.12, 0.85, s * 0.05, 0.03, 0.5, 0.03, 0.0, .Metal)) } else {
-                // Plates where hands and trolleys push.
-                out.push(block(wide - 0.14, 0.95, s * 0.024, 0.09, 0.32, 0.004, 0.0, .Metal))
-                out.push(block(m, 0.05, s * 0.024, w - 0.04, 0.32, 0.004, 0.0, .Metal))
-            }
-        }
-        return out
-    }
-    let out: Vec<Block> = [block(m, 0.035, 0.0, w, up, THICK, 0.0, .Wood)]
-    for s in [-1.0f32, 1.0] {
-        out.push(block(wide - 0.07, 1.0, s * 0.045, 0.02, 0.02, 0.05, 0.0, .Metal))
-        out.push(block(wide - 0.12, 1.0, s * 0.065, 0.12, 0.02, 0.015, 0.0, .Metal))
-    }
-    out
+/// The door of a toilet's stall, whose blocks are `furniture("stall")`: it opens inwards and stands open when nobody's in.
+pub fn stall_leaf(item: be.mind.Item, y: f32) -> Leaf {
+    let turn = be.core.radians(item.heading)
+    let c = be.core.cos(turn)
+    let s = be.core.sin(turn)
+    let (x, z): (f32, f32) = (1.17, -0.476)
+    let wide: f32 = 0.95
+    Leaf { name: item.name.clone(), door: NO_DOOR, hinge: be.core.Vec3.new(item.x + x * c - z * s, y, item.y + x * s + z * c), heading: turn + be.core.PI * 0.5, wide, action: .Latched, make: .Stall, way: 1.0, blocks: [
+        block(wide * 0.5, 0.17, 0.0, wide - 0.012, 1.80, 0.024, 0.0, .Laminate)
+        block(wide - 0.06, 1.0, 0.022, 0.09, 0.05, 0.02, 0.0, .Metal)
+        block(wide - 0.05, 1.0, -0.02, 0.03, 0.12, 0.018, 0.0, .Metal)
+        block(wide * 0.5, 1.62, 0.03, 0.02, 0.06, 0.04, 0.0, .Metal)
+    ] }
 }
+
+/// How a leaf stands when nobody has touched it.
+pub fn Leaf.at_rest(l: Leaf) -> Swing { if l.make == .Stall { Swing { open: l.way * 1.2, speed: 0.0, goal: l.way * 1.2 } } else { SHUT } }
 
 /// Where the leaf's hinge edge is and which way it points now.
 pub fn Leaf.place(l: Leaf, s: Swing) -> (be.core.Vec3, f32) {
-    if l.action == .Sliding { return (l.hinge.sub(level(l.heading).scale(l.wide * 0.94 * s.open)), l.heading) }
+    if l.action == .Sliding { return (l.hinge.sub(level(l.heading).scale(l.travel * s.open)), l.heading) }
     (l.hinge, l.heading + s.open)
 }
 
@@ -83,12 +318,24 @@ pub fn Leaf.body(l: Leaf, s: Swing) -> Block {
     block(l.wide * 0.5, 0.0, 0.0, l.wide, DOOR_HEIGHT, THICK, 0.0, .Wood).moved(at.x, at.y, at.z, turn)
 }
 
+/// Which way someone at `p` has to step for a leaf that's being opened towards them, or none. People step back for a door.
+pub fn Leaf.presses(l: Leaf, s: Swing, p: be.core.Vec3) -> be.core.Vec3 {
+    if l.action != .Latched || be.core.abs(s.goal - s.open) < 0.06 || be.core.abs(p.y - l.hinge.y) > 1.5 { return be.core.Vec3.ZERO }
+    let way: f32 = if s.goal > s.open { 1.0 } else { -1.0 }
+    let a = level(l.heading + s.open)
+    let d = p.sub(l.hinge)
+    let along = d.x * a.x + d.z * a.z
+    let off = (d.z * a.x - d.x * a.z) * way
+    if along < -0.1 || along > l.wide + GIRTH + 0.05 || off < 0.0 || off > GIRTH + 0.2 { return be.core.Vec3.ZERO }
+    left(l.heading + s.open).scale(way).add(a.scale(0.5)).normalize()
+}
+
 pub fn Leaf.middle(l: Leaf) -> be.core.Vec3 { l.hinge.add(level(l.heading).scale(l.wide * 0.5)) }
 
 /// Opens it away from someone at `p`, or shuts it.
 pub fn Leaf.use_from(l: Leaf, s: Swing, p: be.core.Vec3) -> Swing {
     let out = s
-    if s.goal != 0.0 { out.goal = 0.0 } else if l.action == .Sliding { out.goal = 1.0 } else {
+    if s.goal != 0.0 { out.goal = 0.0 } else if l.action == .Sliding { out.goal = 1.0 } else if l.make == .Stall { out.goal = l.way * 1.2 } else if l.way != 0.0 { out.goal = l.way * WIDEST } else {
         let d = p.sub(l.hinge)
         let a = level(l.heading)
         // Turning further takes the leaf towards its left hand side, seen from the hinge.
@@ -126,8 +373,8 @@ pub fn Leaf.swing(l: Leaf, s: Swing, who: [be.core.Vec3], dt: f32) -> Swing {
                 out.speed = way * be.core.min(be.core.max(way * out.speed, turn / h * 0.5), 2.6)
             }
         }
-        let most: f32 = if slides { 1.0 } else { WIDEST }
-        let least: f32 = if slides { 0.0 } else { -WIDEST }
+        let most: f32 = if slides { 1.0 } else if l.way < 0.0 { 0.0 } else { WIDEST }
+        let least: f32 = if slides || l.way > 0.0 { 0.0 } else { -WIDEST }
         // It stops at the wall with a small bounce.
         if out.open > most { out.open = most; out.speed = -0.15 * be.core.abs(out.speed) }
         if out.open < least { out.open = least; out.speed = 0.15 * be.core.abs(out.speed) }
@@ -139,7 +386,7 @@ pub fn Leaf.swing(l: Leaf, s: Swing, who: [be.core.Vec3], dt: f32) -> Swing {
 priv const PAIR: str = """
 place Pair
 room a 0,0 6,0 6,4 0,4 kind=corridor
-room b 0,4 6,4 6,8 0,8 kind=corridor
+room b 0,4 6,4 6,8 0,8 kind=lounge
 room c 6,0 9,0 9,4 6,4 kind=office
 room d 0,-9 6,-9 6,0 0,0 kind=street
 door wide rooms=a,b hinge=2,4 width=1.8 heading=0
@@ -192,6 +439,36 @@ test "corridor doors give way to someone walking through, and close softly after
     assert one[0].action == .Latched && t.open == 0.0
 }
 
+test "an ordinary door turns one way only, out of a corridor, and whoever pulls one steps back" {
+    let p = be.mind.Place.parse(PAIR)?
+    let l = leaves(p, 1, 0.0)[0].clone()
+    // From the office it's pulled, from the corridor pushed, and it ends up in the office either way.
+    for x in [5.2f32, 6.8] {
+        let s = l.use_from(SHUT, be.core.Vec3.new(x, 0.0, 1.5))
+        let stepped = false
+        for _ in 0..180u64 { s = l.swing(s, [], 1.0 / 60.0); if l.presses(s, be.core.Vec3.new(6.5, 0.0, 1.4)).x > 0.0 { stepped = true } }
+        let (at, turn) = l.place(s)
+        assert at.add(level(turn).scale(l.wide)).x > 6.9 && stepped
+    }
+}
+
+test "doors between two corridors open opposite ways, and one whose wall has no room for sliding leaves gets ones that turn" {
+    let text = "place E\nroom a 0,0 3,0 3,4 0,4 kind=corridor\nroom b 0,4 3,4 3,8 0,8 kind=corridor\nwall 0,0 0,8 h=3\nwall 3,0 3,8 h=3\nwall 0,4 3,4 h=3\ndoor d rooms=a,b hinge=0.5,4 width=2 heading=0"
+    let p = be.mind.Place.parse(text)?
+    let two = leaves(p, 0, 0.0)
+    assert two[0].make == .Egress
+    let tips: Vec<f32> = []
+    for l in two {
+        let s = Swing { open: 0.0, speed: 0.0, goal: l.way * WIDEST }
+        for _ in 0..180u64 { s = l.swing(s, [], 1.0 / 60.0) }
+        let (at, turn) = l.place(s)
+        tips.push(at.add(level(turn).scale(l.wide)).z)
+    }
+    assert (tips[0] - 4.0) * (tips[1] - 4.0) < 0.0
+    assert leaves(be.mind.Place.parse("$text how=parting")?, 0, 0.0)[0].make == .Pair
+    assert leaves(be.mind.Place.parse("$text how=pocket")?, 0, 0.0).len() == 1
+}
+
 test "the front door slides apart by itself, each half into its own side" {
     let p = be.mind.Place.parse(PAIR)?
     for l in leaves(p, 2, 0.0) {
@@ -199,6 +476,6 @@ test "the front door slides apart by itself, each half into its own side" {
         let s = l.use_from(SHUT, be.core.Vec3.new(3.0, 0.0, -2.0))
         for _ in 0..180u64 { s = l.swing(s, [], 1.0 / 60.0) }
         let (at, turn) = l.place(s)
-        assert turn == l.heading && be.core.abs(at.x - 3.5) > 2.8 && be.core.abs(at.z) < 0.001
+        assert turn == l.heading && be.core.abs(at.x - 3.5) > 2.8 && at.z > 0.1 && at.z < 0.2
     }
 }

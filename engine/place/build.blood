@@ -16,7 +16,7 @@ pub struct Building {
 
 /// An opening in a wall: from and to along it, and its bottom and top.
 @derive(Copy)
-priv struct Gap { from: f32, to: f32, low: f32, high: f32, window: bool }
+priv struct Gap { from: f32, to: f32, low: f32, high: f32, post: Stuff, window: Option<u64> }
 
 priv fn radians(degrees: f32) -> f32 { degrees * be.core.PI / 180.0 }
 
@@ -111,13 +111,18 @@ fn bridge(p: be.mind.Place, height: f32, mut walls: Vec<be.mind.Wall>, mut looks
 
 pub fn build_wall(p: be.mind.Place, w: be.mind.Wall, stuff: Stuff, mut out: Vec<Block>) {
     let gaps: Vec<Gap> = []
-    for d in p.doors {
-        if within(w, d.hinge_x, d.hinge_y, d.width, d.heading) is .Some(at) { gaps.push(Gap { from: at.0, to: at.1, low: 0.0, high: DOOR_HEIGHT, window: false }) }
+    for i in 0..p.doors.len() {
+        let d = p.doors[i]
+        if within(w, d.hinge_x, d.hinge_y, d.width, d.heading) is .Some(at) {
+            let made: Make = if p.rooms.len() > 0 { hanging(p, i).make } else { .Single }
+            gaps.push(Gap { from: at.0, to: at.1, low: 0.0, high: DOOR_HEIGHT, post: if made == .Lift || made == .Parting || made == .Hung { .Metal } else { .Wood }, window: .None })
+        }
     }
-    for v in p.windows {
+    for i in 0..p.windows.len() {
+        let v = p.windows[i]
         let x = v.x - 0.5 * v.width * be.core.cos(radians(v.heading))
         let y = v.y - 0.5 * v.width * be.core.sin(radians(v.heading))
-        if within(w, x, y, v.width, v.heading) is .Some(at) { gaps.push(Gap { from: at.0, to: at.1, low: v.sill, high: v.sill + v.height, window: true }) }
+        if within(w, x, y, v.width, v.heading) is .Some(at) { gaps.push(Gap { from: at.0, to: at.1, low: v.sill, high: v.sill + v.height, post: .Trim, window: .Some(i) }) }
     }
     for i in 1..gaps.len() {
         let k = i
@@ -139,18 +144,36 @@ pub fn build_wall(p: be.mind.Place, w: be.mind.Wall, stuff: Stuff, mut out: Vec<
         if g.high < w.height { out.push(stretch(w, g.from, g.to, g.high, w.height, w.thick, stuff)) }
         // A frame, a little proud of the wall.
         let deep = w.thick + 0.03
-        let post: Stuff = if g.window { .Trim } else { .Wood }
+        let post = g.post
         out.push(stretch(w, g.from - 0.05, g.from + 0.01, g.low, g.high, deep, post))
         out.push(stretch(w, g.to - 0.01, g.to + 0.05, g.low, g.high, deep, post))
         out.push(stretch(w, g.from - 0.05, g.to + 0.05, g.high - 0.01, g.high + 0.05, deep, post))
-        if g.window {
+        if g.window is .Some(i) {
             out.push(stretch(w, g.from - 0.08, g.to + 0.08, g.low - 0.04, g.low + 0.01, w.thick + 0.12, post))
-            let m = (g.from + g.to) * 0.5
-            out.push(stretch(w, m - 0.02, m + 0.02, g.low, g.high, 0.05, post))
+            for b in window_blocks(p, w, i) { out.push(b) }
         }
         done = be.core.max(done, g.to)
     }
     if last > done + 0.001 { out.push(stretch(w, done, last, 0.0, w.height, w.thick, stuff)) }
+}
+
+/// What fills a window and hangs in it, towards the room if there's one on just one side, or the smaller sort of room.
+priv fn window_blocks(p: be.mind.Place, w: be.mind.Wall, i: u64) -> Vec<Block> {
+    let v = p.windows[i]
+    let turn = radians(v.heading)
+    let n = left(turn)
+    let here = kind_at(p, v.x + n.x * 0.4, v.y + n.z * 0.4)
+    let there = kind_at(p, v.x - n.x * 0.4, v.y - n.z * 0.4)
+    let flip = here == "" || here == "void" || here == "corridor" || in_the_open(here)
+    let kind = if flip { there } else { here }
+    let seed = window_seed(v.x, v.y)
+    let how = opening(v.how) ?? if here != "" && there != "" && !in_the_open(here) && !in_the_open(there) { .Fixed } else { usual_opening(kind, v.width, v.height) }
+    let hung = dress(v.dress) ?? usual_dress(kind, seed + p.name.len())
+    let out = glazing(how, v.width, v.height, w.thick, seed, if kind == "bath" || kind == "toilet" { .Frosted } else { .Pane })
+    for b in dressing(hung, v.width, v.height, v.sill, w.thick, seed) { out.push(b) }
+    let placed_: Vec<Block> = []
+    for b in out { placed_.push(b.moved(v.x, v.sill, v.y, if flip { turn + be.core.PI } else { turn })) }
+    placed_
 }
 
 /// Everything in the place. Rooms whose corners don't make a rectangle along the axes get the floor of the smallest that holds them.
@@ -181,8 +204,12 @@ pub fn build(p: be.mind.Place) -> Building {
         out.floors.push(block((x0 + x1) * 0.5, 0.0, (y0 + y1) * 0.5, x1 - x0, thick, y1 - y0, 0.0, stuff))
         if !outside { out.ceilings.push(block((x0 + x1) * 0.5, 3.0, (y0 + y1) * 0.5, x1 - x0 + 0.2, 0.15, y1 - y0 + 0.2, 0.0, .Trim)) }
     }
-    for i in 0..p.doors.len() { for l in leaves(p, i, 0.0) { out.leaves.push(l.clone()) } }
+    for i in 0..p.doors.len() {
+        for l in leaves(p, i, 0.0) { out.leaves.push(l.clone()) }
+        for b in tracks(p, i) { out.blocks.push(b) }
+    }
     for i in p.items {
+        if i.kind == "stall" { out.leaves.push(stall_leaf(i, 0.0)) }
         let turn = radians(i.heading)
         for b in furniture(i.kind) {
             out.things.push(b.moved(i.x, 0.0, i.y, turn))
@@ -208,8 +235,11 @@ window 4,4 width=0.8 heading=0 sill=1 h=1
 """)?
     let b = build(p)
     assert !solid_at(b, 2.5, 1.0) && !solid_at(b, 2.1, 2.0) && solid_at(b, 2.5, 2.5) && solid_at(b, 1.5, 1.0) && solid_at(b, 3.2, 1.0)
-    // The window has wall under and over it. Its bar is in the middle.
-    assert !solid_at(b, 3.8, 1.5) && solid_at(b, 3.8, 0.5) && solid_at(b, 3.8, 2.5) && solid_at(b, 4.0, 1.5)
+    // The window has wall under and over it, and glass in it.
+    assert solid_at(b, 3.8, 0.5) && solid_at(b, 3.8, 2.5)
+    let glass = false
+    for k in b.blocks { if k.holds(be.core.Vec3.new(3.8, 1.5, 4.0)) { glass = k.stuff == .Pane } }
+    assert glass
     assert b.leaves.len() == 1 && b.floors.len() == 2 && b.ceilings.len() == 2
 }
 

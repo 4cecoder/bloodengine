@@ -242,6 +242,14 @@ varied ground textures, and filled in later.
   part of the body, from which stories come by themselves), RimWorld (a storyteller that paces events, moods with reasons),
   Prison Architect (daily routine, staff with roles, needs that build up, trouble that spreads), The Sims (things say what
   they offer).
+- **From Hitman: World of Assassination**, for how places are laid out, in ideas only:
+  - A place works without the player. Everyone in it has a round and a reason, and the player's chances come from watching them.
+  - Rings of access, from the street to where only a few may go, and who may be where depends on what they wear and carry. People
+    who know the staff notice a stranger in the right clothes.
+  - Several ways into every room worth reaching: the front, the service way, a window, over a roof. Each asks for something else.
+  - Landmarks and sight lines instead of markers: you can tell where you are from what you see, and see a place before you reach it.
+  - Dense and small beats wide and empty. Kitchens, laundries, plant rooms and loading bays join the grand rooms from behind.
+  - Doors, windows, blinds, lifts and lights are the tools: shut, drawn, stopped and switched off, they change who sees whom.
 - **From the Arma games**, again in ideas only:
   - Bullets and arrows really fly: drop, drag, wind, going through thin walls, glancing off. A shot is heard after it lands.
   - A body has weight to carry, breath and a pulse, and they show in how steady its hands are.

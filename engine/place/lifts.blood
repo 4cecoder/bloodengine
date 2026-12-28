@@ -1,0 +1,444 @@
+/// Lifts: a car that answers its buttons as real ones do, its shaft, doors, buttons and numbers. The floors it serves and what
+/// they're called come from the place, so a panel always has one button for each.
+namespace be.place
+
+/// Where a lift stops: the height and name of the floor, and the landing's door. `at` is the middle of the doorway on the floor.
+pub struct Stop { pub floor: f32, pub name: str, pub door: str, pub at: be.core.Vec3 }
+
+/// Which button: a floor on the car's panel, a call for up or down on a landing, or one of those that hold and shut the doors.
+@derive(Copy, Eq)
+pub enum Button { Floor(u64), Up(u64), Down(u64), Open, Close }
+
+pub struct Lift {
+    pub shaft: Box2
+    pub stops: Vec<Stop>
+    /// Turns +z to face out of the door.
+    pub turn: f32
+    /// The width of the doorway, and the shaft along the door and across.
+    pub door: f32
+    pub wide: f32
+    pub deep: f32
+    /// The car's floor, how fast it rises, and how far its doors are open, from 0 to 1.
+    pub y: f32
+    pub speed: f32 = 0.0
+    pub open: f32 = 0.0
+    /// 1 on its way up, -1 down, 0 waiting.
+    pub way: i32 = 0
+    /// Seconds before the doors shut.
+    pub wait: f32 = 0.0
+    pub cab: Vec<bool>
+    pub up: Vec<bool>
+    pub down: Vec<bool>
+}
+
+priv const FASTEST: f32 = 2.5
+priv const PULL: f32 = 1.0
+priv const LEVEL_: f32 = 0.0005
+
+/// Every lift of a building: the rooms of kind `lift` over each other are one shaft, and it stops where they have a door.
+pub fn lifts(all: [Storey]) -> Vec<Lift> {
+    let out: Vec<Lift> = []
+    for s in all {
+        for r in 0..s.place.rooms.len() {
+            if s.place.rooms[r].kind != "lift" { continue }
+            let b = bounds(s.place.rooms[r])
+            for d in s.place.doors {
+                if d.a.to_u64() != r && d.b.to_u64() != r { continue }
+                let h = be.core.radians(d.heading)
+                let at = be.core.Vec3.new(d.hinge_x + d.width * 0.5 * be.core.cos(h), s.floor, d.hinge_y + d.width * 0.5 * be.core.sin(h))
+                let mx = (b.x0 + b.x1) * 0.5
+                let my = (b.y0 + b.y1) * 0.5
+                let k = out.len()
+                for i in 0..out.len() { if be.core.abs(out[i].shaft.x0 - b.x0) + be.core.abs(out[i].shaft.y0 - b.y0) < 0.1 { k = i } }
+                if k == out.len() {
+                    let n = left(h)
+                    let outwards: f32 = if n.x * (at.x - mx) + n.z * (at.z - my) > 0.0 { 1.0 } else { -1.0 }
+                    let level_x = be.core.abs(be.core.cos(h)) > 0.7
+                    out.push(Lift { shaft: b, stops: [], turn: if outwards > 0.0 { h } else { h + be.core.PI }, door: d.width
+                        wide: if level_x { b.x1 - b.x0 } else { b.y1 - b.y0 }, deep: if level_x { b.y1 - b.y0 } else { b.x1 - b.x0 }, y: s.floor, cab: [], up: [], down: [] })
+                }
+                out[k].stops.push(Stop { floor: s.floor, name: s.name.clone(), door: d.name.clone(), at })
+                out[k].cab.push(false)
+                out[k].up.push(false)
+                out[k].down.push(false)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The stop that the car stands at, if it's level with one.
+pub fn Lift.here(l: Lift) -> Option<u64> {
+    for i in 0..l.stops.len() { if be.core.abs(l.stops[i].floor - l.y) <= LEVEL_ && l.speed == 0.0 { return .Some(i) } }
+    .None
+}
+
+/// The stop nearest to a height, for the number that's shown.
+pub fn Lift.nearest(l: Lift, y: f32) -> u64 {
+    let best: u64 = 0
+    for i in 0..l.stops.len() { if be.core.abs(l.stops[i].floor - y) < be.core.abs(l.stops[best].floor - y) { best = i } }
+    best
+}
+
+pub fn Lift.press(mut l: Lift, b: Button) {
+    match b {
+        .Floor(i) => { if i < l.stops.len() { l.cab[i] = true } }
+        .Up(i) => { if i < l.stops.len() { l.up[i] = true } }
+        .Down(i) => { if i < l.stops.len() { l.down[i] = true } }
+        .Open => { if l.here() is .Some(_) { l.wait = be.core.max(l.wait, 4.0) } }
+        .Close => { l.wait = 0.0 }
+    }
+}
+
+/// Is it lit?
+pub fn Lift.lit(l: Lift, b: Button) -> bool {
+    match b {
+        .Floor(i) => l.cab[i],
+        .Up(i) => l.up[i],
+        .Down(i) => l.down[i],
+        _ => false,
+    }
+}
+
+/// The next stop: on the way it's going, the nearest that someone aboard wants or that wants to go the same way; then the
+/// farthest that wants to go back; and only then the other way.
+priv fn Lift.next(l: Lift) -> Option<(u64, i32)> {
+    let ways: [i32; 2] = if l.way < 0 { [-1, 1] } else { [1, -1] }
+    for w in ways {
+        let near: Option<u64> = .None
+        let far: Option<u64> = .None
+        for i in 0..l.stops.len() {
+            let d = (l.stops[i].floor - l.y) * w.to_f32()
+            // Too close to brake for.
+            if d < -LEVEL_ || l.speed != 0.0 && d < l.speed * l.speed / (2.8 * PULL) - 0.02 { continue }
+            if l.cab[i] || (if w > 0 { l.up[i] } else { l.down[i] }) { if near is .Some(k) { if (l.stops[k].floor - l.y) * w.to_f32() > d { near = .Some(i) } } else { near = .Some(i) } }
+            if if w > 0 { l.down[i] } else { l.up[i] } { if far is .Some(k) { if (l.stops[k].floor - l.y) * w.to_f32() < d { far = .Some(i) } } else { far = .Some(i) } }
+        }
+        if near is .Some(i) { return .Some((i, w)) }
+        if far is .Some(i) { return .Some((i, w)) }
+        if l.speed != 0.0 { break }
+    }
+    .None
+}
+
+/// Moves it on by `dt`. `blocked` is when someone stands in the doorway: then the doors open again.
+pub fn Lift.step(mut l: Lift, blocked: bool, dt: f32) {
+    if l.here() is .Some(i) {
+        // Whoever wants this floor gets the doors.
+        let more = false
+        for k in 0..l.stops.len() { if k != i && (l.cab[k] || l.up[k] || l.down[k]) { more = true } }
+        let turns_up = l.up[i] && (l.way >= 0 || l.open > 0.0 || !l.wants(i, -1))
+        let turns_down = l.down[i] && (l.way <= 0 || l.open > 0.0 || !l.wants(i, 1))
+        if l.cab[i] || turns_up || turns_down {
+            l.cab[i] = false
+            if turns_up { l.up[i] = false; l.way = 1 }
+            if turns_down && !turns_up { l.down[i] = false; l.way = -1 }
+            l.wait = 4.0
+        }
+        if blocked && l.open > 0.0 { l.wait = be.core.max(l.wait, 1.5) }
+        if l.wait > 0.0 {
+            l.wait -= dt
+            l.open = be.core.min(l.open + dt / 1.6, 1.0)
+            return
+        }
+        if l.open > 0.0 { l.open = be.core.max(l.open - dt / 2.2, 0.0); return }
+        if !more { l.way = 0; return }
+    }
+    let (goal, w) = l.next() ?? {
+        // Nothing left to go to, between floors: on to the nearest in its way.
+        if l.speed == 0.0 && l.here() is .Some(_) { l.way = 0; return }
+        let k = l.nearest(l.y + l.speed)
+        (k, if l.stops[k].floor >= l.y { 1 } else { -1 })
+    }
+    l.way = w
+    let far = l.stops[goal].floor - l.y
+    // As fast as it can still brake from.
+    let top = be.core.min(FASTEST, std.f32.sqrt(2.0 * PULL * be.core.abs(far)))
+    let wish: f32 = if far > 0.0 { top } else { -top }
+    l.speed += be.core.clamp(wish - l.speed, -PULL * 1.6 * dt, PULL * dt)
+    if far * l.speed < 0.0 && be.core.abs(l.speed) < 0.1 { l.speed = 0.0 }
+    let go = l.speed * dt
+    if be.core.abs(far) < 0.004 || be.core.abs(go) >= be.core.abs(far) && go * far > 0.0 { l.y = l.stops[goal].floor; l.speed = 0.0; l.cab[goal] = true } else { l.y += go }
+}
+
+/// Is there a call on that side of stop `i`?
+priv fn Lift.wants(l: Lift, i: u64, w: i32) -> bool {
+    for k in 0..l.stops.len() { if (l.stops[k].floor - l.stops[i].floor) * w.to_f32() > 0.0 && (l.cab[k] || l.up[k] || l.down[k]) { return true } }
+    false
+}
+
+/// The doors ease off at both ends.
+pub fn Lift.gape(l: Lift) -> f32 { l.open * l.open * (3.0 - 2.0 * l.open) }
+
+pub fn Lift.holds(l: Lift, p: be.core.Vec3) -> bool { p.x > l.shaft.x0 && p.x < l.shaft.x1 && p.z > l.shaft.y0 && p.z < l.shaft.y1 }
+
+/// The floor of the car under the middle of the doorway, about which `cabin`, `gates` and `panel_signs` are made.
+pub fn Lift.sill(l: Lift) -> be.core.Vec3 { be.core.Vec3.new(l.stops[0].at.x, l.y, l.stops[0].at.z) }
+
+/// How far behind the doorway's middle the car's own doors run, and how high its ceiling is.
+priv const GATE: f32 = 0.105
+priv const CABIN: f32 = 2.45
+
+/// The car: x along the door, z out of it. The doorway is in the middle of the shaft or near it.
+pub fn Lift.cabin(l: Lift) -> Vec<Block> {
+    let c = be.core.cos(l.turn)
+    let s = be.core.sin(l.turn)
+    // Where the shaft's middle is along the door.
+    let m = ((l.shaft.x0 + l.shaft.x1) * 0.5 - l.stops[0].at.x) * c + ((l.shaft.y0 + l.shaft.y1) * 0.5 - l.stops[0].at.z) * s
+    let half = l.wide * 0.5 - 0.09
+    let front = -GATE - 0.025
+    let back = -l.deep + 0.09
+    let mid = (front + back) * 0.5
+    let deep = front - back
+    let out: Vec<Block> = [
+        block(m, -0.09, mid, half * 2.0, 0.12, deep, 0.0, .Vinyl)
+        block(0.0, -0.05, -0.085, l.door - 0.02, 0.079, 0.11, 0.0, .Metal)
+        block(m, CABIN, mid, half * 2.0, 0.08, deep, 0.0, .Panel)
+        block(m, 0.03, back + 0.02, half * 2.0, CABIN - 0.03, 0.04, 0.0, .Metal)
+        block(m, 0.98, back + 0.043, half * 1.7, 1.15, 0.006, 0.0, .Mirror)
+        block(m, 0.88, back + 0.085, half * 1.8, 0.04, 0.03, 0.0, .Metal)
+        // Over the door.
+        block(m, DOOR_HEIGHT, front - 0.02, half * 2.0, CABIN - DOOR_HEIGHT, 0.04, 0.0, .Metal)
+    ]
+    for q in [-1.0f32, 1.0] {
+        out.push(block(m + q * (half - 0.02), 0.03, mid, 0.04, CABIN - 0.03, deep, 0.0, .Metal))
+        out.push(block(m + q * (half - 0.046), 0.18, mid, 0.012, 0.66, deep - 0.3, 0.0, .Wood))
+        out.push(block(m + q * (half - 0.085), 0.88, mid - 0.05, 0.03, 0.04, deep - 0.35, 0.0, .Metal))
+        // Beside the door.
+        let edge = q * l.door * 0.5
+        let wall = m + q * half
+        if be.core.abs(wall - edge) > 0.02 { out.push(block((wall + edge) * 0.5, 0.03, front - 0.02, be.core.abs(wall - edge), CABIN - 0.03, 0.04, 0.0, .Metal)) }
+        // Lamps round the ceiling.
+        out.push(block(m + q * half * 0.5, CABIN - 0.012, mid, 0.12, 0.014, deep * 0.7, 0.0, .Lamp))
+    }
+    out
+}
+
+/// One of the car's own two doors, shut, about its outer end: x towards the middle.
+pub fn Lift.gate(l: Lift) -> Vec<Block> { [block(l.door * 0.25, 0.035, 0.0, l.door * 0.5 - 0.004, DOOR_HEIGHT - 0.04, 0.03, 0.0, .Metal)] }
+
+/// Where gate 0 or 1 is now, and its turn.
+pub fn Lift.gate_at(l: Lift, i: u64) -> (be.core.Vec3, f32) {
+    let q: f32 = if i == 0 { -1.0 } else { 1.0 }
+    let x = q * (l.door * 0.5 + (l.door * 0.5 - 0.02) * l.gape())
+    let p = block(x, 0.0, -GATE, 1.0, 1.0, 1.0, 0.0, .Metal).moved(l.sill().x, l.y, l.sill().z, l.turn)
+    (p.at, if i == 0 { l.turn } else { l.turn + be.core.PI })
+}
+
+/// The segments of each figure: top, upper right, lower right, bottom, lower left, upper left, middle.
+priv fn segments(c: str) -> u8 {
+    match c {
+        "0" | "O" => 0x3F, "1" | "I" => 0x06, "2" | "Z" => 0x5B, "3" => 0x4F, "4" => 0x66, "5" | "S" => 0x6D, "6" => 0x7D, "7" => 0x07, "8" => 0x7F, "9" => 0x6F,
+        "A" | "R" => 0x77, "B" => 0x7C, "C" => 0x39, "D" => 0x5E, "E" => 0x79, "F" => 0x71, "G" => 0x3D, "H" => 0x76, "L" => 0x38, "P" => 0x73, "T" => 0x78, "U" => 0x3E, "-" => 0x40,
+        _ => 0x40,
+    }
+}
+
+/// What a floor is called on a button: its number, or the first letter of its name.
+pub fn short_name(name: str) -> str {
+    if name.len() <= 2 { name.upper() } else { name[0..1].upper() }
+}
+
+/// Figures `high` metres tall in the plane z = 0 about (0, 0), to be read from +z.
+pub fn figures(text: str, high: f32, stuff: Stuff) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let w = high * 0.5
+    let t = high * 0.13
+    let n = text.len()
+    for k in 0..n {
+        let bits = segments(text[k..k + 1])
+        let x = (k.to_f32() - (n.to_f32() - 1.0) * 0.5) * w * 1.5
+        // The middle of each stroke, from the figure's foot, and whether it stands.
+        let strokes: [(f32, f32, bool); 7] = [(0.0, high - t, false), (w * 0.5, high * 0.5, true), (w * 0.5, 0.0, true), (0.0, 0.0, false), (-w * 0.5, 0.0, true), (-w * 0.5, high * 0.5, true), (0.0, high * 0.5 - t * 0.5, false)]
+        for i in 0..7u64 {
+            if (bits >> i.to_u8()) & 1 == 0 { continue }
+            let (sx, sy, tall) = strokes[i]
+            out.push(if tall { block(x + sx, sy - high * 0.5, 0.0, t, high * 0.5, 0.002, 0.0, stuff) } else { block(x + sx, sy - high * 0.5, 0.0, w + t, t, 0.0022, 0.0, stuff) })
+        }
+    }
+    out
+}
+
+/// An arrow head in the plane z = 0, up or down.
+priv fn arrow(up: bool, high: f32, stuff: Stuff) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for i in 0..5u64 {
+        let k = i.to_f32() / 5.0
+        out.push(block(0.0, (if up { k } else { 0.8 - k }) * high - high * 0.5, 0.0, high * (1.0 - k), high * 0.2, 0.002, 0.0, stuff))
+    }
+    out
+}
+
+/// Every button within sight and where its middle is, from the sill: those of the panel, and those of the landing at stop `i`.
+priv fn Lift.panel(l: Lift) -> Vec<(Button, be.core.Vec3)> {
+    let out: Vec<(Button, be.core.Vec3)> = []
+    let n = l.stops.len()
+    // On the right as you look out: two columns, from the bottom up.
+    let x = -(l.door * 0.5 + 0.20)
+    let rows = (n + 1) / 2
+    let step = be.core.min(0.085, 0.6 / rows.to_f32())
+    for i in 0..n { out.push((.Floor(i), be.core.Vec3.new(x + (if i % 2 == 0 { 0.045 } else { -0.045 }), 1.0 + (i / 2).to_f32() * step, -GATE - 0.075))) }
+    out.push((.Open, be.core.Vec3.new(x + 0.045, 0.88, -GATE - 0.075)))
+    out.push((.Close, be.core.Vec3.new(x - 0.045, 0.88, -GATE - 0.075)))
+    out
+}
+
+priv fn Lift.calls(l: Lift, i: u64) -> Vec<(Button, be.core.Vec3)> {
+    let out: Vec<(Button, be.core.Vec3)> = []
+    let x = l.door * 0.5 + 0.22
+    if i + 1 < l.stops.len() { out.push((.Up(i), be.core.Vec3.new(x, 1.14, 0.09))) }
+    if i > 0 { out.push((.Down(i), be.core.Vec3.new(x, 1.05, 0.09))) }
+    out
+}
+
+/// The panel, the number over the door and the buttons inside the car, from its sill.
+pub fn Lift.cabin_signs(l: Lift) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let buttons = l.panel()
+    let top: f32 = 0.0
+    for (_, p) in buttons { top = be.core.max(top, p.y) }
+    let x = -(l.door * 0.5 + 0.20)
+    let plane = -GATE - 0.067
+    out.push(block(x, 0.80, plane + 0.004, 0.25, top + 0.32 - 0.80, 0.012, 0.0, .Panel))
+    out.push(block(x, top + 0.09, plane - 0.004, 0.18, 0.17, 0.004, 0.0, .Screen))
+    for b in l.number(0.11) { out.push(b.moved(x, top + 0.175, plane - 0.008, be.core.PI)) }
+    for (b, p) in buttons {
+        let on = l.lit(b)
+        out.push(block(p.x, p.y - 0.026, plane - 0.004, 0.052, 0.052, 0.005, 0.0, if on { .Glow } else { .Metal }))
+        out.push(block(p.x, p.y - 0.022, plane - 0.0075, 0.044, 0.044, 0.004, 0.0, if on { .Glow } else { .Trim }))
+        let ink: Stuff = .Rubber
+        let marks: Vec<Block> = match b {
+            .Floor(i) => figures(short_name(l.stops[i].name), 0.024, ink),
+            // Two arrow heads apart from a line, or towards it.
+            _ => {
+                let bars: Vec<Block> = [block(0.0, -0.012, 0.0, 0.002, 0.024, 0.002, 0.0, ink)]
+                for q in [-1.0f32, 1.0] { for j in 0..4u64 { let h = (if b == .Open { 4 - j } else { j + 1 }).to_f32() * 0.0045; bars.push(block(q * (0.005 + j.to_f32() * 0.003), h * -0.5, 0.0, 0.003, h, 0.002, 0.0, ink)) } }
+                bars
+            }
+        }
+        for k in marks { out.push(k.moved(p.x, p.y, plane - 0.0105, be.core.PI)) }
+    }
+    out
+}
+
+/// The number of the floor it's at or passing, with the way it's going.
+priv fn Lift.number(l: Lift, high: f32) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for b in figures(short_name(l.stops[l.nearest(l.y)].name), high * 0.75, .Glow) { out.push(b.moved(high * 0.25, 0.0, 0.0, 0.0)) }
+    if l.way != 0 { for b in arrow(l.way > 0, high * 0.36, .Glow) { out.push(b.moved(-high * 0.52, 0.0, 0.0, 0.0)) } }
+    out
+}
+
+/// What's round the doors at stop `i`: the plate with its calls, the number over the door, and the floor's own beside it. From the
+/// middle of that doorway.
+pub fn Lift.landing_signs(l: Lift, i: u64) -> Vec<Block> {
+    let x = l.door * 0.5 + 0.22
+    let face: f32 = 0.07
+    let out: Vec<Block> = [
+        block(x, 0.98, face + 0.004, 0.10, 0.25, 0.012, 0.0, .Metal)
+        block(0.0, DOOR_HEIGHT + 0.10, face + 0.012, 0.36, 0.17, 0.028, 0.0, .Screen)
+    ]
+    for b in l.number(0.13) { out.push(b.moved(0.0, DOOR_HEIGHT + 0.185, face + 0.028, 0.0)) }
+    for (b, p) in l.calls(i) {
+        let on = l.lit(b)
+        out.push(block(p.x, p.y - 0.03, face + 0.013, 0.06, 0.06, 0.008, 0.0, if on { .Glow } else { .Trim }))
+        for k in arrow(b == .Up(i), 0.03, .Rubber) { out.push(k.moved(p.x, p.y, face + 0.018, 0.0)) }
+    }
+    for b in figures(short_name(l.stops[i].name), 0.24, .Rubber) { out.push(b.moved(-(l.door * 0.5 + 0.32), 1.62, face + 0.002, 0.0)) }
+    out
+}
+
+/// The button that someone whose eyes are at `eye` looks at along `dir`, within an arm's reach.
+pub fn Lift.looked_at(l: Lift, eye: be.core.Vec3, dir: be.core.Vec3) -> Option<Button> {
+    let best: Option<Button> = .None
+    let near: f32 = 0.09
+    let all: Vec<(Button, be.core.Vec3, be.core.Vec3)> = []
+    if l.holds(eye) && be.core.abs(eye.y - l.y) < 2.4 { for (b, p) in l.panel() { all.push((b, p, l.sill())) } } else {
+        for i in 0..l.stops.len() { if be.core.abs(l.stops[i].floor + 1.6 - eye.y) < 1.2 { for (b, p) in l.calls(i) { all.push((b, p, l.stops[i].at)) } } }
+    }
+    for (b, p, from) in all {
+        let at = block(p.x, p.y, p.z, 1.0, 1.0, 1.0, 0.0, .Metal).moved(from.x, from.y, from.z, l.turn).at.sub(eye)
+        let far = at.dot(dir)
+        if far < 0.0 || at.length() > 1.7 { continue }
+        let off = at.sub(dir.scale(far)).length()
+        if off < near { near = off; best = .Some(b) }
+    }
+    best
+}
+
+/// What moves a signs' mesh to be made again: the same text for the same look.
+pub fn Lift.look(l: Lift) -> str {
+    let out = "${l.nearest(l.y)} ${l.way}"
+    for i in 0..l.stops.len() { out = "$out${if l.cab[i] { "c" } else { "." }}${if l.up[i] { "u" } else { "." }}${if l.down[i] { "d" } else { "." }}" }
+    out
+}
+
+priv fn tower() -> Lift fails { be.mind.PlaceError } {
+    let text = "place T"
+    for i in 1..=5u64 { text = "$text\nlevel $i floor=${(i - 1) * 4} h=4\nroom $i.hall 0,0 6,0 6,4 0,4 kind=corridor\nroom $i.car 2,4 4.7,4 4.7,7 2,7 kind=lift\ndoor $i.d rooms=$i.car,$i.hall hinge=2.7,4 width=1.3 heading=0" }
+    lifts(storeys(text)?)[0].clone()
+}
+
+/// Runs until the doors are fully open somewhere, and says where and how long that took.
+priv fn ride(mut l: Lift, from: u64) -> (u64, f32) {
+    let t: f32 = 0.0
+    let left_ = false
+    while t < 60.0 {
+        l.step(false, 1.0 / 60.0)
+        t += 1.0 / 60.0
+        if l.open == 0.0 { left_ = true }
+        if l.open >= 1.0 && l.here() is .Some(i) { if i != from || left_ && t > 8.0 { return (i, t) } }
+    }
+    (99, t)
+}
+
+test "a lift has a button for each floor it stops at, stops exactly level, and takes a believable time" {
+    let l = tower()?
+    assert l.stops.len() == 5 && l.panel().len() == 7 && l.calls(0).len() == 1 && l.calls(2).len() == 2 && l.calls(4).len() == 1
+    l.press(.Floor(4))
+    let (at, t) = ride(mut l, 0)
+    assert at == 4 && l.y == 16.0 && t > 8.0 && t < 13.0 && !l.cab[4]
+    // Never faster than it should, and it never moves with its doors open.
+    l.press(.Floor(0))
+    for _ in 0..1200u64 {
+        let y = l.y
+        let open = l.open
+        l.step(false, 1.0 / 60.0)
+        assert be.core.abs(l.y - y) <= FASTEST / 60.0 + 0.0001 && (open == 0.0 || l.y == y)
+    }
+    assert l.y == 0.0
+}
+
+test "it picks up on its way, and those who go the other way on its way back" {
+    let l = tower()?
+    l.press(.Floor(4))
+    l.press(.Up(2))
+    l.press(.Down(3))
+    let order: Vec<u64> = []
+    let from: u64 = 0
+    for _ in 0..3u64 { let (i, _) = ride(mut l, from); order.push(i); from = i }
+    assert order[0] == 2 && order[1] == 4 && order[2] == 3
+    assert !l.up[2] && !l.down[3]
+}
+
+test "someone in the doorway keeps the doors open, and a button is found by looking at it" {
+    let l = tower()?
+    l.press(.Up(0))
+    for _ in 0..900u64 { l.step(true, 1.0 / 60.0) }
+    assert l.open == 1.0
+    for _ in 0..400u64 { l.step(false, 1.0 / 60.0) }
+    assert l.open == 0.0 && l.y == 0.0
+    // The landing is on the -z side here, so out is -z.
+    let sill = l.sill()
+    let eye = be.core.Vec3.new(3.35, 1.6, 5.2)
+    for (b, p) in l.panel() {
+        let at = block(p.x, p.y, p.z, 1.0, 1.0, 1.0, 0.0, .Metal).moved(sill.x, sill.y, sill.z, l.turn).at
+        assert l.looked_at(eye, at.sub(eye).normalize()) == .Some(b)
+    }
+    assert l.looked_at(eye, be.core.Vec3.new(0.0, 0.0, 1.0)) is .None
+    let out = be.core.Vec3.new(3.35, 1.6, 2.9)
+    let (b, p) = l.calls(0)[0]
+    let at = block(p.x, p.y, p.z, 1.0, 1.0, 1.0, 0.0, .Metal).moved(l.stops[0].at.x, 0.0, l.stops[0].at.z, l.turn).at
+    assert at.z < 4.0 && l.looked_at(out, at.sub(out).normalize()) == .Some(b)
+}

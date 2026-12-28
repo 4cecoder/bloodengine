@@ -19,7 +19,8 @@ everything held and 1 if not.
 | `go X Z [run]` | Walks straight to a point; fails if something is in the way for a second and a half |
 | `walk S [AHEAD] [SIDE]`, `run S`, `creep S` | Holds the keys for S seconds; ahead and side are from -1 to 1 |
 | `jump [AHEAD]`, `wait S` | |
-| `use` | E: the nearest door, or calls a lift |
+| `use` | E: the lift button looked at, or else the nearest door; a lift's door calls it |
+| `press NAME` | In a lift: the button of that floor. On a landing: `up` or `down` |
 | `up`, `down` | In a lift: a floor up or down |
 | `expect room NAME`, `expect storey NAME`, `expect near X Z [R]`, `expect height Y [R]` | Fails if it isn't so |
 | `state` | Prints where the player is, the room, the speed and the open doors close by |

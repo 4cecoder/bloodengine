@@ -232,10 +232,53 @@ fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], c
                         depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]]) {
     float3 base = m.base.rgb, n = in.n;
     float rough = m.pbr.x;
+    if (int(m.pbr.z) == 23) return float4(finish(fog(base * 1.9 / max(f.params.x, 0.01), in.world, f), in.clip.xy, f), 1.0);
     dress(int(m.pbr.z), in.local, in.ln, in.world, base, rough, n);
     float3 c = shade(in.world, n, base, rough, m.pbr.y, soft_shade(in.clip.xy, shades, f), f, map, in.clip.xy);
     c = fog(c, in.world, f);
     return float4(finish(c, in.clip.xy, f), 1.0);
+}
+
+// What's seen through. Blending keeps 1 - alpha of what's behind, so the colour is what the thing itself sends, over its alpha.
+fragment float4 fs_glass(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant Material& m [[buffer(1)]],
+                         depth2d<float> map [[texture(0)]]) {
+    float3 v = normalize(f.cam.xyz - in.world), n = normalize(in.n);
+    float c = max(abs(dot(n, v)), 1e-3);
+    int kind = int(m.pbr.z);
+    float3 l = f.sun_dir.xyz;
+    if (kind != 20) {
+        // Cloth and etched glass spread the light of both sides: the brighter side shows on the darker.
+        float3 near_ = ambient_at(in.world + n * 0.3, n, f), beyond = ambient_at(in.world - n * 0.5, -n, f);
+        float ndl = dot(n, l);
+        float sun = shadow_term(in.world, ndl > 0.0 ? n : -n, abs(ndl), map, f, in.clip.xy) * abs(ndl);
+        float through = kind == 21 ? 0.62 : 0.42;
+        float3 e = near_ * (1.0 - through) + beyond * through + f.sun_color.rgb * sun * (ndl > 0.0 ? 1.0 - through : through);
+        // A thread's gaps close as it's seen aslant.
+        float a = kind == 21 ? 0.90 : 1.0 - pow(0.42, 1.0 / max(c, 0.12));
+        return float4(finish(fog(m.base.rgb * e, in.world, f), in.clip.xy, f), a);
+    }
+    // Both faces of a pane mirror, and what's between them mirrors again: 2F / (1 + F) comes back in all.
+    float f1 = 0.0426 + 0.9574 * pow(1.0 - c, 5.0);
+    float back = 2.0 * f1 / (1.0 + f1);
+    // No pane is quite flat, which is what shows that it's there.
+    float2 q = abs(in.ln.x) > 0.5 ? in.local.zy : in.local.xy;
+    float2 wave = float2(noise2(q * 1.3) - 0.5, noise2(q * 1.3 + 31.7) - 0.5) * 0.012;
+    float3 side = normalize(cross(float3(0, 1, 0), n) + float3(1e-5, 0, 0));
+    float3 bent = normalize(n + side * wave.x + float3(0, 1, 0) * wave.y);
+    float3 r = reflect(-v, bent);
+    float3 seen = sky_glow(float3(r.x, max(r.y, 0.0), r.z), f);
+    seen = mix(seen, f.ground.rgb * 0.8, smoothstep(0.02, -0.06, r.y));
+    // From indoors it's the room that's mirrored, faint by day and clear by night.
+    float4 room = indoors(in.world + n * 0.5, f);
+    seen = mix(seen, room.rgb, room.w);
+    float spec = pow(saturate(dot(r, l)), 1800.0) * 60.0 * (1.0 - room.w);
+    float sun = spec > 0.01 ? shadow_term(in.world, n, saturate(dot(n, l)), map, f, in.clip.xy) : 0.0;
+    float dark = 1.0 - dot(m.base.rgb, float3(0.333)) * pow(0.985, 1.0 / c);
+    float a = saturate(back + dark * (1.0 - back));
+    float3 sent = seen * back + f.sun_color.rgb * spec * sun * back;
+    // A film of dust that light from outside catches.
+    sent += ambient_at(in.world, n, f) * 0.006;
+    return float4(finish(sent / max(a, 1e-3), in.clip.xy, f), a);
 }
 
 fragment float4 fs_ground(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant Material& m [[buffer(1)]],
