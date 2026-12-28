@@ -17,11 +17,19 @@ priv fn read_group(b: [u8], at: u64, mut out: Vec<f32>, mut idx: Vec<u32>) -> u6
     q + ni * 4
 }
 
-/// From the plant file and nine pictures: leaf, leaf normals, leaf roughness, trunk, trunk normals, trunk roughness, then the same for twigs.
-pub fn ScanTree.new(plant: [u8], pics: [Vec<u8>]) -> ScanTree needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    if plant.len() < 8 || plant[0] != 66 || plant[1] != 80 || plant[2] != 76 || plant[3] != 84 || pics.len() != 9 { fail be.gfx.GpuError { why: "not a plant file" } }
+/// Pictures for one or more plants: leaf, leaf normals, leaf roughness, trunk, trunk normals, trunk roughness, then the same for
+/// twigs. Plants of the same species share them; a plant with leaves alone passes just the first three, which stand in for the rest.
+pub fn ScanTree.pictures(pics: [Vec<u8>]) -> Vec<be.gfx.Texture> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if pics.len() != 9 && pics.len() != 3 { fail be.gfx.GpuError { why: "not a plant picture set" } }
     let maps: Vec<be.gfx.Texture> = []
     for p in pics { maps.push(picture(p)?) }
+    if maps.len() == 3 { for i in 0..6 { maps.push(maps[i % 3]) } }
+    maps
+}
+
+/// From the plant file and its pictures (`ScanTree.pictures`).
+pub fn ScanTree.new(plant: [u8], maps: [be.gfx.Texture]) -> ScanTree needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if plant.len() < 8 || plant[0] != 66 || plant[1] != 80 || plant[2] != 76 || plant[3] != 84 || maps.len() != 9 { fail be.gfx.GpuError { why: "not a plant file" } }
     let levels = std.bytes.load_u32_le(plant, 4).to_u64()
     let at: u64 = 8
     let batches: Vec<Foliage> = []
@@ -47,7 +55,7 @@ pub fn ScanTree.new(plant: [u8], pics: [Vec<u8>]) -> ScanTree needs { be.gfx.Gpu
 
 pub const SCAN_MSL: str = """
 constexpr sampler scan_s(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(4));
-struct ScanOut { float4 clip [[position]]; float3 world; float3 n; float3 uvi; float height; float tint; };
+struct ScanOut { float4 clip [[position]]; float3 world; float3 n; float3 uvi; float height; float tint; float leaf_ph; };
 ScanOut scan_vertex(uint vid, uint iid, device const PlantVertex* corners, device const PlantPose* places,
                     constant Frame& f, constant float4& clock_p) {
     PlantVertex v = corners[vid];
@@ -56,6 +64,10 @@ ScanOut scan_vertex(uint vid, uint iid, device const PlantVertex* corners, devic
     float3 q = v.point.xyz * p.root.w;
     q.xz = rot * q.xz;
     float a = clock_p.x * 1.257, ph = p.turn.z;
+    // No two trees stand quite alike: each leans a little its own way, and is a touch taller or squatter.
+    float lean = 0.07 * sin(ph * 3.7);
+    q.xz += float2(cos(ph * 5.1), sin(ph * 5.1)) * lean * max(q.y, 0.0);
+    q.y *= 0.92 + 0.16 * fract(ph * 7.31);
     float gust = 1.0 + 0.4*(0.65*sin(1.4*a+ph) + 0.35*sin(2.94*a+ph+1.73));
     float sway = sin(a+ph+0.37);
     float along = 0.04*(0.60*gust + 0.40*(0.5+0.5*sway) + 0.25*sway);
@@ -71,6 +83,7 @@ ScanOut scan_vertex(uint vid, uint iid, device const PlantVertex* corners, devic
     o.uvi = v.colour.xyz;
     o.height = v.colour.w;
     o.tint = p.turn.w;
+    o.leaf_ph = v.normal.w;
     return o;
 }
 
@@ -129,7 +142,21 @@ fragment ScanFrag fs_scan(ScanOut in [[stage_in]], constant Frame& f [[buffer(0)
     float inside = in.uvi.z;
     // Deep in the crown the sun is mostly blocked by the leaves between, and the sky is dim.
     float open = leaf ? mix(0.28, 1.0, smoothstep(0.15, 0.95, inside)) : 1.0;
-    float3 albedo = c.rgb * in.tint;
+    // The tint also says what the tree is: 0 as it is, 1 an ipe in yellow flower, 2 a quaresmeira in magenta flower, in steps of 4.
+    float look = floor(in.tint / 4.0 + 0.01);
+    float tint = in.tint - 4.0 * look;
+    float3 albedo = c.rgb * tint;
+    if (leaf) {
+        // Leaves a little fresher: less olive, more green.
+        albedo *= float3(0.90, 1.10, 0.86);
+        if (look > 0.5) {
+            // In flower, most of the leaves are petals: the picture's veins and shading kept, the colour changed.
+            float petal = step(0.3, fract(in.leaf_ph * 13.7));
+            float shade = dot(c.rgb, float3(0.3, 0.5, 0.2)) * 3.2;
+            float3 flower = look < 1.5 ? float3(0.70, 0.46, 0.03) : float3(0.40, 0.06, 0.20);
+            albedo = mix(albedo, flower * (0.55 + 0.6 * shade) * tint, petal * 0.9);
+        }
+    }
     // A few trees are yellower than others, and the odd old leaf: the tree's own number shifts the hue.
     albedo *= mix(float3(1.0), float3(1.10, 1.02, 0.80), saturate(fract(in.tint * 97.0) * 1.3 - 0.35));
     float4 lp = f.light_view_proj * float4(in.world + n * 0.04, 1.0);
