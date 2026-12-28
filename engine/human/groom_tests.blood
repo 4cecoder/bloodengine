@@ -173,3 +173,127 @@ test "the scalp sections match either side of the parting" {
     // and every section exists on a head
     for c in counts { assert c > 20 }
 }
+
+/// The distance from a point to a triangle (the closest point on it, as in Ericson's Real-Time Collision Detection).
+priv fn tri_distance(p: be.core.Vec3, a: be.core.Vec3, b: be.core.Vec3, c: be.core.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let n = ab.cross(ac)
+    let nl = n.length()
+    if nl < 1.0e-12 { return p.sub(a).length() }
+    let nn = n.scale(1.0 / nl)
+    let q = p.sub(nn.scale(p.sub(a).dot(nn)))
+    // inside, by barycentric signs
+    let s0 = b.sub(a).cross(q.sub(a)).dot(nn)
+    let s1 = c.sub(b).cross(q.sub(b)).dot(nn)
+    let s2 = a.sub(c).cross(q.sub(c)).dot(nn)
+    if s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0 { return be.core.abs(p.sub(a).dot(nn)) }
+    let best: f32 = 9.0
+    let es = [[a, b], [b, c], [c, a]]
+    for e in es {
+        let d = e[1].sub(e[0])
+        let t = be.core.clamp(p.sub(e[0]).dot(d) / be.core.max(d.dot(d), 1.0e-12), 0.0, 1.0)
+        best = be.core.min(best, p.sub(e[0].add(d.scale(t))).length())
+    }
+    best
+}
+
+priv fn cut_name(c: Cut) -> str {
+    match c { .Straight => "straight", .Wavy => "wavy", .Curly => "curly", .Coily => "coily", .Afro => "afro", .Braids => "braids", .Locs => "locs", .Buzz => "buzz", .Fade => "fade", .Bald => "bald", .Ponytail => "ponytail", .Bun => "bun", .Long => "long" }
+}
+
+/// What is wrong with a head's strands for a cut: roots off the skin, points that do not join the one before, points further from their root
+/// than their length allows. Empty if nothing.
+priv fn detached(m: Model, seed: i64, cut: Cut) -> str {
+    let rng = be.core.Random.seeded(seed)
+    let id = rng.next()
+    let p = resident(m, id, id, id)
+    let s = p.shape(m)
+    let g = groom_coloured(m, s, p, cut, 0, id, 0x2a1f1a)
+    let eye = s.joints[m.joint("left_eye") ?? 0]
+    let tris: Vec<[be.core.Vec3; 3]> = []
+    for t in m.skin_triangles() {
+        let a = s.vertices[t[0].to_u64()]
+        if a.y > eye.y - 0.14 { tris.push([a, s.vertices[t[1].to_u64()], s.vertices[t[2].to_u64()]]) }
+    }
+    let off: u64 = 0
+    let cut_apart: u64 = 0
+    let strays: u64 = 0
+    let first_kind: f32 = -1.0
+    let first_id: u64 = 0
+    let first_y: i64 = 0
+    let nj = ""
+    let first_x: i64 = 0
+    let first_z: i64 = 0
+    let first_a: i64 = 0
+    let first_i: u64 = 0
+    let runs: u64 = 0
+    let worst_root: f32 = 0.0
+    let start: u64 = 0
+    let n = g.fibres.len()
+    let i: u64 = 0
+    while i < n {
+        let f = g.fibres[i]
+        let strand = f.kind == 0.0 || f.kind == 2.0 || f.kind == 6.0
+        if !strand { i += 1; continue }
+        // a run of this strand's vertices
+        let j = i + 1
+        while j < n && g.fibres[j].id == f.id && g.fibres[j].kind == f.kind && g.fibres[j].along >= g.fibres[j - 1].along - 0.0001 { j += 1 }
+        runs += 1
+        // each place along a strand is a pair of vertices across it: its middle is where the strand is
+        let root = g.points[i].add(g.points[i + 1]).scale(0.5)
+        let len = f.length
+        if runs % 9 == 0 {
+            let d: f32 = 9.0
+            for t in tris { if be.core.abs(t[0].y - root.y) < 0.06 && t[0].sub(root).length() < 0.06 { d = be.core.min(d, tri_distance(root, t[0], t[1], t[2])) } }
+            worst_root = be.core.max(worst_root, d)
+            if d > 0.002 { off += 1; first_kind = f.kind; first_id = f.id.to_u64(); first_y = ((root.y - eye.y) * 1000.0).to_i64(); first_x = ((root.x - eye.x) * 1000.0).to_i64(); first_z = ((root.z - eye.z) * 1000.0).to_i64(); first_a = (f.along * 100.0).to_i64(); first_i = i }
+        }
+        if len > 0.001 {
+            let k = i + 2
+            while k + 1 < j {
+                let mid = g.points[k].add(g.points[k + 1]).scale(0.5)
+                let before = g.points[k - 2].add(g.points[k - 1]).scale(0.5)
+                if mid.sub(before).length() > 0.75 * len + 0.002 { cut_apart += 1; nj = "kind ${f.kind.to_i64()} id ${f.id} seg ${k} of ${j - i} gap ${(mid.sub(before).length() * 1000.0).to_i64()} len ${(len * 1000.0).to_i64()}" }
+                if mid.sub(root).length() > 1.02 * len + 0.002 { strays += 1 }
+                k += 2
+            }
+        }
+        i = j
+    }
+    if off + cut_apart + strays == 0 { return "" }
+    "${cut_name(cut)} seed ${seed}: runs ${runs} off skin ${off} (worst ${(worst_root * 1000.0).to_i64()} mm) not joined ${cut_apart} (${nj}) too far ${strays} (first off: kind ${first_kind.to_i64()} id ${first_id} y ${first_y} x ${first_x} z ${first_z} along ${first_a} vertex ${first_i} of ${n})"
+}
+
+priv fn detached_report(cuts: [Cut]) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadModel } {
+    let m = Model.load(std.sys.Fs.read("assets/human/body.behuman")?)?
+    let out = ""
+    for cut in cuts {
+        for seed in [5i64, 18] {
+            let r = detached(m, seed, cut)
+            if !r.is_empty() { out.push(r); out.push(" | ") }
+        }
+    }
+    out
+}
+
+test "no strand of the straight, long or wavy cuts is detached from the scalp" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("assets/human/body.behuman")? { return }
+        assert detached_report([Cut.Straight, Cut.Long, Cut.Wavy])? == ""
+    }
+}
+
+test "no strand of the curly, coily or afro cuts is detached from the scalp" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("assets/human/body.behuman")? { return }
+        assert detached_report([Cut.Curly, Cut.Coily, Cut.Afro])? == ""
+    }
+}
+
+test "no strand of the tied, plaited or short cuts is detached from the scalp" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("assets/human/body.behuman")? { return }
+        assert detached_report([Cut.Ponytail, Cut.Bun, Cut.Braids, Cut.Locs, Cut.Buzz, Cut.Fade])? == ""
+    }
+}
