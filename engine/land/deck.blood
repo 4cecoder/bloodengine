@@ -1,0 +1,563 @@
+namespace be.land
+
+// Shapes for structures: a section swept along a line, turned columns, rods between two points and upright prisms of any plan.
+// Meshes are flat lists of positions, normals and triangles (`Mesh`); where a section is drawn smooth the normals say so.
+
+/// What a section looks like across a road: points of (across, up) with the way each faces. A `cut` after a point means no
+/// strip joins it to the next, so that two flat faces can meet at a hard edge.
+priv struct Section {
+    u: Vec<f32> = []
+    v: Vec<f32> = []
+    nu: Vec<f32> = []
+    nv: Vec<f32> = []
+    cut: Vec<bool> = []
+}
+
+/// A flat face from one point to another. Walk a section clockwise (across the top from left to right, down the right side) and
+/// each face looks outwards.
+priv fn Section.edge(mut s: Section, u0: f32, v0: f32, u1: f32, v1: f32) {
+    let du = u1 - u0
+    let dv = v1 - v0
+    let l = be.core.max(std.f32.sqrt(du * du + dv * dv), 1.0e-5)
+    for k in 0..2u64 {
+        s.u.push(if k == 0 { u0 } else { u1 })
+        s.v.push(if k == 0 { v0 } else { v1 })
+        s.nu.push(-dv / l)
+        s.nv.push(du / l)
+        s.cut.push(k == 1)
+    }
+}
+
+/// A run of points drawn smooth, each facing the average of its two faces.
+priv fn Section.curve(mut s: Section, pts: [(f32, f32)]) {
+    for i in 0..pts.len() {
+        let a = pts[if i == 0 { 0 } else { i - 1 }]
+        let b = pts[if i + 1 == pts.len() { i } else { i + 1 }]
+        let du = b.0 - a.0
+        let dv = b.1 - a.1
+        let l = be.core.max(std.f32.sqrt(du * du + dv * dv), 1.0e-5)
+        s.u.push(pts[i].0)
+        s.v.push(pts[i].1)
+        s.nu.push(-dv / l)
+        s.nv.push(du / l)
+        s.cut.push(i + 1 == pts.len())
+    }
+}
+
+/// A point of the line a section is swept along: where the middle of the road surface is, and which way is across.
+@derive(Copy)
+priv struct Frame { p: be.core.Vec3, l: be.core.Vec3, rise: f32 }
+
+/// A triangle wound to face the way the normals do.
+priv fn Mesh.facing(mut m: Mesh, a: u32, b: u32, c: u32) {
+    let p = m.positions[a.to_u64()]
+    let q = m.positions[b.to_u64()]
+    let r = m.positions[c.to_u64()]
+    let n = m.normals[a.to_u64()].add(m.normals[b.to_u64()]).add(m.normals[c.to_u64()])
+    if q.sub(p).cross(r.sub(p)).dot(n) < 0.0 { m.triangle(a, c, b) } else { m.triangle(a, b, c) }
+}
+
+/// Sweeps a section along frames, `up` metres higher. Points of the section above the road are scaled by a frame's `rise`, so
+/// that kerbs and rails grow out of the ground at the end of an approach.
+priv fn Mesh.sweep(mut m: Mesh, frames: [Frame], s: Section, lift: f32) {
+    let k = s.u.len()
+    if frames.len() < 2 || k < 2 { return }
+    let base = m.positions.len().to_u32()
+    for f in frames {
+        for j in 0..k {
+            let v = s.v[j] + lift
+            let y = if v > 0.0 { v * f.rise } else { v }
+            m.positions.push(f.p.add(f.l.scale(s.u[j])).add(up(y)))
+            m.normals.push(f.l.scale(s.nu[j]).add(up(s.nv[j])).normalize())
+        }
+    }
+    for i in 0..frames.len() - 1 {
+        for j in 0..k - 1 {
+            if s.cut[j] { continue }
+            let a = base + (i * k + j).to_u32()
+            let b = a + 1
+            let c = a + k.to_u32()
+            let d = c + 1
+            m.facing(a, b, d)
+            m.facing(a, d, c)
+        }
+    }
+}
+
+/// A box about a point, with half-lengths along, across and up, turned to face the road's way.
+priv fn Mesh.block(mut m: Mesh, c: be.core.Vec3, along: (f32, f32), hl: f32, hw: f32, hh: f32) {
+    let a = be.core.Vec3 { x: along.0, y: 0.0, z: along.1 }
+    m.box(c, be.core.Vec3 { x: along.1, y: 0.0, z: -along.0 }.scale(hw), up(hh), a.scale(hl))
+}
+
+/// A box from its base, to save adding half the height each time.
+priv fn Mesh.pillar(mut m: Mesh, base: be.core.Vec3, along: (f32, f32), hl: f32, hw: f32, height: f32) {
+    m.block(base.add(up(height * 0.5)), along, hl, hw, height * 0.5)
+}
+
+/// An upright prism over a plan polygon from `y0` to `y1`, smooth sided, with a top.
+priv fn Mesh.prism(mut m: Mesh, plan: [(f32, f32)], y0: f32, y1: f32, smooth: bool) {
+    let n = plan.len()
+    // The plan runs the right way round if its area is positive; faces are wound by their normals either way.
+    let cx: f32 = 0.0
+    let cz: f32 = 0.0
+    for p in plan { cx += p.0; cz += p.1 }
+    cx /= n.to_f32()
+    cz /= n.to_f32()
+    let first = m.positions.len().to_u32()
+    for i in 0..n {
+        let a = plan[(i + n - 1) % n]
+        let b = plan[i]
+        let c = plan[(i + 1) % n]
+        // Outward normals of the faces on each side of the corner, from their direction relative to the middle.
+        let e1 = (b.0 - a.0, b.1 - a.1)
+        let e2 = (c.0 - b.0, c.1 - b.1)
+        let n1 = be.core.Vec3 { x: e1.1, y: 0.0, z: -e1.0 }.normalize()
+        let n2 = be.core.Vec3 { x: e2.1, y: 0.0, z: -e2.0 }.normalize()
+        let out = be.core.Vec3 { x: b.0 - cx, y: 0.0, z: b.1 - cz }
+        let s1 = if n1.dot(out) < 0.0 { n1.neg() } else { n1 }
+        let s2 = if n2.dot(out) < 0.0 { n2.neg() } else { n2 }
+        // Two vertices at each corner, one for each face, or one smooth: both written, the pair share a normal when smooth.
+        let nn = if smooth { s1.add(s2).normalize() } else { s2 }
+        m.positions.push(be.core.Vec3 { x: b.0, y: y0, z: b.1 })
+        m.normals.push(if smooth { nn } else { s1 })
+        m.positions.push(be.core.Vec3 { x: b.0, y: y1, z: b.1 })
+        m.normals.push(if smooth { nn } else { s1 })
+        m.positions.push(be.core.Vec3 { x: b.0, y: y0, z: b.1 })
+        m.normals.push(nn)
+        m.positions.push(be.core.Vec3 { x: b.0, y: y1, z: b.1 })
+        m.normals.push(nn)
+    }
+    for i in 0..n {
+        let j = (i + 1) % n
+        // Face between corner i (second pair) and corner j (first pair when flat, the same pair when smooth).
+        let a0 = first + (4 * i + 2).to_u32()
+        let a1 = a0 + 1
+        let b0 = if smooth { first + (4 * j + 2).to_u32() } else { first + (4 * j).to_u32() }
+        let b1 = b0 + 1
+        m.facing(a0, b0, b1)
+        m.facing(a0, b1, a1)
+    }
+    // The top, as a fan about the middle.
+    let top = m.positions.len().to_u32()
+    m.positions.push(be.core.Vec3 { x: cx, y: y1, z: cz })
+    m.normals.push(up(1.0))
+    for i in 0..n {
+        m.positions.push(be.core.Vec3 { x: plan[i].0, y: y1, z: plan[i].1 })
+        m.normals.push(up(1.0))
+    }
+    for i in 0..n {
+        m.facing(top, top + 1 + i.to_u32(), top + 1 + ((i + 1) % n).to_u32())
+    }
+}
+
+/// A round column from its base: radius at the foot and at the head, with `sides` flats.
+priv fn Mesh.column(mut m: Mesh, base: be.core.Vec3, foot: f32, head: f32, height: f32, sides: u64) {
+    // One prism of the foot's plan would not taper, so build the sides by hand.
+    let first = m.positions.len().to_u32()
+    for i in 0..=sides {
+        let a = be.core.TAU * i.to_f32() / sides.to_f32()
+        let c = be.core.cos(a)
+        let s = be.core.sin(a)
+        let n = be.core.Vec3 { x: c, y: (foot - head) / be.core.max(height, 0.01), z: s }.normalize()
+        m.positions.push(be.core.Vec3 { x: base.x + c * foot, y: base.y, z: base.z + s * foot })
+        m.normals.push(n)
+        m.positions.push(be.core.Vec3 { x: base.x + c * head, y: base.y + height, z: base.z + s * head })
+        m.normals.push(n)
+    }
+    for i in 0..sides {
+        let a = first + (2 * i).to_u32()
+        m.facing(a, a + 2, a + 3)
+        m.facing(a, a + 3, a + 1)
+    }
+    let top = m.positions.len().to_u32()
+    m.positions.push(base.add(up(height)))
+    m.normals.push(up(1.0))
+    for i in 0..sides {
+        let a = be.core.TAU * i.to_f32() / sides.to_f32()
+        m.positions.push(be.core.Vec3 { x: base.x + be.core.cos(a) * head, y: base.y + height, z: base.z + be.core.sin(a) * head })
+        m.normals.push(up(1.0))
+    }
+    for i in 0..sides {
+        m.facing(top, top + 1 + i.to_u32(), top + 1 + ((i + 1) % sides).to_u32())
+    }
+}
+
+/// A rod between two points, square or round by its `sides`, closed at the ends by being short.
+priv fn Mesh.rod(mut m: Mesh, a: be.core.Vec3, b: be.core.Vec3, r: f32, sides: u64) {
+    let d = b.sub(a)
+    let len = d.length()
+    if len < 1.0e-4 { return }
+    let f = d.scale(1.0 / len)
+    let helper = if be.core.abs(f.y) > 0.9 { be.core.Vec3 { x: 1.0, y: 0.0, z: 0.0 } } else { up(1.0) }
+    let s = f.cross(helper).normalize()
+    let t = s.cross(f)
+    let first = m.positions.len().to_u32()
+    for i in 0..sides {
+        let ang = be.core.TAU * (i.to_f32() + 0.5) / sides.to_f32()
+        let n = s.scale(be.core.cos(ang)).add(t.scale(be.core.sin(ang)))
+        m.positions.push(a.add(n.scale(r)))
+        m.normals.push(n)
+        m.positions.push(b.add(n.scale(r)))
+        m.normals.push(n)
+    }
+    for i in 0..sides {
+        let j = (i + 1) % sides
+        let p = first + (2 * i).to_u32()
+        let q = first + (2 * j).to_u32()
+        m.facing(p, q, q + 1)
+        m.facing(p, q + 1, p + 1)
+    }
+}
+
+/// A flat strip between two lines, for walls: points along the bottom and along the top, facing where the normal says.
+priv fn Mesh.panel(mut m: Mesh, low: [be.core.Vec3], high: [be.core.Vec3], n: be.core.Vec3) {
+    let first = m.positions.len().to_u32()
+    for i in 0..low.len() {
+        m.positions.push(low[i])
+        m.normals.push(n)
+        m.positions.push(high[i])
+        m.normals.push(n)
+    }
+    for i in 0..low.len() - 1 {
+        let a = first + (2 * i).to_u32()
+        m.facing(a, a + 2, a + 3)
+        m.facing(a, a + 3, a + 1)
+    }
+}
+
+/// A plan with a pointed nose at each end: a bridge pier that parts the water. Half length of the straight part, half width, the
+/// nose's length. Points go round once.
+priv fn nosed(hl: f32, hw: f32, nose: f32, mul: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    // Along the x axis; the caller turns it.
+    out.push((-hl, -hw))
+    out.push((hl, -hw))
+    out.push((hl + nose * 0.45 * mul, -hw * 0.72))
+    out.push((hl + nose * 0.85 * mul, -hw * 0.36))
+    out.push((hl + nose * mul, 0.0))
+    out.push((hl + nose * 0.85 * mul, hw * 0.36))
+    out.push((hl + nose * 0.45 * mul, hw * 0.72))
+    out.push((hl, hw))
+    out.push((-hl, hw))
+    out.push((-hl - nose * 0.45 * mul, hw * 0.72))
+    out.push((-hl - nose * 0.85 * mul, hw * 0.36))
+    out.push((-hl - nose * mul, 0.0))
+    out.push((-hl - nose * 0.85 * mul, -hw * 0.36))
+    out.push((-hl - nose * 0.45 * mul, -hw * 0.72))
+    out
+}
+
+/// A plan turned by an angle's cosine and sine about the origin and moved to a point.
+priv fn placed(plan: [(f32, f32)], x: f32, z: f32, c: f32, s: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for p in plan { out.push((x + c * p.0 - s * p.1, z + s * p.0 + c * p.1)) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// Bridges
+// ---------------------------------------------------------------------------------------------------------------------------
+
+/// Meshes for each material of a bridge, in this order.
+pub const CONCRETE: u64 = 0
+pub const ASPHALT: u64 = 1
+pub const WALK: u64 = 2
+pub const STEEL: u64 = 3
+pub const DARK: u64 = 4
+pub const STONE: u64 = 5
+pub const SLOTS: u64 = 6
+
+/// Stations between frames at each level of detail.
+priv fn stride(lod: u64) -> u64 { if lod == 0 { 1 } else if lod == 1 { 2 } else if lod == 2 { 6 } else { 20 } }
+
+/// Runs of stations drawn together, about 120 m each: a long bridge is drawn in pieces, so that culling and detail can work on it.
+pub fn Bridge.chunks(b: Bridge) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = b.x.len() - 1
+    let size: u64 = 60
+    let lo: u64 = 0
+    while lo < n {
+        let hi = std.num.min(lo + size, n)
+        if n - hi < 12 { hi = n }
+        out.push((lo, hi))
+        lo = hi
+    }
+    out
+}
+
+priv fn Bridge.frames(b: Bridge, lo: u64, hi: u64, step: u64) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    let n = b.x.len()
+    let i = lo
+    while true {
+        let (ax, az) = b.along(i)
+        let ends = std.num.min(i, n - 1 - i).to_f32()
+        out.push(Frame { p: be.core.Vec3 { x: b.x[i], y: b.y[i], z: b.z[i] }, l: be.core.Vec3 { x: az, y: 0.0, z: -ax }, rise: be.core.clamp(ends / 3.0, 0.0, 1.0) })
+        if i >= hi { break }
+        i = std.num.min(i + step, hi)
+    }
+    out
+}
+
+/// A small square section for rails and the like.
+priv fn Section.bar(mut s: Section, u: f32, v: f32, hu: f32, hv: f32) {
+    s.edge(u - hu, v + hv, u + hu, v + hv)
+    s.edge(u + hu, v + hv, u + hu, v - hv)
+    s.edge(u + hu, v - hv, u - hu, v - hv)
+    s.edge(u - hu, v - hv, u - hu, v + hv)
+}
+
+/// The roadway, kerbs and footways, by their material.
+priv fn Bridge.surface(b: Bridge) -> (Section, Section, Section) {
+    let road = Section {}
+    let kerbs = Section {}
+    let walk = Section {}
+    let rw = b.road
+    if b.path {
+        walk.edge(-b.half - 0.2, 0.0, b.half + 0.2, 0.0)
+    } else {
+        road.edge(-rw, 0.0, rw, 0.0)
+        kerbs.edge(-rw, 0.15, -rw, 0.0)
+        kerbs.edge(rw, 0.0, rw, 0.15)
+        walk.edge(-b.half - 0.2, 0.15, -rw, 0.15)
+        walk.edge(rw, 0.15, b.half + 0.2, 0.15)
+    }
+    (road, kerbs, walk)
+}
+
+/// What is under the road surface: the slab or girders by their kind, from the road down to the soffit.
+priv fn Bridge.soffit(b: Bridge) -> (Section, Section) {
+    let shell = Section {}
+    let ribs = Section {}
+    let w = b.half + 0.25
+    let d = b.depth
+    match b.kind {
+        .Slab | .Truss => {
+            shell.edge(-w, 0.15, -w, -d + 0.12)
+            shell.edge(-w, -d + 0.12, -w + 0.12, -d)
+            shell.edge(-w + 0.12, -d, w - 0.12, -d)
+            shell.edge(w - 0.12, -d, w, -d + 0.12)
+            shell.edge(w, -d + 0.12, w, 0.15)
+        }
+        .Box | .Cable => {
+            let wb = w * 0.5
+            shell.edge(-w, 0.15, -w, -0.35)
+            shell.edge(-w, -0.35, -w * 0.7, -0.6)
+            shell.edge(-w * 0.7, -0.6, -wb, -d + 0.35)
+            shell.edge(-wb, -d + 0.35, -wb + 0.25, -d)
+            shell.edge(-wb + 0.25, -d, wb - 0.25, -d)
+            shell.edge(wb - 0.25, -d, wb, -d + 0.35)
+            shell.edge(wb, -d + 0.35, w * 0.7, -0.6)
+            shell.edge(w * 0.7, -0.6, w, -0.35)
+            shell.edge(w, -0.35, w, 0.15)
+        }
+        _ => {
+            // Beam and slab: edge beams that show the depth, a thin slab between, and ribs under it.
+            shell.edge(-w, 0.15, -w, -d)
+            shell.edge(-w, -d, -w + 0.45, -d)
+            shell.edge(-w + 0.45, -d, -w + 0.45, -0.35)
+            shell.edge(-w + 0.45, -0.35, w - 0.45, -0.35)
+            shell.edge(w - 0.45, -0.35, w - 0.45, -d)
+            shell.edge(w - 0.45, -d, w, -d)
+            shell.edge(w, -d, w, 0.15)
+            for k in [-0.5f32, 0.0, 0.5] {
+                let u = k * (w - 0.45)
+                ribs.edge(u - 0.18, -0.35, u - 0.18, -d + 0.1)
+                ribs.edge(u - 0.18, -d + 0.1, u + 0.18, -d + 0.1)
+                ribs.edge(u + 0.18, -d + 0.1, u + 0.18, -0.35)
+            }
+        }
+    }
+    (shell, ribs)
+}
+
+priv fn Bridge.world(b: Bridge, s: f32, d: f32, y: f32) -> be.core.Vec3 {
+    let f = be.core.clamp(s / STATION, 0.0, (b.x.len() - 1).to_f32())
+    let i = std.num.min(f.to_u64(), b.x.len() - 2)
+    let u = f - i.to_f32()
+    let (ax, az) = b.along(i)
+    be.core.Vec3 { x: be.core.lerp(b.x[i], b.x[i + 1], u) + az * d, y, z: be.core.lerp(b.z[i], b.z[i + 1], u) - ax * d }
+}
+
+/// The nearest station for a distance along the line.
+priv fn Bridge.station(b: Bridge, s: f32) -> u64 {
+    std.num.min((s / STATION + 0.5).to_u64(), b.x.len() - 1)
+}
+
+/// One abutment: a seat block under the deck's end, bearings on it, and wing walls that run back and out along the fill.
+priv fn Terrain.abutment(t: Terrain, b: Bridge, end: u64, back: f32, lod: u64, mut parts: Vec<Mesh>) {
+    let i = end
+    let (ax, az) = b.along(i)
+    // `back` is -1 where the fill lies at smaller distances (the first abutment) and +1 at the second.
+    let sign = back
+    let road = b.y[i]
+    let seat = road - b.depth
+    let low = be.core.min(b.ground[i], t.height(b.x[i] + az * b.half, b.z[i] - ax * b.half)) - 1.2
+    let low2 = be.core.min(low, t.height(b.x[i] - az * b.half, b.z[i] + ax * b.half) - 1.2)
+    let hw = b.half + 0.7
+    let c = be.core.Vec3 { x: b.x[i], y: 0.0, z: b.z[i] }
+    parts[CONCRETE].block(c.add(up((seat + low2) * 0.5)), (ax, az), 1.0, hw, (seat - low2) * 0.5)
+    // The backwall above the seat, behind the deck's end, so that the fill and the deck meet.
+    parts[CONCRETE].block(c.add(be.core.Vec3 { x: ax * sign * 0.75, y: 0.0, z: az * sign * 0.75 }).add(up((road + seat) * 0.5 - 0.1)), (ax, az), 0.25, b.half + 0.25, (road - seat) * 0.5)
+    // An expansion joint: a dark strip across the roadway where the deck ends.
+    parts[DARK].block(be.core.Vec3 { x: b.x[i], y: road + 0.04, z: b.z[i] }, (ax, az), 0.14, b.half, 0.015)
+    // Wing walls are left out: the fill slopes away on its own (grass over earth), and a panel through it only tears.
+    // Wing walls, flaring from the seat's ends out along the slope of the fill and down to the ground.
+    let wings: Vec<f32> = []
+    for side in wings {
+        let low_pts: Vec<be.core.Vec3> = []
+        let high_pts: Vec<be.core.Vec3> = []
+        for k in 0..6u64 {
+            let u = k.to_f32() / 5.0
+            let along = sign * (0.3 + 6.5 * u)
+            let across = side * (b.half + 0.8 + 3.2 * u)
+            let x = b.x[i] + ax * along + az * across
+            let z = b.z[i] + az * along - ax * across
+            let ground = t.height(x, z)
+            low_pts.push(be.core.Vec3 { x, y: ground - 0.9, z })
+            high_pts.push(be.core.Vec3 { x, y: be.core.max(ground + 0.12, be.core.lerp(road + 0.2, ground + 0.12, u)), z })
+        }
+        // Outer and inner faces and the coping.
+        let n_out = be.core.Vec3 { x: az * side, y: 0.0, z: -ax * side }
+        parts[CONCRETE].panel(low_pts.view_of(), high_pts.view_of(), n_out)
+        let inner_low: Vec<be.core.Vec3> = []
+        let inner_high: Vec<be.core.Vec3> = []
+        for k in 0..6 {
+            inner_low.push(low_pts[k].sub(n_out.scale(0.35)))
+            inner_high.push(high_pts[k].sub(n_out.scale(0.35)))
+        }
+        parts[CONCRETE].panel(inner_low.view_of(), inner_high.view_of(), n_out.neg())
+        parts[CONCRETE].panel(inner_high.view_of(), high_pts.view_of(), up(1.0))
+    }
+    if lod > 0 { return }
+    // Bearings: dark pads on the seat under the ribs.
+    for k in [-0.55f32, 0.0, 0.55] {
+        parts[DARK].block(c.add(be.core.Vec3 { x: az * k * b.half, y: seat + 0.08 - 0.1, z: -ax * k * b.half }).add(be.core.Vec3 { x: ax * sign * 0.35, y: 0.0, z: az * sign * 0.35 }), (ax, az), 0.3, 0.35, 0.08)
+    }
+}
+
+/// A pier: a stem with a nose against the stream, a cap under the girder, and the bearings on it.
+priv fn Terrain.pier(t: Terrain, b: Bridge, s: f32, lod: u64, mut parts: Vec<Mesh>) {
+    let i = b.station(s)
+    let (ax, az) = b.along(i)
+    let at = b.world(s, 0.0, 0.0)
+    let road = b.top(s)
+    let soffit = road - b.depth
+    let bed = b.under(s)
+    let base = bed - 1.0
+    // The nose points up and down the stream when there is one; else the stem is a wide oval across the road.
+    let axis = (az, -ax)
+    if t.rivers.near(at.x, at.z) is .Some(n) {
+        if n.to != n.from {
+            let dx = t.rivers.x[n.to] - t.rivers.x[n.from]
+            let dz = t.rivers.z[n.to] - t.rivers.z[n.from]
+            let l = be.core.max(std.f32.sqrt(dx * dx + dz * dz), 1.0e-3)
+            axis = (dx / l, dz / l)
+        }
+    }
+    let cap = 0.75
+    let hl = be.core.min(b.half * 0.42, 3.0)
+    let plan = placed(nosed(hl, 0.85, 0.9, if lod > 1 { 0.0 } else { 1.0 }).view_of(), at.x, at.z, axis.0, axis.1)
+    parts[CONCRETE].prism(plan.view_of(), base, soffit - cap, lod == 0)
+    // The cap, across the deck.
+    let cw = be.core.min(b.half * 0.62, 4.2)
+    parts[CONCRETE].block(be.core.Vec3 { x: at.x, y: soffit - cap * 0.5, z: at.z }, (ax, az), 1.1, cw, cap * 0.5)
+    if lod == 0 {
+        for k in [-0.5f32, 0.5] {
+            parts[DARK].block(be.core.Vec3 { x: at.x + az * k * cw * 1.2, y: soffit + 0.05, z: at.z - ax * k * cw * 1.2 }, (ax, az), 0.28, 0.3, 0.06)
+        }
+        // The deck's joint over the pier.
+        parts[DARK].block(be.core.Vec3 { x: at.x, y: road + 0.04, z: at.z }, (ax, az), 0.12, b.half, 0.015)
+    }
+}
+
+/// Meshes for stations `lo` to `hi` of a bridge, by material, at a level of detail 0 (everything), 1 or 2 (the outline).
+pub fn Terrain.bridge_mesh(t: Terrain, k: u64, lo: u64, hi: u64, lod: u64) -> Vec<Mesh> {
+    let b = t.bridges[k].clone()
+    let parts: Vec<Mesh> = []
+    for _ in 0..SLOTS { parts.push(Mesh {}) }
+    let step = stride(lod)
+    let frames = b.frames(lo, hi, step)
+    let n = b.x.len()
+    let last = hi + 1 == n
+    // The road, kerbs and footways, the whole way.
+    let (road, kerbs, walk) = b.surface()
+    parts[ASPHALT].sweep(frames.view_of(), road, 0.0)
+    parts[CONCRETE].sweep(frames.view_of(), kerbs, 0.0)
+    parts[WALK].sweep(frames.view_of(), walk, 0.0)
+    // The structure between the abutments.
+    let s0 = std.num.max(lo, b.from)
+    let s1 = std.num.min(hi, b.to)
+    if s1 > s0 {
+        let part = b.frames(s0, s1, step)
+        let (shell, ribs) = b.soffit()
+        parts[CONCRETE].sweep(part.view_of(), shell, 0.0)
+        if lod == 0 { parts[CONCRETE].sweep(part.view_of(), ribs, 0.0) }
+        // Parapet: a plinth, posts and two rails; solid on a slab.
+        let post = Section {}
+        let plinth_l = Section {}
+        let plinth_r = Section {}
+        let h = if b.kind == .Slab || b.path == false && lod > 1 { 0.9 } else { 0.3 }
+        plinth_r.edge(b.half - 0.2, 0.15, b.half - 0.2, 0.15 + h)
+        plinth_r.edge(b.half - 0.2, 0.15 + h, b.half + 0.2, 0.15 + h)
+        plinth_r.edge(b.half + 0.2, 0.15 + h, b.half + 0.2, 0.15)
+        plinth_l.edge(-b.half - 0.2, 0.15, -b.half - 0.2, 0.15 + h)
+        plinth_l.edge(-b.half - 0.2, 0.15 + h, -b.half + 0.2, 0.15 + h)
+        plinth_l.edge(-b.half + 0.2, 0.15 + h, -b.half + 0.2, 0.15)
+        parts[CONCRETE].sweep(part.view_of(), plinth_r, 0.0)
+        parts[CONCRETE].sweep(part.view_of(), plinth_l, 0.0)
+        if h < 0.5 && lod < 2 {
+            let rails = Section {}
+            for side in [-1.0f32, 1.0] {
+                rails.bar(side * b.half, 0.15 + h + 0.5, 0.035, 0.035)
+                rails.bar(side * b.half, 0.15 + h + 0.95, 0.045, 0.045)
+            }
+            parts[STEEL].sweep(part.view_of(), rails, 0.0)
+            if lod == 0 {
+                for i in s0..=s1 {
+                    let (ax, az) = b.along(i)
+                    for side in [-1.0f32, 1.0] {
+                        parts[STEEL].pillar(be.core.Vec3 { x: b.x[i] + az * side * b.half, y: b.y[i] + 0.15 + h, z: b.z[i] - ax * side * b.half }, (ax, az), 0.045, 0.045, 1.0)
+                    }
+                }
+            }
+        }
+    }
+    // The approaches: where the road stands on fill, a guard rail on its shoulder.
+    if lod < 2 {
+        let guard = Section {}
+        for side in [-1.0f32, 1.0] { guard.bar(side * (b.half + 0.35), 0.55, 0.02, 0.16) }
+        let i = lo
+        while i < hi {
+            let fill = b.y[i] - b.ground[i]
+            let on = (i < b.from || i > b.to) && fill > 0.6
+            if !on { i += 1; continue }
+            let j = i
+            while j < hi && (j < b.from || j > b.to) && b.y[j] - b.ground[j] > 0.6 { j += 1 }
+            if j > i + 1 {
+                let run = b.frames(i, j, step)
+                parts[STEEL].sweep(run.view_of(), guard, 0.0)
+                if lod == 0 {
+                    let q = i
+                    while q <= j {
+                        let (ax, az) = b.along(q)
+                        for side in [-1.0f32, 1.0] {
+                            parts[STEEL].pillar(be.core.Vec3 { x: b.x[q] + az * side * (b.half + 0.35), y: b.y[q] + 0.0, z: b.z[q] - ax * side * (b.half + 0.35) }, (ax, az), 0.05, 0.05, 0.6)
+                        }
+                        q += 2
+                    }
+                }
+            }
+            i = j + 1
+        }
+    }
+    // Abutments and piers whose place is in this piece.
+    if b.from >= lo && (b.from < hi || last) { t.abutment(b, b.from, -1.0, lod, mut parts) }
+    if b.to >= lo && (b.to < hi || last) { t.abutment(b, b.to, 1.0, lod, mut parts) }
+    for s in b.piers {
+        let i = b.station(s)
+        if i >= lo && (i < hi || last) { t.pier(b, s, lod, mut parts) }
+    }
+    parts
+}

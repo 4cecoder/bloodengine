@@ -1,0 +1,246 @@
+namespace town
+
+// What lies in front of a house between its wall and the pavement: a path to the door, a driveway down a dropped kerb, a front plot
+// that is paved or gravelled, and the manholes and drains in the road before it. Each is a handful of flat triangles that the terrain's
+// own faces drape (as they do the street plan), so it follows the ground and leaves no gap. All of it is worked out once from the
+// lots and the street plan, in the place's own frame, and by the same rule each time.
+//
+// `Parcel.entry` is the line the front door stands on: the door, the way out of it, how far the pavement and the road are. A gate or a
+// low wall at the plot's edge belongs on the same line, so that gate, path and door line up.
+
+// Kinds of laid piece, as the index of `Sheet.paved` and `pavement`.
+const SLAB_PALE: u64 = 8
+const SLAB_WARM: u64 = 9
+const SLAB_GREY: u64 = 10
+const GRAVEL_TAN: u64 = 11
+const GRAVEL_GREY: u64 = 12
+const DRIVE: u64 = 13
+const IRON: u64 = 14
+const SLOT: u64 = 15
+
+@derive(Copy)
+struct Piece { kind: u64, lift: f32, a: be.core.Vec3, b: be.core.Vec3, c: be.core.Vec3 }
+
+struct PlotSet {
+    pieces: Vec<Piece> = []
+    /// 16 m squares of the place's frame to the first of the pieces touching them (as a link's number plus one); `links` chain the rest.
+    cells: Map<u64,u64> = Map.new()
+    links: Vec<(u64,u64)> = []
+}
+
+@derive(Copy)
+struct Entry {
+    /// The door's foot on the wall, the way along the wall and the way out, the wall's length and the door's place along it.
+    door: be.core.Vec3
+    a: be.core.Vec3
+    axis: be.core.Vec3
+    out: be.core.Vec3
+    length: f32
+    at: f32
+    /// Metres from the wall to the pavement's edge on the door's line (the plot's depth), and to the road's.
+    walk: f32
+    road: f32
+    /// Whether there is any pavement on that line.
+    paved: bool
+}
+
+priv fn Entry.spot(e: Entry, s: f32, o: f32) -> be.core.Vec3 { level_at(e.a.add(e.axis.scale(s)).add(e.out.scale(o)), 0.0) }
+
+priv fn bucket(x: f32, z: f32) -> u64 {
+    ((x / 16.0).floor().to_i32() + 4096).to_u64() * 8192 + ((z / 16.0).floor().to_i32() + 4096).to_u64()
+}
+
+priv fn Landscape.kind_at(l: Landscape, x: f32, z: f32) -> Option<u64> {
+    let w = l.world(x, z)
+    l.paving.contact(w.x, w.z)
+}
+
+/// Where the front door of a house or shop stands, and how far off the street is: none for lots with no street in front.
+fn Parcel.entry(p: Parcel, l: Landscape) -> Option<Entry> {
+    if p.style != .House && p.style != .Shop { return .None }
+    let core = p.inset(p.recess())
+    if core.len() < 3 { return .None }
+    let a = core[0]
+    let b = core[1]
+    let length = level_at(b.sub(a), 0.0).length()
+    if length < 2.4 { return .None }
+    let axis = level_at(b.sub(a), 0.0).scale(1.0 / length)
+    let out = be.shape.left(axis).scale(-1.0)
+    let at = length * (0.3 + 0.2 * (p.seed % 3).to_f32())
+    let door = a.add(axis.scale(at))
+    let walk: f32 = -1.0
+    let road: f32 = -1.0
+    let t: f32 = 0.5
+    while t < 19.0 {
+        let q = door.add(out.scale(p.recess() + t))
+        let k = l.kind_at(q.x, q.z)
+        if k == .Some(1) && walk < 0.0 { walk = p.recess() + t }
+        if k == .Some(0) { road = p.recess() + t; break }
+        t += 0.5
+    }
+    if road < 0.0 { return .None }
+    // A pavement with none on the line is made later: 2.2 m of it is assumed in front of the road.
+    let paved = walk >= 0.0
+    if !paved { walk = road - 2.4 }
+    .Some(Entry { door, a, axis, out, length, at, walk, road, paved })
+}
+
+priv fn Piece.bounds(q: Piece) -> (f32, f32, f32, f32) {
+    (be.core.min(q.a.x, be.core.min(q.b.x, q.c.x)), be.core.min(q.a.z, be.core.min(q.b.z, q.c.z)), be.core.max(q.a.x, be.core.max(q.b.x, q.c.x)), be.core.max(q.a.z, be.core.max(q.b.z, q.c.z)))
+}
+
+priv fn PlotSet.add(mut s: PlotSet, kind: u64, lift: f32, a: be.core.Vec3, b: be.core.Vec3, c: be.core.Vec3) {
+    // Upwards, whichever way round they were given.
+    let up = b.sub(a).cross(c.sub(a)).y > 0.0
+    let q = Piece { kind, lift, a, b: if up { b } else { c }, c: if up { c } else { b } }
+    let id = s.pieces.len()
+    s.pieces.push(q)
+    let (x0, z0, x1, z1) = q.bounds()
+    for bz in (z0 / 16.0).floor().to_i32()..=(z1 / 16.0).floor().to_i32() {
+        for bx in (x0 / 16.0).floor().to_i32()..=(x1 / 16.0).floor().to_i32() {
+            let key = (bx + 4096).to_u64() * 8192 + (bz + 4096).to_u64()
+            let first = s.cells.get(key) ?? 0
+            s.links.push((id, first))
+            s.cells.insert(key, s.links.len())
+        }
+    }
+}
+
+/// A flat quad from the corners in order.
+priv fn PlotSet.quad(mut s: PlotSet, kind: u64, lift: f32, a: be.core.Vec3, b: be.core.Vec3, c: be.core.Vec3, d: be.core.Vec3) {
+    s.add(kind, lift, a, b, c)
+    s.add(kind, lift, a, c, d)
+}
+
+/// A rectangle in the frame of a wall: `s0` to `s1` along it from `a`, `o0` to `o1` out of it.
+priv fn PlotSet.slab(mut s: PlotSet, e: Entry, kind: u64, lift: f32, s0: f32, s1: f32, o0: f32, o1: f32) {
+    s.quad(kind, lift, e.spot(s0, o0), e.spot(s1, o0), e.spot(s1, o1), e.spot(s0, o1))
+}
+
+/// A round cover: a fan of twelve.
+priv fn PlotSet.disc(mut s: PlotSet, kind: u64, lift: f32, c: be.core.Vec3, r: f32) {
+    for i in 0..12u64 {
+        let t0 = i.to_f32() * 0.5235988
+        let t1 = (i + 1).to_f32() * 0.5235988
+        s.add(kind, lift, level_at(c, 0.0), level_at(c.add(be.core.Vec3.new(r * be.core.cos(t0), 0.0, r * be.core.sin(t0))), 0.0), level_at(c.add(be.core.Vec3.new(r * be.core.cos(t1), 0.0, r * be.core.sin(t1))), 0.0))
+    }
+}
+
+/// A drain's grating: a frame with slots across it, along the kerb.
+priv fn PlotSet.grating(mut s: PlotSet, e: Entry, at: f32, o: f32) {
+    s.slab(e, IRON, 0.052, at - 0.32, at + 0.32, o, o + 0.5)
+    for k in 0..4u64 {
+        let m = at - 0.21 + 0.14 * k.to_f32()
+        s.slab(e, SLOT, 0.058, m - 0.025, m + 0.025, o + 0.06, o + 0.44)
+    }
+}
+
+/// How the front of this lot is laid, by its seed: 0 lawn, 1 gravel, 2 paved, 3 paved with a lawn border, 4 lawn with a drive.
+priv fn Parcel.plot_kind(p: Parcel) -> u64 { (p.seed / 7) % 5 }
+
+priv fn PlotSet.lay_lot(mut s: PlotSet, p: Parcel, l: Landscape) {
+    let e = p.entry(l) ?? return
+    let depth = e.walk - p.recess()
+    if depth < 1.2 || depth > 16.0 { return }
+    let kind = p.plot_kind()
+    let slab = match (p.seed / 3) % 3 { 0 => SLAB_PALE, 1 => SLAB_WARM, _ => SLAB_GREY }
+    let gravel = if (p.seed / 11) % 2 == 0 { GRAVEL_TAN } else { GRAVEL_GREY }
+    let r = p.recess()
+    let near = r + 0.05
+    let far = e.walk - 0.1
+    // The plot: paved or gravelled, in front of the wall, the lot's width, and not into the pavement.
+    if kind == 1 { s.slab(e, gravel, 0.012, -0.5, e.length + 0.5, near, far) }
+    if kind == 2 { s.slab(e, slab, 0.014, -0.5, e.length + 0.5, near, far) }
+    if kind == 3 { s.slab(e, slab, 0.014, 0.5, e.length - 0.5, near, far - 0.8) }
+    // The path to the door, over any of that: slabs 1.3 m wide.
+    let pw = 0.65
+    if kind != 2 { s.slab(e, if kind == 1 { SLAB_GREY } else { slab }, 0.02, e.at - pw, e.at + pw, near, far + 0.1) }
+    else { s.slab(e, SLAB_GREY, 0.02, e.at - pw, e.at + pw, near, far + 0.1) }
+    // A drive down a dropped kerb on lots with room beside the door and no paved plot already.
+    let right = e.length - e.at
+    let left = e.at
+    let room = be.core.max(left, right)
+    if (kind == 4 || kind == 0 && p.seed % 2 == 0) && room > 3.6 && e.paved {
+        let c = if right > left { e.at + (right + 1.0) * 0.5 } else { e.at - (left + 1.0) * 0.5 }
+        let hw = 1.35
+        // Over the lawn, up on to the pavement, across it, and down the kerb to the road: short pieces where it climbs and falls.
+        let up = e.walk
+        let down = e.road
+        s.slab(e, DRIVE, 0.016, c - hw, c + hw, near, up - 1.0)
+        let n = 4u64
+        for k in 0..n {
+            let f0 = k.to_f32() / n.to_f32()
+            let f1 = (k + 1).to_f32() / n.to_f32()
+            s.slab(e, DRIVE, 0.016 + 0.112 * (f0 + f1) * 0.5, c - hw, c + hw, up - 1.0 + f0, up - 1.0 + f1)
+        }
+        s.slab(e, DRIVE, 0.13, c - hw, c + hw, up, down - 0.7)
+        for k in 0..n {
+            let f0 = k.to_f32() / n.to_f32()
+            let f1 = (k + 1).to_f32() / n.to_f32()
+            s.slab(e, DRIVE, 0.13 - 0.085 * (f0 + f1) * 0.5, c - hw - 0.35 * (f0 + f1) * 0.5, c + hw + 0.35 * (f0 + f1) * 0.5, down - 0.7 + 0.7 * f0, down - 0.7 + 0.7 * f1)
+        }
+        s.slab(e, DRIVE, 0.047, c - hw - 0.35, c + hw + 0.35, down, down + 0.3)
+    }
+    // Iron in the road before some lots: a manhole in the lane, a drain at the gutter.
+    if p.seed % 5 == 0 {
+        let c = e.a.add(e.axis.scale(e.at + 1.2)).add(e.out.scale(e.road + 1.9))
+        s.disc(IRON, 0.05, c, 0.46)
+        s.disc(SLOT, 0.056, c, 0.38)
+        s.disc(IRON, 0.058, c, 0.33)
+    }
+    if p.seed % 3 == 1 { s.grating(e, e.length * 0.8, e.road + 0.12) }
+}
+
+/// Lays the fronts of every lot of the city.
+fn Landscape.lay_plots(l: Landscape) -> PlotSet {
+    let s = PlotSet {}
+    for p in l.city.lots { s.lay_lot(p, l) }
+    s
+}
+
+/// The pieces the metre square about (x, z) touches: whether any piece of a laid kind lies there.
+fn Landscape.laid_on(l: Landscape, x: f32, z: f32) -> bool {
+    if l.plots.pieces.is_empty() { return false }
+    let j = l.plots.cells.get(bucket(x, z)) ?? return false
+    while j != 0 {
+        let (id, next) = l.plots.links[j - 1]
+        j = next
+        let q = l.plots.pieces[id]
+        if q.kind > DRIVE { continue }
+        for (dx, dz) in [(0.0f32, 0.0f32), (0.4, 0.0), (-0.4, 0.0), (0.0, 0.4), (0.0, -0.4)] {
+            let px = x + dx
+            let pz = z + dz
+            let d0 = (q.b.x - q.a.x) * (pz - q.a.z) - (q.b.z - q.a.z) * (px - q.a.x)
+            let d1 = (q.c.x - q.b.x) * (pz - q.b.z) - (q.c.z - q.b.z) * (px - q.b.x)
+            let d2 = (q.a.x - q.c.x) * (pz - q.c.z) - (q.a.z - q.c.z) * (px - q.c.x)
+            if d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0 { return true }
+        }
+    }
+    false
+}
+
+/// Drapes the pieces over one face of the terrain.
+fn Sheet.lay(mut s: Sheet, l: Landscape, t: Triangle, range: f32) {
+    if range > 170.0 || l.plots.pieces.is_empty() { return }
+    let x0 = be.core.min(t.a.x, be.core.min(t.b.x, t.c.x))
+    let z0 = be.core.min(t.a.z, be.core.min(t.b.z, t.c.z))
+    let x1 = be.core.max(t.a.x, be.core.max(t.b.x, t.c.x))
+    let z1 = be.core.max(t.a.z, be.core.max(t.b.z, t.c.z))
+    let seen: Vec<u64> = []
+    for bz in (z0 / 16.0).floor().to_i32()..=(z1 / 16.0).floor().to_i32() {
+        for bx in (x0 / 16.0).floor().to_i32()..=(x1 / 16.0).floor().to_i32() {
+            let j = l.plots.cells.get((bx + 4096).to_u64() * 8192 + (bz + 4096).to_u64()) ?? continue
+            while j != 0 {
+                let (id, next) = l.plots.links[j - 1]
+                j = next
+                if seen.contains(id) { continue }
+                seen.push(id)
+                let q = l.plots.pieces[id]
+                if q.kind >= s.paved.len() { continue }
+                let (px0, pz0, px1, pz1) = q.bounds()
+                if px1 < x0 || px0 > x1 || pz1 < z0 || pz0 > z1 { continue }
+                drape(mut s.paved[q.kind], t, [q.a, q.b, q.c], q.lift)
+            }
+        }
+    }
+}
