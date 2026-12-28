@@ -138,10 +138,11 @@ def trunk_mesh(P,N,T,I,cell,uvcell):
     return pos[cell_of[used]],nor[cell_of[used]],uvm[used],remap[tri]
 
 SINK=0.16   # metres of the scan that go under the ground, so that the foot always meets it, slopes too
-LEVELS=[  # twig share, leaves wanted, leaf growth, trunk cell
-    (0.12,8500,2.2,0.045),
-    (0.03,2400,4.0,0.12),
-    (0.0,500,8.0,0.28),
+LEVELS=[  # twig share, leaves wanted, leaf growth, trunk cell. Leaves times growth squared stay about the same, so the crown keeps its mass
+    (0.12,11000,3.0,0.045),
+    (0.03,3500,5.3,0.12),
+    (0.0,900,10.5,0.28),
+    (0.0,230,21.0,0.45),
 ]
 
 def load_meshes(path,ids):
@@ -163,7 +164,7 @@ def load_meshes(path,ids):
     if not P: return np.zeros((0,3)),np.zeros((0,3)),np.zeros((0,2)),np.zeros((0,3),np.int64)
     return np.vstack(P),np.vstack(N),np.vstack(T),np.vstack(I)
 
-RAW_LEVELS=[(1.0,1.0,0.012),(0.45,1.7,0.05),(0.2,2.8,0.14)]  # share of the leaf pieces kept, how much each is grown, trunk cell
+RAW_LEVELS=[(1.0,1.0,0.012),(0.45,1.5,0.05),(0.2,2.2,0.14),(0.07,3.7,0.3)]  # share of the leaf pieces kept, how much each is grown, trunk cell
 def build_raw(path,bark_ids,leaf_ids):
     """Scans whose leaves are modelled as they are (pachira, shrubs): every piece of the leaf mesh is kept whole, with the scan's own
     picture coordinates; the smaller levels keep fewer pieces, each grown about its middle."""
@@ -219,7 +220,18 @@ def build(path,scale):
             if ft==0 or any((q[0]+a,q[1]+b,q[2]+d) in near for a in (-1,0,1) for b in (-1,0,1) for d in (-1,0,1)): cand.append(i)
         if len(cand)>nleaf: cand=sorted(cand,key=lambda i:hash01(i,11))[:nleaf]
         rows=[];tris=[]
-        for i in cand: leaf_mesh(lp,leaf_pts[i],lt,centre,grow,rows,tris,hash01(i,3))
+        for i in cand:
+            first=len(rows)
+            leaf_mesh(lp,leaf_pts[i],lt,centre,grow,rows,tris,hash01(i,3))
+            # The scan's crown is open and lopsided. Half of the leaves are turned about the trunk's line by a random angle, which
+            # fills the gaps without adding any: same count, same size, an even crown.
+            if hash01(i,17)<0.5:
+                a=(hash01(i,19)-0.5)*3.0;ca,sa=np.cos(a),np.sin(a)
+                def turn(v):
+                    x,z=v[0]-centre[0],v[2]-centre[2]
+                    return np.array([centre[0]+ca*x-sa*z,v[1],centre[2]+sa*x+ca*z])
+                for k in range(first,len(rows)):
+                    w,nw,u,vv,ph=rows[k];rows[k]=(turn(w),turn(nw+centre)-centre,u,vv,ph)
         groups.append(('leaf',rows,tris))
         rows=[];tris=[]
         have=set()
