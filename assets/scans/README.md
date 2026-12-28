@@ -18,3 +18,10 @@ Real surfaces and plants, made into engine files by `tools/scan`. Only sources w
 | shrub_02_{a,d}.plant, shrub_02_{leaf,leaf_n,leaf_r}.pic | Poly Haven, "Shrub 02" (two of its four plants, 1k pictures at 512), plant.py `--leaves` | CC0 |
 
 No palm: Poly Haven has no CC0 palm model (only a palm bark texture), so palms stay the engine's own.
+
+## Palm bark
+
+`palm_bark.pic`, `palm_bark_n.pic`, `palm_bark_r.pic`: Poly Haven "Palm Tree Bark" (CC0), colour, normal and roughness, made with
+`tools/scan/picture.py`. Used for the trunks of the engine's own palms. No CC0 palm model exists; fronds are the engine's geometry.
+
+`tools/scan/plant.py FILE --check` tests a shipped `.plant`: no wood hangs from nothing and every leaf stalk is on wood.
