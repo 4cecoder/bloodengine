@@ -9,8 +9,12 @@ struct Group { object: u64, storey: u64, rooms: Vec<u32> }
 
 /// How far from an eye rooms are drawn: past it what's in them is under a pixel.
 priv const ROOMS_REACH: f32 = 170.0
+/// And from outside, through a window: beyond this a room shows as its glass, its curtains and its light.
+priv const FURNISHED: f32 = 45.0
 
 struct Shown {
+    /// The storey the viewer is inside on, or less than nothing outside.
+    from_storey: i64 = -1
     city: CityView = CityView {}
     props: Vec<u64> = []
     last_props: Vec<u64> = []
@@ -208,6 +212,22 @@ fn show(t: Town, kit: [be.render.Material], open: bool) -> Shown needs { be.gfx.
     let g = t.grounds
     for f in g.floors(64.0) { scene.objects.push(mesh_of(f, false, kit)?) }
     tiled(g.blocks, true, 48.0, kit, mut scene.objects)?
+    if !t.land.is_empty() {
+        // The cycle path is asphalt with red in it, long faded.
+        let laid = kit.to_vec()
+        laid[number_of(.Red)] = be.render.Material.srgb(0.50, 0.27, 0.23, 0.92, 0.0).with(.Asphalt)
+        for k in 0..t.land[0].front.pieces() {
+            let (paving, at, turn) = t.land[0].front_paving(k, 0.0)
+            let o = mesh_of(paving, false, laid)?
+            for (from, more) in [(40.0f32, 0.3f32), (120.0, 0.7), (400.0, 1.6)] {
+                let (raised, _, _) = t.land[0].front_paving(k, more)
+                o.coarse.push((from, mesh_of(raised, false, laid)?.mesh))
+            }
+            o.model = placed(at, turn)
+            scene.objects.push(o)
+            scene.objects.push(layered(t.land[0].front.things[k], true, kit)?)
+        }
+    }
     if g.grade.nx == 0 { scene.lawn = .Some(be.render.Lawn.new(bare.x0, bare.z0, bare.cell, bare.nx, bare.nz, LAWN, 0.075, bare.bits)?) }
 
     // The indoors as boxes: storeys of one outline together.
@@ -287,8 +307,14 @@ fn Shown.follow(mut s: Shown, t: Town, at: be.core.Vec3, everything: bool) needs
         }
     }
     s.air.follow(mut s.scene, t.flight, at)?
+    s.scene.within = .None
     for i in 0..t.cars.len() {
         let k = s.first_car + i * 5
+        // Shut in a car, nobody sees anything else: neither the walls going by nor the town.
+        let c = t.cars[i]
+        let riding = !everything && c.open <= 0.0 && c.holds(at) && at.y > c.y - 0.5 && at.y < c.y + 2.3
+        for j in 0..4u64 { s.scene.objects[k + j].inner = riding }
+        if riding { s.scene.within = .Some((be.core.Vec3.new(c.shaft.x0, c.y - 0.3, c.shaft.y0), be.core.Vec3.new(c.shaft.x1, c.y + 2.4, c.shaft.y1))) }
         let sill = t.cars[i].sill()
         let stop = t.cars[i].nearest(at.y)
         let landing = t.cars[i].stops[stop].at
@@ -316,6 +342,7 @@ fn Shown.follow(mut s: Shown, t: Town, at: be.core.Vec3, everything: bool) needs
         if seen { let (hinge, turn) = t.doors[i].leaf.place(t.doors[i].now); s.scene.objects[k].model = placed(hinge, turn) }
     }
     s.everything = everything
+    s.from_storey = if !everything && !t.room(at).is_empty() && !is_open(t, at) { t.storey(at.y).to_i64() } else { -1 }
     // From inside, only the storeys that could be seen are drawn.
     let mine = t.storey(at.y)
     let r = t.room(at)
@@ -349,6 +376,15 @@ fn Shown.rooms(mut s: Shown, eye: be.core.Vec3) {
     let all = s.everything || !s.sighted
     if !all { s.sight.look(eye, ROOMS_REACH) }
     for gi in 0..s.groups.len() {
+        // What stands in the rooms of another storey can't be seen from within, nor made out from far off outside.
+        let g = s.scene.objects[s.groups[gi].object]
+        let away: f32 = if g.mesh.ball is .Some(b) { b.0.sub(eye).length() - b.1 } else { 0.0 }
+        let mine = s.from_storey
+        if !s.everything && (if mine < 0 { away > FURNISHED } else { (s.groups[gi].storey.to_i64() - mine).abs() > 1 }) {
+            s.scene.objects[s.groups[gi].object].visible = false
+            s.scene.objects[s.groups[gi].object].casts_shadow = false
+            continue
+        }
         let seen = all
         if !seen { for r in s.groups[gi].rooms { if s.sight.seen(s.groups[gi].storey, r) { seen = true; break } } }
         let k = s.groups[gi].object
