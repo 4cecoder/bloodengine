@@ -1,0 +1,262 @@
+/// The skin of a head as hair needs it: how far any point is from it, where the hair begins, and which way it is combed.
+namespace be.human
+
+priv const CELL:f32=0.008
+priv const FNX:u64=56
+priv const FNY:u64=62
+priv const FNZ:u64=54
+/// Farther than this from the skin the field only says inside or outside.
+priv const REACH:f32=0.021
+priv const FAR:f32=0.03
+
+/// Signed distance to the skin round the head, neck and shoulders, on a grid, with the hairline's distance beside it.
+pub struct SkinField { pub lo:be.core.Vec3,pub d:Vec<f32>,pub nearest:Vec<u32>,pub inside:Vec<f32>,pub axis:be.core.Vec3 }
+
+@derive(Copy)
+pub struct Near { pub d:f32,pub out:be.core.Vec3 }
+
+priv fn v3(x:f32,y:f32,z:f32) -> be.core.Vec3 { be.core.Vec3.new(x,y,z) }
+
+priv fn field_index(i:u64,j:u64,k:u64) -> u64 { (k*FNY+j)*FNX+i }
+
+/// `e` is the middle between the eyes.
+pub fn skin_field(m:Model,s:Shape,normals:[be.core.Vec3],e:be.core.Vec3) -> SkinField {
+    let n=FNX*FNY*FNZ
+    let f=SkinField {lo:e.add(v3(-0.22,-0.33,-0.30)),d:Vec.filled(n,FAR),nearest:Vec.filled(n,0),inside:[],axis:v3(e.x,e.y,e.z-0.080)}
+    let best:Vec<f32>=Vec.filled(n,9.0)
+    let seen:Vec<bool>=Vec.filled(s.vertices.len(),false)
+    for t in m.skin_triangles() {
+        let ia=t[0].to_u64()
+        let ib=t[1].to_u64()
+        let ic=t[2].to_u64()
+        for i in [ia,ib,ic] {
+            if seen[i] { continue }
+            seen[i]=true
+            f.sample(mut best,s.vertices[i],normals[i],i.to_u32())
+        }
+        let mid=s.vertices[ia].add(s.vertices[ib]).add(s.vertices[ic]).scale(1.0/3.0)
+        f.sample(mut best,mid,normals[ia].add(normals[ib]).add(normals[ic]).normalize(),t[0])
+    }
+    // A cell no skin is near is inside the body if the last skin met along x was entered and not left.
+    for k in 0..FNZ {
+        for j in 0..FNY {
+            let sign:f32=1.0
+            for i in 0..FNX {
+                let c=field_index(i,j,k)
+                if best[c]<8.0 { sign=if f.d[c]<0.0 { -1.0 } else { 1.0 } } else { f.d[c]=sign*FAR }
+            }
+        }
+    }
+    f
+}
+
+priv fn SkinField.sample(mut f:SkinField,mut best:Vec<f32>,v:be.core.Vec3,n:be.core.Vec3,id:u32) {
+    let r=v.sub(f.lo).scale(1.0/CELL)
+    if r.x<1.0 || r.y<1.0 || r.z<1.0 || r.x>(FNX-2).to_f32() || r.y>(FNY-2).to_f32() || r.z>(FNZ-2).to_f32() { return }
+    let span=REACH/CELL
+    let i0=be.core.max(be.core.ceil(r.x-span),0.0).to_u64()
+    let i1=be.core.min(be.core.floor(r.x+span),(FNX-1).to_f32()).to_u64()
+    let j0=be.core.max(be.core.ceil(r.y-span),0.0).to_u64()
+    let j1=be.core.min(be.core.floor(r.y+span),(FNY-1).to_f32()).to_u64()
+    let k0=be.core.max(be.core.ceil(r.z-span),0.0).to_u64()
+    let k1=be.core.min(be.core.floor(r.z+span),(FNZ-1).to_f32()).to_u64()
+    for k in k0..=k1 {
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                let q=v3(i.to_f32()-r.x,j.to_f32()-r.y,k.to_f32()-r.z).scale(CELL)
+                let dd=q.dot(q)
+                let c=field_index(i,j,k)
+                if dd<best[c] { best[c]=dd; f.d[c]=be.core.clamp(q.dot(n),-FAR,FAR); f.nearest[c]=id }
+            }
+        }
+    }
+}
+
+/// The distance to the skin at `p`, and the way out of it.
+pub fn SkinField.at(f:SkinField,p:be.core.Vec3) -> Near {
+    let r=p.sub(f.lo).scale(1.0/CELL)
+    let level=v3(p.x-f.axis.x,0.0,p.z-f.axis.z)
+    let away=if level.length()>0.0001 { level.normalize() } else { v3(0.0,1.0,0.0) }
+    if r.x<0.0 || r.y<0.0 || r.z<0.0 || r.x>=(FNX-1).to_f32() || r.y>=(FNY-1).to_f32() || r.z>=(FNZ-1).to_f32() { return Near {d:FAR,out:away} }
+    let i=be.core.floor(r.x).to_u64()
+    let j=be.core.floor(r.y).to_u64()
+    let k=be.core.floor(r.z).to_u64()
+    let x=r.x-i.to_f32()
+    let y=r.y-j.to_f32()
+    let z=r.z-k.to_f32()
+    let c=field_index(i,j,k)
+    let up=FNX
+    let on=FNX*FNY
+    let a00=f.d[c]
+    let a10=f.d[c+1]
+    let a01=f.d[c+up]
+    let a11=f.d[c+up+1]
+    let b00=f.d[c+on]
+    let b10=f.d[c+on+1]
+    let b01=f.d[c+on+up]
+    let b11=f.d[c+on+up+1]
+    let gx=be.core.lerp(be.core.lerp(a10-a00,a11-a01,y),be.core.lerp(b10-b00,b11-b01,y),z)
+    let lo=be.core.lerp(be.core.lerp(a00,a10,x),be.core.lerp(a01,a11,x),y)
+    let hi=be.core.lerp(be.core.lerp(b00,b10,x),be.core.lerp(b01,b11,x),y)
+    let gy=be.core.lerp(be.core.lerp(a01-a00,a11-a10,x),be.core.lerp(b01-b00,b11-b10,x),z)
+    let g=v3(gx,gy,hi-lo)
+    let d=be.core.lerp(lo,hi,z)
+    Near {d,out:if g.length()>0.002 { g.normalize() } else if p.y>f.axis.y { p.sub(f.axis).normalize() } else { away }}
+}
+
+/// How far inside the hairline the skin nearest to `p` is.
+pub fn SkinField.haired(f:SkinField,p:be.core.Vec3) -> f32 {
+    let r=p.sub(f.lo).scale(1.0/CELL)
+    if r.x<0.0 || r.y<0.0 || r.z<0.0 || r.x>=(FNX-1).to_f32() || r.y>=(FNY-1).to_f32() || r.z>=(FNZ-1).to_f32() { return -1.0 }
+    f.inside[f.nearest[field_index((r.x+0.5).to_u64(),(r.y+0.5).to_u64(),(r.z+0.5).to_u64())].to_u64()]
+}
+
+/// The point of the skin nearest to `p`.
+pub fn SkinField.on_skin(f:SkinField,p:be.core.Vec3) -> be.core.Vec3 {
+    let q=p
+    for _ in 0..6u64 { let near=f.at(q); q=q.sub(near.out.scale(near.d)) }
+    q
+}
+
+/// Where the hair of one head begins, parts and turns. `side` is the side of the face (+1 or -1 along x) the parting is on.
+pub struct Scalp { pub e:be.core.Vec3,pub front:be.core.Vec3,pub crown:be.core.Vec3,pub side:f32,pub part_x:f32,pub line:Vec<be.core.Vec3>,pub inside:Vec<f32>,pub ear_y:f32,pub ear_z:f32 }
+
+/// The middle of the front hairline above the brows, along the skin: 5.5 cm in women (the mean of 360, Nusbaum and Fuentefria 2009, from
+/// summaries of it); the men's figure and the rise with age are estimates.
+pub fn hairline_height(p:Resident,seed:u32) -> f32 {
+    let own=((seed/7)%101).to_f32()/100.0-0.5
+    let old=be.core.smoothstep(30.0,78.0,p.age.to_f32())
+    if p.feminine { 0.055+0.008*own+0.004*old } else { 0.062+0.008*own+0.020*old*((seed/11)%5).to_f32()*0.25 }
+}
+
+priv fn wander(x:f32,salt:f32) -> f32 {
+    let i=be.core.floor(x)
+    let t=x-i
+    let a=be.core.sin((i+salt)*12.9898)*43758.547
+    let b=be.core.sin((i+1.0+salt)*12.9898)*43758.547
+    be.core.lerp(a-be.core.floor(a),b-be.core.floor(b),t*t*(3.0-2.0*t))-0.5
+}
+
+pub fn scalp_of(mut f:SkinField,s:Shape,p:Resident,e:be.core.Vec3,seed:u32) -> Scalp {
+    // The ear: skin that stands out past the skull. The side points below were read off a head whose ear spans z -97 to -68 mm, top at 0.
+    let z0:f32=9.0
+    let z1:f32=-9.0
+    let top:f32=-9.0
+    for v in s.vertices {
+        let r=v.sub(e)
+        if be.core.abs(r.x)<0.0795 || be.core.abs(r.x)>0.12 || r.y<-0.08 || r.y>0.03 || r.z>-0.055 || r.z<-0.125 { continue }
+        z0=be.core.min(z0,r.z)
+        z1=be.core.max(z1,r.z)
+        top=be.core.max(top,r.y)
+    }
+    let ez=if z0<1.0 { be.core.clamp((z0+z1)*0.5+0.0826,-0.012,0.012) } else { 0.0 }
+    let ey=if z0<1.0 { be.core.clamp(top+0.0006,-0.010,0.010) } else { 0.0 }
+    let old=be.core.smoothstep(28.0,75.0,p.age.to_f32())
+    let back=if p.feminine { 0.003*old } else { 0.004+0.016*old }
+    // Up the middle of the forehead from the brows.
+    let high=hairline_height(p,seed)
+    let front=f.on_skin(e.add(v3(0.0,0.020,0.035)))
+    let gone:f32=0.0
+    while gone<high {
+        let near=f.at(front)
+        let up=v3(0.0,1.0,0.0).sub(near.out.scale(near.out.y))
+        let next=f.on_skin(front.add(up.normalize().scale(0.002)))
+        gone+=next.sub(front).length()
+        front=next
+    }
+    let fr=front.sub(e)
+    let half:Vec<be.core.Vec3>=[
+        v3(0.0,fr.y,fr.z),v3(0.018,fr.y-0.0005,fr.z-0.002),v3(0.036,fr.y-0.004,fr.z-0.007),v3(0.050,fr.y-0.015+back,fr.z-0.018-back),v3(0.061,0.043+back*0.5,-0.015-back),v3(0.067,0.032,-0.018),
+        v3(0.072,0.014,-0.033),v3(0.074,-0.010,-0.047+ez),v3(0.075,-0.028+ey,-0.054+ez),v3(0.075,-0.030+ey,-0.061+ez),v3(0.075,-0.006+ey,-0.066+ez),
+        v3(0.075,0.011+ey,-0.072+ez),v3(0.075,0.016+ey,-0.086+ez),v3(0.072,0.008+ey,-0.103+ez),v3(0.066,-0.012+ey,-0.113+ez),v3(0.060,-0.040+ey,-0.118+ez),
+        v3(0.052,-0.064+ey,-0.121+ez),v3(0.036,-0.082,-0.128),v3(0.018,-0.088,-0.134),v3(0.0,-0.086,-0.136)]
+    let ring:Vec<be.core.Vec3>=[]
+    let n=half.len()
+    for i in 0..n { ring.push(half[i]) }
+    for i in 1..n-1 { let q=half[n-1-i]; ring.push(v3(-q.x,q.y,q.z)) }
+    let line:Vec<be.core.Vec3>=[]
+    let count=ring.len()
+    let salt=(seed%89).to_f32()
+    for i in 0..count {
+        let a=ring[(i+count-1)%count]
+        let b=ring[i]
+        let c=ring[(i+1)%count]
+        let g=ring[(i+2)%count]
+        for q in 0..10u64 {
+            let t=q.to_f32()/10.0
+            let u=b.scale(2.0).add(c.sub(a).scale(t)).add(a.scale(2.0).sub(b.scale(5.0)).add(c.scale(4.0)).sub(g).scale(t*t)).add(b.scale(3.0).sub(a).sub(c.scale(3.0)).add(g).scale(t*t*t)).scale(0.5)
+            let along=i.to_f32()+t
+            let rough=0.0050*wander(along*1.7,salt)+0.0030*wander(along*6.0,salt+40.0)
+            let near=f.at(e.add(u))
+            let turn=near.out.cross(c.sub(b)).normalize()
+            line.push(f.on_skin(e.add(u).add(turn.scale(rough))))
+        }
+    }
+    let side=if seed%2==0 { 1.0f32 } else { -1.0 }
+    let crown=f.on_skin(e.add(v3(0.006*side,0.088,-0.128)))
+    let k=Scalp {e,front,crown,side,part_x:(0.016+0.012*((seed/3)%7).to_f32()/6.0)*side,line,inside:[],ear_y:ey,ear_z:ez}
+    for v in s.vertices {
+        let r=v.sub(e)
+        k.inside.push(if r.y<-0.13 || be.core.abs(r.x)>0.13 { -1.0 } else { k.hairline(v) })
+    }
+    f.inside=k.inside.clone()
+    k
+}
+
+/// Metres from the hairline, more than 0 where hair grows. Seen from the head's middle, a place has hair if the way from it up to the crown crosses the
+/// line an even number of times.
+priv fn Scalp.hairline(k:Scalp,v:be.core.Vec3) -> f32 {
+    let c=k.e.add(v3(0.0,0.0,-0.080))
+    let polar=v.sub(c)
+    let a=be.core.atan2(polar.x,polar.z)
+    let h=be.core.atan2(polar.y,std.f32.sqrt(polar.x*polar.x+polar.z*polar.z))
+    let best:f32=9.0
+    let crossed:u64=0
+    let n=k.line.len()
+    let last=k.line[n-1].sub(c)
+    let la=be.core.atan2(last.x,last.z)
+    let lh=be.core.atan2(last.y,std.f32.sqrt(last.x*last.x+last.z*last.z))
+    for q in k.line {
+        let gap=q.sub(v)
+        best=be.core.min(best,gap.dot(gap))
+        let r=q.sub(c)
+        let qa=be.core.atan2(r.x,r.z)
+        let qh=be.core.atan2(r.y,std.f32.sqrt(r.x*r.x+r.z*r.z))
+        let step=short_way(qa-la)
+        let to=short_way(a-la)
+        if step!=0.0 && (to>=0.0)==(step>0.0) && be.core.abs(to)<be.core.abs(step) && lh+(qh-lh)*to/step>h { crossed+=1 }
+        la=qa
+        lh=qh
+    }
+    let d=std.f32.sqrt(best)
+    if crossed%2==0 { d } else { -d }
+}
+
+priv fn short_way(a:f32) -> f32 { a-be.core.TAU*be.core.floor(a/be.core.TAU+0.5) }
+
+/// Metres from the parting, seen from above: more than 0 on the +x side. It runs from the front hairline back to the whorl, not quite straight.
+pub fn Scalp.from_part(k:Scalp,p:be.core.Vec3) -> f32 {
+    let t=be.core.saturate((k.front.z+0.01-p.z)/(k.front.z+0.01-k.crown.z))
+    p.x-(k.e.x+be.core.lerp(k.part_x,k.crown.x-k.e.x,t*t)+0.0022*wander(p.z*90.0,3.0)*(1.0-t))
+}
+
+/// Which side of the parting a root is on; 0 behind the whorl, where there is none.
+pub fn Scalp.side_of(k:Scalp,p:be.core.Vec3) -> f32 {
+    if p.z<k.crown.z+0.004 { 0.0 } else if k.from_part(p)>=0.0 { 1.0 } else { -1.0 }
+}
+
+/// The way straight, parted hair is combed at `p` on the skin facing `out`, along the skin: aside and a little back from the parting, away from the whorl
+/// behind it, and down where the head is too steep to carry it. `side` is the hair's own side of the parting.
+pub fn Scalp.flow(k:Scalp,p:be.core.Vec3,out:be.core.Vec3,side:f32) -> be.core.Vec3 {
+    let round=p.sub(k.crown)
+    let ahead=if side==0.0 { 0.0 } else { be.core.smoothstep(0.0,0.045,p.z-k.crown.z) }
+    let aside=v3(side,0.0,-0.55)
+    let comb=(if round.length()>0.001 { round.normalize() } else { v3(0.0,0.0,-1.0) }).scale(1.0-ahead).add(aside.normalize().scale(ahead))
+    let fall=be.core.max(be.core.smoothstep(0.45,0.90,be.core.abs(out.x)),be.core.smoothstep(0.05,0.55,-out.z))
+    let before=be.core.smoothstep(-0.075,-0.035,p.z-k.e.z)
+    let want=comb.scale(1.0-0.92*fall).add(v3(0.0,-1.0,-0.42*before).scale(fall))
+    let t=want.sub(out.scale(out.dot(want)))
+    if t.length()>0.05 { return t.normalize() }
+    let c=comb.sub(out.scale(out.dot(comb)))
+    if c.length()>0.001 { c.normalize() } else { v3(0.0,0.0,-1.0) }
+}
