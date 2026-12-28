@@ -23,8 +23,18 @@ climbs both flights and comes back down without a fall (the engine's own `Ground
 
 - Mall stair rooms of 6 x 4 m (`core1`, two storeys): too shallow for two flights of 12 to 15 risers on 0.25 m treads (they need about
   6.5 m); four flights fail tread and rail and two the walk. The map needs the rooms deeper.
-- Sea-front board steps: boards lie along the bank, 0.42 m apart; where the bank is steeper than 1 in 4 they are not steps and not a
-  ramp. They want real steps cut into the bank.
 - Trail steps (175 ways of `trails.csv`): no treads are cut; the ground is the slope it is, and there is no handrail.
 - Footbridges: the rules allow stairs but the solver keeps every approach under a grade of 0.083, so none are built.
-- Windsor Tower: its stairs are measured as the plan has them (and pass); the tower is being rebuilt on main.
+
+## How a flight is built
+
+`flights` in `engine/place/storeys.blood`, after photographs of stairwells in high-rises and technical note NT 2-08 of Rio's fire brigade:
+
+* One cast slab, 18 cm thick measured straight down, runs under both flights and into the landings, so the underside is smooth (`Form.Step`).
+  A beam 34 cm deep under each landing's edge carries it. The landing's corners at the well are rounded (`Form.Cove`).
+* Treads are 3 cm of stone with a rounded nosing 2.2 cm over the riser, and two dark strips against slipping.
+* The well is 42 cm wide at most. In a wider room, shafts stand between the flights and the walls.
+* A round rail 4.5 cm thick follows the well at 0.92 m over the nosings and bends round each landing at 1.09 m without a break; its uprights are
+  less than 11 cm apart. A second one is on the wall, held from below, and runs 30 cm on past both ends.
+* Where the stair ends, a rail closes the side that has no flight.
+* From a stairwell every storey is drawn, since one looks up and down through them.
