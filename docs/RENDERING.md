@@ -148,3 +148,13 @@ All in `shade` and `fs_glass` (`shaders.blood`) and `paint` (the same file), wri
   ambient occlusion; a depth pre-pass and cheaper shadow filtering; a Vulkan or D3D `Gpu` layer; keyboard-held camera.
 - Tests that draw live in `apps/viewer/render_tests.blood`: a library package could not provide `Gpu.Metal` in its own
   tests, an app can.
+
+### Things that move, and places far from the middle
+
+The steady picture is gathered from the last ones, so it has to know where each pixel was. The camera's own move comes from the depth
+(`fs_motion`); whatever moves by itself is drawn over that with where it was in the last picture (`Renderer.movers`): people with their
+last joints (`Palette.write`'s `before`), cars, doors. Without it they smear until they're near enough to be large.
+
+Every shader puts a place on the screen with `on_screen`, which takes it from the eye first. The city is kilometres wide, and a matrix
+that also holds the eye's place leaves depth wrong by centimetres: paint sank into roads and grass came up through them.
+
