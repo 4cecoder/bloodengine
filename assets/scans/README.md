@@ -44,3 +44,9 @@ No palm: Poly Haven has no CC0 palm model (only a palm bark texture), so palms s
 | Poly Haven, "Clay Roof Tiles 02" | Amal Kumar | clay roof, tile 6, graded to the measured colour |
 | Poly Haven, "Painted Metal Shutter" | Dario Barresi, Rico Cilliers, Charlotte Baglioni | metal shutters, frames, tile 7 |
 | Poly Haven, "Brown Planks 03" | Rob Tuytel | wood doors, tile 8 |
+
+## Worn metal
+
+`metal_rust.pic`, `metal_rust_nr.pic`: Poly Haven "Rust Coarse 01" (CC0), 1k colour, normal (OpenGL) and roughness, made with
+`tools/scan/picture.py` at 512 wide; the second picture packs the normal's x and y in red and green and roughness in blue. Used by
+`wear_to_metal` and `steel_look` in `engine/render/shaders.blood` for rust and bare steel on cars, and meant for gates, poles and shutters.
