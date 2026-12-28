@@ -42,3 +42,11 @@ west of the origin (`assets/world/mall.txt`, `tools/world/mall.py`).
 - No names, emails, home folders or keys in anything committed. The hospital and the hotel get invented names in the game.
 - Characters' clothes come off in layers down to underwear, which stays.
 - One package a commit where possible. Stage files by name.
+
+## Judged from eye height
+
+What matters most is what a person walking sees: alleys, pavements, doorways, corridors, rooms. Before handing in anything that can be
+seen, look at it from 1.6 m up, at 1 m, 3 m and 10 m, by day and at dusk. Ask of every place: who uses it, what have they left there,
+what is worn, stained, mended, written on, growing or humming? A wall wants a foot, a head, pipes, meters, vents, stains and a reason; a
+floor wants joints, drains, dirt in its corners and something put down on it. No bare stretch longer than 4 m where people walk. Things are
+placed for a reason and never scattered. Detail is instanced and drops away with distance, so that it costs little.

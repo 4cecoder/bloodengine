@@ -19,6 +19,9 @@ One Mac app that a person opens and walks around in: the hospital's campus on it
 | 8 | An app to download | Opens on a Mac without tools or a network, with its licences inside | 3 |
 | 9 | Checked | Every test passes; an hour's scripted walk without a crash; notes that say what is unfinished | 1 |
 
+0.2.0 leads with **every place you walk, up close**: alleys, back lanes, service yards, shop fronts, garden walls, corridors and rooms,
+judged from eye height. Nothing else in it counts as done while a place on the walking route looks bare.
+
 Out, and in 0.2.0: Rio's whole road network with its lanes, dirt roads and trails; bridges; city buildings up close and solid; loose
 objects with weight; furnished rooms and their lamps; a patient's whole journey; 16 ms a frame. Later: other players in the town, weather
 that changes the day, boats and aircraft to fly well, Windows and Linux.
