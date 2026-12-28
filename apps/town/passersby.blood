@@ -1,0 +1,226 @@
+/// The public on the pavements round the player: people who come from somewhere out of sight, walk, stop, give way and go out of
+/// sight again. They keep to what the survey paved for feet. See docs/CROWD.md.
+namespace town
+
+/// How many there are to go round by day, and how far off they come and go.
+const STROLLERS: u64 = 32
+const STROLL_NEAR: f32 = 45.0
+const STROLL_FAR: f32 = 95.0
+const STROLL_GONE: f32 = 115.0
+
+@derive(Copy)
+struct Stroller {
+    on: bool = false
+    at: be.core.Vec3 = be.core.Vec3.new(0.0, -1000.0, 0.0)
+    heading: f32 = 0.0
+    /// Where the feet are turning to, the pace they like, and the one they're at.
+    aim: f32 = 0.0
+    pace: f32 = 1.3
+    speed: f32 = 0.0
+    /// Seconds still to stand about.
+    rest: f32 = 0.0
+    /// Whom they walk beside.
+    with: u64 = NONE
+    /// Sees the player.
+    notice: bool = false
+}
+
+struct Passersby {
+    people: Vec<Stroller> = []
+    /// The trees and posts round each of them, looked up again only when they come to another 32 m.
+    stems: Vec<Stems> = []
+    dice: be.core.Random = be.core.Random.seeded(20261228)
+    tick: u64 = 0
+    /// Nobody's been put anywhere yet, so the first may start nearby.
+    fresh: bool = true
+}
+
+/// How many are out at an hour of the day.
+fn abroad(hour: u64) -> u64 {
+    if hour < 5 { STROLLERS / 8 } else if hour < 7 || hour >= 22 { STROLLERS / 3 } else if hour >= 20 { STROLLERS * 2 / 3 } else { STROLLERS }
+}
+
+/// Paved for feet, and outside the grounds that have people of their own.
+fn Landscape.pavement(l: Landscape, x: f32, z: f32) -> bool {
+    if l.inside(x, z) { return false }
+    let w = l.world(x, z)
+    l.paving.contact(w.x, w.z) == .Some(1)
+}
+
+fn way(heading: f32) -> be.core.Vec3 { be.core.Vec3.new(be.core.sin(heading), 0.0, be.core.cos(heading)) }
+
+/// Whether someone can go `far` metres this way: paved all along, for both shoulders, with nothing standing there.
+priv fn free(l: Landscape, at: be.core.Vec3, heading: f32, far: f32, things: [be.place.Block], others: [be.core.Vec3]) -> bool {
+    let d = way(heading)
+    let gone: f32 = 0.4
+    while gone <= far {
+        let q = at.add(d.scale(gone))
+        if !l.pavement(q.x, q.z) || !l.pavement(q.x + d.z * 0.28, q.z - d.x * 0.28) || !l.pavement(q.x - d.z * 0.28, q.z + d.x * 0.28) { return false }
+        for b in things { if b.top(q) > q.y + 0.25 && b.top(q) - b.size.y < q.y + 1.7 && b.away(q).0 < 0.3 { return false } }
+        for o in others { if be.core.abs(o.x - q.x) + be.core.abs(o.z - q.z) < 0.62 { return false } }
+        gone += 0.45
+    }
+    true
+}
+
+/// The turn nearest to straight on that's free, trying the right first as two who meet do.
+priv fn steer(l: Landscape, at: be.core.Vec3, heading: f32, things: [be.place.Block], others: [be.core.Vec3]) -> Option<f32> {
+    for far in [2.4f32, 1.0] {
+        for off in [0.0f32, -0.2, 0.2, -0.45, 0.45, -0.8, 0.8, -1.2, 1.2, -1.6, 1.6, -2.2, 2.2, 3.14] {
+            if free(l, at, heading + off, far, things, others) { return .Some(heading + off) }
+        }
+    }
+    .None
+}
+
+fn Passersby.step(mut s: Passersby, l: Landscape, player: Player, hour: u64, dt: f32) {
+    while s.people.len() < STROLLERS { s.people.push(Stroller {}); s.stems.push(Stems {}) }
+    s.tick += 1
+    let here = player.body.at
+    let most = abroad(hour)
+    // One empty place is filled a step; at the start, all of them.
+    for _ in 0..(if s.fresh { STROLLERS * 40 } else { 1 }) { s.arrive(l, player, most) }
+    s.fresh = false
+    let others: Vec<be.core.Vec3> = []
+    for i in 0..STROLLERS {
+        let w = s.people[i]
+        if !w.on { continue }
+        let off = w.at.sub(here)
+        if off.x * off.x + off.z * off.z > STROLL_GONE * STROLL_GONE { s.people[i] = Stroller {}; continue }
+        // Where to is thought about ten times a second, by a tenth of them at a time.
+        if (s.tick + i) % 6 == 0 {
+            others = []
+            for j in 0..STROLLERS {
+                if j == i || !s.people[j].on || j == w.with || s.people[j].with == i { continue }
+                if s.people[j].at.sub(w.at).lengthsq() < 9.0 { others.push(s.people[j].at) }
+            }
+            if !player.fly && off.lengthsq() < 9.0 { others.push(here) }
+            let things: Vec<be.place.Block> = []
+            s.stems[i].nearby(l, w.at, 3.0, mut things)
+            let want = w.aim
+            let beside = w.with != NONE && s.people[w.with].on
+            if beside {
+                // At their friend's side, or behind where the pavement is narrow.
+                let f = s.people[w.with]
+                let d = way(f.heading)
+                let spot = f.at.add(be.core.Vec3.new(-d.z, 0.0, d.x).scale(0.68)).add(d.scale(0.1))
+                if !l.pavement(spot.x, spot.z) { spot = f.at.sub(d.scale(0.95)) }
+                let to = spot.add(d.scale(1.6)).sub(w.at)
+                want = be.core.atan2(to.x, to.z)
+                let behind = spot.sub(w.at).dot(d)
+                w.pace = be.core.clamp(f.speed + behind * 0.8, 0.0, 2.2)
+                if f.rest > 0.0 && spot.sub(w.at).length() < 0.5 { w.pace = 0.0; want = f.heading + 1.2 }
+            } else if w.rest <= 0.0 && s.dice.next_float() < 0.001 { w.rest = 4.0 + 12.0 * s.dice.next_float() }
+            if steer(l, w.at, want, things, others) is .Some(a) { w.aim = a } else if !beside { w.rest = be.core.max(w.rest, 0.8); w.aim = w.heading + 3.0 }
+            w.notice = off.length() < 4.0 && !player.fly && way(w.heading).dot(off) < 0.0
+        }
+        let turn = between_turns(w.heading, w.aim)
+        w.heading += be.core.clamp(turn, -2.8 * dt, 2.8 * dt)
+        w.rest = be.core.max(w.rest - dt, 0.0)
+        // Nobody walks at full pace into a turn.
+        let goal = if w.rest > 0.0 { 0.0 } else { w.pace * be.core.clamp(1.3 - be.core.abs(turn), 0.1, 1.0) }
+        w.speed += be.core.clamp(goal - w.speed, -2.5 * dt, 2.0 * dt)
+        let next = w.at.add(way(w.heading).scale(w.speed * dt))
+        // Nobody walks into anybody: only away from whoever is that close.
+        let clear = true
+        for j in 0..STROLLERS {
+            // Whoever leads goes on: it's the friend who makes room, or the two would wait for each other for ever.
+            if j == i || !s.people[j].on || s.people[j].with == i { continue }
+            let gap = next.sub(s.people[j].at)
+            if be.core.abs(gap.x) > 0.46 || be.core.abs(gap.z) > 0.46 || gap.x * gap.x + gap.z * gap.z > 0.21 { continue }
+            if gap.lengthsq() < w.at.sub(s.people[j].at).lengthsq() { clear = false; break }
+        }
+        if clear && l.pavement(next.x, next.z) { w.at = be.core.Vec3.new(next.x, l.footing(next.x, next.z), next.z) } else { w.speed = 0.0 }
+        s.people[i] = w
+    }
+}
+
+/// The turn from `a` to `b`, the short way round.
+fn between_turns(a: f32, b: f32) -> f32 {
+    let d = b - a
+    d - be.core.TAU * ((d + be.core.PI) / be.core.TAU).floor()
+}
+
+/// Puts one more person on a pavement, far enough off or behind the player's back, so that nobody is seen to appear.
+priv fn Passersby.arrive(mut s: Passersby, l: Landscape, player: Player, most: u64) {
+    let slot: u64 = for i in 0..most { if !s.people[i].on { break i } } else { return }
+    let here = player.body.at
+    let a = s.dice.next_float() * be.core.TAU
+    let r = if s.fresh { 5.0 + 85.0 * s.dice.next_float() } else { STROLL_NEAR + (STROLL_FAR - STROLL_NEAR) * s.dice.next_float() }
+    let at = here.add(way(a).scale(r))
+    if !l.pavement(at.x, at.z) { return }
+    let ahead = -be.core.sin(player.yaw) * way(a).x - be.core.cos(player.yaw) * way(a).z
+    if !s.fresh && r < 70.0 && ahead > 0.4 { return }
+    for w in s.people { if w.on && w.at.sub(at).lengthsq() < 2.0 { return } }
+    let heading = steer(l, at, s.dice.next_float() * be.core.TAU, [], []) ?? return
+    let w = Stroller { on: true, at: be.core.Vec3.new(at.x, l.footing(at.x, at.z), at.z), heading, aim: heading, pace: 1.05 + 0.5 * s.dice.next_float() }
+    if s.dice.next_float() < 0.06 { w.pace = 2.7 }
+    w.speed = w.pace
+    // One in three has somebody along.
+    if slot % 3 == 2 && s.people[slot - 1].on && s.people[slot - 1].with == NONE && s.people[slot - 1].pace < 2.0 {
+        let f = s.people[slot - 1]
+        let spot = f.at.sub(way(f.heading).scale(0.9))
+        let seen = -be.core.sin(player.yaw) * (spot.x - here.x) - be.core.cos(player.yaw) * (spot.z - here.z) > 0.0
+        if l.pavement(spot.x, spot.z) && (s.fresh || !seen || spot.sub(here).length() > 70.0) {
+            w.with = slot - 1
+            w.at = be.core.Vec3.new(spot.x, l.footing(spot.x, spot.z), spot.z)
+            w.heading = f.heading
+            w.aim = f.heading
+        }
+    }
+    s.people[slot] = w
+}
+
+fn Passersby.bodies(s: Passersby, at: be.core.Vec3, mut more: Vec<be.place.Block>) {
+    for w in s.people { if w.on && w.at.sub(at).lengthsq() < 4.0 { more.push(be.place.block(w.at.x, w.at.y, w.at.z, 0.4, 1.6, 0.4, 0.0, .Cloth)) } }
+}
+
+fn Stroller.pose(w: Stroller, watcher: be.core.Vec3) -> be.crowd.Intent {
+    let it = be.crowd.Intent.standing(w.at, w.heading)
+    it.speed = w.speed
+    if w.notice { it.looking = true; it.look = watcher.add(be.core.Vec3.new(0.0, 1.6, 0.0)) }
+    it
+}
+
+test "the public keeps to the pavements, on its feet, off each other, and never appears before one's eyes" {
+    provide { std.sys.Host } {
+        let t = Town.read(Files { place: std.sys.Fs.read_text("assets/world/hospital.txt")?, grounds: std.sys.Fs.read_text("assets/world/grounds.txt")?, front: "", materials: "" }, "1")?
+        t.connect()?
+        let l = t.land[0]
+        let p = Player.at(be.core.Vec3.new(-2013.0, -72.5, 60.0), be.core.PI, 0.0)
+        let s = Passersby {}
+        s.step(l, p, 15, 1.0 / 60.0)
+        let count: u64 = 0
+        for w in s.people { if w.on { count += 1 } }
+        assert count > STROLLERS / 2
+        let walked: f32 = 0.0
+        let touching: u64 = 0
+        // Friends may brush past each other as they change sides.
+        let brushing: u64 = 0
+        for k in 0..3600u64 {
+            let before = s.people.clone()
+            s.step(l, p, 15, 1.0 / 60.0)
+            for i in 0..STROLLERS {
+                let w = s.people[i]
+                if !w.on { continue }
+                if !before[i].on {
+                    let off = w.at.sub(p.body.at)
+                    assert off.length() > STROLL_NEAR - 1.0
+                    assert off.length() > 69.0 || -be.core.sin(p.yaw) * off.x - be.core.cos(p.yaw) * off.z < 0.45 * off.length()
+                    continue
+                }
+                let gone = w.at.sub(before[i].at)
+                walked += gone.length()
+                assert be.core.abs(gone.x) + be.core.abs(gone.z) < 0.08
+                assert l.pavement(w.at.x, w.at.z)
+                assert be.core.abs(w.at.y - l.footing(w.at.x, w.at.z)) < 0.01
+                if k % 60 == 0 { for j in 0..i { if s.people[j].on && s.people[j].at.sub(w.at).length() < 0.3 { if w.with == j || s.people[j].with == i { brushing += 1 } else { touching += 1 } } } }
+            }
+        }
+        for i in 0..STROLLERS { let w = s.people[i]; if w.on && w.with != NONE && s.people[w.with].on && s.people[w.with].speed > 1.0 { assert w.speed > 0.2 || s.people[w.with].at.sub(w.at).length() < 3.0 } }
+        // A minute of thirty people: most of them get somewhere.
+        assert walked > 60.0 * 0.6 * count.to_f32()
+        assert touching < 4 && brushing < 40
+        assert abroad(3) < abroad(12)
+    }
+}

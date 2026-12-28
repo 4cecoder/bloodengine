@@ -12,6 +12,8 @@ pub struct Lawn {
     pub y: f32
     /// How tall it's kept, in metres.
     pub tall: f32
+    /// On the town's own ground: the heights and the squares that are paved come from `be.render.Mask` (textures 24 and 25), not from `map`.
+    pub terrain: bool = false
     map: be.gfx.Buffer
 }
 
@@ -23,11 +25,21 @@ pub fn Lawn.new(x0: f32, z0: f32, cell: f32, nx: u32, nz: u32, y: f32, tall: f32
     Lawn { x0, z0, cell, nx, nz, y, tall, map }
 }
 
+/// Blades over the ground about the eye, wherever the town's own mask says there is lawn.
+pub fn Lawn.over_ground(tall: f32) -> Lawn needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let map = be.gfx.Gpu.buffer(16, false)?
+    be.gfx.Gpu.write_u32(map, 0, [0u32, 0, 0, 0])?
+    Lawn { x0: 0.0, z0: 0.0, cell: 1.0, nx: 1, nz: 1, y: 0.0, tall, terrain: true, map }
+}
+
 pub fn Lawn.free(l: Lawn) needs { be.gfx.Gpu } { be.gfx.Gpu.free_buffer(l.map) }
 
 /// A ring of blades: metres between them, how far out it goes, where it starts, and how many bends a blade has.
 @derive(Copy)
 priv struct Ring { gap: f32, far: f32, near: f32, bends: u32 }
+
+/// On the town's ground there's more to cover and less card to spend: fewer, wider blades, nearer in.
+priv const TOWN_RINGS: [Ring; 3] = [Ring { gap: 0.05, far: 4.5, near: 0.0, bends: 2 }, Ring { gap: 0.115, far: 14.0, near: 3.6, bends: 1 }, Ring { gap: 0.36, far: 44.0, near: 11.0, bends: 0 }]
 
 priv const RINGS: [Ring; 3] = [Ring { gap: 0.028, far: 7.0, near: 0.0, bends: 2 }, Ring { gap: 0.075, far: 20.0, near: 5.5, bends: 1 }, Ring { gap: 0.22, far: 62.0, near: 16.0, bends: 0 }]
 
@@ -51,9 +63,9 @@ fn Lawn.draw(l: Lawn, time: f32, treads: [(be.core.Vec3, f32)], eye: be.core.Vec
     let count = (feet.len() / 4).to_f32()
     while feet.len() < TREADS * 4 { feet.push(0.0) }
     be.gfx.Gpu.vertex_constants(2, feet)
-    for r in RINGS {
+    for r in (if l.terrain { TOWN_RINGS } else { RINGS }) {
         let n = (1.48 * r.far / r.gap).to_u32()
-        be.gfx.Gpu.vertex_constants(1, [l.x0, l.z0, l.cell, l.y, l.nx.to_f32(), l.nz.to_f32(), l.tall, time, r.gap, r.far, r.near, n.to_f32(), r.bends.to_f32(), count, 0.0, 0.0])
+        be.gfx.Gpu.vertex_constants(1, [l.x0, l.z0, l.cell, l.y, l.nx.to_f32(), l.nz.to_f32(), l.tall, time, r.gap, r.far, r.near, n.to_f32(), r.bends.to_f32(), count, if l.terrain { 1.0 } else { 0.0 }, 0.0])
         be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, n * n * (r.bends * 6 + 3))
     }
 }
@@ -62,7 +74,8 @@ const GRASS_MSL: str = """
 struct Lawn { float4 map; float4 size; float4 ring; float4 more; };
 struct GOut { float4 clip [[position]]; float3 world; float3 n; float3 colour; float up; };
 
-vertex GOut vs_grass(uint vid [[vertex_id]], device const uint* bare [[buffer(0)]], constant Frame& f [[buffer(4)]], constant Lawn& l [[buffer(5)]], constant float4* feet [[buffer(6)]]) {
+vertex GOut vs_grass(uint vid [[vertex_id]], device const uint* bare [[buffer(0)]], constant Frame& f [[buffer(4)]], constant Lawn& l [[buffer(5)]], constant float4* feet [[buffer(6)]],
+                    texture2d<float> tmask [[texture(31)]], texture2d<float> thigh [[texture(32)]]) {
     GOut o;
     o.clip = float4(0, 0, -2, 1);   // out of sight, until it's known to grow
     o.world = float3(0); o.n = float3(0, 1, 0); o.colour = float3(0); o.up = 0;
@@ -74,11 +87,33 @@ vertex GOut vs_grass(uint vid [[vertex_id]], device const uint* bare [[buffer(0)
     float2 cell = floor((f.cam.xz + ahead * reach * 0.52) / gap) + float2(float(blade % n), float(blade / n)) - floor(float(n) * 0.5);
     float a = hash21(cell + 0.5), b = hash21(cell.yx + 71.5), c = hash21(cell + float2(13.5, 131.5));
     float2 at = (cell + float2(a, b)) * gap;
-    float2 g = (at - l.map.xy) / l.map.z;
-    if (g.x < 0 || g.y < 0 || g.x >= l.size.x || g.y >= l.size.y) return o;
-    uint k = uint(g.y) * uint(l.size.x) + uint(g.x);
-    if ((bare[k >> 5] >> (k & 31)) & 1) return o;
     float3 root = float3(at.x, l.map.w, at.y);
+    if (l.more.z > 0.5) {
+        // The town's ground: heights and paving from the maps about the eye.
+        if (distance(at, f.cam.xz) > 58.0) return o;
+        float2 u = at - 0.5;
+        float2 i0 = floor(u), fr = u - i0;
+        float hh[4];
+        for (int q = 0; q < 4; q++) {
+            uint2 t = uint2(fmod(i0 + float2(q & 1, q >> 1) + 16000.0, 160.0));
+            float4 e = thigh.read(t) * 255.0;
+            hh[q] = (e.x * 256.0 + e.y) / 65535.0 * 1024.0 - 300.0;
+        }
+        root.y = mix(mix(hh[0], hh[1], fr.x), mix(hh[2], hh[3], fr.x), fr.y);
+        // Not on the sand, nor on anything paved, and thin by an edge.
+        if (hash21(cell + 55.0) > smoothstep(3.0, 4.2, root.y + f.screen.w)) return o;
+        uint2 cc = uint2(fmod(floor(at) + 16000.0, 160.0));
+        float4 m = tmask.read(cc);
+        if (m.r + m.g + m.b > 0.5 || m.a > 0.9) return o;
+        float4 mx = tmask.read(uint2(fmod(float2(cc) + float2(1, 0) + 160.0, 160.0))) + tmask.read(uint2(fmod(float2(cc) + float2(-1, 0) + 160.0, 160.0))) + tmask.read(uint2(fmod(float2(cc) + float2(0, 1) + 160.0, 160.0))) + tmask.read(uint2(fmod(float2(cc) + float2(0, -1) + 160.0, 160.0)));
+        float thin = clamp(1.0 - 0.6 * (mx.r + mx.g + mx.b) - 0.5 * mx.a, 0.0, 1.0);
+        if (hash21(cell + 91.0) > thin) return o;
+    } else {
+        float2 g = (at - l.map.xy) / l.map.z;
+        if (g.x < 0 || g.y < 0 || g.x >= l.size.x || g.y >= l.size.y) return o;
+        uint k = uint(g.y) * uint(l.size.x) + uint(g.x);
+        if ((bare[k >> 5] >> (k & 31)) & 1) return o;
+    }
     float far = distance(root, f.cam.xyz);
     // Rings hand over a blade at a time.
     if (far > reach * mix(0.78, 1.0, c) || (l.ring.z > 0 && far < l.ring.z * mix(1.0, 1.27, 1.0 - c))) return o;
@@ -87,7 +122,7 @@ vertex GOut vs_grass(uint vid [[vertex_id]], device const uint* bare [[buffer(0)
 
     float patch_ = cloud2(at * 0.45), tuft = noise2(at * 5.0);
     float tall = l.size.z * (0.55 + 0.5 * a + 0.55 * patch_ * tuft + (c > 0.985 ? 0.7 : 0.0));
-    float thick = max(0.0026 + 0.0022 * b, far * 0.0011) * (1.0 + gap * 2.0);
+    float thick = max(0.0026 + 0.0022 * b, far * 0.0011) * (1.0 + gap * 2.0) * (l.more.z > 0.5 ? 2.4 : 1.0);
     float turn = c * 6.2831853;
     float2 side = float2(cos(turn), sin(turn));
     // From afar a blade shows its flat side, or a lawn would thin out.
@@ -134,9 +169,10 @@ vertex GOut vs_grass(uint vid [[vertex_id]], device const uint* bare [[buffer(0)
     face = normalize(face + float3(side.x, 0, side.y) * across * 0.5);
     o.n = normalize(mix(face, float3(0, 1, 0), 0.45 + 0.35 * smoothstep(4.0, 25.0, far)));
     float dry = smoothstep(0.52, 0.8, cloud2(at * 0.4 + 31.0));
-    float3 green = mix(float3(0.064, 0.090, 0.028), float3(0.092, 0.122, 0.037), a * 0.6 + patch_ * 0.4);
-    float3 straw = float3(0.17, 0.13, 0.055);
-    o.colour = mix(green, straw, b > 0.94 ? 0.75 : dry * 0.28 * a);
+    // Near the ground's own colour (the lawn shader's: the photograph greened), a little darker at the foot and lighter at the tip.
+    float3 green = mix(float3(0.032, 0.078, 0.024), float3(0.050, 0.108, 0.034), a * 0.6 + patch_ * 0.4);
+    float3 straw = float3(0.085, 0.092, 0.044);
+    o.colour = mix(green, straw, b > 0.96 ? 0.5 : dry * 0.12 * a);
     o.up = up;
     o.clip = f.view_proj * float4(o.world, 1.0);
     return o;
@@ -160,7 +196,7 @@ fragment float4 fs_grass(GOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
     float through = pow(saturate(dot(-v, l)), 3.0) * 0.9 + 0.18;
     float3 sun = f.sun_color.rgb * sh;
     float3 c = in.colour * (sun * lit * deep + ambient_at(in.world, n, f) * mix(0.62, 1.0, in.up) * soft_shade(in.clip.xy, shades, f));
-    c += in.colour * float3(1.25, 1.15, 0.35) * sun * through * deep * 0.55;
+    c += in.colour * float3(1.25, 1.15, 0.35) * sun * through * deep * 0.3;
     float3 h = normalize(l + v);
     c += sun * pow(saturate(dot(n, h)), 40.0) * 0.045 * in.up;
     c = fog(c, in.world, f);

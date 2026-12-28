@@ -11,7 +11,7 @@ constant float PI = 3.14159265;
 
 struct Frame {
     float4x4 view_proj;
-    float4x4 inv_view_proj;
+    float4x4 inv_view_proj; // to places from the eye
     float4x4 light_view_proj;
     float4 cam;
     float4 sun_dir;     // towards the sun
@@ -33,6 +33,7 @@ struct Frame {
     float4 proj;        // the camera's near and far, and how far the clouds have moved since the sky map before was drawn
     float4 lie;         // the land's turn, and where the scene's zero is on it
     float4 lie_map;     // one over how wide its picture is, where its zero is there, and whether there's one
+    float4 still;       // steady pictures: how far the grain has moved on, whether a pixel is one sample, and the jitter of the view
 };
 
 // What `mirror` looks at: the last picture, the picture's depth (half size), the environment cube, and the sky map.
@@ -135,6 +136,17 @@ float3 finish(float3 hdr, float2 frag, constant Frame& f) {
     return pow(saturate(c), 2.2);
 }
 
+// How far each pixel has come since the last picture, as a share of the picture: from the depth and how the camera moved. `past`
+// takes places from this eye into the last picture, neither of them jittered.
+fragment float2 fs_motion(SkyOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant float4x4& past [[buffer(1)]], depth2d<float> depth [[texture(0)]]) {
+    float2 uv = in.clip.xy * f.screen.xy;
+    float4 p = f.inv_view_proj * float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth.read(uint2(in.clip.xy)), 1.0);
+    float4 was = past * float4(p.xyz / p.w, 1.0);
+    if (was.w <= 0.0) return float2(0.0);
+    float2 old = float2(was.x / was.w * 0.5 + 0.5, 0.5 - was.y / was.w * 0.5);
+    return old - (uv - float2(f.still.z, -f.still.w) * 0.5);
+}
+
 // Half the size, each pixel the mean of four: the source of what reflections read.
 fragment float4 fs_down(SkyOut in [[stage_in]], texture2d<float> img [[texture(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
@@ -143,6 +155,27 @@ fragment float4 fs_down(SkyOut in [[stage_in]], texture2d<float> img [[texture(0
 
 fragment float4 fs_present(SkyOut in [[stage_in]], texture2d<float> img [[texture(0)]]) {
     return img.read(uint2(in.clip.xy));
+}
+
+// The steady picture made crisp again: AMD's robust contrast adaptive sharpening (RCAS, from FidelityFX FSR 1; MIT, see
+// licenses/fidelityfx.txt), which sharpens as far as a pixel's four neighbours allow without a halo, and noise less than edges.
+float3 crisp_at(texture2d<float> img, int2 p) {
+    int2 most = int2(img.get_width(), img.get_height()) - 1;
+    return sqrt(saturate(img.read(uint2(clamp(p, int2(0), most))).rgb));
+}
+fragment float4 fs_crisp(SkyOut in [[stage_in]], texture2d<float> img [[texture(0)]]) {
+    int2 p = int2(in.clip.xy);
+    float3 e = crisp_at(img, p), b = crisp_at(img, p + int2(0, -1)), d = crisp_at(img, p + int2(-1, 0)), g = crisp_at(img, p + int2(1, 0)), h = crisp_at(img, p + int2(0, 1));
+    float3 w = float3(0.5, 1.0, 0.5);
+    float bl = dot(b, w), dl = dot(d, w), el = dot(e, w), gl = dot(g, w), hl = dot(h, w);
+    float spread = max(max(max(bl, dl), max(gl, hl)), el) - min(min(min(bl, dl), min(gl, hl)), el);
+    float noise = 1.0 - 0.5 * saturate(abs(0.25 * (bl + dl + gl + hl) - el) / max(spread, 1e-4));
+    float3 low = min(min(b, d), min(g, h)), high = max(max(b, d), max(g, h));
+    float3 hit_low = low / max(4.0 * high, 1e-4), hit_high = (1.0 - high) / min(4.0 * low - 4.0, -1e-4);
+    float3 lobes = max(-hit_low, hit_high);
+    float lobe = max(-0.1875, min(max(lobes.r, max(lobes.g, lobes.b)), 0.0)) * 0.87 * noise;
+    float3 c = saturate((lobe * (b + d + g + h) + e) / (4.0 * lobe + 1.0));
+    return float4(c * c, 1.0);
 }
 
 // The picture enlarged to `size` pixels: a Catmull-Rom cubic read with five bilinear taps (the corners dropped), which keeps edges
@@ -212,7 +245,7 @@ float shadow_term(float3 world, float3 n, float ndl, depth2d<float> map, constan
     float range = f.shadow.x;
     float inv_size = 1.0 / f.shadow.y;
     float metres_to_uv = inv_size / texel;
-    float phi = 6.2831853 * fract(52.9829189 * fract(dot(frag, float2(0.06711056, 0.00583715))));
+    float phi = 6.2831853 * fract(52.9829189 * fract(dot(frag + f.still.x, float2(0.06711056, 0.00583715))));
     float bias = (texel * 2.0 + texel * 3.0 * (1.0 - ndl)) / range;
     float search = 0.2 * metres_to_uv;
     float sum = 0.0; int found = 0;
@@ -338,7 +371,7 @@ float4 trace(float3 world, float3 r, float rough, float2 frag, constant Frame& f
     float2 ua = float2(a.x * 0.5 + 0.5, 0.5 - a.y * 0.5), ub = float2(b.x * 0.5 + 0.5, 0.5 - b.y * 0.5);
     float2 px = (ub - ua) * size;
     float len = max(max(abs(px.x), abs(px.y)), 1.0);
-    float jit = ign(frag);
+    float jit = ign(frag + f.still.x);
     float start = min(2.0 / len, 0.5);
     float lo = start, hit = -1.0, prev_w = 1.0 / mix(k0, k1, start);
     const int N = 18;
@@ -369,7 +402,7 @@ float4 trace(float3 world, float3 r, float rough, float2 frag, constant Frame& f
     if (abs(rw_hit - eye_depth(d, f)) > max(rw_hit * 0.02, 0.05)) return float4(0.0);
     // Where that was in the last picture, which the camera may have moved since.
     float4 pw = f.inv_view_proj * float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
-    float4 pc = f.prev_view_proj * float4(pw.xyz / pw.w, 1.0);
+    float4 pc = f.prev_view_proj * float4(pw.xyz / pw.w + f.cam.xyz, 1.0);
     if (pc.w < 0.05) return float4(0.0);
     float2 puv = float2(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);
     float2 inside = min(puv, 1.0 - puv);
@@ -632,10 +665,15 @@ fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], c
                         texture2d<float> sand_dry [[texture(9)]], texture2d<float> sand_dry_n [[texture(10)]], texture2d<float> sand_damp [[texture(11)]],
                         texture2d<float> sand_damp_n [[texture(12)]], texture2d<float> sand_far [[texture(13)]],
                         texture2d<float> wl_plaster [[texture(14)]], texture2d<float> wl_plaster_n [[texture(15)]], texture2d<float> wl_concrete [[texture(16)]],
-                        texture2d<float> wl_tile [[texture(17)]], texture2d<float> wl_tile_n [[texture(18)]], texture2d<float> wl_roof [[texture(19)]], texture2d<float> wl_roof_n [[texture(20)]]) {
+                        texture2d<float> wl_tile [[texture(17)]], texture2d<float> wl_tile_n [[texture(18)]], texture2d<float> wl_roof [[texture(19)]], texture2d<float> wl_roof_n [[texture(20)]],
+                        texture2d<float> g_grass_a [[texture(21)]], texture2d<float> g_grass_b [[texture(22)]], texture2d<float> g_soil [[texture(23)]],
+                        texture2d<float> g_path [[texture(24)]], texture2d<float> g_litter [[texture(25)]], texture2d<float> g_asphalt [[texture(26)]],
+                        texture2d<float> g_asphalt_n [[texture(27)]], texture2d<float> g_paving [[texture(28)]], texture2d<float> g_paving_n [[texture(29)]],
+                        texture2d<float> g_far [[texture(30)]], texture2d<float> g_mask [[texture(31)]], texture2d<float> g_high [[texture(32)]]) {
     FacadeMaps fm = { wl_plaster, wl_plaster_n, wl_concrete, wl_tile, wl_tile_n, wl_roof, wl_roof_n };
     float3 emit = float3(0.0);
     SandMaps sm = { sand_dry, sand_dry_n, sand_damp, sand_damp_n, sand_far };
+    GroundMaps gm = { g_grass_a, g_grass_b, g_soil, g_path, g_litter, g_asphalt, g_asphalt_n, g_paving, g_paving_n, g_far, g_mask, g_high };
     float3 base = m.base.rgb, n = in.n;
     float rough = m.pbr.x;
     int kind = int(m.pbr.z);
@@ -656,7 +694,7 @@ fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], c
             n = mix(normalize(n), g, t.w);
             open = mix(1.0, 0.45 + 0.55 * smoothstep(0.25, 0.80, t.z), t.w);
         }
-        wild(in.world, (f.cam.xyz - in.world) / max(far, 0.01), in.world.y + f.screen.w, far, base, rough, n, sm, f.lie);
+        wild(in.world, (f.cam.xyz - in.world) / max(far, 0.01), in.world.y + f.screen.w, far, base, rough, n, sm, gm, f.cam.xyz, f.lie);
         // The soft shade looks a metre or so about, which on a far hill is less than its own depth's grain.
         ao = mix(ao, 1.0, smoothstep(40.0, 160.0, far)) * open;
     }
@@ -669,7 +707,7 @@ fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], c
         float fx = xs - float(S);
         float3 un = normalize(ln);
         // The two levels are dithered into each other, and what the dither throws away is not worked out first.
-        float threshold = fract(52.982 * fract(dot(floor(in.clip.xy), float2(0.06711056, 0.00583715))));
+        float threshold = fract(52.982 * fract(dot(floor(in.clip.xy) + f.still.x, float2(0.06711056, 0.00583715))));
         if (distant ? threshold < m.base.x : threshold >= m.base.x) discard_fragment();
         if ((length(ln) - 1.0) * 128.0 >= 47.999 && threshold >= 1.0 - smoothstep(125.0, 165.0, far)) discard_fragment();
         bool photos = fm.plaster.get_width() > 4;
@@ -683,7 +721,10 @@ fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], c
         }
     }
     else if (kind >= 25) paint(kind, in.local, in.world, length(f.cam.xyz - in.world), base, rough, n, lk);
-    else dress(kind, in.local, in.ln, in.world, base, rough, n, lk.tangent);
+    else {
+        dress(kind, in.local, in.ln, in.world, base, rough, n, lk.tangent);
+        if (kind == 5 || kind == 18) street(kind == 18, in.world, far, f.cam.xyz, base, rough, n, gm);
+    }
     // Brushed metal's highlight is a streak across the grooves.
     if (kind == 11 && m.pbr.y > 0.5) lk.aniso = 0.7;
     Maps mp = { past, hdepth, cube, heaven };
