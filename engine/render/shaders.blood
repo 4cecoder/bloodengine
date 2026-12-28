@@ -46,7 +46,7 @@ struct Maps { texture2d<float> past; depth2d<float> depth; texture2d<float> cube
 struct Material { float4 base; float4 pbr; };   // pbr: roughness, metalness, surface
 
 struct VIn { float3 pos [[attribute(0)]]; float3 nrm [[attribute(1)]]; };
-struct VOut { float4 clip [[position]]; float3 world; float3 n; float3 local; float3 ln; };
+struct VOut { float4 clip [[position]]; float3 world; float3 n; float3 local; float3 ln; float4 tag; float4 tag2; };
 
 vertex VOut vs_main(VIn v [[stage_in]], constant Frame& f [[buffer(4)]], constant float4x4& model [[buffer(5)]]) {
     VOut o;
@@ -55,6 +55,7 @@ vertex VOut vs_main(VIn v [[stage_in]], constant Frame& f [[buffer(4)]], constan
     o.n = (model * float4(v.nrm, 0.0)).xyz;
     o.local = v.pos;
     o.ln = v.nrm;
+    o.tag = float4(0.0); o.tag2 = float4(0.0);
     o.clip = on_screen(f, w.xyz);
     return o;
 }
@@ -473,13 +474,14 @@ struct Look {
     float flake;        // how much of the colour is flakes, 0 to 1
     float3 flake_n;     // the normal of the flake at this place
     float pearl;        // 0 to 1
+    float sheen;        // cloth's fuzz at the edges, 0 to 1, which also softens the line between light and dark
 };
 
 Look no_look() {
     Look l;
     l.coat = 0.0; l.coat_rough = 0.05; l.coat_n = float3(0, 1, 0);
     l.aniso = 0.0; l.tangent = float3(0.0);
-    l.flake = 0.0; l.flake_n = float3(0, 1, 0); l.pearl = 0.0;
+    l.flake = 0.0; l.flake_n = float3(0, 1, 0); l.pearl = 0.0; l.sheen = 0.0;
     return l;
 }
 
@@ -551,7 +553,9 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     float2 ab = env_brdf(rough, ndv);
     // Rough metals lose light that another bounce in the microfacets gives back (Fdez-Aguera 2019; Turquin 2019).
     float3 comp = 1.0 + f0 * (1.0 / max(ab.x + ab.y, 1e-3) - 1.0);
-    float sh = ndl > 0.0 ? shadow_term(world, n, ndl, map, f, frag) : 0.0;
+    // Cloth lets light round the corner a little: the line between light and dark is soft.
+    float ndw = lk.sheen > 0.0 ? saturate((dot(n, l) + 0.25) / 1.25) : ndl;
+    float sh = ndw > 0.0 ? shadow_term(world, n, lk.sheen > 0.0 ? max(ndl, 0.1) : ndl, map, f, frag) : 0.0;
 
     // The coat: a second, sharper mirror over all of that, which takes its share of the light.
     float cs = lk.coat;
@@ -569,7 +573,7 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     float3 diffuse = base * (1.0 - metal) * (1.0 - fr) / PI * keep;
     // Dry rough stuff (road, plaster) throws back less of a low sun than the smooth-surface lobe says.
     float dull = 1.0 - 0.6 * saturate((rough - 0.6) * 2.5) * (1.0 - metal);
-    float3 direct = (diffuse + dsp * vsp * fr * comp * keep * dull) * ndl * sh * f.sun_color.rgb * PI;
+    float3 direct = (diffuse * ndw + dsp * vsp * fr * comp * keep * dull * ndl) * sh * f.sun_color.rgb * PI;
     direct += coat_direct * sh * f.sun_color.rgb * PI;
     // Flakes: each a small mirror at its own angle, so a few catch the sun while the rest hold the sky.
     float3 flake_light = float3(0.0);
@@ -591,7 +595,13 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     float aslant = mix(1.0, saturate(0.3 + 2.0 * ndv), saturate((rough - 0.55) * 2.5) * (1.0 - metal));
     float3 amb_spec = env * (f0 * ab.x + ab.y) * comp * keep * aslant;
     if (cs > 0.0) amb_spec += mirror(world, nc, v, lk.coat_rough, occl, frag, f, mp) * (0.04 * abc.x + abc.y) * cs;
-    return direct + amb + amb_spec + flake_light;
+    // Fuzz: loose fibres at the edge of a form catch light from every side.
+    float3 fuzz = float3(0.0);
+    if (lk.sheen > 0.0) {
+        float rim = pow(1.0 - ndv, 3.0);
+        fuzz = mix(float3(1.0), base, 0.5) * lk.sheen * rim * (sh * saturate(dot(n, l) * 0.5 + 0.5) * f.sun_color.rgb * PI * 0.22 + ambient_at(world, n, f) * 0.7 * ao);
+    }
+    return direct + amb + amb_spec + flake_light + fuzz;
 }
 
 float3 fog(float3 c, float3 world, constant Frame& f) {
@@ -676,12 +686,12 @@ void paint(int id, float3 p, float3 world, float far, thread float3& base, threa
 """
 
 /// All of it: light and sky, then the patterns of surfaces, then lacquer, then what draws with all of it.
-pub const MSL: str = "$LIGHT_MSL$SURFACE_MSL$PAINT_MSL$FACADE_MSL$DRAW_MSL"
+pub const MSL: str = "$LIGHT_MSL$SURFACE_MSL$PAINT_MSL$CLOTH_MSL$FACADE_MSL$DRAW_MSL"
 
 const DRAW_MSL: str = """
 fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant Material& m [[buffer(1)]],
                         depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]], texture2d<float> heaven [[texture(3)]],
-                        texture2d<float> past [[texture(4)]], depth2d<float> hdepth [[texture(5)]], texture2d<float> cube [[texture(6)]], texture2d<float> lies [[texture(7)]],
+                        texture2d<float> past [[texture(4)]], depth2d<float> hdepth [[texture(5)]], texture2d<float> cube [[texture(6)]], texture2d<float> lies [[texture(7)]], texture2d<float> weave [[texture(8)]],
                         texture2d<float> sand_dry [[texture(9)]], texture2d<float> sand_dry_n [[texture(10)]], texture2d<float> sand_damp [[texture(11)]],
                         texture2d<float> sand_damp_n [[texture(12)]], texture2d<float> sand_far [[texture(13)]],
                         texture2d<float> wl_plaster [[texture(14)]], texture2d<float> wl_plaster_n [[texture(15)]], texture2d<float> wl_concrete [[texture(16)]],
@@ -740,6 +750,7 @@ fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], c
             if (photos && xs < 47.999 && un.y > 0.45 && (S / 8 == 1 || S / 8 == 5)) roof_tiles(in.world, ln, normalize(f.cam.xyz - in.world), far, float(S % 8) / 7.0, fm, base, rough, n);
         }
     }
+    else if (kind == 31) cloth(m.base, m.pbr, in.local, in.ln, in.tag, in.tag2, in.world, base, rough, n, lk, weave);
     else if (kind >= 25) paint(kind, in.local, in.world, length(f.cam.xyz - in.world), base, rough, n, lk);
     else {
         dress(kind, in.local, in.ln, in.world, base, rough, n, lk.tangent);

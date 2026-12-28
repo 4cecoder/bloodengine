@@ -14,6 +14,9 @@ pub const GARMENTS: u64 = 6
 /// A shoe is rings of `RING` points across the foot, at `STATIONS` places from heel to toe.
 priv const STATIONS: u64 = 18
 priv const RING: u64 = 20
+/// An open shoe has two straps over each foot, each a ribbon `ALONG` points long and three across.
+priv const STRAPS: u64 = 2
+priv const ALONG: u64 = 19
 
 @derive(Copy, Eq)
 priv enum Zone { Head, Neck, Torso, Hips, Arm, Forearm, Hand, Thigh, Shin, Foot }
@@ -30,12 +33,12 @@ pub enum Fit { Tight, Easy, Loose }
 
 /// What one person wears, as far as the pattern goes. Colours are not part of it.
 @derive(Copy)
-pub struct Cutting { pub top: TopCut, pub bottom: BottomCut, pub top_fit: Fit, pub bottom_fit: Fit, pub coat: bool, pub bra: bool }
+pub struct Cutting { pub top: TopCut, pub bottom: BottomCut, pub top_fit: Fit, pub bottom_fit: Fit, pub coat: bool, pub bra: bool, pub shoe: Shoes = .Trainer }
 
 pub fn Cutting.key(c: Cutting) -> u64 {
     let t: u64 = match c.top { .Tee => 0, .Long => 1, .Vest => 2, .Crop => 3, .Elbow => 4 }
     let b: u64 = match c.bottom { .Short => 0, .Knee => 1, .Long => 2, .Brief => 3 }
-    t + 5 * (b + 4 * (fit_number(c.top_fit) + 3 * (fit_number(c.bottom_fit) + 3 * ((if c.coat { 1 } else { 0 }) + 2 * (if c.bra { 1 } else { 0 })))))
+    t + 5 * (b + 4 * (fit_number(c.top_fit) + 3 * (fit_number(c.bottom_fit) + 3 * ((if c.coat { 1 } else { 0 }) + 2 * ((if c.bra { 1 } else { 0 }) + 2 * (match c.shoe { .Trainer => 0u64, .Flip => 1, .Sandal => 2 }))))))
 }
 
 priv fn fit_number(f: Fit) -> u64 { match f { .Tight => 0, .Easy => 1, .Loose => 2 } }
@@ -49,7 +52,7 @@ pub fn top_bit(t: TopCut) -> u16 { match t { .Tee => 1, .Long => 2, .Vest => 4, 
 pub fn bottom_bit(b: BottomCut) -> u16 { match b { .Short => 32, .Knee => 64, .Long => 128, .Brief => 0 } }
 /// Which of the garment bits are on for someone: the underwear always is.
 pub fn Cutting.worn_bits(c: Cutting, inner: bool) -> u16 {
-    let bits = BRIEFS_BIT | SHOE_BIT | (if c.bra { BRA_BIT } else { 0 })
+    let bits = BRIEFS_BIT | (if c.shoe == .Trainer { SHOE_BIT } else { 0 }) | (if c.bra { BRA_BIT } else { 0 })
     if inner { bits | top_bit(c.top) | bottom_bit(c.bottom) } else { bits }
 }
 
@@ -82,12 +85,22 @@ pub struct Pattern {
     /// The skin that each ring of each shoe goes round, and where the shoes' vertices start.
     priv round: Vec<Vec<u32>>
     priv shoes: u64
+    priv shoe: Shoes
     /// For a vertex on an open edge of a garment, its two neighbours along that edge (`NO_VERTEX` for any other): `sew` smooths such
     /// lines, so that a cut along whole triangles doesn't leave a saw's teeth.
     priv open_a: Vec<u32>
     priv open_b: Vec<u32>
     /// Metres from the nearest opening that isn't a hem (an armhole, a neck, a waist): cloth goes snug to the body towards one.
     priv snug: Vec<f32>
+    /// How far each cloth vertex is, in metres, from the nearest edge that was cut. `making` turns these into what the shader draws.
+    priv edge: Vec<f32>
+    /// Where the side seam runs: the way round a limb or the trunk it lies (a unit vector), the axis it goes round, the
+    /// radius, and where the ring of a collar or a waist is in z.
+    priv seam_at: Vec<be.core.Vec3>
+    priv seam_axis: Vec<be.core.Vec3>
+    priv seam_radius: Vec<f32>
+    priv ring_z: Vec<f32>
+    priv cut_of: Vec<u32>
 }
 
 priv const NO_VERTEX: u32 = 0xffffffff
@@ -224,7 +237,7 @@ pub fn cover(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep: [u3
 pub fn cut(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep: [u32], indices: [u32], c: Cutting) -> Pattern {
     let (points, zones, t) = measure(m, sk, average, keep)
     let n = points.len()
-    let out = Pattern { from: [], indices: [], parts: Vec.filled(GARMENTS, (0u32, 0u32)), shift: [], ease: [], hem: [], opening: [], leg: [], starts: [], next: [], rounds: Vec.filled(GARMENTS, 0u64), round: [], shoes: 0, open_a: [], open_b: [], snug: [] }
+    let out = Pattern { from: [], indices: [], parts: Vec.filled(GARMENTS, (0u32, 0u32)), shift: [], ease: [], hem: [], opening: [], leg: [], starts: [], next: [], rounds: Vec.filled(GARMENTS, 0u64), round: [], shoes: 0, shoe: c.shoe, open_a: [], open_b: [], snug: [], edge: [], seam_at: [], seam_axis: [], seam_radius: [], ring_z: [], cut_of: [] }
     let garments: Vec<u64> = [UNDER]
     if c.bottom != .Brief { garments.push(TROUSERS) }
     garments.push(SHIRT)
@@ -247,7 +260,25 @@ pub fn cut(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep: [u32]
                     let (f, way) = far[v]
                     out.from.push(k)
                     out.hem.push(f <= 0.0)
+                    out.edge.push(be.core.clamp(f, 0.0, 0.5))
                     out.opening.push(way.y > 0.5)
+                    out.cut_of.push(g.to_u32())
+                    let up_axis = be.core.Vec3.new(0.0, 1.0, 0.0)
+                    let arm_side: u64 = if (points[v].x > 0.0) == (t.shoulder[0].x > 0.0) { 0 } else { 1 }
+                    let limb_here = zones[v] == .Arm || zones[v] == .Forearm
+                    if limb_here {
+                        let axis = (if zones[v] == .Arm { t.elbow[arm_side].sub(t.shoulder[arm_side]) } else { t.wrist[arm_side].sub(t.elbow[arm_side]) }).normalize()
+                        // The seam runs along the underside of the arm.
+                        let under = up_axis.neg().sub(axis.scale(axis.dot(up_axis.neg()))).normalize()
+                        out.seam_axis.push(axis)
+                        out.seam_at.push(under)
+                        out.seam_radius.push(0.045)
+                    } else {
+                        out.seam_axis.push(up_axis)
+                        out.seam_at.push(be.core.Vec3.new(if points[v].x > 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0))
+                        out.seam_radius.push(match zones[v] { .Thigh => 0.085, .Shin => 0.055, .Foot => 0.05, _ => 0.15 })
+                    }
+                    out.ring_z.push(if g == TROUSERS || g == UNDER { t.hips.z } else { t.neck.z })
                     out.shift.push(if f < 0.0 { way.scale(f) } else { be.core.Vec3.ZERO })
                     let p = points[v]
                     let z = zones[v]
@@ -297,16 +328,40 @@ pub fn cut(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep: [u32]
             let best: f32 = 9.0
             for v in lot { let q = points[v.to_u64()]; if q.y + be.core.abs(q.dot(along) - here) < best { best = q.y + be.core.abs(q.dot(along) - here); near = v } }
             let first = out.from.len().to_u32()
-            for _ in 0..RING { out.from.push(near); out.shift.push(along); out.ease.push(0.0); out.hem.push(false); out.opening.push(false); out.leg.push(false) }
+            for _ in 0..RING {
+                out.from.push(near); out.shift.push(along); out.ease.push(0.0); out.hem.push(false); out.leg.push(false)
+                out.edge.push(0.5); out.opening.push(false); out.cut_of.push(SHOES.to_u32()); out.ring_z.push(0.0)
+                out.seam_axis.push(be.core.Vec3.new(0.0, 1.0, 0.0)); out.seam_at.push(be.core.Vec3.new(1.0, 0.0, 0.0)); out.seam_radius.push(0.05)
+            }
             out.round.push(lot)
             if i + 1 == STATIONS { continue }
             for k in 0..RING.to_u32() {
                 let a = first + k
                 let b = first + (k + 1) % RING.to_u32()
                 let r = RING.to_u32()
-                for q in [a, b + r, b, a, a + r, b + r] { if k < 10 || k == r - 1 { soles.push(q) } else { uppers.push(q) } }
+                for q in [a, b + r, b, a, a + r, b + r] { if c.shoe != .Trainer || k < 10 || k == r - 1 { soles.push(q) } else { uppers.push(q) } }
             }
         }
+    }
+    if c.shoe != .Trainer {
+        for side in 0..2u64 { for strap in 0..STRAPS {
+            let first = out.from.len().to_u32()
+            for i in 0..ALONG {
+                // Moved by whatever the ring of the foot under it is moved by.
+                let ring = out.shoes + (side * STATIONS + (strap_at(c.shoe, strap, i).0 * (STATIONS - 1).to_f32() + 0.5).to_u64()) * RING
+                for _ in 0..3u64 {
+                    out.from.push(out.from[ring]); out.shift.push(out.shift[ring]); out.ease.push(0.0); out.hem.push(false); out.leg.push(false)
+                    out.edge.push(0.5); out.opening.push(false); out.cut_of.push(SHOES.to_u32()); out.ring_z.push(0.0)
+                    out.seam_axis.push(be.core.Vec3.new(0.0, 1.0, 0.0)); out.seam_at.push(be.core.Vec3.new(1.0, 0.0, 0.0)); out.seam_radius.push(0.05)
+                }
+                if i == 0 { continue }
+                for k in 0..2u32 {
+                    let a = first + (i.to_u32() - 1) * 3 + k
+                    // Both faces: a strap is seen from under where it leaves the foot.
+                    for q in [a, a + 1, a + 4, a, a + 4, a + 3, a, a + 4, a + 1, a, a + 3, a + 4] { uppers.push(q) }
+                }
+            }
+        } }
     }
     for (slot, lot) in [(SHOES, uppers), (SOLES, soles)] {
         out.parts[slot] = (out.indices.len().to_u32(), lot.len().to_u32())
@@ -463,12 +518,26 @@ pub fn Pattern.sew(p: Pattern, skin: [be.core.Vec3], normals: [be.core.Vec3]) ->
         }
         for v in low..=high { let k = p.from[v].to_u64(); lift[k] = be.core.max(lift[k], standing[v - low]) }
     }
-    p.cobble(skin, mut out)
+    p.cobble(skin, normals, mut out)
     out
 }
 
-/// The shoes: each ring as wide and high as the foot in it, with room, on a flat sole.
-priv fn Pattern.cobble(p: Pattern, skin: [be.core.Vec3], mut out: Vec<be.core.Vec3>) {
+/// Where a strap runs, at point `i` of `ALONG`: how far from heel to toe (0 to 1), how far across (1 at the foot's inner side, -1 at its outer), and
+/// half its width in metres. A flip-flop's two go from between the first toes to either side; a sandal's two go straight over.
+priv fn strap_at(shoe: Shoes, strap: u64, i: u64) -> (f32, f32, f32) {
+    let t = i.to_f32() / (ALONG - 1).to_f32()
+    if shoe == .Flip {
+        let (end, side): (f32, f32) = if strap == 0 { (0.52, 1.0) } else { (0.47, -1.0) }
+        let bow = be.core.sin(t * be.core.PI)
+        return (be.core.lerp(0.80, end, be.core.pow(t, 1.15)), be.core.lerp(0.22, side, t) + 0.10 * side * bow, 0.0028 + 0.0036 * be.core.smoothstep(0.0, 0.5, t))
+    }
+    let u = 1.0 - 2.0 * t
+    if strap == 0 { (0.68 + 0.035 * u, u, 0.015) } else { (0.45 + 0.02 * u, u, 0.013) }
+}
+
+/// The shoes: each ring as wide and high as the foot in it, with room, on a flat sole. Open ones are a footbed, and straps over the bare foot.
+priv fn Pattern.cobble(p: Pattern, skin: [be.core.Vec3], normals: [be.core.Vec3], mut out: Vec<be.core.Vec3>) {
+    let straps: Vec<be.core.Vec3> = []
     for side in 0..2u64 {
         let along = p.shift[p.shoes + side * STATIONS * RING]
         let across = be.core.Vec3.new(-along.z, 0.0, along.x)
@@ -505,6 +574,23 @@ priv fn Pattern.cobble(p: Pattern, skin: [be.core.Vec3], mut out: Vec<be.core.Ve
             let top = be.core.max(size[k][2] + 0.007, floor + 0.034)
             if t > 0.80 { top = floor + 0.022 + (top - floor - 0.022) * (0.45 + 0.55 * close) }
             let place = start - 0.008 + (long + 0.020) * t
+            if p.shoe != .Trainer {
+                // As wide as the foot to its toes, then round.
+                let k = std.num.min(i, STATIONS - 4)
+                let ends = if t > 0.84 { (t - 0.84) / 0.16 } else if t < 0.10 { 1.0 - t / 0.10 } else { 0.0 }
+                let wide = ((size[k][1] - size[k][0]) * 0.5 + 0.007) * (0.35 + 0.65 * std.f32.sqrt(be.core.max(1.0 - ends * ends, 0.0)))
+                for r in 0..RING {
+                    let a = be.core.PI + be.core.TAU * r.to_f32() / RING.to_f32()
+                    let c = be.core.cos(a)
+                    let s = be.core.sin(a)
+                    let shut: f32 = if i == 0 || i + 1 == STATIONS { 0.0 } else { 1.0 }
+                    let x = be.core.pow(be.core.abs(c), 0.5) * (if c < 0.0 { -1.0 } else { 1.0 })
+                    // The bed lies just under the foot, and rises a little round it.
+                    let y = if s <= 0.0001 { floor + 0.004 - 0.017 * be.core.pow(be.core.abs(s), 0.35) } else { floor - 0.0005 + 0.0045 * be.core.pow(be.core.abs(x), 8.0) }
+                    out.push(across.scale((size[k][0] + size[k][1]) * 0.5 + x * wide * shut).add(along.scale(start - 0.009 + (long + 0.018) * t)).add(be.core.Vec3.new(0.0, y, 0.0)))
+                }
+                continue
+            }
             for r in 0..RING {
                 // From the middle of the sole's one side, under it, and over the top.
                 let a = be.core.PI + be.core.TAU * r.to_f32() / RING.to_f32()
@@ -519,7 +605,50 @@ priv fn Pattern.cobble(p: Pattern, skin: [be.core.Vec3], mut out: Vec<be.core.Ve
                 out.push(across.scale(mid + x).add(along.scale(place)).add(be.core.Vec3.new(0.0, y, 0.0)))
             }
         }
+        if p.shoe == .Trainer { continue }
+        // The foot's inner side is the one towards the other foot.
+        let inner: f32 = if (size[9][0] + size[9][1]) * across.x * across.x > 0.0 { -1.0 } else { 1.0 }
+        for strap in 0..STRAPS {
+            let line: Vec<be.core.Vec3> = []
+            let half: Vec<f32> = []
+            for i in 0..ALONG {
+                let (t, u, w) = strap_at(p.shoe, strap, i)
+                let f = be.core.clamp(t, 0.0, 0.999) * (STATIONS - 1).to_f32()
+                let k = f.to_u64()
+                let left = be.core.lerp(size[k][0], size[k + 1][0], f - k.to_f32())
+                let right = be.core.lerp(size[k][1], size[k + 1][1], f - k.to_f32())
+                let x = (left + right) * 0.5 + u * inner * ((right - left) * 0.5 + 0.003)
+                let z = start + long * t
+                // The height of the skin there, from what is near it and faces up.
+                let sum: f32 = 0.0
+                let all: f32 = 0.0
+                for q in std.num.max(k, 2) - 2..=std.num.min(k + 2, STATIONS - 1) { for v in p.round[side * STATIONS + q] {
+                    if normals[v.to_u64()].y < 0.1 { continue }
+                    let at = skin[v.to_u64()]
+                    let dx = at.dot(across) - x
+                    let dz = at.dot(along) - z
+                    let near = dx * dx + dz * dz + 0.00001
+                    sum += at.y / (near * near)
+                    all += 1.0 / (near * near)
+                } }
+                let y = if all > 0.0 { sum / all } else { size[k][2] }
+                // Down to the bed at both ends; a flip-flop's first end goes down between the toes.
+                if i + 1 == ALONG || i == 0 { y = floor } else if (i + 2 == ALONG || i == 1 && p.shoe == .Sandal) && be.core.abs(u) > 0.8 { y = floor + (y - floor) * 0.75 }
+                line.push(across.scale(x).add(along.scale(z)).add(be.core.Vec3.new(0.0, y, 0.0)))
+                half.push(w)
+            }
+            for i in 0..ALONG {
+                let way = line[std.num.min(i + 1, ALONG - 1)].sub(line[if i == 0 { 0 } else { i - 1 }])
+                let flat = be.core.Vec3.new(-way.z, 0.0, way.x)
+                let wide = if flat.length() > 0.0001 { flat.normalize() } else { along }
+                // Off the skin: up on the top of the foot, outwards at its sides.
+                let up = way.cross(wide).normalize()
+                if up.y < 0.0 { up = up.scale(-1.0) }
+                for (e, off) in [(-1.0f32, 0.0012f32), (0.0, 0.0045), (1.0, 0.0012)] { straps.push(line[i].add(wide.scale(e * half[i])).add(up.scale(off))) }
+            }
+        }
     }
+    for q in straps { out.push(q) }
 }
 
 /// What someone wears, by their seed: plain clothes of ordinary colours.
@@ -615,5 +744,183 @@ test "open edges run smoothly, for every cut, garment and level of body" {
         // under 50 degrees (0.35 now) between neighbours at the finest level, and a neck's corners and a coarse body's few points are more.
         assert worst[0] < 0.5
         assert worst[1] < 1.3 && worst[2] < 1.3
+    }
+}
+
+/// What the shader needs to draw the making of each cloth vertex, as eight numbers: metres to the nearest hem, to the nearest
+/// seam, to the nearest opening's edge, a spare; then which band to draw there (1 a collar, 2 a waistband, 0 none), the z of its
+/// ring, and two spare. `skin` and `normals` are the body this pattern was cut for, at rest.
+pub fn Pattern.making(p: Pattern, normals: [be.core.Vec3]) -> Vec<[f32; 8]> {
+    let out: Vec<[f32; 8]> = []
+    for v in 0..p.from.len() {
+        let far = 1.0f32
+        let g = p.cut_of[v].to_u64()
+        if g == SHOES || g == SOLES { out.push([far, far, far, 0.0, 0.0, 0.0, 0.0, 0.0]); continue }
+        let n = normals[p.from[v].to_u64()]
+        let axis = p.seam_axis[v]
+        let round = n.sub(axis.scale(n.dot(axis)))
+        let seam = far
+        if round.length() > 0.2 {
+            let cos = round.normalize().dot(p.seam_at[v])
+            seam = p.seam_radius[v] * std.f32.acos(be.core.clamp(cos, -1.0, 1.0))
+        }
+        let band: f32 = if p.opening[v] && g == SHIRT { 1.0 } else if p.opening[v] && (g == TROUSERS) { 2.0 } else { 0.0 }
+        let id: f32 = if g == SHIRT || g == OUTER { 1.0 } else if g == TROUSERS { 2.0 } else { 3.0 }
+        out.push([if p.opening[v] { far } else { p.edge[v] }, seam, if p.opening[v] { p.edge[v] } else { far }, id, band, p.ring_z[v], if axis.y > 0.99 { 1.0 } else { 0.0 }, 0.0])
+    }
+    out
+}
+
+priv const SECTORS: u64 = 18
+priv const LEVEL: f32 = 0.03
+/// How much narrower, for each metre it falls, cloth hung from the widest place above it becomes: a shirt falls a little in, not straight.
+priv const FALL: f32 = 0.22
+
+/// The widest radius of cloth at a level and way round, read between the grid's cells.
+priv fn Pattern.radius_at(grid: [f32], levels: u64, angle: f32, level: f32) -> f32 {
+    let q = (angle + be.core.PI) / (2.0 * be.core.PI) * SECTORS.to_f32() - 0.5
+    let k0f = be.core.floor(q)
+    let t = q - k0f
+    let k0 = ((k0f + SECTORS.to_f32() * 4.0).to_u64()) % SECTORS
+    let k1 = (k0 + 1) % SECTORS
+    let lf = be.core.clamp(level, 0.0, (levels - 1).to_f32() - 0.001)
+    let l0 = be.core.floor(lf).to_u64()
+    let u = lf - l0.to_f32()
+    let a = grid[k0 * levels + l0] * (1.0 - t) + grid[k1 * levels + l0] * t
+    let b = grid[k0 * levels + l0 + 1] * (1.0 - t) + grid[k1 * levels + l0 + 1] * t
+    a * (1.0 - u) + b * u
+}
+
+/// Lets a shirt or coat hang from where it is widest, as cloth does, and not follow the body in: it bridges the hollow under the chest
+/// and at the waist, and over the belly. Soft folds run down it, deeper towards the hem, different for each person (`seed`).
+/// Moves `at` (from `sew`), outwards only.
+pub fn Pattern.hang(p: Pattern, mut at: Vec<be.core.Vec3>, seed: u32) {
+    for g in [SHIRT, OUTER] {
+        let (first, count) = p.parts[g];
+        if count == 0 { continue }
+        let low: u64 = 0xffffffff
+        let high: u64 = 0
+        for i in first..first + count { let v = p.indices[i.to_u64()].to_u64(); if v < low { low = v }; if v > high { high = v } }
+        let top: f32 = -9.0
+        let bottom: f32 = 9.0
+        for v in low..=high {
+            if p.seam_axis[v].y < 0.99 { continue }
+            top = be.core.max(top, at[v].y)
+            bottom = be.core.min(bottom, at[v].y)
+        }
+        if top < bottom + 0.3 { continue }
+        let levels = ((top - bottom) / LEVEL).to_u64() + 2
+        // The middle line at each level.
+        let sx: Vec<f32> = Vec.filled(levels, 0.0)
+        let sz: Vec<f32> = Vec.filled(levels, 0.0)
+        let n: Vec<f32> = Vec.filled(levels, 0.0)
+        for v in low..=high {
+            if p.seam_axis[v].y < 0.99 { continue }
+            let l = ((top - at[v].y) / LEVEL).to_u64()
+            sx[l] += at[v].x; sz[l] += at[v].z; n[l] += 1.0
+        }
+        for l in 0..levels { if n[l] > 0.0 { sx[l] /= n[l]; sz[l] /= n[l] } else if l > 0 { sx[l] = sx[l - 1]; sz[l] = sz[l - 1] } }
+        // Each level's middle is off by whichever points fell in it: unsmoothed, the cloth would lie in rings.
+        for _ in 0..12u64 {
+            let wx = sx.clone()
+            let wz = sz.clone()
+            for l in 0..levels {
+                let u = if l == 0 { 0 } else { l - 1 }
+                let d = std.num.min(l + 1, levels - 1)
+                sx[l] = (wx[u] + wx[l] * 2.0 + wx[d]) / 4.0
+                sz[l] = (wz[u] + wz[l] * 2.0 + wz[d]) / 4.0
+            }
+        }
+        // The widest it is, at each level and way round, below the shoulders; the cells nothing falls in are filled from their neighbours.
+        let raw: Vec<f32> = Vec.filled(SECTORS * levels, 0.0)
+        for v in low..=high {
+            if p.seam_axis[v].y < 0.99 || top - at[v].y < 0.16 { continue }
+            let l = std.num.min(((top - at[v].y) / LEVEL + 0.5).to_u64(), levels - 1)
+            let dx = at[v].x - sx[l]
+            let dz = at[v].z - sz[l]
+            let k = (((be.core.atan2(dx, dz) + be.core.PI) / (2.0 * be.core.PI)) * SECTORS.to_f32()).to_u64() % SECTORS
+            raw[k * levels + l] = be.core.max(raw[k * levels + l], std.f32.sqrt(dx * dx + dz * dz))
+        }
+        for _ in 0..6u64 {
+            let before = raw.clone()
+            for k in 0..SECTORS { for l in 0..levels {
+                if before[k * levels + l] > 0.0 { continue }
+                let sum: f32 = 0.0
+                let c: f32 = 0.0
+                for (dk, dl) in [(SECTORS - 1, 0u64), (1, 0), (0, 1), (0, levels - 1)] {
+                    let o = before[((k + dk) % SECTORS) * levels + (l + dl) % levels]
+                    if o > 0.0 && !((dl == 1 && l + 1 >= levels) || (dl == levels - 1 && l == 0)) { sum += o; c += 1.0 }
+                }
+                if c > 0.0 { raw[k * levels + l] = sum / c }
+            } }
+        }
+        for _ in 0..2u64 {
+            let before = raw.clone()
+            for k in 0..SECTORS { for l in 1..levels - 1 {
+                let a = before[((k + SECTORS - 1) % SECTORS) * levels + l]
+                let b = before[((k + 1) % SECTORS) * levels + l]
+                raw[k * levels + l] = (before[k * levels + l] * 2.0 + a + b + before[k * levels + l - 1] * 0.5 + before[k * levels + l + 1] * 0.5) / 5.0
+            } }
+        }
+        let env = raw.clone()
+        for k in 0..SECTORS { for l in 1..levels { env[k * levels + l] = be.core.max(raw[k * levels + l], env[k * levels + l - 1] - FALL * LEVEL) } }
+        // The grid is only as fine as the body's rings: smooth what the sweep left stepped.
+        for _ in 0..5u64 {
+            let before = env.clone()
+            for k in 0..SECTORS { for l in 1..levels - 1 {
+                env[k * levels + l] = (before[k * levels + l - 1] + before[k * levels + l] * 2.0 + before[k * levels + l + 1] + before[((k + 1) % SECTORS) * levels + l] * 0.5 + before[((k + SECTORS - 1) % SECTORS) * levels + l] * 0.5) / 5.0
+            } }
+        }
+        let phase: Vec<f32> = []
+        for k in 0..3u64 { phase.push(((seed.to_u64() * 2654435761 + k * 97531) >> 8 & 1023).to_f32() / 1023.0 * 6.2831853) }
+        for v in low..=high {
+            if p.seam_axis[v].y < 0.99 { continue }
+            let lf = (top - at[v].y) / LEVEL
+            let l = std.num.min(be.core.max(lf, 0.0).to_u64(), levels - 2)
+            let part = be.core.clamp(lf - l.to_f32(), 0.0, 1.0)
+            let mx = be.core.lerp(sx[l], sx[l + 1], part)
+            let mz = be.core.lerp(sz[l], sz[l + 1], part)
+            let dx = at[v].x - mx
+            let dz = at[v].z - mz
+            let r = std.f32.sqrt(dx * dx + dz * dz)
+            if r < 0.01 { continue }
+            let a = be.core.atan2(dx, dz)
+            let hanging = be.core.smoothstep(0.14, 0.30, top - at[v].y)
+            let want = be.core.max(r, Pattern.radius_at(env, levels, a, lf) * hanging + r * (1.0 - hanging))
+            // Folds: shallow near the chest, deeper lower down, running along the fall.
+            let amp = (0.0015 + 0.0065 * be.core.saturate((top - at[v].y - 0.15) / 0.40)) * hanging
+            let ripple = 0.5 * be.core.sin(a * 5.0 + phase[0]) + 0.3 * be.core.sin(a * 8.0 + phase[1] + at[v].y * 2.0) + 0.2 * be.core.sin(a * 12.0 + phase[2])
+            let to = be.core.max(want + amp * (0.5 + ripple), r)
+            at[v] = be.core.Vec3.new(mx + dx / r * to, at[v].y, mz + dz / r * to)
+        }
+    }
+}
+
+test "open shoes leave the toes bare, and their straps lie on the foot" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("assets/human/body.behuman")? { return }
+        let file = std.sys.Fs.read("assets/human/body.behuman")?
+        let m = be.human.Model.load(file.clone())?
+        let sk = Skeleton.read(file)?
+        let idx: Vec<u32> = []
+        for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+        let average = m.shape([])
+        let normals = vertex_normals(average.vertices, idx)
+        for shoe in [Shoes.Flip, .Sandal] {
+            let c = Cutting { top: .Tee, bottom: .Short, top_fit: .Easy, bottom_fit: .Easy, coat: false, bra: false, shoe }
+            assert c.worn_bits(true) & SHOE_BIT == 0
+            let p = cut(m, sk, average, [], idx, c)
+            let at = p.sew(average.vertices, normals)
+            assert at.len() == p.from.len()
+            let first = p.shoes + 2 * STATIONS * RING
+            assert at.len() == first + 2 * STRAPS * ALONG * 3
+            for v in first..at.len() {
+                let i = (v - first) / 3 % ALONG
+                if i < 2 || i + 2 >= ALONG { continue }
+                let near: f32 = 9.0
+                for q in average.vertices { near = be.core.min(near, q.sub(at[v]).length()) }
+                assert near < 0.014
+            }
+        }
     }
 }

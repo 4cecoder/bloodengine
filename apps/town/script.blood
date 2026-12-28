@@ -62,7 +62,7 @@ fn Script.act(mut s: Script, ws: [str]) -> Result<str, str> {
     match ws[0] {
         "enter" | "drive" | "leave" | "route" | "hail" | "pay" => return s.ride(ws),
         "eyes" => { s.player.eyes=n }
-        "at" => { s.player = Player.at(be.core.Vec3.new(n, number(ws, 2, 0.0), number(ws, 3, 0.0)), s.player.yaw, s.player.pitch)
+        "at" => { let who = s.player.who; s.player = Player.at(be.core.Vec3.new(n, number(ws, 2, 0.0), number(ws, 3, 0.0)), s.player.yaw, s.player.pitch); s.player.who = who
             // Not up to the ankles in the land; well under it is a cellar.
             let land = s.town.ground.grade.height(s.player.body.at.x, s.player.body.at.z)
             if s.player.body.at.y < land && s.player.body.at.y > land - 1.0 { s.player.body.at.y = land; s.player.ground = land }
@@ -78,7 +78,9 @@ fn Script.act(mut s: Script, ws: [str]) -> Result<str, str> {
             if s.town.land.is_empty() { return .Err("no land loaded") }
             let l = s.town.land[0]
             let p = l.local(be.core.Vec3.new(n, l.map.height(n, number(ws, 2, 0.0)) + number(ws, 3, 2.0), number(ws, 2, 0.0)))
+            let who = s.player.who
             s.player = Player.at(p, s.player.yaw, s.player.pitch)
+            s.player.who = who
             s.player.ground = p.y
             s.player.fly = true
         }
@@ -95,6 +97,7 @@ fn Script.act(mut s: Script, ws: [str]) -> Result<str, str> {
             if s.player.body.at.y<number(ws,2,-999.0) || s.player.body.at.y>number(ws,3,9999.0) { return .Err("height mismatch") }
         }
         "look" => { s.player.yaw = n * DEGREES; s.player.pitch = number(ws, 2, 0.0) * DEGREES }
+        "who" => { s.player.who = n.to_i64() }
         "turn" => { s.player.yaw += n * DEGREES }
         "walk" => { s.steps(Controls { ahead: number(ws, 2, 1.0), side: number(ws, 3, 0.0) }, n) }
         "run" => { s.steps(Controls { ahead: 1.0, run: true }, n) }
@@ -304,15 +307,27 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                 let to = eye.add(ahead.scale(d * be.core.cos(0.35))).add(side.scale(d * be.core.sin(0.35)))
                 camera.target = to.sub(camera.position())
             }
+            // "body" then a distance, a turn in degrees (0 behind, 90 their right, 180 in front) and the height looked at: a view of the player.
+            let framed = ws[0] == "shot" && ws.len() >= 5 && ws[2] == "body"
+            if framed {
+                camera.yaw = s.player.yaw + number(ws, 4, 0.0) * be.core.PI / 180.0
+                camera.pitch = 0.0
+                camera.distance = be.core.max(number(ws, 3, 1.5), 0.2)
+                camera.target = s.player.body.at.add(be.core.Vec3.new(0.0, number(ws, 5, 0.9), 0.0))
+            }
             if ws[0]=="shot" && !s.town.land.is_empty() {
                 shown[0].settle(s.town.land[0],camera.position())?
             }
-            let outside = faced || ws[0] == "shot" && ws.len() > 2 && over_shoulder(s.town, mut camera, s.player, number(ws, 2, 2.6))
+            let outside = faced || framed || ws[0] == "shot" && ws.len() > 2 && over_shoulder(s.town, mut camera, s.player, number(ws, 2, 2.6))
             // Time for the body to come to where the player has got to, and into step.
             for _ in 0..45u64 { shown[0].embodied(s.town, s.player, camera, s.width, s.height, outside, DT)? }
             if ws[0] == "shot" {
                 // A steady picture settles over some frames; one of a run follows on from the last.
-                for _ in 0..(if eyes[0].still && !lasting { 24u64 } else { 1 }) { eyes[0].frame(shown[0].scene, camera)? }
+                // People's joints are written afresh for every frame, as they are in the game: there is a copy for each one in flight.
+                for k in 0..(if eyes[0].still && !lasting { 24u64 } else { 1 }) {
+                    if k > 0 { shown[0].embodied(s.town, s.player, camera, s.width, s.height, outside, 0.0)? }
+                    eyes[0].frame(shown[0].scene, camera)?
+                }
                 eyes[0].save_png(ws[1])?; say("$line: $l: ${s.state()}"); continue }
             if ws[1] == "cpu" {
                 // The processor's time a frame by stage, walking ahead as it goes: "time cpu 120".
