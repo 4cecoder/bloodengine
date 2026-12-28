@@ -119,14 +119,14 @@ float3 agx_sigmoid(float3 x) {
 
 // Display-linear colour for scene light `x` (already exposed). `look` lifts contrast around middle grey (the log pivot) and saturation.
 float3 agx(float3 x) {
-    const float slope = 1.32, pivot = 10.0 / 16.5;
+    const float slope = 1.20, pivot = 10.0 / 16.5;
     float3 e = AGX_IN * max(x, 0.0);
     float3 l = saturate((log2(max(e, 1e-7)) + 12.47393) / 16.5);
     l = saturate((l - pivot) * slope + pivot);
     float3 s = saturate(AGX_OUT * agx_sigmoid(l));
     // A real black point, and an S in display space that leaves middle grey alone: deeper shadows, brighter lights.
-    s = saturate((s - 0.012) * 1.012);
-    s = mix(s, s * s * (3.0 - 2.0 * s), 0.5);
+    s = saturate((s - 0.004) * 1.004);
+    s = mix(s, s * s * (3.0 - 2.0 * s), 0.3);
     float g = dot(s, float3(0.2126, 0.7152, 0.0722));
     s = saturate(mix(float3(g), s, 0.98));
     return pow(s, 2.2);
@@ -255,11 +255,8 @@ fragment float4 fs_sky(SkyOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
 constexpr sampler pt(filter::nearest, address::clamp_to_edge);
 constexpr sampler cmp(filter::linear, address::clamp_to_edge, compare_func::less_equal);
 
-float2 vogel(int i, int n, float phi) {
-    float r = sqrt((float(i) + 0.5) / float(n));
-    float a = float(i) * 2.399963 + phi;
-    return float2(cos(a), sin(a)) * r;
-}
+// Points spread evenly over a disc (Vogel's spiral): each is the one before turned by the golden angle, further out.
+float2 golden(float2 d) { return float2(d.x * -0.7373688 - d.y * 0.6754903, d.x * 0.6754903 + d.y * -0.7373688); }
 
 float shadow_term(float3 world, float3 n, float ndl, depth2d<float> map, constant Frame& f, float2 frag) {
     float texel = f.params.y;
@@ -277,28 +274,31 @@ float shadow_term(float3 world, float3 n, float ndl, depth2d<float> map, constan
     float sum = 0.0; int found = 0;
     // Far off, the edge's width is a pixel or so, and few looks find it.
     float away = distance(world, f.cam.xyz);
-    int look = away < 4.0 ? 24 : away < 14.0 ? 12 : 8, taps = away < 4.0 ? 40 : away < 14.0 ? 20 : 10;
+    // The picture is made of several, each with its looks turned another way, so a few do for each.
+    int look = away < 14.0 ? 8 : 6, taps = away < 4.0 ? 14 : away < 14.0 ? 10 : 7;
+    float2 turn = float2(cos(phi), sin(phi));
     for (int i = 0; i < look; i++) {
-        float d = map.sample(pt, uv + vogel(i, look, phi) * search);
+        float d = map.sample(pt, uv + turn * sqrt((float(i) + 0.5) / float(look)) * search);
+        turn = golden(turn);
         if (d < z - bias) { sum += d; found++; }
     }
     if (found == 0) {
         // The search is wide and can miss something as thin as a finger, so look closely too.
         float near = 0.0;
-        for (int i = 0; i < 12; i++) near += map.sample_compare(cmp, uv + vogel(i, 12, phi) * texel * 2.5 * metres_to_uv, z - bias);
-        return near / 12.0;
+        for (int i = 0; i < 4; i++) { near += map.sample_compare(cmp, uv + turn * sqrt((float(i) + 0.5) / 4.0) * texel * 2.5 * metres_to_uv, z - bias); turn = golden(turn); }
+        return near / 4.0;
     }
     float blocker = sum / float(found);
     float penumbra = clamp((z - blocker) * range * f.params.w * 2.0, texel * 2.5, 0.3);
     float radius = penumbra * metres_to_uv;
     float lit = 0.0;
-    for (int i = 0; i < taps; i++) lit += map.sample_compare(cmp, uv + vogel(i, taps, phi + 1.7) * radius, z - bias);
+    for (int i = 0; i < taps; i++) { lit += map.sample_compare(cmp, uv + turn * sqrt((float(i) + 0.5) / float(taps)) * radius, z - bias); turn = golden(turn); }
     return lit / float(taps);
 }
 
 float3 ambient_light(float3 n, constant Frame& f) {
     float t = smoothstep(-0.5, 0.5, n.y);
-    float3 sky = mix(f.horizon.rgb, f.zenith.rgb, saturate(n.y) * 0.7) * 0.62;
+    float3 sky = mix(f.horizon.rgb, f.zenith.rgb, saturate(n.y) * 0.7) * 0.95;
     // Clouds, haze and lit ground send back whiter light than the blue overhead.
     sky = mix(float3(dot(sky, float3(0.25, 0.60, 0.15))) * float3(1.04, 1.0, 0.95), sky, 0.45);
     return mix(f.ground.rgb, sky, t);
@@ -339,7 +339,7 @@ float ign(float2 p) { return fract(52.9829189 * fract(dot(p, float2(0.06711056, 
 // The tone curve's inverse, for reading back a finished picture as light: undo the display gamma, the saturation, the outset, the
 // sigmoid (Newton's steps on its polynomial, which only rises) and the log, then the inset. The saturation step is undone roughly.
 float3 untone(float3 y, float exposure) {
-    const float slope = 1.32, pivot = 10.0 / 16.5;
+    const float slope = 1.20, pivot = 10.0 / 16.5;
     y /= film_tint(dot(y, float3(0.2126, 0.7152, 0.0722)));
     y = clamp(y, 0.0005, 0.97);
     float3 s = pow(y, 1.0 / 2.2);
@@ -347,8 +347,8 @@ float3 untone(float3 y, float exposure) {
     s = saturate(mix(float3(g), s, 1.0 / 0.98));
     // The S, undone by a few steps of Newton, and the black point.
     float3 t = s;
-    for (int i = 0; i < 4; i++) { float3 v = mix(t, t * t * (3.0 - 2.0 * t), 0.5) - s; t = clamp(t - v / (1.0 + 0.5 * (6.0 * t * (1.0 - t) - 1.0)), 0.0, 1.0); }
-    s = t / 1.012 + 0.012;
+    for (int i = 0; i < 4; i++) { float3 v = mix(t, t * t * (3.0 - 2.0 * t), 0.3) - s; t = clamp(t - v / (1.0 + 0.3 * (6.0 * t * (1.0 - t) - 1.0)), 0.0, 1.0); }
+    s = t / 1.004 + 0.004;
     // The outset matrix is the inset's inverse and the inset the outset's.
     s = AGX_IN * s;
     float3 l = float3(0.5);

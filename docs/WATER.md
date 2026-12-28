@@ -2,6 +2,20 @@
 
 One water at every scale. This file says what exists and what doesn't; it grows as the parts land.
 
+## Which water is it?
+
+Each kind is told from the map, not marked by hand, and has its own look, movement and edges. References: photographs of the Lagoa de
+Marapendi, the Rio Maracanã and the Rio Joana on Wikimedia Commons.
+
+| Kind | How it is known | Water | Edges |
+| --- | --- | --- | --- |
+| Hill stream | a river's level over 5 to 35 m | clear, stained by leaves, white over stones | earth and stones, 1 in 1.4 |
+| Walled city river | `Channels.walled`: under 45 m with streets close by | grey, thick, no stones, 2 m under the street | concrete sides and coping (`Terrain.walls`) |
+| River of the plain | the rest | olive, slow, thick with silt | earth and mud |
+| Lagoon and river mouth | the swell never reaches it (`lagoon_at`) | olive brown, still, its bed gone in half a metre, no whitecaps | mud; mangrove is still to come |
+| Sea and beach | the swell does | green over sand, blue beyond, brown with lifted sand where it breaks | sand, wet and dry |
+| Puddle | `street-puddles.csv` and the rain (`Runoff`) | a film on the road | the road |
+
 ## Rivers, streams and channels (`engine/land/river.blood`, `engine/render/river.blood`)
 
 - **One network.** Every drainage cell of `land.bin` with at least 90,000 m2 upstream is a node joined to the node downstream
