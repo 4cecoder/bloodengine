@@ -1,0 +1,263 @@
+/// The shapes that things are made of besides plain boxes. A block keeps its box, which is what stops a body; its form says what's
+/// drawn inside that box.
+namespace be.place
+
+@derive(Copy)
+pub enum Form {
+    Box
+    /// Rounded by so much, in metres: cushions, cases, table tops.
+    Soft(f32)
+    /// Upright and round: legs, poles, cups. An oval if the box is longer one way.
+    Drum
+    /// The same, and at its top so many times as wide as at its foot.
+    Taper(f32)
+    /// Round along its longest side: rails, handles, arms of lamps.
+    Rod
+    Ball
+    /// Half a ball, flat side down.
+    Dome
+    /// Hollow and open at the top.
+    Bowl
+    /// Round about its shortest side, with a hole.
+    Ring
+    /// A lampshade: thin, and open above and below.
+    Shade
+    /// A panel across z that bends forward at its edges by so much, as the backs of chairs do.
+    Bent(f32)
+}
+
+/// Takes a point of the box's own space, from its middle, to where it stands.
+priv fn Block.out(b: Block, a: [be.core.Vec3; 3], p: be.core.Vec3) -> be.core.Vec3 {
+    let up = p.y + b.size.y * 0.5 + b.rise * p.x / b.size.x
+    b.at.add(a[0].scale(p.x)).add(a[2].scale(p.z)).add(be.core.Vec3.new(0.0, up, 0.0))
+}
+
+priv fn Block.facing(b: Block, a: [be.core.Vec3; 3], n: be.core.Vec3) -> be.core.Vec3 {
+    let x = n.x - n.y * b.rise / b.size.x
+    a[0].scale(x).add(a[2].scale(n.z)).add(be.core.Vec3.new(0.0, n.y, 0.0)).normalize()
+}
+
+/// Adds a grid of `nu` by `nv` points that begins at `first`, wound to face along its normals.
+priv fn weave(mut out: Solid, first: u32, nu: u32, nv: u32) {
+    for i in 0..nu - 1 {
+        for j in 0..nv - 1 {
+            let q: [u32; 4] = [first + i * nv + j, first + (i + 1) * nv + j, first + (i + 1) * nv + j + 1, first + i * nv + j + 1]
+            for t in [(0u64, 1u64, 2u64), (0, 2, 3)] {
+                let a = out.points[q[t.0].to_u64()]
+                let b = out.points[q[t.1].to_u64()]
+                let c = out.points[q[t.2].to_u64()]
+                let flat = b.sub(a).cross(c.sub(a))
+                // Where a grid closes to a point there's nothing to draw.
+                if flat.length() < 1.0e-9 { continue }
+                let n = out.normals[q[t.0].to_u64()].add(out.normals[q[t.1].to_u64()]).add(out.normals[q[t.2].to_u64()])
+                let turned = flat.dot(n) < 0.0
+                out.indices.push(q[t.0])
+                out.indices.push(if turned { q[t.2] } else { q[t.1] })
+                out.indices.push(if turned { q[t.1] } else { q[t.2] })
+            }
+        }
+    }
+}
+
+priv fn soft(b: Block, round: f32, mut out: Solid) {
+    let a = b.axes()
+    let h: [f32; 3] = [b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5]
+    let r = be.core.min(round, be.core.min(h[0], be.core.min(h[1], h[2])) * 0.98)
+    // How far across its corner each row of points is, as a part of the radius.
+    let steps: Vec<f32> = if r > 0.018 { [-1.0, -0.4142, 0.0] } else { [-1.0, 0.0] }
+    let m = steps.len()
+    for i in 0..3u64 {
+        let j = (i + 1) % 3
+        let k = (i + 2) % 3
+        for sign in [-1.0f32, 1.0] {
+            let first = out.points.len().to_u32()
+            for u in 0..m * 2 {
+                for v in 0..m * 2 {
+                    let du = if u < m { steps[u] * r } else { -steps[m * 2 - 1 - u] * r }
+                    let dv = if v < m { steps[v] * r } else { -steps[m * 2 - 1 - v] * r }
+                    let d: [f32; 3] = [0.0, 0.0, 0.0]
+                    d[i] = sign * r
+                    d[j] = du
+                    d[k] = dv
+                    let n = be.core.Vec3.new(d[0], d[1], d[2]).normalize()
+                    let core: [f32; 3] = [0.0, 0.0, 0.0]
+                    core[i] = sign * (h[i] - r)
+                    core[j] = (if u < m { -1.0 } else { 1.0 }) * (h[j] - r)
+                    core[k] = (if v < m { -1.0 } else { 1.0 }) * (h[k] - r)
+                    out.points.push(b.out(a, be.core.Vec3.new(core[0], core[1], core[2]).add(n.scale(r))))
+                    out.normals.push(b.facing(a, n))
+                }
+            }
+            weave(mut out, first, (m * 2).to_u32(), (m * 2).to_u32())
+        }
+    }
+}
+
+/// Turns a line about axis `up` of the box: `line` is how far out and how high, both from 0 to 1, each stretch flat unless it goes on
+/// nearly as the one before.
+priv fn turned(b: Block, up: u64, line: [(f32, f32)], mut out: Solid) {
+    let a = b.axes()
+    let h: [f32; 3] = [b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5]
+    let p = (up + 1) % 3
+    let q = (up + 2) % 3
+    let wide = be.core.max(h[p], h[q])
+    let n: u64 = if wide > 0.3 { 28 } else if wide > 0.05 { 18 } else if wide > 0.02 { 10 } else { 7 }
+    let slopes: Vec<(f32, f32)> = []
+    for i in 0..line.len() - 1 {
+        let dr = (line[i + 1].0 - line[i].0) * wide
+        let dy = (line[i + 1].1 - line[i].1) * h[up] * 2.0
+        let long = be.core.max(std.f32.sqrt(dr * dr + dy * dy), 1.0e-6)
+        slopes.push((dy / long, -dr / long))
+    }
+    for i in 0..slopes.len() {
+        let first = out.points.len().to_u32()
+        for e in 0..2u64 {
+            let m = slopes[i]
+            let other = if e == 0 && i > 0 { slopes[i - 1] } else if e == 1 && i + 1 < slopes.len() { slopes[i + 1] } else { m }
+            let s = if m.0 * other.0 + m.1 * other.1 > 0.72 { (m.0 + other.0, m.1 + other.1) } else { m }
+            let (r, y) = line[i + e]
+            for t in 0..=n {
+                let c = be.core.cos(be.core.TAU * (t % n).to_f32() / n.to_f32())
+                let z = be.core.sin(be.core.TAU * (t % n).to_f32() / n.to_f32())
+                let at: [f32; 3] = [0.0, 0.0, 0.0]
+                at[up] = (y * 2.0 - 1.0) * h[up]
+                at[p] = r * c * h[p]
+                at[q] = r * z * h[q]
+                let f: [f32; 3] = [0.0, 0.0, 0.0]
+                f[up] = s.1
+                f[p] = s.0 * c * wide / be.core.max(h[p], 1.0e-5)
+                f[q] = s.0 * z * wide / be.core.max(h[q], 1.0e-5)
+                out.points.push(b.out(a, be.core.Vec3.new(at[0], at[1], at[2])))
+                out.normals.push(b.facing(a, be.core.Vec3.new(f[0], f[1], f[2])))
+            }
+        }
+        weave(mut out, first, 2, (n + 1).to_u32())
+    }
+}
+
+/// A box in slices along z, each pushed forward by the square of how far out it is.
+priv fn bent(b: Block, by: f32, mut out: Solid) {
+    let a = b.axes()
+    let h = b.size.scale(0.5)
+    let n: u64 = 10
+    // Front, top, back, underside.
+    let ring: [(f32, f32, f32, f32); 4] = [(1.0, -1.0, 1.0, 0.0), (1.0, 1.0, 0.0, 1.0), (-1.0, 1.0, -1.0, 0.0), (-1.0, -1.0, 0.0, -1.0)]
+    for i in 0..4u64 {
+        let first = out.points.len().to_u32()
+        for e in 0..2u64 {
+            let (x, y, _, _) = ring[(i + e) % 4]
+            for k in 0..=n {
+                let t = k.to_f32() / n.to_f32() * 2.0 - 1.0
+                out.points.push(b.out(a, be.core.Vec3.new(x * h.x + by * t * t, y * h.y, t * h.z)))
+                let lean = 2.0 * by * t / h.z
+                let nx = ring[i].2
+                out.normals.push(b.facing(a, be.core.Vec3.new(nx, ring[i].3, -nx * lean)))
+            }
+        }
+        weave(mut out, first, 2, (n + 1).to_u32())
+    }
+    for s in [-1.0f32, 1.0] {
+        let first = out.points.len().to_u32()
+        for x in [-1.0f32, 1.0] { for y in [-1.0f32, 1.0] { out.points.push(b.out(a, be.core.Vec3.new(x * h.x + by, y * h.y, s * h.z))); out.normals.push(b.facing(a, be.core.Vec3.new(0.0, 0.0, s))) } }
+        weave(mut out, first, 2, 2)
+    }
+}
+
+priv fn arc_line(from: f32) -> Vec<(f32, f32)> {
+    // A quarter or half of a circle, from height `from`.
+    let out: Vec<(f32, f32)> = []
+    let n: u64 = if from == 0.5 { 5 } else { 9 }
+    for i in 0..=n {
+        let t = i.to_f32() / n.to_f32()
+        let angle = if from == 0.5 { t * be.core.PI * 0.5 } else { (t - 0.5) * be.core.PI }
+        out.push((be.core.max(be.core.cos(angle), 0.0), if from == 0.5 { be.core.sin(angle) } else { 0.5 + 0.5 * be.core.sin(angle) }))
+    }
+    out
+}
+
+/// Adds the triangles of a block that isn't a plain box.
+fn formed(b: Block, mut out: Solid) {
+    let s = b.size
+    match b.form {
+        .Box => {}
+        .Soft(r) => { soft(b, r, mut out) }
+        .Drum => { turned(b, 1, [(0.0, 0.0), (1.0, 0.0), (1.0, 0.96), (0.96, 1.0), (0.0, 1.0)], mut out) }
+        .Taper(t) => { turned(b, 1, if t > 1.0 { [(0.0, 0.0), (1.0 / t, 0.0), (1.0, 1.0), (0.0, 1.0)] } else { [(0.0, 0.0), (1.0, 0.0), (t, 1.0), (0.0, 1.0)] }, mut out) }
+        .Rod => { turned(b, if s.x >= s.y && s.x >= s.z { 0 } else if s.y >= s.z { 1 } else { 2 }, [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], mut out) }
+        .Ball => { turned(b, 1, arc_line(0.0), mut out) }
+        .Dome => {
+            let line: Vec<(f32, f32)> = [(0.0, 0.0)]
+            for p in arc_line(0.5) { line.push(p) }
+            turned(b, 1, line, mut out)
+        }
+        .Bowl => { turned(b, 1, [(0.0, 0.0), (0.45, 0.0), (0.72, 0.18), (0.92, 0.6), (1.0, 0.97), (0.98, 1.0), (0.93, 1.0), (0.90, 0.95), (0.80, 0.55), (0.58, 0.24), (0.25, 0.13), (0.0, 0.12)], mut out) }
+        .Ring => { turned(b, if s.x <= s.y && s.x <= s.z { 0 } else if s.y <= s.z { 1 } else { 2 }, [(0.60, 0.12), (0.66, 0.0), (0.94, 0.0), (1.0, 0.12), (1.0, 0.88), (0.94, 1.0), (0.66, 1.0), (0.60, 0.88), (0.60, 0.12)], mut out) }
+        .Shade => { turned(b, 1, [(0.95, 0.0), (1.0, 0.0), (0.72, 1.0), (0.67, 1.0), (0.95, 0.0)], mut out) }
+        .Bent(by) => { bent(b, by, mut out) }
+    }
+}
+
+pub fn Block.as(b: Block, form: Form) -> Block { Block { at: b.at, size: b.size, turn: b.turn, stuff: b.stuff, rise: b.rise, form } }
+pub fn Block.rising(b: Block, by: f32) -> Block { Block { at: b.at, size: b.size, turn: b.turn, stuff: b.stuff, rise: by, form: b.form } }
+
+/// A plain box the way such a thing is usually finished: cloth is stuffed, thin metal is tube, and edges aren't sharp.
+fn finished(b: Block) -> Block {
+    if b.form is .Box {} else { return b }
+    let small = be.core.min(b.size.x, be.core.min(b.size.y, b.size.z))
+    let long = be.core.max(b.size.x, be.core.max(b.size.y, b.size.z))
+    if small < 0.007 || b.stuff == .Pane || b.stuff == .Mirror || b.stuff == .Line { return b }
+    let slim = small < 0.075 && long > small * 5.0 && b.size.x + b.size.y + b.size.z - long - small < small * 1.5
+    if slim && b.rise == 0.0 && (b.stuff == .Metal || b.stuff == .Cane || b.stuff == .Rubber) { return b.as(.Rod) }
+    match b.stuff {
+        .Cloth | .Sheet | .Felt | .Drape | .Carpet => b.as(.Soft(be.core.min(small * 0.42, 0.055))),
+        _ => b.as(.Soft(be.core.min(small * 0.3, 0.008))),
+    }
+}
+
+priv fn one_of(form: Form, x: f32, y: f32, z: f32) -> Solid { solid([block(1.0, 2.0, 3.0, x, y, z, 0.6, .Metal).as(form)]) }
+
+/// The volume its triangles enclose, which is right only if they're closed and all face outwards.
+priv fn volume(s: Solid) -> f32 {
+    let v: f32 = 0.0
+    let o = be.core.Vec3.new(1.0, 2.0, 3.0)
+    for i in 0..s.indices.len() / 3 {
+        let a = s.points[s.indices[i * 3].to_u64()].sub(o)
+        let b = s.points[s.indices[i * 3 + 1].to_u64()].sub(o)
+        let c = s.points[s.indices[i * 3 + 2].to_u64()].sub(o)
+        v += a.dot(b.cross(c)) / 6.0
+    }
+    v
+}
+
+test "every form is closed, faces outwards, has the size it should and stays in its box" {
+    let r: f32 = 0.05
+    let tube = be.core.PI * 0.25
+    for (form, x, y, z, want) in [
+        (Form.Soft(r), 1.0f32, 0.5f32, 0.4f32, 0.19f32), (.Drum, 0.6, 1.0, 0.6, tube * 0.36), (.Taper(0.5), 0.6, 1.0, 0.6, tube * 0.36 * 7.0 / 12.0), (.Taper(2.0), 0.6, 1.0, 0.6, tube * 0.36 * 7.0 / 12.0)
+        (.Rod, 0.1, 0.1, 2.0, tube * 0.02), (.Ball, 1.0, 1.0, 1.0, 0.5236), (.Dome, 1.0, 0.5, 1.0, 0.2618), (.Ring, 1.0, 0.1, 1.0, tube * 0.1 * 0.62), (.Ring, 0.2, 1.0, 1.0, tube * 0.2 * 0.62)
+    ] {
+        let s = one_of(form, x, y, z)
+        assert be.core.abs(volume(s) / want - 1.0) < 0.09
+        let b = block(1.0, 2.0, 3.0, x, y, z, 0.6, .Metal)
+        let a = b.axes()
+        for i in 0..s.points.len() {
+            let d = s.points[i].sub(b.at)
+            assert be.core.abs(d.dot(a[0])) <= x * 0.5 + 0.0002 && be.core.abs(d.dot(a[2])) <= z * 0.5 + 0.0002 && d.y > -0.0002 && d.y < y + 0.0002
+            assert be.core.abs(s.normals[i].length() - 1.0) < 0.001
+        }
+    }
+    let bowl = volume(one_of(.Bowl, 0.5, 0.2, 0.4))
+    assert bowl > 0.002 && bowl < 0.016
+    let back = volume(one_of(.Bent(0.06), 0.03, 0.4, 0.5))
+    assert be.core.abs(back - 0.006) < 0.0003
+}
+
+test "what's sloped stays joined to what it lies on, and finishing makes legs of tube and cushions of cloth" {
+    let s = solid([block(0.0, 0.0, 0.0, 1.0, 0.1, 0.5, 0.0, .Cloth).as(.Soft(0.03)).rising(0.4)])
+    let low: f32 = 9.0
+    let top: f32 = -9.0
+    for p in s.points { low = be.core.min(low, p.y); top = be.core.max(top, p.y) }
+    assert low > -0.21 && low < -0.15 && top > 0.25 && top < 0.31
+    assert finished(block(0.0, 0.0, 0.0, 0.03, 0.4, 0.03, 0.0, .Metal)).form is .Rod
+    assert finished(block(0.0, 0.0, 0.0, 0.5, 0.1, 0.5, 0.0, .Cloth)).form is .Soft(_)
+}

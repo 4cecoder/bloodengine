@@ -30,3 +30,8 @@ that storey's name. It picks people up on its way, like a real one: [lifts.blood
 
 **Glass** is the material pattern `Clear`: mirrors at a slant, a little waviness, the sky outside and the room inside. `Frosted` and
 `Sheer` spread the light of the brighter side. All three are drawn last, over the rest, and let the sun through.
+
+## Forms
+
+A `Block` is a box unless `as` says otherwise: soft, drum, taper, rod, ball, dome, bowl, ring, shade or bent (`engine/place/forms.blood`). Walking and doors still take it for its box.
+Furniture gives its edges a small rounding in `finished`.
