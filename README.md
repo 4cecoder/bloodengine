@@ -52,6 +52,8 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `apps/town` | The hospital and its campus, to walk about in, with a script to play it by: see [docs/HARNESS.md](docs/HARNESS.md) |
 | `tools/world` | Lays out the hospital, all 13 levels of it, checks that every room can be reached, and lays out the roads, garages, lots and buildings round it |
 
+Versions and what is in each: [docs/RELEASES.md](docs/RELEASES.md).
+
 ## Licence
 
 Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other projects, which keep their own licences:
