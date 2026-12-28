@@ -1,0 +1,77 @@
+namespace town
+
+struct Layer {
+    object:u64
+    tile:u64
+    limit:f32
+    full:be.place.Solid
+    amount:f32 = 1.0
+    /// Frames whose copy of the mesh is still out of date.
+    owed:u64 = 0
+}
+struct Neighbourhood {
+    layers:Vec<Layer> = []
+    circuits:Vec<(u64,u64)> = []
+}
+
+fn detail(tile:HomeTile,at:be.core.Vec3,limit:f32) -> f32 {
+    let d = at.max(tile.low).min(tile.high).sub(at).length()
+    let t = be.core.saturate((limit-d)/(limit*0.28))
+    t*t*(3.0-2.0*t)
+}
+
+/// Each quad in a place solid has four independent vertices. Close the faces
+/// about their own centres before hiding the whole batch. The shell never moves.
+fn reduced(points:[be.core.Vec3],amount:f32) -> Vec<be.core.Vec3> {
+    let out:Vec<be.core.Vec3> = []
+    for i in 0..points.len()/4 {
+        let k = i*4
+        let centre = be.shape.mix(points[k],points[k+2],0.5)
+        for j in 0..4u64 { out.push(be.shape.mix(centre,points[k+j],amount)) }
+    }
+    out
+}
+
+fn show_homes(h:Homes,kit:[be.render.Material],mut scene:be.render.Scene) -> Neighbourhood needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let view = Neighbourhood {}
+    for i in 0..h.tiles.len() {
+        let tile = h.tiles[i]
+        scene.objects.push(mesh_of(tile.shell,true,kit)?)
+        if !tile.fixed.is_empty() { scene.objects.push(object(tile.fixed,true,kit)?) }
+        for near in [false,true] {
+            let blocks = if near { tile.near.view_of() } else { tile.middle.view_of() }
+            if blocks.is_empty() { continue }
+            let s = be.place.solid(blocks)
+            let parts:Vec<be.render.Part> = []
+            for (stuff,first,count) in s.runs { parts.push(be.render.Part {first,count,material:kit[number_of(stuff)]}) }
+            let mesh = be.render.Mesh.new(s.points,s.normals,s.indices,parts,true)?
+            view.layers.push(Layer {object:scene.objects.len(),tile:i,limit:if near { 42.0 } else { 118.0 },full:s})
+            scene.objects.push(be.render.Object {mesh,model:be.core.Float4x4.IDENTITY,casts_shadow:false,floor:false})
+        }
+        for circuit in 0..4u64 {
+            let lights:Vec<be.place.Block> = []
+            for j in 0..tile.lamps.len() { if j%4==circuit { lights.push(tile.lamps[j]) } }
+            if lights.is_empty() { continue }
+            view.circuits.push((scene.objects.len(),tile.seed*4+circuit))
+            scene.objects.push(object(lights,false,kit)?)
+        }
+    }
+    view
+}
+
+fn Neighbourhood.follow(mut view:Neighbourhood,h:Homes,at:be.core.Vec3,mut scene:be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    for i in 0..view.layers.len() {
+        let k = view.layers[i].object
+        let amount = (detail(h.tiles[view.layers[i].tile],at,view.layers[i].limit)*24.0).round()/24.0
+        scene.objects[k].visible = amount>0.0
+        if amount!=view.layers[i].amount { view.layers[i].owed=be.render.FRAMES }
+        if view.layers[i].owed==0 { continue }
+        view.layers[i].owed-=1
+        if amount>0.0 {
+            let s = view.layers[i].full
+            scene.objects[k].mesh.update(reduced(s.points,amount),s.normals)?
+        }
+        view.layers[i].amount=amount
+    }
+    for (k,seed) in view.circuits { scene.objects[k].visible=illuminated(seed,h.hour) }
+}

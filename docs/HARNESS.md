@@ -28,6 +28,8 @@ everything held and 1 if not.
 | `sky COVER SHEET VEIL` | Holds the clouds at an amount from 0 to 1: heaps, sheets, high wisps |
 | `heard` | What each foot came down on since last asked, `!` for a landing |
 | `shot FILE BACK` | A picture over the player's shoulder, from BACK metres or the nearest wall |
+| `plan STYLE FILE` | Save a local place file for brick, colonial, barra or shop. |
+| `street FILE` | CPU eye-height PPM of the architecture. See [SHAPES](SHAPES.md). |
 | `shot FILE` | A picture through the player's eyes, as PNG. Needs a graphics card, and no window |
 | `time N` | The graphics card's time for a frame here, over N frames |
 

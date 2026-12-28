@@ -1,0 +1,106 @@
+/// Headless inspection of street geometry at the player's actual eye height.
+/// A reciprocal depth buffer and a second pass over glass, written as P6.
+namespace town
+
+priv const W:u64 = 800
+priv const H:u64 = 450
+priv struct Street {
+    eye:be.core.Vec3
+    right:be.core.Vec3
+    up:be.core.Vec3
+    forward:be.core.Vec3
+    pixels:Vec<be.core.Vec3>
+    depth:Vec<f32>
+    colours:Vec<be.core.Vec3>
+    sky:be.core.Vec3
+    dark:bool
+}
+
+priv fn Street.screen(s:Street,p:be.core.Vec3) -> be.core.Vec3 {
+    let v = p.sub(s.eye)
+    let z = v.dot(s.forward)
+    if z<0.04 { return be.core.Vec3.ZERO }
+    be.shape.xyz(400.0+390.0*v.dot(s.right)/z,225.0-390.0*v.dot(s.up)/z,1.0/z)
+}
+
+priv fn Street.face(mut s:Street,a:be.core.Vec3,b:be.core.Vec3,c:be.core.Vec3,n:be.core.Vec3,stuff:be.place.Stuff) {
+    if a.z==0.0 || b.z==0.0 || c.z==0.0 { return }
+    let lo = a.min(b).min(c).max(be.core.Vec3.ZERO)
+    let hi = a.max(b).max(c).min(be.shape.xyz(799.0,449.0,100.0))
+    if lo.x>hi.x || lo.y>hi.y { return }
+    let p = b.sub(a)
+    let q = c.sub(a)
+    let det = p.x*q.y-p.y*q.x
+    if be.core.abs(det)<0.0001 { return }
+    let light = be.core.max(0.0,n.dot(be.shape.xyz(-0.45,0.74,0.51)))
+    let col = s.colours[number_of(stuff)].scale((0.53+0.52*light+0.11*n.y)*(if s.dark { 0.26 } else { 1.0 }))
+    if stuff==.Lamp || stuff==.Glow { col=be.shape.xyz(255.0,216.0,142.0) }
+    let glass = stuff==.Pane || stuff==.Sheer
+    for y in lo.y.to_u64()..=hi.y.to_u64() {
+        for x in lo.x.to_u64()..=hi.x.to_u64() {
+            let dx = x.to_f32()+0.5-a.x
+            let dy = y.to_f32()+0.5-a.y
+            let u = (dx*q.y-dy*q.x)/det
+            let v = (dy*p.x-dx*p.y)/det
+            if u<0.0 || v<0.0 || u+v>1.0 { continue }
+            let z = a.z+p.z*u+q.z*v
+            let k = y*W+x
+            if z<=s.depth[k] { continue }
+            s.depth[k]=z
+            s.pixels[k]=if glass { be.shape.mix(s.pixels[k],s.sky,0.19) } else { be.shape.mix(col,s.sky,be.core.min(0.78,0.002/z)) }
+        }
+    }
+}
+
+priv fn Street.draw(mut s:Street,mesh:be.place.Solid,glass:bool) {
+    for (stuff,first,count) in mesh.runs {
+        if (stuff==.Pane || stuff==.Sheer)!=glass { continue }
+        for j in 0..count.to_u64()/3 {
+            let k = first.to_u64()+j*3
+            let a = mesh.indices[k].to_u64()
+            let b = mesh.indices[k+1].to_u64()
+            let c = mesh.indices[k+2].to_u64()
+            s.face(s.screen(mesh.points[a]),s.screen(mesh.points[b]),s.screen(mesh.points[c]),mesh.normals[a],stuff)
+        }
+    }
+}
+
+fn street(s:Script,path:str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = s.player
+    let right = be.shape.axis(-p.yaw)
+    let ahead = be.shape.left(right).scale(-be.core.cos(p.pitch)).sub(be.shape.up(be.core.sin(p.pitch)))
+    let dark = s.town.homes.hour>=18 || s.town.homes.hour<6
+    let sky = if dark { be.shape.xyz(21.0,29.0,56.0) } else { be.shape.xyz(165.0,207.0,239.0) }
+    let view = Street {eye:p.eye(),right,up:right.cross(ahead),forward:ahead,sky,dark,colours:[],pixels:Vec.filled<be.core.Vec3>(W*H,sky),depth:Vec.filled<f32>(W*H,0.0)}
+    for m in s.kit { view.colours.push(be.shape.xyz(std.f32.sqrt(m.base.x),std.f32.sqrt(m.base.y),std.f32.sqrt(m.base.z)).scale(255.0)) }
+    for (stuff,a,b,c) in s.town.grounds.flats {
+        view.face(view.screen(a),view.screen(b),view.screen(c),be.shape.up(1.0),stuff)
+    }
+    let blocks:Vec<be.place.Block> = []
+    for b in s.town.grounds.blocks { if b.at.sub(view.eye).length()<70.0 { blocks.push(b) } }
+    for level in s.town.built {
+        for b in level.blocks { if b.at.sub(view.eye).length()<76.0 { blocks.push(b) } }
+        for b in level.floors { if b.at.sub(view.eye).length()<76.0 { blocks.push(b) } }
+    }
+    for d in s.town.doors {
+        let (hinge,angle) = d.leaf.place(d.now)
+        if hinge.sub(view.eye).length()>60.0 { continue }
+        for b in d.leaf.blocks { blocks.push(b.moved(hinge.x,hinge.y,hinge.z,angle)) }
+    }
+    for tile in s.town.homes.tiles {
+        if detail(tile,view.eye,140.0)==0.0 { continue }
+        for b in tile.fixed { blocks.push(b) }
+        for i in 0..tile.lamps.len() { if illuminated(tile.seed*4+i%4,s.town.homes.hour) { blocks.push(tile.lamps[i]) } }
+        if detail(tile,view.eye,118.0)>0.0 { for b in tile.middle { blocks.push(b) } }
+        if detail(tile,view.eye,42.0)>0.0 { for b in tile.near { blocks.push(b) } }
+    }
+    let mesh = be.place.solid(blocks)
+    for glass in [false,true] {
+        view.draw(mesh,glass)
+        for tile in s.town.homes.tiles { if detail(tile,view.eye,140.0)>0.0 { view.draw(tile.shell,glass) } }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("P6\n$W $H\n255\n")
+    for col in view.pixels { for c in [col.x,col.y,col.z] { out.push_byte(be.core.clamp(c,0.0,255.0).to_u8()) } }
+    std.sys.Fs.write(path,out.into_vec())?
+}

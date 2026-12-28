@@ -1,0 +1,225 @@
+namespace town
+
+struct Homes {
+    tiles:Vec<HomeTile> = []
+    flats:Vec<Flat> = []
+    hour:u64 = 15
+    sites:u64 = 0
+}
+
+struct HomeTile {
+    shell:be.place.Solid
+    low:be.core.Vec3
+    high:be.core.Vec3
+    fixed:Vec<be.place.Block> = []
+    middle:Vec<be.place.Block> = []
+    near:Vec<be.place.Block> = []
+    lamps:Vec<be.place.Block> = []
+    seed:u64
+}
+
+fn Homes.room(h:Homes,p:be.core.Vec3) -> str {
+    for f in h.flats {
+        let name = f.room(p)
+        if !name.is_empty() { return name }
+    }
+    ""
+}
+
+/// Keep line numbers for diagnostics and car seeds. Only separate the hospital
+/// survey. A hotel, a test map or a future third site owns its own neighbours.
+fn split_sites(text:str,campus:bool,mut sites:Vec<(u64,str)>) -> str {
+    if !campus { return text.clone() }
+    let rest = ""
+    let line:u64 = 0
+    for raw in text.lines() {
+        line+=1
+        let row = raw.trim()
+        if row.starts_with("house ") || row.starts_with("cottage ") { sites.push((line,row.clone())) }
+        else { rest.push(raw) }
+        rest.push("\n")
+    }
+    rest
+}
+
+fn finish(mat:u32) -> be.place.Stuff {
+    if mat==be.shape.GLASS { return .Pane }
+    for i in 0..be.place.STUFF_NAMES.len() {
+        if be.place.STUFF_NAMES[i]==be.shape.MATERIALS[mat.to_u64()] { return be.place.STUFFS[i] }
+    }
+    .Outside
+}
+
+fn turned(p:be.core.Vec3,axis:be.core.Vec3) -> be.core.Vec3 {
+    axis.scale(p.x).add(be.shape.left(axis).scale(p.z)).add(be.shape.up(p.y))
+}
+
+fn tile_of(m:be.shape.Model,origin:be.core.Vec3,turn:f32,seed:u64,mut solids:Vec<be.place.Block>) -> HomeTile {
+    let axis = be.shape.axis(turn)
+    let s = be.place.Solid {points:[],normals:[],indices:[],runs:[]}
+    let low = be.core.Vec3.splat(1.0e8)
+    let high = low.neg()
+    for i in 0..be.shape.MATERIALS.len() {
+        let first = s.indices.len().to_u32()
+        for f in m.faces {
+            if f.mat.to_u64()!=i { continue }
+            for v in [f.a,f.b,f.c] {
+                let p = origin.add(turned(v.p,axis))
+                low = low.min(p)
+                high = high.max(p)
+                s.indices.push(s.points.len().to_u32())
+                s.points.push(p)
+                s.normals.push(turned(v.n,axis))
+            }
+        }
+        let count = s.indices.len().to_u32()-first
+        if count>0 { s.runs.push((finish(i.to_u32()),first,count)) }
+    }
+    for b in m.bounds {
+        let k = be.place.Block {at:origin.add(turned(b.at,axis)),size:b.size,turn:b.turn+turn,rise:b.rise,stuff:finish(b.mat)}
+        if k.stuff==.Pane || be.core.min(k.size.x,k.size.z)>=0.05 { solids.push(k) }
+    }
+    HomeTile {shell:s,low,high,seed}
+}
+
+fn illuminated(seed:u64,hour:u64) -> bool {
+    let night = hour>=18 || hour<6
+    let rng = be.core.Random.place(seed.to_u32(),0,be.core.Entity {birth:hour,lineage:41},1)
+    night && rng.next_float() < (if hour>=18 && hour<23 { 0.66 } else { 0.16 })
+}
+
+/// Glass proxies give the actual opening widths. Split long curtain walls at
+/// room scale. Work with +Z into the room regardless of survey winding.
+priv fn HomeTile.windows(mut tile:HomeTile,m:be.shape.Model,origin:be.core.Vec3,turn:f32,reverse:bool,planned:bool,mut solids:Vec<be.place.Block>) {
+    let index:u64 = 0
+    for b in m.bounds {
+        if b.mat!=be.shape.GLASS || b.size.y<1.1 || b.size.x<0.42 { continue }
+        let n = std.num.max(1,be.core.ceil(b.size.x/3.0).to_u64())
+        let width = b.size.x/n.to_f32()
+        let angle = b.turn+turn+if reverse { be.core.PI } else { 0.0 }
+        let axis = be.shape.axis(angle)
+        let ground = b.at.y<1.6
+        let sill = if ground { b.at.y } else { 0.85 }
+        for j in 0..n {
+            index+=1
+            let seed = tile.seed*7919+index*37
+            let p = origin.add(turned(b.at,be.shape.axis(turn))).add(axis.scale((j.to_f32()+0.5)*width-b.size.x*0.5))
+            let h = b.size.y
+            let dress:be.place.Dress = if ground && planned { .Curtains } else if seed%5==0 { .Drawn } else { .Roller }
+            for k in be.place.dressing(dress,width,h,sill,0.42,seed) { tile.middle.push(k.moved(p.x,p.y,p.z,angle)) }
+            for x in [-0.5f32,0.5] {
+                tile.middle.push(be.place.block(x*width,0.0,0.0,0.065,h,0.265,0.0,.Metal).moved(p.x,p.y,p.z,angle))
+            }
+            tile.near.push(be.place.block(0.0,-0.056,0.0,width+0.1,0.056,0.4,0.0,.Trim).moved(p.x,p.y,p.z,angle))
+            if ground && planned {
+                // Pendant above a clear sightline, behind the curtains.
+                tile.lamps.push(be.place.block(0.0,h*0.69,0.57,0.38,0.21,0.24,0.0,.Glow).moved(p.x,p.y,p.z,angle))
+                tile.near.push(be.place.block(0.0,h*0.69+0.21,0.57,0.022,0.42,0.022,0.0,.Metal).moved(p.x,p.y,p.z,angle))
+                continue
+            }
+            let back:f32 = if ground { 1.8 } else { 0.62 }
+            let wall = be.place.block(0.0,-sill,back,width+0.06,h+sill+0.3,0.08,0.0,if seed%3==0 { .Wood } else { .Plaster }).moved(p.x,p.y,p.z,angle)
+            tile.fixed.push(wall)
+            tile.lamps.push(be.place.block(0.0,h*0.19,back-0.06,width*0.79,h*0.67,0.02,0.0,.Glow).moved(p.x,p.y,p.z,angle))
+            if !ground { continue }
+            solids.push(wall)
+            for x in [-0.5f32,0.5] {
+                let side = be.place.block(x*width,-sill,0.97,0.05,h+sill+0.2,1.65,0.0,.Plaster).moved(p.x,p.y,p.z,angle)
+                tile.fixed.push(side)
+                solids.push(side)
+            }
+            for y in [-sill,h+0.1] { tile.fixed.push(be.place.block(0.0,y,0.94,width,0.05,1.78,0.0,.Wood).moved(p.x,p.y,p.z,angle)) }
+            for k in be.place.furniture(if width>1.8 && seed%2==0 { "table" } else { "chair" }) {
+                tile.near.push(k.moved(0.0,-sill+0.05,1.03,-be.core.PI*0.5).moved(p.x,p.y,p.z,angle))
+            }
+        }
+    }
+}
+
+fn Homes.site(mut homes:Homes,row:str,line:u64,grade:be.place.Grade,mut solids:Vec<be.place.Block>,mut doors:Vec<Door>) fails { be.mind.PlaceError } {
+    let ws = be.mind.words(row)
+    let ring:Vec<be.core.Vec3> = []
+    for word in ws {
+        if word.contains(",") { let (x,z) = be.mind.point(word,line)?; ring.push(be.shape.point(x,z)) }
+    }
+    let cottage = ws[0]=="cottage"
+    if ring.len()<(if cottage { 1 } else { 3 }) { fail be.mind.PlaceError {line,why:"missing neighbour footprint"} }
+    let q = ring[0]
+    let y = grade.height(q.x,q.z)
+    let origin = be.shape.up(y)
+    let turn:f32 = 0.0
+    let area:f32 = 0.0
+    for i in 0..ring.len() { area += ring[i].cross(ring[(i+1)%ring.len()]).y }
+    homes.sites+=1
+    let id = homes.sites
+    // The brick infill has three party walls. Its only street faces east.
+    let brick = !cottage && ring.len()==4 && be.core.abs(q.x+23.84)<0.01 && be.core.abs(q.z-40.61)<0.01
+    let m = be.shape.Model.new(if cottage || brick { 1 } else { 2 })
+    m.occupied=true
+    let planned = false
+    if cottage || brick {
+        let w = be.mind.number_or(ws,"long",12.0,line)?
+        let d = be.mind.number_or(ws,"wide",18.0,line)?
+        if w<2.0 || d<2.0 || w>100.0 || d>100.0 { fail be.mind.PlaceError {line,why:"invalid cottage dimensions"} }
+        let style = if brick { "brick" } else if w<9.0 || d<6.5 { "kiosk" } else if d>9.0 { "colonial" } else if d>8.0 { "barra" } else { "shop" }
+        origin = (if brick { be.shape.mix(q,ring[2],0.5) } else { q }).add(be.shape.up(y-0.12))
+        turn = be.core.radians(be.mind.number_or(ws,"turn",if brick { -90.0 } else { 0.0 },line)?)
+        m.build(style,be.shape.Lot {width:w,depth:d,seed:id.to_u32(),storey_height:if brick { 4.16 } else { 0.0 },levels:if brick { 3 } else { 0 }})
+        if style!="kiosk" {
+            planned=true
+            let plan = be.mind.Place.parse(home_file(style,w,d,id))?
+            let built = be.place.build(plan)
+            let floor = origin.add(be.shape.up(0.24))
+            for l in built.leaves { add_leaf(mut doors,l,floor,turn) }
+            homes.flats.push(Flat {origin:floor,turn,plan,style:style.clone(),width:w,depth:d,id})
+            let tile = tile_of(m,origin,turn,id,mut solids)
+            for b in built.blocks {
+                let k = b.moved(floor.x,floor.y,floor.z,turn)
+                tile.fixed.push(k)
+                solids.push(k)
+            }
+            tile.lamps.push(be.place.block(0.0,2.84,1.5,0.7,0.05,0.42,0.0,.Lamp).moved(floor.x,floor.y,floor.z,turn))
+            if style=="shop" { tile.shopfront(floor,turn,d,mut solids) }
+            tile.windows(m,origin,turn,false,true,mut solids)
+            homes.tiles.push(tile)
+        }
+    } else {
+        let h = be.mind.number_or(ws,"h",6.0,line)?
+        let floors = be.mind.number_or(ws,"storeys",2.0,line)?
+        if floors<1.0 || floors>64.0 || h/floors<2.3 { fail be.mind.PlaceError {line,why:"invalid house height"} }
+        m.street(ring,h,floors.to_u64(),be.mind.value_of(ws,"look") ?? "",id.to_u32(),!ws.contains("door=none"))
+        for socket in m.doors {
+            let w = socket.width
+            let l = be.place.Leaf {name:"neighbour$id",door:be.place.NO_DOOR,hinge:socket.hinge,heading:socket.heading,wide:w,action:.Latched,blocks:[
+                be.place.block(w*0.5,0.02,0.0,w,2.09,0.05,0.0,.Wood),
+                be.place.block(w-0.13,0.94,0.0,0.14,0.05,0.15,0.0,.Metal)]}
+            add_leaf(mut doors,l,origin,turn)
+        }
+    }
+    if !planned {
+        let tile = tile_of(m,origin,turn,id,mut solids)
+        if !cottage { tile.windows(m,origin,turn,area>0.0,false,mut solids) }
+        homes.tiles.push(tile)
+    }
+}
+
+/// Low produce racks on the shaded side of the awning. Leave the middle bay open.
+priv fn HomeTile.shopfront(mut t:HomeTile,p:be.core.Vec3,turn:f32,d:f32,mut solids:Vec<be.place.Block>) {
+    let z = d*0.5
+    for side in [-1.0f32,1.0] {
+        let x = side*2.96
+        let rack = be.place.block(x,-0.12,z+0.54,3.0,0.85,0.74,0.0,.Wood).moved(p.x,p.y,p.z,turn)
+        t.fixed.push(rack)
+        solids.push(rack)
+        t.fixed.push(be.place.block(x,0.72,z+0.54,3.12,0.09,0.86,0.0,.Trim).moved(p.x,p.y,p.z,turn))
+        for i in 0..3u64 {
+            let a = x+i.to_f32()-1.0
+            t.middle.push(be.place.block(a,0.8,z+0.54,0.95,0.15,0.69,0.0,.Planks).moved(p.x,p.y,p.z,turn))
+            for j in 0..10u64 {
+                let mat:be.place.Stuff = if i==0 { .Yellow } else if i==1 { .Leaf } else { .Red }
+                t.near.push(be.place.block(a-0.36+(j%5).to_f32()*0.18,0.94,z+0.39+(j/5).to_f32()*0.27,0.16,0.12+0.035*(j%3).to_f32(),0.19,0.0,mat).moved(p.x,p.y,p.z,turn))
+            }
+            t.lamps.push(be.place.block(a,2.24,z+1.23,0.68,0.065,0.14,0.0,.Lamp).moved(p.x,p.y,p.z,turn))
+        }
+    }
+}

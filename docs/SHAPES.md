@@ -63,28 +63,45 @@ Model.flight takes a straight or curved path and a tread count, zero for a ramp.
 Dogleg takes steps per flight. Curtain, shade, screen, rail and balcony follow the
 same metre convention. Simple boxes keep their topology at every detail.
 
-## Hospital adapter
+## Hospital neighbours in town
 
-The live town and existing place files are unchanged. To opt in, use
-[the adapter](../apps/shape_demo/adapter.blood) at the town boundary.
+The graded survey has 65 houses and five cottages. Town.read separates their
+records before Grounds.parse, leaving blank lines to preserve seed and error
+positions. [Homes.site](../apps/town/homes.blood) builds one tile per site.
+The survey supplies the roof flats. Sample the grade at the survey anchor, just
+as for those flats. The eastern face of the brick infill is the only exposed one.
+Forty-two attached footprints marked `door=none` get no leaf.
 
-1. Call Model.grounds on the survey. Pass the returned text to Grounds.parse.
-   Removed lines stay blank so diagnostics keep their numbers. The 62 irregular
-   houses keep their surveyed edges, storey counts and roof flats. Five cottages
-   use rotated colonial or small kiosk templates. Their heights follow the style.
-2. Draw solid_of(model) alongside the remaining grounds. The demo alone copies
-   roof flats for its isolated preview. Drawing them again in town would flicker.
-   Material indices name Stuff strings to avoid a place dependency in be.shape.
-   Faces carry normals and metre UVs projected on XZ, XY or ZY. Solid carries
-   normals and material runs. The existing surface shader projects patterns itself.
-3. Send blocks_of(model) to Ground.new with the other solids. Exclude these
-   proxies from block drawing. Freeze one collision detail across clients even
-   when visual detail changes. A Socket gives the hinge, heading and chord width
-   for a leaf. Remove the template's static closed leaf before adding a moving one.
+`show.blood` calls show_homes before recording the first door index.
+Shown.follow calls Neighbourhood.follow with the viewer position. Each tile has a
+persistent shell with Pane glass and a separate collision list. At 118 m the
+frames and dressing start to appear. At 42 m the sills and furniture do too.
+Each layer opens its faces continuously over 28% of its range. Distance is to
+the closest point on the tile. Collision ignores the viewer and both thresholds.
+A lot and hour select lit circuits. The lamps are emissive surfaces without
+bounced light. Town starts at 15:00 and scripts can change the hour.
 
-A future place change could keep a separate Solid and collision list on Grounds
-and map sockets to leaves. The integration test exercises the current parser,
-material runs and walking index. No live town or Metal rendering was tested.
+The brick, colonial, Barra and shop ground floors have generated local places.
+Flat.room transforms the player back into plan coordinates. A script can save
+the same layout with simple perimeter walls for independent use by be.mind.
+The remaining windows have shallow sets or blinds. No residents are spawned.
+The external stair tower has no new doorway through the hospital wall.
+
+[Hospital parts](../assets/shapes/hospital.txt) reload with the default hospital.
+Comment out individual rows to disable them. Removing the barrel canopy restores
+the original slatted one. The plan, room names, doors and lift stops stay intact.
+
+```sh
+blood build --release town.main -o /tmp/town
+/tmp/town --script assets/scripts/neighbours.txt
+/tmp/town --script assets/scripts/home_plans.txt
+/tmp/town --script assets/scripts/streets.txt
+```
+
+The last script writes 800 × 450 PPM views. It checks geometry, with approximate
+glass, lighting and distance thresholds. It omits cars and drops triangles crossing
+the near plane. Judge transitions, shadows and transparency on Metal.
+The separate shape_demo --grounds preview uses a flat reference plane.
 
 ## Measurements
 
@@ -110,9 +127,8 @@ The first build includes cold allocations. These are samples, not timing targets
 | portal | 6864 / 408 | 5076 / 269 | 1860 / 45 |
 | spire | 18588 / 686 | 9324 / 310 | 2560 / 104 |
 
-The survey took 51.4 ms at detail 2 for 67 sites, 307,804 triangles and 26,902
-bounds before adding the existing roof flats. Tile this mesh before using it
-across the whole city. The demo expands every triangle into three vertices.
+The earlier ungraded survey took 51.4 ms at detail 2 for 67 sites, 307,804 triangles and 26,902
+bounds before adding the existing roof flats. The demo expands every triangle into three vertices.
 
 ## What still looks wrong
 
@@ -120,8 +136,8 @@ The first gallery ramp stopped in space. It now ends at a landing against the
 glass band. The first Barra waves almost disappeared in elevation, so the slab
 projects farther and its outer edge undulates more. The tower still lacks curved
 returns. The church belfry and palms look sparse. Glass is opaque in the preview.
-The sample hall is an open study. The pack supplies exteriors without room plans,
-working entrances or guaranteed accessible routes.
+The sample hall is an open study. Only four town sites have full room plans.
+Accessible routes are not guaranteed.
 
 Offset can self-intersect. The floating-point slab overlay handles crossings but
 has no exact predicates for near-coincident edges. Hip ridges use the rectangular
