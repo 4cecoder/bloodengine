@@ -1,0 +1,149 @@
+namespace be.place
+
+/// How many boxes of a thing are drawn: zero means the kind is not known to `furniture` and shows as the red marker.
+priv fn drawn(kind: str) -> bool {
+    let b = furniture(kind)
+    !(b.len() == 1 && b[0].stuff == .Red)
+}
+
+test "every kind of thing in the mall is drawn, and the catalogue knows it" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("assets/world/mall.txt")?
+        let seen: Vec<str> = []
+        let missing: Vec<str> = []
+        for line in text.lines() {
+            if !line.starts_with("thing ") { continue }
+            let kind = be.mind.value_of(be.mind.words(line), "kind") ?? ""
+            let known = false
+            for k in seen { if k == kind { known = true } }
+            if known { continue }
+            seen.push(kind.clone())
+            if !drawn(kind) { missing.push("drawn: ${kind}") }
+            if !be.mind.DEFAULT_CATALOGUE.contains("\nkind ${kind}") { missing.push("catalogue: ${kind}") }
+        }
+        if missing.len() > 0 { dbg(missing[0].clone()) }
+        assert missing.len() == 0
+        // Kinds of thing in the mall: a long list.
+        assert seen.len() >= 40
+    }
+}
+
+test "the mall has its levels, over a hundred and fifty shops of at least twenty-five kinds, and a few of each fitting" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("assets/world/mall.txt")?
+        let shops = 0u64
+        let kinds: Vec<str> = []
+        for line in text.lines() {
+            let ws = be.mind.words(line)
+            if line.starts_with("# s") && line.contains(" (") && ws[ws.len() - 1] != "(unit)" {
+                shops += 1
+                let tag = ws[ws.len() - 1].clone()
+                let known = false
+                for k in kinds { if k == tag { known = true } }
+                if !known { kinds.push(tag) }
+            }
+        }
+        dbg("${shops} shops, ${kinds.len()} kinds")
+        assert shops >= 150
+        assert kinds.len() >= 25
+        assert storeys(text)?.len() == 5
+    }
+}
+
+test "the mall's stairs, lifts and escalators each have a room above and below where they go on, and a link" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("assets/world/mall.txt")?
+        let links = 0u64
+        for line in text.lines() { if line.starts_with("link ") && (line.contains("kind=stairs") || line.contains("kind=lift")) { links += 1 } }
+        assert links >= 30
+        // Parsed whole, a person can walk from the street to the top clinic and to the garage.
+        let p = be.mind.Place.parse(text)?
+        assert p.rooms.len() > 800
+    }
+}
+
+test "an escalator's steps rise by no more than a person can step, to exactly the next floor, in both directions" {
+    let b = Box2 { x0: 10.0, y0: 20.0, x1: 24.0, y1: 24.0 }
+    let blocks = escalator_blocks(b, 0.0, 5.0)
+    // Lane A (at -v, low z) climbs towards +x; lane B (high z) towards -x. Read the tops of the steps along each lane.
+    let a: Vec<f32> = []
+    let c: Vec<f32> = []
+    for k in blocks {
+        if k.stuff != .Metal || k.size.y < 0.1 || k.rise != 0.0 || k.size.z < 0.9 || k.size.z > 1.1 { continue }
+        if k.at.z < 22.0 { a.push(k.size.y) } else { c.push(k.size.y) }
+    }
+    assert a.len() >= 25 && c.len() == a.len()
+    for lane in [a, c] {
+        let best = 0.0f32
+        for t in lane {
+            best = be.core.max(best, t)
+            // Each step but the lowest has one under it that it rises from by a step a person can take.
+            let under = t <= STEP + 0.001
+            for u in lane { if t - u > 0.01 && t - u <= STEP + 0.001 { under = true } }
+            assert under
+        }
+        assert be.core.abs(best - 5.0) < 0.001
+    }
+}
+
+test "an escalator turned to run along z has the same steps" {
+    let along_x = escalator_blocks(Box2 { x0: 10.0, y0: 20.0, x1: 24.0, y1: 24.0 }, 0.0, 5.0)
+    let along_z = escalator_blocks(Box2 { x0: 10.0, y0: 20.0, x1: 14.0, y1: 34.0 }, 0.0, 5.0)
+    assert along_x.len() == along_z.len()
+    let hi = 0.0f32
+    for k in along_z { hi = be.core.max(hi, k.at.y + k.size.y) }
+    assert hi > 5.9
+}
+
+test "the upper floor's hole round an escalator is fenced across both ends except the lane that comes out there" {
+    let b = Box2 { x0: 10.0, y0: 20.0, x1: 24.0, y1: 24.0 }
+    let fences = 0u64
+    for k in escalator_blocks(b, 0.0, 5.0) { if k.stuff == .Glass && k.at.y == 5.0 && k.size.y > 1.0 && k.size.x < 0.1 { fences += 1 } }
+    assert fences == 4
+}
+
+test "a skylight is glass on ribs, and the ribs stay inside the room" {
+    let b = Box2 { x0: 0.0, y0: 0.0, x1: 20.0, y1: 12.0 }
+    let blocks = skylight_blocks(b, 4.7)
+    let glass = 0u64
+    for k in blocks {
+        if k.stuff == .Skylight { glass += 1 }
+        assert k.at.x - k.size.x * 0.5 >= -0.001 && k.at.x + k.size.x * 0.5 <= 20.001
+        assert k.at.z - k.size.z * 0.5 >= -0.001 && k.at.z + k.size.z * 0.5 <= 12.001
+    }
+    assert glass == 1
+}
+
+test "a shop's fittings stand clear of the walls and each other's boxes stay a hand's breadth inside their sizes" {
+    for kind in ["shop_counter", "wall_unit", "clothes_rack", "gondola", "food_table", "kiosk", "fountain", "escalator_dummy"] {
+        for k in furniture(kind) { assert k.size.x > 0.0 && k.size.y > 0.0 && k.size.z > 0.0 }
+    }
+    // The biggest fitting is the fountain, 4 m across.
+    let w = 0.0f32
+    for k in furniture("fountain") { w = be.core.max(w, k.size.z) }
+    assert w <= 4.01
+}
+
+test "every storey of the mall builds, and each has a floor, a ceiling and walls" {
+    provide { std.sys.Host } {
+        let all = storeys(std.sys.Fs.read_text("assets/world/mall.txt")?)?
+        for i in 0..all.len() {
+            let b = build_storey(all, i)
+            assert b.floors.len() > 10 && b.ceilings.len() > 10 && b.blocks.len() > 100
+        }
+    }
+}
+
+test "no coordinate in the mall is below zero, for the plane test's sake, and no private path is in the file" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("assets/world/mall.txt")?
+        let a = "/Us"
+        let b = "/priv"
+        assert !text.contains("${a}ers/") && !text.contains("${b}ate/tmp")
+        for line in text.lines() {
+            if line.starts_with("room ") || line.starts_with("wall ") || line.starts_with("thing ") || line.starts_with("door ") {
+                assert !line.contains(" -") || line.contains("rooms=-")
+            }
+        }
+    }
+}

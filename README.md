@@ -36,6 +36,7 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `engine/shape` | An architect's kit: curved walls, arches, vaults, shells, stairs and ramps, and 15 kinds of building from Rio grown from a seed: see [docs/SHAPES.md](docs/SHAPES.md) |
 | `engine/drive`, `engine/traffic` | Cars, buses, bikes and boats with tyres, springs and hulls, and thousands of commuters on Rio's own roads: see [docs/DRIVING.md](docs/DRIVING.md) |
 | `engine/people` | People on foot: ways through a whole building, doors, lifts, queues and crowds: see [docs/PEOPLE.md](docs/PEOPLE.md) |
+| `assets/world/mall.txt` | A big shopping mall on the real outline of BarraShopping: five storeys, 150 shops, a food court and a car park; made by `tools/world/mall.py`, see [docs/MALL.md](docs/MALL.md) |
 | `engine/land` | The real land of Barra da Tijuca: heights, rock, forest, streams, bridges and water pipes: see [docs/LAND.md](docs/LAND.md) |
 | `engine/trees` | 406 kinds of tree, grown from a seed exactly as TreeGen grows them: see [docs/TREES.md](docs/TREES.md) |
 | `engine/plants` | 21 plants of Rio de Janeiro (palms, trees, ferns, bromeliads, bamboo), four levels of detail each, with scatter by habitat and a wind reference: see [docs/PLANTS.md](docs/PLANTS.md) |
