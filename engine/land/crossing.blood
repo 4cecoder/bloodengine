@@ -148,6 +148,8 @@ priv struct Chain {
     ys: Vec<f32> = []
     half: f32 = 0.0
     way: u64 = 0
+    /// A street over a canal or creek that the city has laid at its own level: the deck keeps the street's height, with no room for boats.
+    low: bool = false
 }
 
 /// The roads the traffic network drives, as straight pieces with how far from the line each reaches: what a bridge must clear and keep
@@ -204,6 +206,8 @@ pub struct Way {
     pub width: f32
     pub pts: Vec<(f32, f32)> = []
     pub ys: Vec<f32> = []
+    /// A street the network lays over water that the survey has no deck for: it keeps the street's height.
+    pub low: bool = false
 }
 
 /// Reads `street-spans.csv`: way, kind, layer, width, x, y, z; rows of one way follow one another.
@@ -252,7 +256,7 @@ priv fn Terrain.way_chains(t: Terrain, ways: [Way]) -> Vec<Chain> {
     let out: Vec<Chain> = []
     for w in ways {
         if w.bore || w.pts.len() < 2 { continue }
-        let c = Chain { pts: w.pts.clone(), ys: w.ys.clone(), half: w.width * 0.5 + (if w.width < 3.0 { 2.4 } else { 1.7 }), way: w.id }
+        let c = Chain { pts: w.pts.clone(), ys: w.ys.clone(), half: w.width * 0.5 + (if w.width < 3.0 { 2.4 } else { 1.7 }), way: w.id, low: w.low }
         for e in ends {
             if hypot(e.0 - w.pts[0].0, e.1 - w.pts[0].1) < 15.0 { c.mouth_a = true }
             if hypot(e.0 - w.pts[w.pts.len() - 1].0, e.1 - w.pts[w.pts.len() - 1].1) < 15.0 { c.mouth_b = true }
@@ -559,6 +563,7 @@ priv struct Lines {
     whole: Vec<bool> = []
     half: Vec<f32> = []
     path: Vec<bool> = []
+    low: Vec<bool> = []
     mouth_a: Vec<bool> = []
     mouth_b: Vec<bool> = []
     runs: Vec<Run> = []
@@ -655,10 +660,12 @@ priv fn Terrain.lines(t: Terrain, chains: Vec<Chain>, roads: Roads) -> Lines {
                 lifted = d > NOTHING && d > seen[i].ground + (if by_way { 0.5 } else { 3.0 })
                 // A deck of the street survey is a structure the whole way along, not only where it is over something.
                 if by_way && !path { lifted = true }
+                // The street the network lays over a creek at its own level is no structure over anything but the water.
+                if chain.low { lifted = false }
             }
             // Over a road that crosses under it, away from the deck's ends where roads simply join: clear of it by the headroom.
             let over = false
-            if by_way && i >= first + 3 && i + 3 <= last {
+            if by_way && !chain.low && i >= first + 3 && i + 3 <= last {
                 let a = line[i - 1]
                 let b = line[i + 1]
                 let l = be.core.max(hypot(b.0 - a.0, b.1 - a.1), 1.0e-4)
@@ -696,6 +703,7 @@ priv fn Terrain.lines(t: Terrain, chains: Vec<Chain>, roads: Roads) -> Lines {
         all.whole.push(by_way)
         all.half.push(half)
         all.path.push(path)
+        all.low.push(chain.low)
         all.mouth_a.push(chain.mouth_a)
         all.mouth_b.push(chain.mouth_b)
     }
@@ -749,16 +757,19 @@ priv fn Terrain.design(t: Terrain, all: Lines, run: Run, landmark: bool) -> Opti
         else { .Box }
     let spans = if gap < 40.0 { 1 } else { be.core.ceil(length / reach_of(kind, length)).to_u64() }
     let depth = depth_of(kind, length / spans.to_f32())
-    // The lowest the road surface may lie at each station.
+    // The lowest the road surface may lie at each station. The deck sits on the ground by its half depth; a street over a creek at its own
+    // level is the ground's own surface, with nothing to add.
+    let low = all.low[run.line]
+    let seat: f32 = if low { 0.0 } else { 0.5 * depth + 0.1 }
     let need: Vec<f32> = Vec.filled(n, NOTHING)
     for i in from..=to {
         let s = seen[i]
-        let r: f32 = s.ground + 0.5 * depth + 0.1
+        let r: f32 = s.ground + seat
         if s.water > NOTHING {
             let flood = if s.river > 0.0 { river_flood(s.river) } else { SEA_FLOOD }
             let clear = if s.river > 0.0 { river_clearance(s.river) } else { SEA_CLEARANCE }
-            r = be.core.max(r, s.water + flood + clear + depth)
-        } else if i >= run.lo && i <= run.hi {
+            r = be.core.max(r, s.water + (if all.low[run.line] { -0.4 } else { flood + clear } ) + depth)
+        } else if i >= run.lo && i <= run.hi && !all.low[run.line] {
             r = be.core.max(r, s.high + 1.0 + depth)
         }
         // The survey's own height for the road, where it has one: the profile follows it unless something under asks for more.
@@ -769,7 +780,7 @@ priv fn Terrain.design(t: Terrain, all: Lines, run: Run, landmark: bool) -> Opti
         // The road runs on between its two ends at their own heights, as it does on a viaduct across a valley.
         let u = (i - from).to_f32() / be.core.max((to - from).to_f32(), 1.0)
         // (Not toward a tunnel's mouth, which is on a hill: the road climbs to it by its grade, not along a chord.)
-        if !all.mouth_a[run.line] && !all.mouth_b[run.line] { r = be.core.max(r, be.core.lerp(seen[from].ground, seen[to].ground, u) + 0.5 * depth + 0.1) }
+        if !all.mouth_a[run.line] && !all.mouth_b[run.line] { r = be.core.max(r, be.core.lerp(seen[from].ground, seen[to].ground, u) + seat) }
         need[i] = r
     }
     // A cable-stayed bridge opens a wider way for boats between its towers.
@@ -785,7 +796,7 @@ priv fn Terrain.design(t: Terrain, all: Lines, run: Run, landmark: bool) -> Opti
     let top: Vec<f32> = []
     for g in [GRADE, 0.08, 0.10] {
         let high: Vec<f32> = need.clone()
-        for i in 0..n { if need[i] > NOTHING { high[i] = need[i] + MARGIN } }
+        for i in 0..n { if need[i] > NOTHING { high[i] = need[i] + (if low { 0.0 } else { MARGIN }) } }
         let step = g * STATION
         for i in 1..n { high[i] = be.core.max(high[i], high[i - 1] - step) }
         for k in 1..n { let i = n - 1 - k; high[i] = be.core.max(high[i], high[i + 1] - step) }
@@ -867,6 +878,9 @@ pub fn Terrain.solve_ways(t: Terrain, ways: [Way], roads: Roads) -> Vec<Bridge> 
 
 /// Replaces the bridges with those for these ways, and the land's reach to them.
 pub fn Terrain.use_ways(mut t: Terrain, ways: [Way], roads: Roads) {
+    // The land as it was before any bridge lifted it: a second design must not be laid over the first one's fill.
+    t.bridges = []
+    t.index_bridges()
     t.bridges = t.solve_ways(ways, roads)
     t.index_bridges()
 }
