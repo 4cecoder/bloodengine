@@ -53,14 +53,14 @@ def render(v, n, tris, eye, target, w=800, h=450, fov=30.0):
         view = pos - eye; view /= np.linalg.norm(view, axis=-1, keepdims=True)
         refl = view - 2 * (view * nn).sum(-1, keepdims=True) * nn
         ok = m & (z < depth[y0:y1, x0:x1])
-        paint = group.startswith("Car") or group in ("PaintBlue",)
+        paint = group.startswith("Car") and group != "CarGlass" or group in ("PaintBlue",)
         if paint:
             # Stripes in the azimuth of the reflected ray, fine in elevation: a studio ceiling of light bars.
             # Bars of light running along the car, set round it: the angle of the reflected ray about the car's own long axis.
             az = np.arctan2(refl[..., 2], refl[..., 1])
             stripe = (np.floor(az / np.pi * 14.0) % 2).astype(float)
             col = (stripe[..., None] * np.array([235, 235, 235]) + (1 - stripe[..., None]) * np.array([25, 25, 30]))
-        elif group in ("Pane", "Glass"):
+        elif group in ("Pane", "Glass", "CarGlass"):
             col = np.zeros(nn.shape) + np.array([70, 95, 110])
         else:
             col = np.zeros(nn.shape) + np.array([70, 70, 70])
