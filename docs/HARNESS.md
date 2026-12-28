@@ -24,6 +24,10 @@ everything held and 1 if not.
 | `up`, `down` | In a lift: a floor up or down |
 | `expect room NAME`, `expect storey NAME`, `expect near X Z [R]`, `expect height Y [R]` | Fails if it isn't so |
 | `state` | Prints where the player is, the room, the speed and the open doors close by |
+| `clock HOURS` | Sets the time of day, 0 to 24 |
+| `sky COVER SHEET VEIL` | Holds the clouds at an amount from 0 to 1: heaps, sheets, high wisps |
+| `heard` | What each foot came down on since last asked, `!` for a landing |
+| `shot FILE BACK` | A picture over the player's shoulder, from BACK metres or the nearest wall |
 | `shot FILE` | A picture through the player's eyes, as PNG. Needs a graphics card, and no window |
 | `time N` | The graphics card's time for a frame here, over N frames |
 

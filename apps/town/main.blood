@@ -3,20 +3,21 @@
 /// Click to look with the mouse, Escape to let it go; close the window to quit. W A S D to walk, Shift to run, C to crouch and
 /// stand up, Space to jump, the right button to look closer, E to use what you look at: the buttons on a landing and in a
 /// lift, or else the nearest door (corridor doors give when you walk into them, and the front door opens by itself). The up and down
-/// arrows in a lift press the next floor, the left and right arrows turn, V flies.
+/// arrows in a lift press the next floor, the left and right arrows turn, V flies, B looks at
+/// yourself from outside and back, and T held makes the day go by.
 ///
 /// The place, the grounds and the materials are read again whenever their files change, without closing anything.
 ///
 /// --script FILE plays without a window and says what happened: see docs/HARNESS.md. --shot FILE takes one picture from outside.
 /// Other flags: --place, --grounds, --materials FILE; --keep FILE to start where the last run ended; --open to leave the top
 /// ceilings off; --level NAME for the highest storey; --x --y --z for where you stand (or what a picture looks at), --yaw --pitch
-/// --dist in radians and metres; --size WxH; --sharp N for the pixels a point gets (1 is fastest).
+/// --dist in radians and metres; --size WxH; --hour N for the time of day, 0 to 24; --sharp N for the pixels a point gets (1 is fastest).
 namespace town
 
-priv struct Options { place: str, grounds: str, materials: str, keep: str, script: str, level: str, shot: str, open: bool, x: f32, y: f32, z: f32, yaw: f32, pitch: f32, dist: f32, sharp: f32, width: u32, height: u32 }
+priv struct Options { place: str, grounds: str, materials: str, keep: str, script: str, level: str, shot: str, open: bool, x: f32, y: f32, z: f32, yaw: f32, pitch: f32, dist: f32, sharp: f32, hour: f32, width: u32, height: u32 }
 
 priv fn options(args: [str]) -> Option<Options> {
-    let o = Options { place: "assets/world/hospital.txt", grounds: "assets/world/grounds.txt", materials: "assets/materials.txt", keep: "", script: "", level: "", shot: "", open: false, x: 52.0, y: 0.0, z: 93.0, yaw: 0.0, pitch: 0.0, dist: -1.0, sharp: 1.0, width: 1440, height: 900 }
+    let o = Options { place: "assets/world/hospital.txt", grounds: "assets/world/grounds.txt", materials: "assets/materials.txt", keep: "", script: "", level: "", shot: "", open: false, x: 52.0, y: 0.0, z: 93.0, yaw: 0.0, pitch: 0.0, dist: -1.0, sharp: 1.0, hour: 15.5, width: 1440, height: 900 }
     let i: u64 = 0
     let grounded = false
     while i < args.len() {
@@ -46,6 +47,7 @@ priv fn options(args: [str]) -> Option<Options> {
             else if a == "--pitch" { o.pitch = n }
             else if a == "--dist" { o.dist = n }
             else if a == "--sharp" { o.sharp = n }
+            else if a == "--hour" { o.hour = n }
             else { return .None }
         }
     }
@@ -73,7 +75,7 @@ priv fn materials(o: Options, f: Files) -> Option<Vec<be.render.Material>> needs
     }
 }
 
-priv fn run(o: Options) -> u8 needs { be.gfx.Gpu, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError, std.sys.IoError, std.Malformed } {
+priv fn run(o: Options) -> u8 needs { be.gfx.Gpu, be.sound.Speaker, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError, std.sys.IoError, std.Malformed } {
     let f = files(o)?
     let town = read(o, f) ?? return 1
     let kit = materials(o, f) ?? return 1
@@ -87,6 +89,7 @@ priv fn run(o: Options) -> u8 needs { be.gfx.Gpu, std.sys.Fs, std.sys.Stdio } fa
         let shown = show(town, kit, o.open)?
         let at = be.core.Vec3.new(o.x, o.y, o.z)
         shown.follow(town, at, true)?
+        shown.lit(town, Day.at(o.hour.to_f64()))
         shown.scene.focus = at
         shown.scene.shadow_radius = be.core.clamp(o.dist * 0.9, 14.0, 110.0)
         let camera = be.render.Camera.orbiting(at, be.core.max(o.dist, 0.5))
@@ -106,10 +109,12 @@ priv const KEY_D: u64 = 2
 priv const KEY_C: u64 = 8
 priv const KEY_V: u64 = 9
 priv const KEY_W: u64 = 13
+priv const KEY_T: u64 = 17
+priv const KEY_B: u64 = 11
 /// Radians a point of the mouse's travel turns, as shooters have it by default, near enough.
 priv const MOUSE: f32 = 0.0022
 
-priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.render.Material>) -> u8 needs { be.gfx.Gpu, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError } {
+priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.render.Material>) -> u8 needs { be.gfx.Gpu, be.sound.Speaker, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError, std.sys.IoError } {
     be.gfx.Gpu.sharpness(o.sharp)
     be.gfx.Gpu.open_window(o.width, o.height, "Blood Engine", true, true)?
     let input = be.gfx.Input.new()
@@ -118,11 +123,15 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
     let shown = show(town, kit, o.open)?
     let p = Player.at(be.core.Vec3.new(o.x, o.y, o.z), o.yaw, o.pitch)
     if !o.keep.is_empty() { p = kept(o.keep) ?? p }
+    if embody(p)? is .Some(me) { shown.self_.push(me) }
     be.gfx.Gpu.hold_mouse(true)
     let last = std.perf.now_ns()
     let looked: f32 = 0.0
     let closer: f32 = 0.0
     let crouch = false
+    let outside = false
+    let feet = be.sound.Feet.new()
+    let day = Day.at(o.hour.to_f64())
     while true {
         let now = std.perf.now_ns()
         let dt = be.core.min((now - last).to_f32() / 1.0e9, 0.1)
@@ -133,6 +142,7 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
         if input.pressed(be.gfx.KEY_ESCAPE) { be.gfx.Gpu.hold_mouse(false) } else if input.left && !input.held { be.gfx.Gpu.hold_mouse(true) }
         if input.pressed(KEY_C) { crouch = !crouch }
         if input.pressed(KEY_V) { p.fly = !p.fly; crouch = false }
+        if input.pressed(KEY_B) { outside = !outside }
         closer += ((if input.right { 1.0 } else { 0.0 }) - closer) * be.core.min(12.0 * dt, 1.0)
         let aim = MOUSE * (1.0 - 0.6 * closer)
         let c = Controls {
@@ -153,7 +163,16 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
         }
         shown.scene.time += dt
         shown.follow(town, p.body.at, p.fly)?
+        // Time passes as it does, or an hour in two seconds while T is held.
+        day.time += dt.to_f64() * (if input.down(KEY_T) { 1800.0 } else { 1.0 }) / 86400.0
+        shown.lit(town, day)
         let camera = shown.see(p, closer)
+        let seen = outside && over_shoulder(town, mut camera, p, 2.6 - 1.2 * closer)
+        shown.embodied(p, camera, r.width, r.height, seen, dt)?
+        let (wet, size) = town.echo(p.body.at)
+        be.sound.Speaker.room(wet, size)
+        for f in p.steps { feet.down(f.on, f.loud, f.hurry, if f.hurry > 1.0 { 0.0 } else if f.left { -0.14 } else { 0.14 }) }
+        p.steps = []
         r.frame(shown.scene, camera)?
 
         // Twice a second: has someone changed the world's files?
@@ -174,6 +193,7 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
         kit = k
         let fresh = show(town, kit, o.open)?
         fresh.scene.time = shown.scene.time
+        if embody(p)? is .Some(me) { fresh.self_.push(me) }
         be.gfx.Gpu.finish()
         shown.free()
         shown = fresh
@@ -212,7 +232,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         std.sys.Stdio.eprintln("a flag is unknown, or has no value; see the top of apps/town/main.blood")
         return 2
     }
-    provide { be.gfx.Native, be.gfx.Gpu.Metal } {
+    provide { be.gfx.Native, be.gfx.Gpu.Metal, be.sound.Native, be.sound.Speaker.Host } {
         try { run(o)? } catch {
             be.gfx.GpuError { why } => { std.sys.Stdio.eprintln("graphics: $why"); 1 }
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: could not be read"); 1 }

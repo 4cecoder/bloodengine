@@ -27,6 +27,25 @@ struct Controls {
     down: bool = false
 }
 
+/// A foot that came down: on what, how loud, how hurried (more than 1 for a landing), and whether it was the left one.
+struct Footfall { on: be.sound.Under, loud: f32, hurry: f32, left: bool }
+
+/// What a floor sounds like under a shoe.
+fn sounds_like(s: Option<be.place.Stuff>, inside: bool) -> be.sound.Under {
+    match s {
+        // A lift's floor, or the open land.
+        .None => if inside { .Metal } else { .Grass }
+        .Some(k) => match k {
+            .Grass | .Leaf => .Grass
+            .Carpet | .Cloth | .Sheet | .Felt | .Drape => .Carpet
+            .Wood | .Planks | .Walnut | .Laminate | .Panel | .Cane => .Wood
+            .Metal | .Trim => .Metal
+            .Vinyl | .Rubber | .Plastic => .Vinyl
+            _ => .Stone
+        }
+    }
+}
+
 struct Player {
     body: be.place.Body
     yaw: f32
@@ -40,6 +59,8 @@ struct Player {
     fly: bool = false
     /// Where the feet have been, newest last: the grass gets up again in a few seconds.
     prints: Vec<(be.core.Vec3, f32)> = []
+    /// Footfalls that nobody has listened to yet.
+    steps: Vec<Footfall> = []
 }
 
 fn Player.at(at: be.core.Vec3, yaw: f32, pitch: f32) -> Player { Player { body: be.place.Body { at, falling: 0.0 }, yaw, pitch, ground: at.y } }
@@ -136,6 +157,21 @@ fn Town.aboard(t: Town, at: be.core.Vec3) -> Option<u64> {
     .None
 }
 
+/// Whether there's a building round someone, and how the place they're in echoes: how much, and its size.
+fn Town.echo(t: Town, at: be.core.Vec3) -> (f32, f32) {
+    let s = t.all[t.storey(at.y)].place
+    let r = s.room_at(at.x, at.z, 0)
+    if t.aboard(at) is .Some(_) { return (0.12, 0.3) }
+    if r == be.mind.NO_ROOM { return (0.0, 1.0) }
+    let q = s.rooms[r.to_u64()]
+    let area: f32 = 0.0
+    for i in 0..q.xs.len() { let k = (i + 1) % q.xs.len(); area += (q.xs[i] * q.ys[k] - q.xs[k] * q.ys[i]) * 0.5 }
+    let wide = std.f32.sqrt(be.core.max(be.core.abs(area), 1.0))
+    (0.16 + 0.02 * be.core.min(wide, 14.0), 0.45 + 0.07 * be.core.min(wide, 18.0))
+}
+
+fn Town.under(t: Town, p: Player) -> be.sound.Under { sounds_like(t.ground.under(p.body.at), t.echo(p.body.at).0 > 0.0) }
+
 /// One step of everything. `dt` is short: a fiftieth of a second or less.
 fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
     p.yaw += c.turn
@@ -209,17 +245,22 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
     p.speed.y = 0.0
     if p.speed.length() < 0.02 { p.speed = be.core.Vec3.ZERO }
     if c.jump && standing && p.body.tall == be.place.TALL { p.body.falling = -be.place.JUMP }
+    let fell = p.body.falling
     p.body = t.ground.walk(p.body, p.speed.scale(dt), more, dt)
+    if fell > 1.2 && p.body.falling == 0.0 { p.steps.push(Footfall { on: t.under(p), loud: be.core.min(0.5 + 0.15 * fell, 1.5), hurry: 2.0, left: false }) }
     // A wall takes the speed that went into it.
     let went = be.core.Vec3.new(p.body.at.x - here.x, 0.0, p.body.at.z - here.z).scale(1.0 / dt)
     if went.length() < p.speed.length() * 0.95 { p.speed = went }
     if standing {
         // A foot comes down every three quarters of a metre, left and right in turn.
         let before = (p.walked / 0.75).floor()
-        p.walked += went.length() * dt
+        let fast = went.length()
+        // Strides grow with speed: 0.7 m creeping, 0.8 walking, 1.6 running.
+        p.walked += fast * dt * 0.75 / (0.45 + 0.22 * fast)
         if (p.walked / 0.75).floor() != before {
             let foot: f32 = if before.to_i64() % 2 == 0 { 0.1 } else { -0.1 }
             p.prints.push((p.body.at.add(right.scale(foot)), PRINT))
+            p.steps.push(Footfall { on: t.under(p), loud: if c.crouch { 0.12 } else { 0.28 + 0.12 * fast }, hurry: be.core.saturate((fast - 1.2) / 3.5), left: foot < 0.0 })
         }
     }
     for i in 0..p.prints.len() { p.prints[i].1 -= dt * PRINT / 6.0 }
@@ -236,4 +277,20 @@ fn Player.eye(p: Player) -> be.core.Vec3 {
     let a = p.walked * be.core.TAU / 1.5
     let side = 0.010 * much * be.core.sin(a * 0.5)
     be.core.Vec3.new(p.body.at.x + side * be.core.cos(p.yaw), p.ground + p.eyes + 0.018 * much * be.core.sin(a), p.body.at.z - side * be.core.sin(p.yaw))
+}
+
+test "feet sound like the floor they come down on, further apart the faster they go" {
+    let t = Town.read("place Test\nlevel 1 floor=0 h=3\nroom a 0,0 60,0 60,8 0,8 kind=corridor group=x\n", "", "") catch { be.mind.PlaceError { line, why } => { assert why == ""; return } }
+    let count: Vec<u64> = []
+    for run in [false, true] {
+        let p = Player.at(be.core.Vec3.new(1.0, 0.0, 4.0), -be.core.PI * 0.5, 0.0)
+        for _ in 0..180u64 { t.step(mut p, Controls { ahead: 1.0, run }, 1.0 / 60.0) }
+        assert p.steps.len() > 4
+        for f in p.steps { assert f.on != .Grass }
+        count.push(p.steps.len())
+        // Left and right in turn.
+        for i in 1..p.steps.len() { assert p.steps[i].left != p.steps[i - 1].left }
+    }
+    assert count[1] > count[0] && count[1] < count[0] * 2 + 2
+    assert sounds_like(.None, false) == .Grass && sounds_like(.None, true) == .Metal && sounds_like(.Some(.Carpet), true) == .Carpet
 }

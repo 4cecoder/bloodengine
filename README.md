@@ -30,6 +30,7 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `engine/life` | What makes people seem alive: moods, blinks, breathing, small eye movements, walk to sprint |
 | `engine/mind` | What people know, want, decide and say, alone and in teams; partly done: see [docs/MIND.md](docs/MIND.md) |
 | `engine/crowd` | Many people at once, skinned on the graphics card; partly done: see [docs/CROWD.md](docs/CROWD.md) |
+| `engine/sound` | Footsteps made from numbers for eight kinds of floor, a mixer and room echo: see [docs/SOUND.md](docs/SOUND.md) |
 | `engine/place` | Buildings in 3D from a text file, storey on storey, with [doors, windows, blinds and lifts of many kinds](docs/BUILDING.md), and walking about in them |
 | `engine/light` | Sun, sky and lamps in real units, light that bounces through a building's rooms, and a path tracer to check them by: see [docs/LIGHTING.md](docs/LIGHTING.md) |
 | `engine/shape` | An architect's kit: curved walls, arches, vaults, shells, stairs and ramps, and 15 kinds of building from Rio grown from a seed: see [docs/SHAPES.md](docs/SHAPES.md) |
