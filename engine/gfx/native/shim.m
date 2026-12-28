@@ -556,4 +556,11 @@ int bg_steady(int color, int depth, int motion, int out, float jx, float jy, int
     return 1;
 }
 
+// How hot the computer is: 0 as usual, 1 warm, 2 hot, 3 too hot; at least 1 while it saves its battery.
+int bg_heat(void) {
+    NSProcessInfo *p = NSProcessInfo.processInfo;
+    int t = (int)p.thermalState;
+    return t < 1 && p.lowPowerModeEnabled ? 1 : t;
+}
+
 void bg_stats(double *out) { out[0] = gpu_ms_last; out[1] = wait_ms_total; }

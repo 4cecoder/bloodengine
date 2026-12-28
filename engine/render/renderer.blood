@@ -73,6 +73,7 @@ pub struct Renderer {
     priv sky: be.gfx.Pipeline
     priv shadow: be.gfx.Pipeline
     priv lit: be.gfx.Pipeline
+    priv lit_cut: be.gfx.Pipeline
     priv floor: be.gfx.Pipeline
     priv foliage: be.gfx.Pipeline
     priv scan: be.gfx.Pipeline
@@ -161,7 +162,7 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
     sky.color = .Some(main_format)
     sky.depth_format = .Some(.Depth32f)
     sky.samples = samples
-    let lit = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_main")
+    let lit = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_solid")
     lit.color = .Some(main_format)
     lit.depth_format = .Some(.Depth32f)
     lit.samples = samples
@@ -170,6 +171,15 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
     lit.cull = .Back
     lit.strides = [12, 12]
     lit.attributes = attrs.clone()
+    let lit_cut = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_main")
+    lit_cut.color = lit.color
+    lit_cut.depth_format = lit.depth_format
+    lit_cut.samples = samples
+    lit_cut.depth = .Less
+    lit_cut.depth_write = true
+    lit_cut.cull = .Back
+    lit_cut.strides = [12, 12]
+    lit_cut.attributes = attrs.clone()
     let glass = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_glass")
     glass.color = lit.color
     glass.depth_format = lit.depth_format
@@ -338,7 +348,7 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
         be.gfx.Attribute { kind: .Float4, offset: 40, buffer: 2 }
         be.gfx.Attribute { kind: .Float4, offset: 56, buffer: 2 }
     ]
-    let lit_posed = be.gfx.PipelineDesc.new(posed_source, "vs_main_posed", "fs_main")
+    let lit_posed = be.gfx.PipelineDesc.new(posed_source, "vs_main_posed", "fs_solid")
     lit_posed.color = lit.color
     lit_posed.depth_format = lit.depth_format
     lit_posed.samples = samples
@@ -400,7 +410,7 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
         sky: be.gfx.Gpu.pipeline(sky)?, shadow: be.gfx.Gpu.pipeline(shadow)?
         foliage: be.gfx.Gpu.pipeline(foliage)?
         scan: be.gfx.Gpu.pipeline(scan)?, scan_shadow: be.gfx.Gpu.pipeline(scan_shadow)?
-        lit: be.gfx.Gpu.pipeline(lit)?, floor: be.gfx.Gpu.pipeline(floor)?, grass: be.gfx.Gpu.pipeline(grass)?, glass: be.gfx.Gpu.pipeline(glass)?, river: be.gfx.Gpu.pipeline(river)?, sea: be.gfx.Gpu.pipeline(sea)?, eye: be.gfx.Gpu.pipeline(eye)?, skin: be.gfx.Gpu.pipeline(skin)?, hair_atlas: grain, grain
+        lit: be.gfx.Gpu.pipeline(lit)?, lit_cut: be.gfx.Gpu.pipeline(lit_cut)?, floor: be.gfx.Gpu.pipeline(floor)?, grass: be.gfx.Gpu.pipeline(grass)?, glass: be.gfx.Gpu.pipeline(glass)?, river: be.gfx.Gpu.pipeline(river)?, sea: be.gfx.Gpu.pipeline(sea)?, eye: be.gfx.Gpu.pipeline(eye)?, skin: be.gfx.Gpu.pipeline(skin)?, hair_atlas: grain, grain
         shadow_posed: be.gfx.Gpu.pipeline(shadow_posed)?, lit_posed: be.gfx.Gpu.pipeline(lit_posed)?
         eye_posed: be.gfx.Gpu.pipeline(eye_posed)?, skin_posed: be.gfx.Gpu.pipeline(skin_posed)?, hair: be.gfx.Gpu.pipeline(hair)?
         heaven: heaven()?
@@ -686,7 +696,7 @@ priv fn Renderer.cube_pass(r: Renderer, scene: Scene, consts: Vec<f32>, first: u
             be.gfx.Gpu.set_pipeline(if o.floor { r.env_floor } else { r.env_lit })
             // The plainest there is: a face of the cube has no pixels for more.
             let n = o.coarse.len()
-            if n == 0 { o.mesh.draw(.Lit) } else { o.coarse[n - 1].1.draw(.Lit) }
+            if n == 0 { o.mesh.draw(.Lit); o.mesh.draw(.Cut) } else { o.coarse[n - 1].1.draw(.Lit) }
             if o.mesh.has(.Glass) {
                 be.gfx.Gpu.set_pipeline(r.env_glass)
                 if n == 0 { o.mesh.draw(.Glass) } else { o.coarse[n - 1].1.draw(.Glass) }
@@ -813,7 +823,7 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
     for (_, i) in order {
         let o = scene.objects[i]
         let posed = o.mesh.is_posed()
-        be.gfx.Gpu.set_pipeline(if o.floor { r.floor } else if posed { r.lit_posed } else { r.lit })
+        be.gfx.Gpu.set_pipeline(if o.floor { r.floor } else if posed { r.lit_posed } else if scene.probe == 5 { r.lit_cut } else { r.lit })
         be.gfx.Gpu.vertex_constants(0, consts)
         be.gfx.Gpu.fragment_constants(0, consts)
         be.gfx.Gpu.vertex_constants(1, model_constants(o))
@@ -836,6 +846,16 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
             o.mesh.draw(.Hair)
             be.gfx.Gpu.set_bias(0.0, 0.0)
         }
+    }
+    // After what's solid, which they can then hide behind.
+    be.gfx.Gpu.set_pipeline(r.lit_cut)
+    be.gfx.Gpu.vertex_constants(0, consts)
+    be.gfx.Gpu.fragment_constants(0, consts)
+    for (_, i) in order {
+        let o = scene.objects[i]
+        if !o.mesh.has(.Cut) { continue }
+        be.gfx.Gpu.vertex_constants(1, model_constants(o))
+        o.mesh.draw(.Cut)
     }
     if !scene.foliage.is_empty() {
         be.gfx.Gpu.set_pipeline(r.foliage)
