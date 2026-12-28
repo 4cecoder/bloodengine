@@ -1,0 +1,93 @@
+/// CPU contact sheet. Each row follows one path with the same body and camera.
+namespace movement_demo
+
+priv const W: u64 = 960
+priv const H: u64 = 1440
+
+priv fn line(mut pixels: Vec<u8>, a: be.core.Vec3, b: be.core.Vec3, radius: f32, colour: u32) {
+    for n in 0..50u64 {
+        let p = a.add(b.sub(a).scale(n.to_f32()/49.0))
+        for y in (p.y-radius).to_u64()..(p.y+radius+1.0).to_u64() {
+            for x in (p.x-radius).to_u64()..(p.x+radius+1.0).to_u64() {
+                let dx = x.to_f32()-p.x
+                let dy = y.to_f32()-p.y
+                if x >= W || y >= H || dx*dx+dy*dy > radius*radius { continue }
+                let i = (y*W+x)*4
+                pixels[i] = (colour >> 16).to_u8()
+                pixels[i+1] = ((colour >> 8) & 255).to_u8()
+                pixels[i+2] = (colour & 255).to_u8()
+            }
+        }
+    }
+}
+
+priv fn draw(mut pixels: Vec<u8>, row: u64, col: u64, angle: f32, b: be.ik.Body, fk: be.ik.Fk) {
+    let x = col.to_f32()*120.0+60.0
+    let y = row.to_f32()*120.0+110.0
+    line(mut pixels,be.core.Vec3.new(x-56.0,y,0.0),be.core.Vec3.new(x+56.0,y,0.0),1.5,0xc2ced4)
+    let q: Vec<be.core.Vec3> = []
+    for j in fk.at {
+        let p = be.movement.yaw(angle,j)
+        q.push(be.core.Vec3.new(x+54.0*p.x,y-54.0*p.y,0.0))
+    }
+    for side in [be.ik.Side.Left,be.ik.Side.Right] {
+        let leg = b.leg(side)
+        let arm = b.arm(side)
+        let colour: u32 = if side is .Left { 0x149b9c } else { 0xd25b31 }
+        if side is .Right {
+            line(mut pixels,q[b.hips],q[b.neck],7.0,0x20334a)
+            line(mut pixels,q[b.neck],q[b.head],4.0,0x20334a)
+            line(mut pixels,q[b.head],q[b.head],6.0,0x20334a)
+        }
+        line(mut pixels,q[b.hips],q[leg.root],4.0,colour)
+        line(mut pixels,q[leg.root],q[leg.mid],4.0,colour)
+        line(mut pixels,q[leg.mid],q[leg.end],3.0,colour)
+        line(mut pixels,q[leg.end],q[b.toe(side)],2.6,colour)
+        line(mut pixels,q[b.spine_3],q[arm.root],3.0,colour)
+        line(mut pixels,q[arm.root],q[arm.mid],2.6,colour)
+        line(mut pixels,q[arm.mid],q[arm.end],2.4,colour)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let m = be.human.Model.load(std.sys.Fs.read("assets/human/body.behuman")?) catch { be.human.BadModel { why } => { std.sys.Stdio.eprintln(why); return 1 }, _ => ? }
+    let lib = be.anim.Library.load(std.sys.Fs.read("assets/anim/ual.beanim")?) catch { be.anim.BadAnim { why } => { std.sys.Stdio.eprintln(why); return 1 }, _ => ? }
+    let shape = m.shape([])
+    let b = be.ik.Body.new(m,shape) catch { be.ik.NoJoint { name } => { std.sys.Stdio.eprintln(name); return 1 } }
+    let g = be.life.Gaits.find(lib,m,shape,"Idle_Loop","Walk_Loop","Jog_Fwd_Loop","Sprint_Loop") catch { be.life.NoGait { why } => { std.sys.Stdio.eprintln(why); return 1 } }
+    let legs = lib.leg_ratio(m,shape)
+    let pixels: Vec<u8> = []
+    for _ in 0..W*H*4 { pixels.push(255) }
+    let speeds = [0.0f32,1.9,1.9,3.2,5.2,7.2,3.2,0.0,1.0,0.57,-1.9,1.9]
+    let limits = be.ik.Limits.human()
+    for row in 0..12u64 {
+        let s = be.movement.State.new()
+        let p = be.movement.Input { at: be.core.Vec3.ZERO, heading: 0.0, dt: 1.0/60.0, legs, crouch: row == 8, crawl: row == 9 }
+        let gap: u64 = if row == 0 || row == 7 { 14 } else if row == 9 { 9 } else if row >= 3 && row <= 5 { 4 } else { 6 }
+        for n in 0..60+8*gap {
+            let t = be.core.saturate((n.to_f32()-60.0)/22.0)
+            let speed = speeds[row]*(if row == 1 { t } else if row == 6 { 1.0-t } else { 1.0 })
+            if row == 7 { p.heading += 2.0*p.dt }
+            if row == 11 { p.at.x += speed*p.dt } else { p.at.z += speed*p.dt }
+            s.advance(p)
+            let pose = s.pose(b,limits,shape.joints,s.base(g,lib,legs))
+            if n >= 60 && (n-60)%gap == 0 {
+                draw(mut pixels,row,(n-60)/gap,p.heading+(if row == 11 { 0.0 } else { 1.25 }),b,b.forward(pose))
+            }
+        }
+    }
+    std.sys.Fs.write("apps/movement_demo/steps.png",raster_demo.encode(W.to_u32(),H.to_u32(),pixels))?
+    let s = be.movement.State.new()
+    let p = be.movement.Input { at: be.core.Vec3.ZERO, heading: 0.0, dt: 1.0/60.0, legs }
+    let sum: f32 = 0.0
+    let start = std.perf.now_ns()
+    for _ in 0..4000u64 {
+        p.at.z += 0.03
+        s.advance(p)
+        let pose = s.pose(b,limits,shape.joints,s.base(g,lib,legs))
+        sum += pose.turns[b.left_leg.mid].w
+    }
+    let ms = (std.perf.now_ns()-start).to_f64()/20000000.0
+    std.sys.Stdio.write_out("200 poses in $ms ms, checksum $sum\n")?
+    0
+}

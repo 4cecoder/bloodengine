@@ -1,0 +1,60 @@
+namespace be.movement
+
+/// On this skeleton the joint's local X bends sideways, Y pitches forward and Z twists.
+priv const X: be.core.Vec3 = be.core.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+priv const Z: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+
+priv fn add_turn(mut p: be.anim.Pose, j: u64, axis: be.core.Vec3, angle: f32) {
+    p.turns[j] = be.ik.mul(be.ik.about(axis,angle),p.turns[j])
+}
+
+priv fn State.goal(s: State, f: Foot, rest: be.core.Vec3) -> be.ik.Goal {
+    let at = yaw(-s.yaw,f.at.sub(s.at))
+    at.y = rest.y+f.at.y
+    let turn = be.ik.mul(be.ik.about(be.ik.UP,be.core.deltaangle(s.yaw,f.yaw)),be.ik.about(X, -0.45*s.prone))
+    be.ik.Goal { at, turn: .Some(turn), pole: .Some(be.core.Vec3.new(0.0,-s.prone,1.0)) }
+}
+
+/// Apply after breathing and mood, before gaze. The caller supplies the same rest joints used to build the body.
+pub fn State.pose(s: State, b: be.ik.Body, limits: be.ik.Limits, rest: [be.core.Vec3], move p: be.anim.Pose) -> be.anim.Pose {
+    let beat = be.core.TAU*s.phase
+    let shift = be.core.cos(beat)*s.weight
+    let twist = be.core.sin(beat)*s.weight*0.095
+    let inhale = be.core.sin(s.breath*be.core.TAU)
+    let scale = b.left_leg.reach()
+    p.root = be.core.Vec3.new(0.044*shift+0.012*inhale*(1.0-s.weight),-0.028-0.385*s.low-0.145*s.prone-0.028*shift*shift,-0.075*s.low).scale(scale)
+    add_turn(mut p,b.hips,Z,twist)
+    add_turn(mut p,b.spine_2,Z,-1.8*twist)
+    add_turn(mut p,b.spine_3,be.ik.UP,-inhale*(0.008+0.035*s.effort))
+    add_turn(mut p,b.hips,be.ik.UP,s.lean.z+0.38*s.low+0.98*s.prone)
+    add_turn(mut p,b.hips,X,-s.lean.x)
+    add_turn(mut p,b.neck,be.ik.UP,-0.25*s.low-0.49*s.prone)
+    p.turns[b.left_toe] = be.anim.Quat.IDENTITY
+    p.turns[b.right_toe] = be.anim.Quat.IDENTITY
+    let fk = b.forward(p)
+    let goals = [s.goal(s.left,rest[b.left_leg.end]),s.goal(s.right,rest[b.right_leg.end])]
+    // Lower both hips together until each ankle lies inside its reach sphere.
+    let drop: f32 = 0.0
+    for i in 0..2u64 {
+        let leg = if i == 0 { b.left_leg } else { b.right_leg }
+        let d = fk.at[leg.root].sub(goals[i].at)
+        let r = leg.reach()-0.001
+        drop = be.core.max(drop,d.y-std.f32.sqrt(be.core.max(0.0,r*r-d.x*d.x-d.z*d.z)))
+    }
+    if drop > 0.0 {
+        p.root.y -= drop
+        for i in 0..fk.at.len() { fk.at[i].y -= drop }
+    }
+    b.solve(limits,mut p,mut fk,b.left_leg,goals[0])
+    b.solve(limits,mut p,mut fk,b.right_leg,goals[1])
+    if s.prone > 0.0 {
+        for i in 0..2u64 {
+            let arm = if i == 0 { b.left_arm } else { b.right_arm }
+            let side: f32 = if i == 0 { 1.0 } else { -1.0 }
+            let at = be.core.Vec3.new(0.23*side,rest[b.left_leg.end].y-0.025,0.53+side*0.14*s.weight*be.core.sin(beat))
+            let start = fk.at[arm.end]
+            b.solve(limits,mut p,mut fk,arm,be.ik.Goal { at: start.add(at.sub(start).scale(s.prone)), pole: .Some(be.core.Vec3.new(side,0.0,-1.0)) })
+        }
+    }
+    p
+}

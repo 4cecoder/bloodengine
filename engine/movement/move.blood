@@ -1,0 +1,137 @@
+/// Feet are remembered in world space between samples. The skeleton stays in its own frame.
+namespace be.movement
+
+@derive(Copy)
+pub struct Input {
+    pub at: be.core.Vec3
+    pub heading: f32
+    pub dt: f32
+    pub legs: f32 = 1.0
+    pub crouch: bool = false
+    pub crawl: bool = false
+}
+
+@derive(Copy)
+pub struct Foot {
+    pub at: be.core.Vec3 = be.core.Vec3.ZERO
+    pub yaw: f32 = 0.0
+    pub planted: bool = false
+    priv last: f32 = 0.0
+}
+
+pub struct State {
+    pub left: Foot = Foot {}
+    pub right: Foot = Foot {}
+    pub phase: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub effort: f32 = 0.0
+    priv ready: bool = false
+    priv at: be.core.Vec3 = be.core.Vec3.ZERO
+    priv yaw: f32 = 0.0
+    priv velocity: be.core.Vec3 = be.core.Vec3.ZERO
+    priv lean: be.core.Vec3 = be.core.Vec3.ZERO
+    priv low: f32 = 0.0
+    priv prone: f32 = 0.0
+    priv clock: f32 = 0.0
+    priv breath: f32 = 0.0
+    priv weight: f32 = 0.0
+}
+
+pub fn yaw(a: f32, p: be.core.Vec3) -> be.core.Vec3 {
+    let c = be.core.cos(a)
+    let s = be.core.sin(a)
+    be.core.Vec3.new(p.x*c+p.z*s,p.y,p.z*c-p.x*s)
+}
+
+priv fn swing(mut f: Foot, target: be.core.Vec3, angle: f32, u: f32, height: f32, reset: bool) {
+    if reset {
+        f.at = target
+        f.yaw = angle
+        f.planted = true
+        f.last = 0.0
+        return
+    }
+    if u >= 1.0 && f.planted { return }
+    // Incremental interpolation lets a landing move while the body is changing direction.
+    let t = u*u*(3.0-2.0*u)
+    let old = f.last*f.last*(3.0-2.0*f.last)
+    let k = if u >= 1.0 { 1.0 } else { be.core.saturate((t-old)/be.core.max(0.000001,1.0-old)) }
+    f.at = f.at.add(target.sub(f.at).scale(k))
+    f.at.y = height * be.core.sin(be.core.PI*u)
+    f.yaw += be.core.deltaangle(f.yaw,angle)*k
+    f.planted = u >= 1.0
+    f.last = if f.planted { 0.0 } else { u }
+}
+
+/// Advance once per sampled pose. Large jumps invalidate the old support points.
+pub fn State.advance(mut s: State, input: Input) {
+    let dt = be.core.max(input.dt,0.00001)
+    let d = input.at.sub(s.at)
+    d.y = 0.0
+    let reset = !s.ready || d.length() > 1.0 || dt > 0.25
+    let turn = be.core.deltaangle(s.yaw,input.heading)
+    if reset { d = be.core.Vec3.ZERO; turn = 0.0; s.velocity = d; s.phase = 0.0; s.speed = 0.0 }
+    s.ready = true
+    s.at = input.at
+    s.yaw = input.heading
+    let v = d.scale(1.0/dt)
+    let fast = v.length()
+    let blend = be.core.min(1.0,dt*10.0)
+    let accel = yaw(-s.yaw,v.sub(s.velocity)).scale(0.04/dt)
+    let tilt = be.core.Vec3.new(be.core.clamp(accel.x,-0.32,0.32),0.0,be.core.clamp(accel.z,-0.18,0.32))
+    s.lean = s.lean.add(tilt.sub(s.lean).scale(blend))
+    s.velocity = v
+    s.speed += (fast-s.speed)*blend
+    s.effort = be.core.movetowards(s.effort,be.core.saturate(s.speed/6.0),dt*(if fast > 2.0 { 0.6 } else { 0.08 }))
+    s.clock += dt
+    s.breath = be.core.frac(s.breath+dt*(0.23+0.52*s.effort))
+    let before = s.prone
+    s.low = be.core.movetowards(s.low,if input.crouch || input.crawl { 1.0 } else { 0.0 },dt*3.0)
+    s.prone = be.core.movetowards(s.prone,if input.crawl { 1.0 } else { 0.0 },dt*1.8)
+    let size = be.core.clamp(input.legs,0.6,1.5)
+    let direction = d.scale(1.0/be.core.max(d.length(),0.00001))
+    let forward = be.core.max(0.0,yaw(-s.yaw,direction).z)
+    let stride = size*be.core.lerp((1.12+0.34*s.speed/size)*(0.72+0.28*forward),0.92-0.32*s.prone,s.low)
+    let travel = d.length()/stride + be.core.abs(turn)/2.8
+    let moving = travel > dt*0.018
+    s.phase = be.core.frac(s.phase+travel)
+    let run = be.core.saturate((s.speed/size-1.7)/5.0)
+    let duty = be.core.clamp(0.84*size/stride,0.19,0.56)
+    let lead = direction.scale(stride*duty*0.47*be.core.saturate(s.speed/0.55))
+    s.weight += ((if moving { 1.0 } else { 0.0 })-s.weight)*blend
+    let supported = s.left.planted && s.right.planted
+    for i in 0..2u64 {
+        let sign: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let f = if i == 0 { s.left } else { s.right }
+        let offset = yaw(s.yaw,be.core.Vec3.new(sign*0.115,0.0,-0.04-0.46*s.prone).scale(size))
+        let target = be.core.Vec3.new(s.at.x,0.0,s.at.z).add(offset).add(lead)
+        let cycle = be.core.frac(s.phase+i.to_f32()*0.5+duty*0.5)
+        let u = if cycle < duty { 1.0 } else { (cycle-duty)/(1.0-duty) }
+        if !moving {
+            // After braking, recover the trailing foot once the other one bears weight.
+            if supported && (f.at.sub(target).length() > 0.12*size || be.core.abs(be.core.deltaangle(f.yaw,s.yaw)) > 0.35) {
+                f.planted = false
+                supported = false
+            }
+            u = if f.planted { 1.0 } else { be.core.min(1.0,f.last+dt*5.0) }
+        }
+        if moving && before == s.prone { target = target.add(direction.scale(stride*(1.0-duty)*(1.0-u))) }
+        if !reset && before != s.prone {
+            let mix = be.core.min(dt*12.0,1.0)
+            f.at = f.at.add(target.sub(f.at).scale(mix))
+            f.at.y = 0.065*be.core.sin(s.prone*be.core.PI)
+            f.yaw = s.yaw
+            f.planted = false
+            f.last = 0.0
+        } else {
+            swing(mut f,target,s.yaw,u,(0.085+0.25*run-0.055*s.prone)*size,reset)
+        }
+        if i == 0 { s.left = f } else { s.right = f }
+    }
+}
+
+pub fn State.base(s: State, g: be.life.Gaits, lib: be.anim.Library, legs: f32) -> be.anim.Pose {
+    g.pose_at(lib,s.speed/be.core.max(0.5,legs),s.phase,s.clock).stride(legs)
+}
+
+pub fn State.new() -> State { State {} }

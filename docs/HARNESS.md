@@ -17,7 +17,7 @@ everything held and 1 if not.
 | `at X Y Z` | Stands there |
 | `look YAW PITCH`, `turn D` | Looks that way, in degrees. Yaw 0 looks to -z, 90 to -x; a positive pitch looks down |
 | `go X Z [run]` | Walks straight to a point; fails if something is in the way for a second and a half |
-| `walk S [AHEAD] [SIDE]`, `run S`, `creep S` | Holds the keys for S seconds; ahead and side are from -1 to 1 |
+| `walk S [AHEAD] [SIDE]`, `jog S`, `run S`, `sprint S`, `creep S`, `crawl S` | Holds the keys for S seconds; ahead and side are from -1 to 1 |
 | `jump [AHEAD]`, `wait S` | |
 | `use` | E: the lift button looked at, or else the nearest door; a lift's door calls it |
 | `press NAME` | In a lift: the button of that floor. On a landing: `up` or `down` |
