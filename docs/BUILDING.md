@@ -1,6 +1,6 @@
 # Doors, windows and lifts in a place file
 
-See [Mission Hospital rooms](HOSPITAL.md) for fittings and lamp data.
+See [Mission Hospital rooms](HOSPITAL.md) for fittings and lamp data, and [rooftops](ROOFS.md) for the decks and plant rooms.
 
 A plan names rooms, walls, doors and windows ([the format](../engine/mind/place.blood)). `be.place` picks what each is by the
 rooms beside it and by whether it fits. Add a word to the line to choose another.
