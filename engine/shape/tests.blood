@@ -1,0 +1,142 @@
+namespace be.shape
+
+fn area(parts:[Patch]) -> f32 {
+    let a:f32 = 0.0
+    for t in parts {
+        let n = t.b.sub(t.a).cross(t.c.sub(t.a))
+        assert n.y>0.0
+        a += n.y*0.5
+    }
+    a
+}
+
+test "overlapping rectangles and a courtyard retain signed area" {
+    let a:Vec<Vec<be.core.Vec3>> = [rectangle(up(0.0),4.0,4.0)]
+    let b:Vec<Vec<be.core.Vec3>> = [rectangle(point(2.0,0.0),4.0,4.0)]
+    assert area(overlay(a,b,.Intersection)) == 8.0
+    assert area(overlay(a,b,.Union)) == 24.0
+    assert area(overlay(a,b,.Difference)) == 8.0
+    assert area(overlay(a,b,.Xor)) == 16.0
+    let rings = a
+    let hole = rectangle(up(0.0),2.0,2.0)
+    hole.reverse()
+    rings.push(hole)
+    assert area(overlay(rings,[],.Union)) == 12.0
+    let m = Model.new(0)
+    m.extrude(rings,0.0,2.0,STONE)
+    assert m.count()>16
+    for bnd in m.bounds { assert be.core.abs(bnd.at.x)>=0.99 || be.core.abs(bnd.at.z)>=0.99 }
+}
+
+test "stationing and corner mitres" {
+    let a = up(0.0)
+    let b = point(4.0,0.0)
+    let c = point(4.0,4.0)
+    let d = point(0.0,4.0)
+    let path = cubic(a,b,c,d,12)
+    assert path.len()==13 && path[12].z==4.0
+    let q = offset([a,b,c],1.0,false)
+    assert q[1].x==3.0 && q[1].z==1.0
+    assert be.core.abs(length(bend(a,0.0,12.0,1.5,24))-12.0)<0.001
+    assert be.core.abs(length(arc(a,1.0,0.0,be.core.PI,64))-be.core.PI)<0.001
+}
+
+test "a door leaves clear headroom and a hinge at the jamb" {
+    let m = Model.new(0)
+    m.wall(line(up(0.0),point(5.0,0.0)),3.0,0.2,[Opening {kind:.Door,from:2.0,width:1.0,sill:0.0,height:2.1}],WHITE,WOOD)
+    assert m.doors.len()==1 && m.doors[0].hinge.x==2.0 && m.doors[0].width==1.0
+    for b in m.bounds { assert b.at.y>=2.09 || be.core.abs(b.at.x-2.5)>b.size.x*0.5 }
+}
+
+test "roof ridges, dogleg and curved ramp" {
+    assert roof_height(.Hip,0.5,0.0,10.0,4.0)==1.0
+    assert roof_height(.Hip,0.0,1.0,10.0,4.0)==0.0
+    for kind in [Roof.Hip,.Barrel,.Groin,.Saddle,.Fold,.Gable,.Flat,.Catenary] {
+        let m = Model.new(1)
+        m.roof(up(3.0),10.0,4.0,1.5,kind,WHITE)
+        assert m.bounds.len()>0 && m.count()>8
+    }
+    let m = Model.new(0)
+    m.flight(arc(up(0.0),4.0,0.0,1.5,16),1.2,1.6,0)
+    assert be.core.abs(m.bounds[0].rise-0.1)<0.001
+    m.dogleg(up(0.0),1.1,3.2,10)
+    assert m.bounds.len()>40
+}
+
+test "line errors include comments and blanks" {
+    let m = Model.new(0)
+    let error:u64 = 0
+    m.read("# hi\n\nroof unknown 0,0 4 8 3 2") catch { Error {line,why} => { error=line; assert why.contains("roof") } }
+    assert error==3
+}
+
+test "all styles repeat, vary by seed and simplify" {
+    for style in STYLES {
+        let a = Model.new(0)
+        let b = Model.new(0)
+        let c = Model.new(0)
+        let mid = Model.new(1)
+        let far = Model.new(2)
+        let lot = Lot {width:14.0,depth:9.0,seed:4,slope:0.08}
+        a.build(style,lot)
+        b.build(style,lot)
+        mid.build(style,lot)
+        far.build(style,lot)
+        lot.seed=5
+        c.build(style,lot)
+        assert a.count()==b.count() && a.count()>mid.count() && mid.count()>far.count()
+        let differs = a.count()!=c.count()
+        for i in 0..a.count() {
+            let v = a.faces[i].a
+            assert v.p.sub(b.faces[i].a.p).length()==0.0
+            if !differs && v.p.sub(c.faces[i].a.p).length()>0.00001 { differs=true }
+            assert v.n.dot(v.n)>0.99 && a.faces[i].mat<16
+        }
+        assert differs && far.bounds.len()>0
+    }
+}
+
+test "the hospital survey supplies all 67 replacements" {
+    provide { std.sys.Host } {
+        let m = Model.new(2)
+        let (rest,n) = m.grounds(std.sys.Fs.read_text("assets/world/grounds.txt")?)?
+        assert n==67 && rest.contains("garage ") && !rest.contains("\nhouse ") && !rest.contains("\ncottage ")
+        assert m.doors.len()>=62 && m.count()>10000
+        let hall = Model.new(1)
+        hall.read(std.sys.Fs.read_text("assets/shapes/hall.txt")?)?
+        assert hall.count()>1000
+    }
+}
+
+test "grade sets the downhill foot and uphill foot independently" {
+    let m = Model.new(2)
+    m.foundation(Lot {width:10.0,depth:10.0,slope:0.2},4.0,true)
+    let low = false
+    let high = false
+    for b in m.bounds {
+        if b.size.y<1.0 { continue }
+        assert be.core.abs(b.at.y+b.at.z*0.2)<0.0001
+        assert be.core.abs(b.at.y+b.size.y-4.0)<0.0001
+        if b.at.y<0.0 { low=true }
+        if b.at.y>0.0 { high=true }
+    }
+    assert low && high
+}
+
+test "crossing diagonals split at their intersection" {
+    let bow:Vec<be.core.Vec3> = [point(0.0,0.0),point(4.0,4.0),point(0.0,4.0),point(4.0,0.0)]
+    assert area(overlay([bow],[],.Union))==8.0
+}
+
+test "rounded rails have distinct bevel normals and world aligned UVs" {
+    let m = Model.new(0)
+    m.sweep(line(up(2.0),xyz(4.0,2.0,0.0)),rounded(0.5,0.4,0.08,3),METAL)
+    let sloped = false
+    for f in m.faces {
+        let n = f.a.n
+        if be.core.abs(n.z)>0.2 && be.core.abs(n.y)>0.2 { sloped=true }
+        if n.y>0.99 { assert f.a.u==f.a.p.x && f.a.v==f.a.p.z }
+        assert f.b.p.sub(f.a.p).cross(f.c.p.sub(f.a.p)).dot(n)>0.0
+    }
+    assert sloped
+}

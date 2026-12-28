@@ -1,0 +1,162 @@
+namespace be.shape
+
+@derive(Copy,Eq)
+pub enum Light { Door, Plain, Arch, Round, Strip, Empty }
+@derive(Copy)
+pub struct Opening {
+    pub kind:Light
+    pub from:f32
+    pub width:f32
+    pub sill:f32
+    pub height:f32
+}
+
+pub fn length(path:[be.core.Vec3]) -> f32 {
+    let total:f32 = 0.0
+    for i in 1..path.len() { total += path[i].sub(path[i-1]).length() }
+    total
+}
+
+pub fn station(path:[be.core.Vec3],at:f32) -> be.core.Vec3 {
+    let rest = at
+    for i in 1..path.len() {
+        let d = path[i].sub(path[i-1]).length()
+        if d > 0.00001 && rest <= d { return mix(path[i-1],path[i],be.core.saturate(rest/d)) }
+        rest -= d
+    }
+    if path.is_empty() { up(0.0) } else { path[path.len()-1] }
+}
+
+/// A wall slice between two piecewise-linear height functions.
+fn Model.slice(mut m:Model,a:be.core.Vec3,b:be.core.Vec3,base:f32,end:f32,top:f32,finish:f32,w:f32,mat:u32) {
+    if top <= base && finish <= end { return }
+    let s = left(b.sub(a)).normalize().scale(w*0.5)
+    let p = a.add(up(base))
+    let q = b.add(up(end))
+    let r = b.add(up(finish))
+    let t = a.add(up(top))
+    m.quad(p.add(s),q.add(s),r.add(s),t.add(s),mat)
+    m.quad(q.sub(s),p.sub(s),t.sub(s),r.sub(s),mat)
+    m.quad(p.sub(s),q.sub(s),q.add(s),p.add(s),mat)
+    m.quad(r.sub(s),t.sub(s),t.add(s),r.add(s),mat)
+    m.quad(p.add(s),t.add(s),t.sub(s),p.sub(s),mat)
+    m.quad(q.sub(s),r.sub(s),r.add(s),q.add(s),mat)
+    m.hit(p,q,w,(top-base+finish-end)*0.5,mat)
+}
+
+priv fn Opening.range(o:Opening,t:f32) -> (f32,f32) {
+    let y = o.sill+o.height
+    let x = t*2.0-1.0
+    let curve = std.f32.sqrt(be.core.max(0.0,1.0-x*x))
+    if o.kind == .Arch || o.kind == .Empty { return (o.sill,y-be.core.min(o.height,o.width*0.5)*(1.0-curve)) }
+    if o.kind == .Round { return (o.sill+o.height*0.5*(1.0-curve),y-o.height*0.5*(1.0-curve)) }
+    (o.sill,y)
+}
+
+/// Openings use chainage along the centre line. Split at path vertices too, so
+/// an opening spanning a bend keeps its reveal all the way round.
+pub fn Model.wall(mut m:Model,path:[be.core.Vec3],h:f32,w:f32,holes:[Opening],mat:u32,frame:u32) {
+    let total = length(path)
+    let cuts:Vec<f32> = [0.0]
+    let dist:f32 = 0.0
+    for i in 1..path.len() {
+        dist += path[i].sub(path[i-1]).length()
+        cuts.push(dist)
+    }
+    for o in holes {
+        let round = o.kind == .Arch || o.kind == .Round || o.kind == .Empty
+        let n = if round { m.steps()/2 } else { 1 }
+        for j in 0..=n {
+            let f = j.to_f32()/n.to_f32()
+            cuts.push(o.from+o.width*(if round { 0.5-0.5*be.core.cos(f*be.core.PI) } else { f }))
+        }
+        let a = station(path,o.from)
+        let b = station(path,o.from+o.width)
+        let d = b.sub(a)
+        if o.kind == .Door { m.doors.push(Socket { hinge:a,heading:be.core.atan2(d.z,d.x),width:d.length() }) }
+        if o.kind != .Round && o.kind != .Empty && m.lod < 2 {
+            let height = o.range(0.0).1-o.sill
+            let t = d.normalize().scale(0.035)
+            for p in [a,b] { m.beam(p.sub(t).add(up(o.sill)),p.add(t).add(up(o.sill)),w+0.04,height,frame) }
+            if o.kind != .Door && m.lod == 0 {
+                let mid = mix(a,b,0.5).add(up(o.sill))
+                m.beam(mid.sub(t.scale(0.5)),mid.add(t.scale(0.5)),0.08,o.height,frame)
+            }
+        }
+    }
+    cuts.sort_by({ a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    for k in 1..cuts.len() {
+        let l = cuts[k-1]
+        let r = cuts[k]
+        if r-l < 0.00001 || l < 0.0 || r > total+0.001 { continue }
+        let a = station(path,l)
+        let b = station(path,r)
+        let gap = false
+        for o in holes {
+            if (l+r)*0.5 < o.from || (l+r)*0.5 > o.from+o.width { continue }
+            gap = true
+            let (lo,hi) = o.range((l-o.from)/o.width)
+            let (end,top) = o.range((r-o.from)/o.width)
+            m.slice(a,b,0.0,0.0,lo,end,w,mat)
+            m.slice(a,b,hi,top,h,h,w,mat)
+            if o.kind != .Door && o.kind != .Empty { m.slice(a,b,lo,end,hi,top,0.018,GLASS) }
+            if m.lod < 2 {
+                m.beam(a.add(up(hi)),b.add(up(top)),w+0.045,0.075,frame)
+                if o.sill > 0.0 { m.beam(a.add(up(lo-0.065)),b.add(up(end-0.065)),w+0.14,0.065,frame) }
+            }
+            break
+        }
+        if !gap { m.beam(a,b,w,h,mat) }
+    }
+}
+
+/// 50 mm face, as in the Schueco FWS 50 family.
+pub fn Model.curtain(mut m:Model,path:[be.core.Vec3],h:f32,bay:f32) {
+    let n = std.num.max(1,be.core.ceil(length(path)/be.core.max(bay,0.1)).to_u64())
+    for k in 1..path.len() {
+        let a = path[k-1]
+        let b = path[k]
+        m.beam(a,b,0.06,h,GLASS)
+        m.beam(a,b,0.16,0.48,PANEL)
+        if m.lod == 0 { m.beam(a.add(up(h-0.54)),b.add(up(h-0.54)),0.15,0.05,METAL) }
+    }
+    if m.lod == 2 { return }
+    let long = length(path)
+    for k in 0..=n {
+        let at = long*k.to_f32()/n.to_f32()
+        let p = station(path,at)
+        let t = station(path,at+0.02).sub(station(path,at-0.02)).normalize().scale(0.025)
+        m.beam(p.sub(t),p.add(t),0.21,h,METAL)
+    }
+}
+
+pub fn Model.shade(mut m:Model,path:[be.core.Vec3],h:f32,rows:u64) {
+    for j in 0..rows {
+        let y = up(h*(j.to_f32()+0.5)/rows.to_f32())
+        for k in 1..path.len() { m.beam(path[k-1].add(y),path[k].add(y),0.65,0.075,WHITE) }
+    }
+}
+
+pub fn Model.screen(mut m:Model,a:be.core.Vec3,b:be.core.Vec3,h:f32,mat:u32) {
+    let nx = std.num.max(1,(b.sub(a).length()/0.36).to_u64())
+    let ny = std.num.max(1,(h/0.36).to_u64())
+    let dy = h/ny.to_f32()
+    if m.lod == 2 { m.beam(a,b,0.1,h,mat)
+        return }
+    let s = b.sub(a).normalize().scale(0.036)
+    for i in 0..=nx {
+        let p = mix(a,b,i.to_f32()/nx.to_f32())
+        m.beam(p.sub(s),p.add(s),0.14,h,mat)
+    }
+    for j in 0..=ny {
+        let y = up(j.to_f32()*dy)
+        m.beam(a.add(y),b.add(y),0.14,0.065,mat)
+        if j == ny || m.lod > 0 { continue }
+        for i in 0..nx {
+            let p = mix(a,b,i.to_f32()/nx.to_f32()).add(y)
+            let q = mix(a,b,(i+1).to_f32()/nx.to_f32()).add(y)
+            if (i+j)%2 == 0 { m.beam(p,q.add(up(dy)),0.13,0.045,mat) }
+            else { m.beam(q,p.add(up(dy)),0.13,0.045,mat) }
+        }
+    }
+}

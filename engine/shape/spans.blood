@@ -1,0 +1,148 @@
+namespace be.shape
+
+@derive(Copy,Eq)
+pub enum Roof { Hip, Gable, Tiled, Flat, Saddle, Barrel, Groin, Catenary, Fold }
+
+/// Normalised coordinates run from -1 to 1. For a rectangular straight
+/// skeleton the first inward wavefront to arrive comes from the nearest edge.
+pub fn roof_height(kind:Roof,x:f32,z:f32,w:f32,d:f32) -> f32 {
+    let a = be.core.abs(x)
+    let b = be.core.abs(z)
+    match kind {
+        .Hip | .Tiled => be.core.min((1.0-a)*w,(1.0-b)*d)/be.core.min(w,d)
+        .Gable => 1.0-b
+        .Flat => 0.0
+        .Saddle => x*z
+        .Barrel => std.f32.sqrt(be.core.max(0.0,1.0-b*b))
+        .Groin => std.f32.sqrt(be.core.max(0.0,1.0-be.core.min(a*a,b*b)))
+        .Catenary => (be.core.exp(1.5)+be.core.exp(-1.5)-be.core.exp(1.5*z)-be.core.exp(-1.5*z))/(be.core.exp(1.5)+be.core.exp(-1.5)-2.0)
+        .Fold => be.core.abs(2.0*be.core.frac((z+1.0)*2.0)-1.0)
+    }
+}
+
+fn Model.plate(mut m:Model,a:be.core.Vec3,b:be.core.Vec3,c:be.core.Vec3,d:be.core.Vec3,h:f32,mat:u32) {
+    let y = up(h)
+    m.quad(a,b,c,d,mat)
+    m.quad(d.sub(y),c.sub(y),b.sub(y),a.sub(y),mat)
+    for edge in [(a,b),(b,c),(c,d),(d,a)] {
+        m.quad(edge.0,edge.0.sub(y),edge.1.sub(y),edge.1,mat)
+    }
+    // Orient the proxy along the steeper gradient, including triangular hips.
+    if be.core.abs(a.y+b.y-c.y-d.y) >= be.core.abs(a.y+d.y-b.y-c.y) {
+        m.hit(mix(a,b,0.5).sub(y),mix(c,d,0.5).sub(y),point(b.x-a.x,b.z-a.z).length(),h,mat)
+    } else {
+        let width = (point(d.x-a.x,d.z-a.z).length()+point(c.x-b.x,c.z-b.z).length())*0.5
+        m.hit(mix(a,d,0.5).sub(y),mix(b,c,0.5).sub(y),width,h,mat)
+    }
+}
+
+pub fn Model.roof(mut m:Model,c:be.core.Vec3,w:f32,d:f32,rise:f32,kind:Roof,mat:u32) {
+    if w <= 0.0 || d <= 0.0 { return }
+    if kind == .Flat {
+        m.box(c.sub(up(0.16)),w,0.16,d,mat)
+        let rim = rectangle(c,w,d)
+        for k in 0..4u64 {
+            let a = rim[k]
+            let b = rim[(k+1)%4]
+            m.beam(a,b,0.18,0.54,mat)
+            if m.lod < 2 { m.beam(a.add(up(0.54)),b.add(up(0.54)),0.26,0.05,METAL) }
+        }
+        return
+    }
+    if kind == .Hip || kind == .Tiled || kind == .Gable {
+        let ring = rectangle(c,w,d)
+        let r = if kind == .Gable { 0.0 } else { be.core.min(w,d)*0.5 }
+        let ridge = rectangle(c.add(up(rise)),w-2.0*r,if kind == .Gable { 0.0 } else { d-2.0*r })
+        for k in 0..4u64 {
+            let j = (k+1)%4
+            let a = ring[k]
+            let b = ring[j]
+            let p = ridge[k]
+            let q = ridge[j]
+            m.plate(a,p,q,b,0.13,mat)
+            if m.lod < 2 {
+                m.beam(a,p,0.14,0.07,mat)
+                m.beam(a.sub(up(0.17)),b.sub(up(0.17)),0.13,0.12,TRIM)
+            }
+            if kind == .Tiled && m.lod == 0 {
+                let n = std.num.max(1,(r/0.29).to_u64())
+                for i in 1..n {
+                    let t = i.to_f32()/n.to_f32()
+                    m.beam(mix(a,p,t),mix(b,q,t),0.065,0.032,mat)
+                }
+            }
+        }
+        return
+    }
+    let n = m.steps()
+    let nx = if kind == .Barrel || kind == .Catenary || kind == .Fold { 1 } else { n }
+    for i in 0..nx {
+        for j in 0..n {
+            let corners:Vec<be.core.Vec3> = []
+            for pair in [(i,j),(i,j+1),(i+1,j+1),(i+1,j)] {
+                let x = pair.0.to_f32()*2.0/nx.to_f32()-1.0
+                let z = pair.1.to_f32()*2.0/n.to_f32()-1.0
+                corners.push(c.add(be.core.Vec3.new(x*w*0.5,rise*roof_height(kind,x,z,w,d),z*d*0.5)))
+            }
+            m.plate(corners[0],corners[1],corners[2],corners[3],0.13,mat)
+        }
+    }
+}
+
+pub fn Model.rail(mut m:Model,path:[be.core.Vec3],height:f32,mat:u32) {
+    if path.len() < 2 { return }
+    let profile = rounded(0.065,0.055,0.024,if m.lod == 0 { 2 } else { 0 })
+    let top:Vec<be.core.Vec3> = []
+    for p in path { top.push(p.add(up(height-0.055))) }
+    m.sweep(top,profile,mat)
+    let len = length(path)
+    let n = std.num.max(1,be.core.ceil(len/1.15).to_u64())
+    for i in 0..=n { m.box(station(path,len*i.to_f32()/n.to_f32()),0.048,height,0.048,mat) }
+    if m.lod < 2 {
+        for j in 1..path.len() {
+            let y = up(0.085)
+            m.beam(path[j-1].add(y),path[j].add(y),0.021,height-0.16,GLASS)
+        }
+    }
+}
+
+pub fn Model.balcony(mut m:Model,path:[be.core.Vec3],depth:f32) {
+    let lip = rounded(depth,0.22,0.045,if m.lod == 0 { 3 } else if m.lod == 1 { 1 } else { 0 })
+    m.sweep(path,lip,WHITE)
+    let outer = offset(path,depth*0.5-0.07,false)
+    for i in 0..outer.len() { outer[i] = outer[i].add(up(0.22)) }
+    m.rail(outer,1.08,METAL)
+}
+
+/// Chainage is horizontal. A zero tread count produces a continuous ramp.
+pub fn Model.flight(mut m:Model,path:[be.core.Vec3],width:f32,rise:f32,treads:u64) {
+    if path.len() < 2 { return }
+    let n = if treads == 0 { path.len()-1 } else { treads }
+    let len = length(path)
+    let centre:Vec<be.core.Vec3> = []
+    for i in 0..=n {
+        let t = i.to_f32()/n.to_f32()
+        let p = if treads == 0 { path[i] } else { station(path,len*t) }
+        centre.push(p.add(up(t*rise)))
+    }
+    let a = offset(centre,width*0.5,false)
+    let b = offset(centre,-width*0.5,false)
+    for i in 1..=n {
+        let step = if treads == 0 { 0.0 } else { rise/n.to_f32() }
+        let p = a[i-1].add(up(step))
+        let q = b[i-1].add(up(step))
+        m.plate(q,p,a[i],b[i],0.17+be.core.abs(step),CEMENT)
+        if treads > 0 && m.lod == 0 { m.beam(p,q,0.044,0.009,TRIM) }
+    }
+    m.rail(a,0.94,METAL)
+    m.rail(b,0.94,METAL)
+}
+
+pub fn Model.dogleg(mut m:Model,c:be.core.Vec3,width:f32,rise:f32,steps:u64) {
+    let d = point(0.3*steps.to_f32(),0.0)
+    let side = point(0.0,width*0.5+0.06)
+    let y = up(rise*0.5)
+    m.flight(line(c.sub(side),c.sub(side).add(d)),width,rise*0.5,steps)
+    m.box(c.add(d).add(y).add(point(width*0.5,0.0)).sub(up(0.2)),width,0.2,2.0*width+0.12,CEMENT)
+    m.flight(line(c.add(d).add(side).add(y),c.add(side).add(y)),width,rise*0.5,steps)
+}

@@ -1,0 +1,74 @@
+namespace shape_demo
+
+fn export_model(m:be.shape.Model,path:str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let obj = std.bytes.Bytes.new()
+    obj.push_str("mtllib rio.mtl\n")
+    let last:u32 = 99
+    for f in m.faces {
+        if last != f.mat {
+            last = f.mat
+            obj.push_str("usemtl ${be.shape.MATERIALS[last.to_u64()]}\n")
+        }
+        for v in [f.a,f.b,f.c] {
+            obj.push_str("v ${v.p.x} ${v.p.y} ${v.p.z}\nvt ${v.u} ${v.v}\nvn ${v.n.x} ${v.n.y} ${v.n.z}\n")
+        }
+        obj.push_str("f -3/-3/-3 -2/-2/-2 -1/-1/-1\n")
+    }
+    std.sys.Fs.write("$path.obj",obj.into_vec())?
+    std.sys.Fs.write("$path.png",picture(m))?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs,std.sys.Stdio,std.sys.Env } fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    let out = if args.len()>0 { args[0].clone() } else { "out/shapes" }
+    std.sys.Fs.make_dir_all(out)?
+    let palette = std.bytes.Bytes.new()
+    for i in 0..16u64 {
+        let c = colour(i.to_u32()).scale(1.0/255.0)
+        palette.push_str("newmtl ${be.shape.MATERIALS[i]}\nKd ${c.x} ${c.y} ${c.z}\n")
+    }
+    std.sys.Fs.write("$out/rio.mtl",palette.into_vec())?
+    let custom = args.len()>1
+    let file = if custom { args[1].clone() } else { "assets/shapes/rio.txt" }
+    let campus = file == "--grounds"
+    let source = std.sys.Fs.read_text(if campus { "assets/world/grounds.txt" } else { file })?
+    if campus {
+        let m = be.shape.Model.new(2)
+        let start = std.perf.now_ns()
+        let (rest,n) = m.grounds(source) catch { be.shape.Error {line,why} => {
+            std.sys.Stdio.eprintln("grounds:$line: $why")
+            return 1
+        } }
+        let us = (std.perf.now_ns()-start)/1000
+        std.sys.Stdio.write_out("$n sites, ${m.count()} triangles, ${m.bounds.len()} bounds, $us us, ${rest.len()} bytes retained\n")?
+        let solid = solid_of(m)
+        let blocks = blocks_of(m)
+        std.sys.Stdio.write_out("place mesh has ${solid.runs.len()} runs and ${solid.indices.len()} indices, ${blocks.len()} walk blocks\n")?
+        roofs(mut m,rest) catch { be.mind.PlaceError {line,why} => {
+            std.sys.Stdio.eprintln("grounds:$line: $why")
+            return 1
+        } }
+        export_model(m,"$out/grounds")?
+        return 0
+    }
+    let jobs:Vec<str> = []
+    if custom { jobs.push(source.clone()) } else {
+        for raw in source.lines() { if !be.shape.tokens(raw).is_empty() { jobs.push(raw.clone()) } }
+    }
+    for job in jobs {
+        let name = if custom { "scene" } else { be.shape.tokens(job)[1].clone() }
+        for lod in 0..3u64 {
+            let m = be.shape.Model.new(lod.to_u32())
+            let start = std.perf.now_ns()
+            m.read(job) catch { be.shape.Error {line,why} => {
+                std.sys.Stdio.eprintln("$file:$line: $why")
+                return 1
+            } }
+            let us = (std.perf.now_ns()-start)/1000
+            std.sys.Stdio.write_out("$name $lod ${m.count()} $us\n")?
+            if m.count()==0 { std.sys.Stdio.eprintln("empty model"); return 1 }
+            if lod == 0 { export_model(m,"$out/$name")? }
+        }
+    }
+    0
+}

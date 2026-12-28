@@ -1,0 +1,125 @@
+namespace be.shape
+
+pub fn point(x:f32,z:f32) -> be.core.Vec3 { be.core.Vec3.new(x,0.0,z) }
+pub fn up(y:f32) -> be.core.Vec3 { be.core.Vec3.new(0.0,y,0.0) }
+pub fn axis(a:f32) -> be.core.Vec3 { point(be.core.cos(a),be.core.sin(a)) }
+pub fn left(d:be.core.Vec3) -> be.core.Vec3 { point(-d.z,d.x) }
+pub fn mix(a:be.core.Vec3,b:be.core.Vec3,t:f32) -> be.core.Vec3 { a.add(b.sub(a).scale(t)) }
+pub fn line(a:be.core.Vec3,b:be.core.Vec3) -> Vec<be.core.Vec3> { [a,b] }
+
+pub fn arc(c:be.core.Vec3,r:f32,start:f32,angle:f32,n:u64) -> Vec<be.core.Vec3> {
+    let out:Vec<be.core.Vec3> = []
+    let steps = std.num.max(n,1)
+    for i in 0..=steps { out.push(c.add(axis(start+angle*i.to_f32()/steps.to_f32()).scale(r))) }
+    out
+}
+
+pub fn cubic(a:be.core.Vec3,b:be.core.Vec3,c:be.core.Vec3,d:be.core.Vec3,n:u64) -> Vec<be.core.Vec3> {
+    let out:Vec<be.core.Vec3> = []
+    let steps = std.num.max(n,1)
+    for i in 0..=steps {
+        let t = i.to_f32()/steps.to_f32()
+        let mid = mix(b,c,t)
+        out.push(mix(mix(mix(a,b,t),mid,t),mix(mid,mix(c,d,t),t),t))
+    }
+    out
+}
+
+/// Euler spiral by midpoint quadrature. Heading varies quadratically with chainage.
+pub fn bend(a:be.core.Vec3,heading:f32,length:f32,turn:f32,n:u64) -> Vec<be.core.Vec3> {
+    let out = [a]
+    for i in 0..n {
+        let t = (i.to_f32()+0.5)/n.to_f32()
+        let p = out[i].add(axis(heading+turn*t*t).scale(length/n.to_f32()))
+        out.push(p)
+    }
+    out
+}
+
+pub fn offset(path:[be.core.Vec3],amount:f32,closed:bool) -> Vec<be.core.Vec3> {
+    let out:Vec<be.core.Vec3> = []
+    let n = path.len()
+    for i in 0..n {
+        let p = path[i]
+        let a = left(p.sub(path[(i+n-1)%n])).normalize()
+        let b = left(path[(i+1)%n].sub(p)).normalize()
+        if !closed && i == 0 { a = b }
+        if !closed && i+1 == n { b = a }
+        let den = 1.0+a.dot(b)
+        if den < 0.125 {
+            out.push(p.add(a.scale(amount)))
+            out.push(p.add(b.scale(amount)))
+        } else { out.push(p.add(a.add(b).scale(amount/den))) }
+    }
+    out
+}
+
+@derive(Copy,Eq)
+pub enum Op { Union, Intersection, Difference, Xor }
+@derive(Copy)
+pub struct Patch { pub a:be.core.Vec3, pub b:be.core.Vec3, pub c:be.core.Vec3 }
+@derive(Copy)
+priv struct Edge { a:be.core.Vec3, b:be.core.Vec3, second:bool }
+
+priv fn Edge.z(e:Edge,x:f32) -> f32 {
+    e.a.z+(e.b.z-e.a.z)*((x-e.a.x)/(e.b.x-e.a.x))
+}
+
+priv fn edges(rings:[Vec<be.core.Vec3>],second:bool,mut all:Vec<Edge>,mut cuts:Vec<f32>) {
+    for ring in rings {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i+1)%ring.len()]
+            cuts.push(a.x)
+            if a.x != b.x { all.push(Edge { a:if a.x < b.x { a } else { b }, b:if a.x < b.x { b } else { a },second }) }
+        }
+    }
+}
+
+/// Even-odd in each operand. Between consecutive vertex and crossing events
+/// the active edges cannot exchange order, so every filled span is a trapezoid.
+pub fn overlay(a:[Vec<be.core.Vec3>],b:[Vec<be.core.Vec3>],op:Op) -> Vec<Patch> {
+    let all:Vec<Edge> = []
+    let cuts:Vec<f32> = []
+    let out:Vec<Patch> = []
+    edges(a,false,mut all,mut cuts)
+    edges(b,true,mut all,mut cuts)
+    for i in 0..all.len() {
+        let e = all[i]
+        for j in 0..i {
+            let f = all[j]
+            let l = be.core.max(e.a.x,f.a.x)
+            let r = be.core.min(e.b.x,f.b.x)
+            if l >= r { continue }
+            let s = e.z(l)-f.z(l)
+            let t = e.z(r)-f.z(r)
+            if s*t < 0.0 { cuts.push(l+(r-l)*s/(s-t)) }
+        }
+    }
+    cuts.sort_by({ x,y => if x < y { .Less } else if x > y { .Greater } else { .Equal } })
+    for i in 1..cuts.len() {
+        let l = cuts[i-1]
+        let r = cuts[i]
+        if r-l < 0.000001 { continue }
+        let x = (l+r)*0.5
+        let active:Vec<Edge> = []
+        for e in all { if e.a.x <= l && e.b.x >= r { active.push(e) } }
+        active.sort_by({ e,f => if e.z(x) < f.z(x) { .Less } else if e.z(x) > f.z(x) { .Greater } else { .Equal } })
+        let u = false
+        let v = false
+        for k in 1..active.len() {
+            let e = active[k-1]
+            let f = active[k]
+            if e.second { v = !v } else { u = !u }
+            let keep = match op { .Union => u || v, .Intersection => u && v, .Difference => u && !v, .Xor => u != v }
+            if !keep { continue }
+            let p = point(l,e.z(l))
+            let q = point(l,f.z(l))
+            let s = point(r,f.z(r))
+            let t = point(r,e.z(r))
+            if q.z > p.z { out.push(Patch { a:p,b:q,c:s }) }
+            if s.z > t.z { out.push(Patch { a:p,b:s,c:t }) }
+        }
+    }
+    out
+}

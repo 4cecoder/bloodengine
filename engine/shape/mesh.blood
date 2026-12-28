@@ -1,0 +1,193 @@
+namespace be.shape
+
+pub const MATERIALS:[str;16] = ["Plaster","Concrete","Glass","Metal","Terracotta","Wood","Brick","Trim","Mosaic","Leaf","Stone","Panel","Yellow","Red","Grass","Screen"]
+pub const WHITE:u32 = 0
+pub const CEMENT:u32 = 1
+pub const GLASS:u32 = 2
+pub const METAL:u32 = 3
+pub const TILE:u32 = 4
+pub const WOOD:u32 = 5
+pub const BRICK:u32 = 6
+pub const TRIM:u32 = 7
+pub const BLUE:u32 = 8
+pub const LEAF:u32 = 9
+pub const STONE:u32 = 10
+pub const PANEL:u32 = 11
+pub const GOLD:u32 = 12
+pub const RED:u32 = 13
+pub const GRASS:u32 = 14
+pub const DARK:u32 = 15
+
+@derive(Copy)
+pub struct Vertex { pub p:be.core.Vec3, pub n:be.core.Vec3, pub u:f32, pub v:f32 }
+pub struct Face { pub a:Vertex, pub b:Vertex, pub c:Vertex, pub mat:u32 }
+/// Foot centre and signed rise match be.place.Block.
+@derive(Copy)
+pub struct Bound { pub at:be.core.Vec3, pub size:be.core.Vec3, pub turn:f32, pub rise:f32, pub mat:u32 }
+@derive(Copy)
+pub struct Socket { pub hinge:be.core.Vec3, pub heading:f32, pub width:f32 }
+pub struct Model {
+    pub lod:u32
+    pub faces:Vec<Face>
+    pub bounds:Vec<Bound>
+    pub doors:Vec<Socket>
+}
+
+pub fn Model.new(lod:u32) -> Model { Model { lod:std.num.min(lod,2),faces:[],bounds:[],doors:[] } }
+pub fn Model.steps(m:Model) -> u64 { match m.lod { 0 => 32, 1 => 16, _ => 8 } }
+pub fn Model.count(m:Model) -> u64 { m.faces.len() }
+
+priv fn vertex(p:be.core.Vec3,n:be.core.Vec3,flat:be.core.Vec3) -> Vertex {
+    let floor = be.core.abs(flat.y) > 0.7
+    Vertex { p,n,u:if floor || be.core.abs(flat.z) >= be.core.abs(flat.x) { p.x } else { p.z },v:if floor { p.z } else { p.y } }
+}
+
+fn Model.tri(mut m:Model,a:be.core.Vec3,b:be.core.Vec3,c:be.core.Vec3,mat:u32) {
+    let n = b.sub(a).cross(c.sub(a))
+    if n.dot(n) < 1.0e-16 { return }
+    let d = n.normalize()
+    m.faces.push(Face { a:vertex(a,d,d),b:vertex(b,d,d),c:vertex(c,d,d),mat })
+}
+
+fn Model.quad(mut m:Model,a:be.core.Vec3,b:be.core.Vec3,c:be.core.Vec3,d:be.core.Vec3,mat:u32) {
+    m.tri(a,b,c,mat)
+    m.tri(a,c,d,mat)
+}
+
+fn Model.hit(mut m:Model,a:be.core.Vec3,b:be.core.Vec3,width:f32,h:f32,mat:u32) {
+    let d = b.sub(a)
+    let len = point(d.x,d.z).length()
+    if len < 0.00001 || width <= 0.0 || h <= 0.0 { return }
+    m.bounds.push(Bound { at:mix(a,b,0.5),size:be.core.Vec3.new(len,h,width),turn:be.core.atan2(d.z,d.x),rise:d.y,mat })
+}
+
+/// The two endpoints lie on the underside. Sides stay vertical even on a grade.
+pub fn Model.beam(mut m:Model,a:be.core.Vec3,b:be.core.Vec3,w:f32,h:f32,mat:u32) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let s = left(b.sub(a)).normalize().scale(w*0.5)
+    if s.dot(s) == 0.0 { return }
+    let y = up(h)
+    let p = a.sub(s)
+    let q = a.add(s)
+    let r = b.add(s)
+    let t = b.sub(s)
+    m.quad(p,t,r,q,mat)
+    m.quad(p.add(y),q.add(y),r.add(y),t.add(y),mat)
+    m.quad(p,p.add(y),t.add(y),t,mat)
+    m.quad(r,r.add(y),q.add(y),q,mat)
+    m.quad(q,q.add(y),p.add(y),p,mat)
+    m.quad(t,t.add(y),r.add(y),r,mat)
+    m.hit(a,b,w,h,mat)
+}
+
+pub fn Model.box(mut m:Model,c:be.core.Vec3,w:f32,h:f32,d:f32,mat:u32) {
+    let x = point(w*0.5,0.0)
+    m.beam(c.sub(x),c.add(x),d,h,mat)
+}
+
+pub fn rectangle(c:be.core.Vec3,w:f32,d:f32) -> Vec<be.core.Vec3> {
+    let x = w*0.5
+    let z = d*0.5
+    [c.add(point(-x,-z)),c.add(point(x,-z)),c.add(point(x,z)),c.add(point(-x,z))]
+}
+
+/// Corresponding vertices, CCW in plan as x,z. A ring does not repeat its start.
+pub fn Model.loft(mut m:Model,low:[be.core.Vec3],high:[be.core.Vec3],mat:u32) {
+    if low.len() != high.len() { return }
+    for i in 0..low.len() {
+        let j = (i+1)%low.len()
+        m.quad(low[i],high[i],high[j],low[j],mat)
+        let a = mix(low[i],high[i],0.5)
+        let b = mix(low[j],high[j],0.5)
+        let h = be.core.abs(high[i].y-low[i].y)
+        m.hit(a.sub(up(h*0.5)),b.sub(up(h*0.5)),0.12,h,mat)
+    }
+}
+
+/// First ring CCW, holes clockwise. Caps use even-odd fill.
+pub fn Model.extrude(mut m:Model,rings:[Vec<be.core.Vec3>],y:f32,h:f32,mat:u32) {
+    for p in overlay(rings,[],.Union) {
+        m.tri(p.a.add(up(y)),p.c.add(up(y)),p.b.add(up(y)),mat)
+        m.tri(p.a.add(up(y+h)),p.b.add(up(y+h)),p.c.add(up(y+h)),mat)
+        // Narrow strips cover the cap without bridging a courtyard.
+        let n = std.num.max(1,be.core.ceil((p.c.x-p.a.x)/0.35).to_u64())
+        for i in 0..n {
+            let t = (i.to_f32()+0.5)/n.to_f32()
+            let a = mix(p.a,p.c,t)
+            let b = if p.a.x == p.b.x { mix(p.b,p.c,t) } else { mix(p.a,p.b,t) }
+            m.hit(a.add(up(y)),b.add(up(y)),(p.c.x-p.a.x)/n.to_f32(),h,mat)
+        }
+    }
+    for ring in rings {
+        for i in 0..ring.len() {
+            let a = ring[i].add(up(y))
+            let b = ring[(i+1)%ring.len()].add(up(y))
+            m.quad(a,a.add(up(h)),b.add(up(h)),b,mat)
+        }
+    }
+}
+
+/// A closed profile in (lateral distance, height), transported in vertical planes.
+pub fn Model.sweep(mut m:Model,path:[be.core.Vec3],profile:[be.core.Vec3],mat:u32) {
+    if path.len() < 2 || profile.len() < 3 { return }
+    let sides:Vec<be.core.Vec3> = []
+    for i in 0..path.len() {
+        let a = left(path[i].sub(path[if i == 0 { 0 } else { i-1 }])).normalize()
+        let b = left(path[std.num.min(i+1,path.len()-1)].sub(path[i])).normalize()
+        sides.push(a.add(b).scale(1.0/be.core.max(0.25,1.0+a.dot(b))))
+    }
+    let lo = profile[0]
+    let hi = lo
+    for p in profile {
+        lo = point(be.core.min(lo.x,p.x),be.core.min(lo.z,p.z))
+        hi = point(be.core.max(hi.x,p.x),be.core.max(hi.z,p.z))
+    }
+    let prev:Vec<be.core.Vec3> = []
+    for i in 0..path.len() {
+        let ring:Vec<be.core.Vec3> = []
+        for p in profile { ring.push(path[i].add(sides[i].scale(p.x)).add(up(p.z))) }
+        if i > 0 {
+            for k in 0..profile.len() {
+                let j = (k+1)%profile.len()
+                m.quad(prev[k],ring[k],ring[j],prev[j],mat)
+            }
+            let mid = (lo.x+hi.x)*0.5
+            m.hit(path[i-1].add(sides[i-1].scale(mid)).add(up(lo.z)),path[i].add(sides[i].scale(mid)).add(up(lo.z)),hi.x-lo.x,hi.z-lo.z,mat)
+        }
+        if i == 0 || i+1 == path.len() {
+            for k in 2..ring.len() {
+                if i == 0 { m.tri(ring[0],ring[k-1],ring[k],mat) }
+                else { m.tri(ring[0],ring[k],ring[k-1],mat) }
+            }
+        }
+        prev = ring
+    }
+}
+
+pub fn rounded(w:f32,h:f32,r:f32,n:u64) -> Vec<be.core.Vec3> {
+    let out:Vec<be.core.Vec3> = []
+    let radius = be.core.min(r,0.5*be.core.min(w,h))
+    if radius <= 0.0 || n == 0 { return rectangle(point(0.0,h*0.5),w,h) }
+    for k in 0..4u64 {
+        let c = point((w*0.5-radius)*(if k == 0 || k == 3 { 1.0 } else { -1.0 }),if k < 2 { h-radius } else { radius })
+        for p in arc(c,radius,k.to_f32()*be.core.PI*0.5,be.core.PI*0.5,n) { out.push(p) }
+    }
+    out
+}
+
+/// Radius and relative elevation pairs, traced from bottom to top.
+pub fn Model.revolve(mut m:Model,c:be.core.Vec3,profile:[be.core.Vec3],mat:u32) {
+    let n = m.steps()
+    for k in 1..profile.len() {
+        let a = profile[k-1]
+        let b = profile[k]
+        for i in 0..n {
+            let p = axis(i.to_f32()*2.0*be.core.PI/n.to_f32())
+            let q = axis(((i+1)%n).to_f32()*2.0*be.core.PI/n.to_f32())
+            m.quad(c.add(p.scale(a.x)).add(up(a.z)),c.add(p.scale(b.x)).add(up(b.z)),c.add(q.scale(b.x)).add(up(b.z)),c.add(q.scale(a.x)).add(up(a.z)),mat)
+        }
+        let r = be.core.max(a.x,b.x)
+        let base = c.add(up(be.core.min(a.z,b.z)))
+        m.hit(base.sub(point(r,0.0)),base.add(point(r,0.0)),r*2.0,be.core.max(0.02,be.core.abs(a.z-b.z)),mat)
+    }
+}
