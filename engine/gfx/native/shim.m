@@ -236,6 +236,48 @@ static id<MTLCommandBuffer> cb;
 static id<MTLRenderCommandEncoder> enc;
 static id<CAMetalDrawable> drawable;
 
+// ---- per-pass timing (`bg_timing`): each pass gets a command buffer of its own, committed and waited for, so its time is its own.
+// Slower than a normal frame in all, so only for measuring. Times are summed by label over a frame, then over frames.
+#define MAXLAB 40
+#define MAXFRAMES 1024
+static int timing, nlab, nframes;
+static char label[32];
+static char lab_name[MAXLAB][32];
+static double lab_cur[MAXLAB], lab_sum[MAXLAB], frame_total[MAXFRAMES], lab_frame[MAXLAB][MAXFRAMES];
+static void time_add(const char *name, double ms) {
+    int i = 0;
+    while (i < nlab && strcmp(lab_name[i], name)) i++;
+    if (i == nlab) { if (nlab == MAXLAB) return; strlcpy(lab_name[nlab++], name, 32); }
+    lab_cur[i] += ms;
+}
+// Commits what has been encoded and waits, adding its time under `name`.
+static void time_commit(const char *name) {
+    dispatch_semaphore_t s = inflight;
+    __block double ms = 0;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { ms = (c.GPUEndTime - c.GPUStartTime) * 1000.0; dispatch_semaphore_signal(s); }];
+    [cb commit]; [cb waitUntilCompleted]; cb = nil;
+    time_add(name, ms);
+}
+void bg_timing(int on) { timing = on; nlab = 0; nframes = 0; memset(lab_cur, 0, sizeof lab_cur); memset(lab_sum, 0, sizeof lab_sum); memset(lab_frame, 0, sizeof lab_frame); }
+void bg_label(const unsigned char *name) { strlcpy(label, (const char *)name, sizeof label); }
+static int cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+// Text: one line a label with its mean milliseconds a frame and its quickest tenth, then the same for the frame's total.
+int bg_report(char *out, int n) {
+    char *p = out; int left = n;
+    double all = 0;
+    out[0] = 0;
+    for (int i = 0; i < nlab && nframes; i++) {
+        double t[MAXFRAMES]; memcpy(t, lab_frame[i], nframes * sizeof(double)); qsort(t, nframes, sizeof(double), cmp_d);
+        int w = snprintf(p, left, "%s mean %.2f quickest-tenth %.2f\n", lab_name[i], lab_sum[i] / nframes, t[nframes / 10]);
+        if (w < 0 || w >= left) break; p += w; left -= w; all += lab_sum[i] / nframes;
+    }
+    if (nframes) {
+        double t[MAXFRAMES]; memcpy(t, frame_total, nframes * sizeof(double)); qsort(t, nframes, sizeof(double), cmp_d);
+        snprintf(p, left, "total mean %.2f quickest-tenth %.2f middle %.2f\n", all, t[nframes / 10], t[nframes / 2]);
+    }
+    return (int)strlen(out);
+}
+
 static void commit_wait(void) {
     if (cb) { [cb commit]; [cb waitUntilCompleted]; cb = nil; }
 }
@@ -272,6 +314,7 @@ int bg_mipmaps(int ix) {
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
     [bl generateMipmapsForTexture:t.tex];
     [bl endEncoding];
+    if (timing) time_commit("mips");
     return 1;
 }
 
@@ -382,6 +425,7 @@ int bg_pass_begin(int color, int resolve, int depth, const float *clear, int fla
     }
     enc = [cb renderCommandEncoderWithDescriptor:rp];
     if (!enc) { fail(@"could not begin a pass"); return 0; }
+    if (timing && !label[0]) strlcpy(label, "unnamed", sizeof label);
     [enc setFrontFacingWinding:MTLWindingCounterClockwise];
     return 1;
 }
@@ -418,7 +462,11 @@ void bg_draw(int index, int first, int count) {
     if (index) [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32 indexBuffer:slot(index) indexBufferOffset:first * 4];
     else [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count];
 }
-void bg_pass_end(void) { if (enc) { [enc endEncoding]; enc = nil; } }
+void bg_pass_end(void) {
+    if (!enc) return;
+    [enc endEncoding]; enc = nil;
+    if (timing && cb) { time_commit(label); label[0] = 0; }
+}
 
 // Ends the frame: shows the window's picture, or (offscreen) waits for the GPU.
 void bg_present(void) {
@@ -434,6 +482,17 @@ void bg_present(void) {
 
 void bg_finish(void) {
     if (enc) bg_pass_end();
+    if (timing && !cb) {
+        double sum = 0;
+        for (int i = 0; i < nlab; i++) sum += lab_cur[i];
+        if (sum == 0) return;  // a second finish with nothing drawn in between
+        if (nframes == MAXFRAMES) return;
+        for (int i = 0; i < nlab; i++) { lab_sum[i] += lab_cur[i]; lab_frame[i][nframes] = lab_cur[i]; lab_cur[i] = 0; }
+        frame_total[nframes++] = sum;
+        gpu_ms_last = sum;
+        frame_no++;
+        return;
+    }
     if (!cb) return;
     dispatch_semaphore_t s = inflight;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { gpu_ms_last = (c.GPUEndTime - c.GPUStartTime) * 1000.0; dispatch_semaphore_signal(s); }];
