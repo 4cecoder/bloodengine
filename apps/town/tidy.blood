@@ -1,0 +1,163 @@
+namespace town
+
+// The street survey maps one real bridge as several ways: a carriageway each way, a pavement of its own beside the road. Where ways of
+// decks run together over each other's width, that is one bridge, and it is designed once: parallel carriageways merge into one wider
+// deck, and a pavement beside a road deck is the road deck's own. Rules, not patches: see docs/BRIDGES.md.
+
+@derive(Copy)
+priv struct Near { d: f32, x: f32, z: f32, y: f32, dot: f32 }
+
+/// The point on a way's line nearest to x, z: how far, where, the road height there and how the line runs there against (ux, uz).
+priv fn nearest_on(w: be.land.Way, x: f32, z: f32, ux: f32, uz: f32) -> Near {
+    let best = Near { d: 1.0e9, x: 0.0, z: 0.0, y: 0.0, dot: 0.0 }
+    for i in 0..w.pts.len() - 1 {
+        let ax = w.pts[i].0
+        let az = w.pts[i].1
+        let ex = w.pts[i + 1].0 - ax
+        let ez = w.pts[i + 1].1 - az
+        let len = be.core.max(std.f32.sqrt(ex * ex + ez * ez), 1.0e-4)
+        let u = be.core.clamp(((x - ax) * ex + (z - az) * ez) / (len * len), 0.0, 1.0)
+        let px = ax + ex * u
+        let pz = az + ez * u
+        let d = std.f32.sqrt((px - x) * (px - x) + (pz - z) * (pz - z))
+        if d < best.d { best = Near { d, x: px, z: pz, y: be.core.lerp(w.ys[i], w.ys[i + 1], u), dot: (ex * ux + ez * uz) / len } }
+    }
+    best
+}
+
+/// The two decks' half widths over their railings added: how far apart their lines are when they touch.
+priv fn halves(a: be.land.Way, b: be.land.Way) -> f32 {
+    a.width * 0.5 + (if a.width < 3.0 { 2.4 } else { 1.7 }) + b.width * 0.5 + (if b.width < 3.0 { 2.4 } else { 1.7 })
+}
+
+priv fn length_of(w: be.land.Way) -> f32 {
+    let t: f32 = 0.0
+    for i in 0..w.pts.len() - 1 { t += std.f32.sqrt((w.pts[i + 1].0 - w.pts[i].0) * (w.pts[i + 1].0 - w.pts[i].0) + (w.pts[i + 1].1 - w.pts[i].1) * (w.pts[i + 1].1 - w.pts[i].1)) }
+    t
+}
+
+priv fn on_foot(w: be.land.Way) -> bool { w.role == .Foot || w.role == .Cycle }
+
+/// How much of the shorter way lies over the longer's width and runs along it: the share, the mean distance between the lines, and the
+/// mean difference in road height.
+priv fn together(a: be.land.Way, b: be.land.Way) -> (f32, f32, f32) {
+    let n: u64 = 0
+    let hit: u64 = 0
+    let sd: f32 = 0.0
+    let sy: f32 = 0.0
+    for i in 0..a.pts.len() - 1 {
+        let ex = a.pts[i + 1].0 - a.pts[i].0
+        let ez = a.pts[i + 1].1 - a.pts[i].1
+        let len = be.core.max(std.f32.sqrt(ex * ex + ez * ez), 1.0e-4)
+        let steps = std.num.max(1, (len / 4.0).to_u64())
+        for k in 0..steps {
+            let u = (k.to_f32() + 0.5) / steps.to_f32()
+            let x = a.pts[i].0 + ex * u
+            let z = a.pts[i].1 + ez * u
+            let h = nearest_on(b, x, z, ex / len, ez / len)
+            n += 1
+            if h.d < halves(a, b) && be.core.abs(h.dot) > 0.9 {
+                hit += 1
+                sd += h.d
+                sy += be.core.abs(be.core.lerp(a.ys[i], a.ys[i + 1], u) - h.y)
+            }
+        }
+    }
+    if hit == 0 { return (0.0, 0.0, 0.0) }
+    (hit.to_f32() / n.to_f32(), sd / hit.to_f32(), sy / hit.to_f32())
+}
+
+/// Merges `b` into `a`: a's line moved to the middle between the two where they run together, as wide as both together.
+priv fn merged(a: be.land.Way, b: be.land.Way, apart: f32) -> be.land.Way {
+    let out = a.clone()
+    for i in 0..a.pts.len() {
+        let j = std.num.min(i + 1, a.pts.len() - 1)
+        let i0 = if i == j { i - 1 } else { i }
+        let ex = a.pts[j].0 - a.pts[i0].0
+        let ez = a.pts[j].1 - a.pts[i0].1
+        let len = be.core.max(std.f32.sqrt(ex * ex + ez * ez), 1.0e-4)
+        let h = nearest_on(b, a.pts[i].0, a.pts[i].1, ex / len, ez / len)
+        if h.d < halves(a, b) && be.core.abs(h.dot) > 0.9 {
+            out.pts[i] = ((a.pts[i].0 + h.x) * 0.5, (a.pts[i].1 + h.z) * 0.5)
+            out.ys[i] = be.core.max(a.ys[i], h.y)
+        }
+    }
+    out.width = apart + (a.width + b.width) * 0.5
+    // The merged deck is what the heavier of the two is.
+    if b.role == .Arterial || b.role == .Ramp { out.role = b.role }
+    out
+}
+
+/// The ways, with parallel decks merged into one and pavements joined to their roads. Returns how many of each were done.
+pub fn tidy_ways(ways: [be.land.Way]) -> (Vec<be.land.Way>, u64, u64) {
+    let out: Vec<be.land.Way> = []
+    for w in ways { out.push(w.clone()) }
+    let gone: Vec<bool> = Vec.filled(out.len(), false)
+    let joined: u64 = 0
+    let merges: u64 = 0
+    for _ in 0..4 {
+        let changed = false
+        for i in 0..out.len() {
+            if gone[i] || out[i].bore || out[i].pts.len() < 2 { continue }
+            for j in (i + 1)..out.len() {
+                if gone[j] || out[j].bore || out[j].pts.len() < 2 || gone[i] { continue }
+                let short_i = length_of(out[i]) <= length_of(out[j])
+                let (s, l) = if short_i { (i, j) } else { (j, i) }
+                let (share, apart, dy) = together(out[s], out[l])
+                // Only ways of nearly the same extent, side by side the whole way: a part of one beside the other is a different thing.
+                if share < 0.9 || dy > 1.5 || length_of(out[l]) > 1.3 * length_of(out[s]) + 8.0 { continue }
+                if on_foot(out[i]) != on_foot(out[j]) {
+                    // A pavement beside the road: the road's own, if it is within a footway's width of its edge.
+                    let walk = if on_foot(out[i]) { i } else { j }
+                    let road = if walk == i { j } else { i }
+                    if apart < out[road].width * 0.5 + 6.0 { gone[walk] = true; joined += 1; changed = true }
+                } else if on_foot(out[i]) == on_foot(out[j]) {
+                    out[l] = merged(out[l], out[s], apart)
+                    gone[s] = true
+                    merges += 1
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+    let kept: Vec<be.land.Way> = []
+    for i in 0..out.len() { if !gone[i] { kept.push(out[i].clone()) } }
+    (kept, merges, joined)
+}
+
+/// Raises the road height of ways where a deck crosses over another with too little headroom (or at its own height on another layer):
+/// the way's own line gets a point there with the height asked, and the points near it are at least as high.
+pub fn lift_ways(mut ways: Vec<be.land.Way>, fixes: [(u64, f32, f32, f32)]) {
+    for (id, x, z, y) in fixes {
+        for w in mut ways {
+            if w.id != id || w.pts.len() < 2 { continue }
+            let at: u64 = 0
+            let best: f32 = 1.0e9
+            for i in 0..w.pts.len() - 1 {
+                let ex = w.pts[i + 1].0 - w.pts[i].0
+                let ez = w.pts[i + 1].1 - w.pts[i].1
+                let len2 = be.core.max(ex * ex + ez * ez, 1.0e-4)
+                let u = be.core.clamp(((x - w.pts[i].0) * ex + (z - w.pts[i].1) * ez) / len2, 0.0, 1.0)
+                let d = std.f32.sqrt((w.pts[i].0 + ex * u - x) * (w.pts[i].0 + ex * u - x) + (w.pts[i].1 + ez * u - z) * (w.pts[i].1 + ez * u - z))
+                if d < best { best = d; at = i }
+            }
+            // Only where the way's own line crosses: not on the ramp the solver adds beyond its end.
+            if best > 4.0 { continue }
+            for i in 0..w.pts.len() {
+                let d = std.f32.sqrt((w.pts[i].0 - x) * (w.pts[i].0 - x) + (w.pts[i].1 - z) * (w.pts[i].1 - z))
+                if d < 12.0 { w.ys[i] = be.core.max(w.ys[i], y) }
+            }
+            let np = (x, z)
+            let pts: Vec<(f32, f32)> = []
+            let ys: Vec<f32> = []
+            for i in 0..w.pts.len() {
+                pts.push(w.pts[i])
+                ys.push(w.ys[i])
+                if i == at { pts.push(np); ys.push(y) }
+            }
+            w.pts = pts
+            w.ys = ys
+        }
+    }
+}

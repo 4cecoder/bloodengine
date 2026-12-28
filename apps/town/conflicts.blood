@@ -1,0 +1,230 @@
+namespace town
+
+// The conflicts between decks: every pair that crosses or runs together, and every deck against what it passes through. It reads the
+// designed bridges and says, by rule, what is wrong: decks at one height, too little headroom, doubled decks that are one bridge,
+// a pavement bridged on its own beside its road, piers standing in another deck, a deck through a building.
+// See docs/BRIDGES.md; run it with `blood test -k "town.the decks"`.
+
+struct Conflicts {
+    same_height: Count = Count { name: "1  decks that cross do not meet at one height" }
+    headroom: Count = Count { name: "2  headroom: 5.0 m over a road, 2.5 m over a path (the upper deck's depth too)" }
+    doubled: Count = Count { name: "3  no doubled decks: parallel ways that are one bridge" }
+    pavement: Count = Count { name: "4  no pavement bridged on its own beside its road bridge" }
+    pier: Count = Count { name: "5  no pier stands on another deck" }
+    building: Count = Count { name: "6  no deck passes through a building" }
+    bridges: u64 = 0
+    /// For each crossing that needs its upper deck raised: the upper deck's way, where, and the road height it must have there.
+    fixes: Vec<(u64, f32, f32, f32)> = []
+}
+
+fn Conflicts.text(c: Conflicts) -> str {
+    let out = "bridges ${c.bridges}\n"
+    out.push(c.same_height.text())
+    out.push(c.headroom.text())
+    out.push(c.doubled.text())
+    out.push(c.pavement.text())
+    out.push(c.pier.text())
+    out.push(c.building.text())
+    out
+}
+
+priv const PAIR_CELL: f32 = 16.0
+priv const PAIR_SIDE: u64 = 800
+
+priv fn pair_cell(v: f32) -> u64 { be.core.clamp(be.core.floor(v / PAIR_CELL) + 400.0, 0.0, 799.0).to_u64() }
+
+/// What a bridge needs clear under its underside over what lies under it.
+priv fn clearance_over(lower: be.land.Bridge) -> f32 {
+    let r = lower.role.rules()
+    if lower.role == .Foot || lower.role == .Cycle { r.under_path } else { r.under_road }
+}
+
+priv fn is_walk(b: be.land.Bridge) -> bool { b.role == .Foot || b.role == .Cycle }
+
+/// Parcels of the city as rings in world metres with the levels' height: what a deck must not pass through.
+struct Block { xs: Vec<f32> = [], zs: Vec<f32> = [], base: f32 = 0.0, top: f32 = 0.0, x0: f32 = 0.0, x1: f32 = 0.0, z0: f32 = 0.0, z1: f32 = 0.0 }
+
+fn read_blocks(map: be.land.Terrain, b: [u8]) -> Vec<Block> {
+    let out: Vec<Block> = []
+    if b.len() < 14 || city_word(b, 0) != 0x334f4952 { return out }
+    let i: u64 = 4
+    while i + 9 <= b.len() {
+        let style = b[i + 4]
+        let levels = b[i + 5].to_u64()
+        let n = b[i + 6].to_u64()
+        let count = short_city(b, i + 7)
+        i += 9
+        if levels == 0 || n < 3 || b.len() - i < n * 8 + count * 10 { break }
+        let k = Block { x0: 1.0e9, x1: -1.0e9, z0: 1.0e9, z1: -1.0e9, base: 1.0e9, top: -1.0e9 }
+        for _ in 0..n {
+            let x = metres(b, i)
+            let z = metres(b, i + 4)
+            k.xs.push(x)
+            k.zs.push(z)
+            k.x0 = be.core.min(k.x0, x)
+            k.x1 = be.core.max(k.x1, x)
+            k.z0 = be.core.min(k.z0, z)
+            k.z1 = be.core.max(k.z1, z)
+            let h = map.height(x, z)
+            k.base = be.core.min(k.base, h)
+            k.top = be.core.max(k.top, h)
+            i += 8
+        }
+        let storey: f32 = match style { 5 => 8.5, 4 => 7.5, 2 => 3.85, 3 => 2.85, _ => 3.1 }
+        k.top = k.top + storey * levels.to_f32()
+        i += count * 10
+        out.push(k)
+    }
+    out
+}
+
+priv fn Block.holds(k: Block, x: f32, z: f32) -> bool {
+    if x < k.x0 || x > k.x1 || z < k.z0 || z > k.z1 { return false }
+    let inside = false
+    let n = k.xs.len()
+    let j = n - 1
+    for i in 0..n {
+        if (k.zs[i] > z) != (k.zs[j] > z) && x < (k.xs[j] - k.xs[i]) * (z - k.zs[i]) / (k.zs[j] - k.zs[i]) + k.xs[i] { inside = !inside }
+        j = i
+    }
+    inside
+}
+
+/// All the conflicts of the map's bridges. `blocks` are the city's parcels.
+fn find_conflicts(map: be.land.Terrain, blocks: [Block]) -> Conflicts {
+    let c = Conflicts {}
+    let bs = map.bridges
+    c.bridges = bs.len()
+    let grid: Vec<Vec<(u64, u64)>> = Vec.filled(PAIR_SIDE * PAIR_SIDE, [])
+    for k in 0..bs.len() {
+        let b = bs[k]
+        for i in b.from..=b.to { grid[pair_cell(b.z[i]) * PAIR_SIDE + pair_cell(b.x[i])].push((k, i)) }
+    }
+    // Pairs of bridges, with what is learnt of them where their decks overlap in plan.
+    let seen: Vec<(u64, u64)> = []
+    for k in 0..bs.len() {
+        let a = bs[k]
+        let near: Vec<u64> = []
+        let cross_dy: Map<u64, f32> = Map.new()
+        let cross_at: Map<u64, (f32, f32, f32)> = Map.new()
+        let run_dy: Map<u64, f32> = Map.new()
+        let run_n: Map<u64, u64> = Map.new()
+        let where_: Map<u64, (f32, f32)> = Map.new()
+        for i in a.from..=a.to {
+            let (ax, az) = a.along(i)
+            for gz in (pair_cell(a.z[i]) - 1)..=(pair_cell(a.z[i]) + 1) {
+                for gx in (pair_cell(a.x[i]) - 1)..=(pair_cell(a.x[i]) + 1) {
+                    for (m, j) in grid[gz * PAIR_SIDE + gx] {
+                        if m <= k { continue }
+                        let b = bs[m]
+                        let d = distance(a.x[i] - b.x[j], a.z[i] - b.z[j])
+                        if d > a.half + b.half { continue }
+                        let (bx, bz) = b.along(j)
+                        let dot = be.core.abs(ax * bx + az * bz)
+                        let dy = a.y[i] - b.y[j]
+                        if !near.contains(m) { near.push(m) }
+                        where_.insert(m, (a.x[i], a.z[i]))
+                        // Where one deck ends against the other's side or end it is a junction, not a crossing over.
+                        let ends = i < a.from + 4 || i + 4 > a.to || j < b.from + 4 || j + 4 > b.to
+                        if dot < 0.8 {
+                            if ends { continue }
+                            let best = cross_dy.get(m) ?? 1.0e9
+                            if be.core.abs(dy) < be.core.abs(best) { cross_dy.insert(m, dy); cross_at.insert(m, (a.x[i], a.z[i], a.y[i])) }
+                        } else if d < 0.9 * (a.half + b.half) {
+                            run_n.insert(m, (run_n.get(m) ?? 0) + 1)
+                            let best = run_dy.get(m) ?? 1.0e9
+                            if be.core.abs(dy) < be.core.abs(best) { run_dy.insert(m, dy) }
+                        }
+                    }
+                }
+            }
+        }
+        for m in near {
+            let b = bs[m]
+            let (px, pz) = where_.get(m) ?? (0.0, 0.0)
+            let who = "ways ${a.way} (${a.role.name()}, layer ${a.layer}) and ${b.way} (${b.role.name()}, layer ${b.layer}) at ${px.to_i32()},${pz.to_i32()}"
+            if (try cross_dy.get(m)).ok() is .Some(dy) {
+                // The upper deck is the one on the higher layer, or where the layers agree the one that is higher.
+                let a_up = if a.layer != b.layer { a.layer > b.layer } else { dy >= 0.0 }
+                let upper = if a_up { a } else { b }
+                let lower = if a_up { b } else { a }
+                let gap = if a_up { dy } else { -dy }
+                let need = clearance_over(lower) + upper.depth
+                let (cx, cz, ya) = (try cross_at.get(m)).ok() ?? (px, pz, 0.0)
+                if a.layer != b.layer {
+                    c.same_height.note(be.core.abs(dy) < 0.4, 0.4 - be.core.abs(dy), "$who: ${dy} m apart")
+                } else {
+                    // The same layer at one height is a junction of two ways, not a conflict.
+                    c.same_height.note(false, 0.0, "")
+                }
+                // Two ways of one layer at one height join; every other pair must keep its headroom.
+                let junction = a.layer == b.layer && be.core.abs(dy) < 0.4
+                let short = gap < need && !junction
+                c.headroom.note(short, need - gap, "$who: ${gap} m between road surfaces, needs $need")
+                // Two ways of one layer that cross a long way apart in height are a map error, not something to lift over: listed only.
+                if short && (a.layer != b.layer || need - gap <= 3.0) {
+                    let lower_y = if a_up { ya - dy } else { ya }
+                    c.fixes.push((upper.way, cx, cz, lower_y + need + 0.3))
+                }
+            }
+            if (try run_n.get(m)).ok() is .Some(n) {
+                if n >= 5 {
+                    let dy = run_dy.get(m) ?? 0.0
+                    let one_walk = is_walk(a) != is_walk(b)
+                    let together = be.core.abs(dy) < 1.0
+                    if one_walk { c.pavement.note(together, 1.0 - be.core.abs(dy), "$who: run together over ${n * 2} m") } else { c.doubled.note(together, 1.0 - be.core.abs(dy), "$who: run together over ${n * 2} m") }
+                }
+            }
+        }
+    }
+    // Piers standing on another deck.
+    for k in 0..bs.len() {
+        let a = bs[k]
+        for s in a.piers {
+            let q = std.num.min((s / 2.0).to_u64(), a.x.len() - 1)
+            let hit = false
+            let note = ""
+            for gz in (pair_cell(a.z[q]) - 1)..=(pair_cell(a.z[q]) + 1) {
+                for gx in (pair_cell(a.x[q]) - 1)..=(pair_cell(a.x[q]) + 1) {
+                    for (m, j) in grid[gz * PAIR_SIDE + gx] {
+                        if m == k { continue }
+                        let b = bs[m]
+                        if distance(a.x[q] - b.x[j], a.z[q] - b.z[j]) < b.half + a.role.rules().pier && b.y[j] < a.y[q] - a.depth + 0.5 && b.y[j] > a.ground[q] + 0.5 {
+                            hit = true
+                            note = "bridge of way ${a.way} has a pier at ${a.x[q].to_i32()},${a.z[q].to_i32()} on the deck of way ${b.way}"
+                        }
+                    }
+                }
+            }
+            c.pier.note(hit, 1.0, note)
+        }
+    }
+    // Decks through buildings: a parcel with a structure of a deck over its ground, at a height between its foot and its roof.
+    let through = through_decks(map, blocks)
+    for q in 0..blocks.len() {
+        c.building.note(through[q], 1.0, "a building of ${blocks[q].base} to ${blocks[q].top} m at ${blocks[q].x0.to_i32()},${blocks[q].z0.to_i32()} has a deck through it")
+    }
+    c
+}
+
+/// For each parcel whether a deck's structure passes through it: some point inside it, on a grid of three metres, where a deck stands
+/// at a height between the foot and the roof.
+fn through_decks(map: be.land.Terrain, blocks: [Block]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for k in blocks {
+        let hit = false
+        let x = k.x0
+        while x <= k.x1 && !hit {
+            let z = k.z0
+            while z <= k.z1 && !hit {
+                if k.holds(x, z) && map.road_on(x, z) is .Some(r) {
+                    if r.structure && r.top > k.base + 1.0 && r.top < k.top - 1.0 { hit = true }
+                }
+                z += 3.0
+            }
+            x += 3.0
+        }
+        out.push(hit)
+    }
+    out
+}

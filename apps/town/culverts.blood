@@ -35,7 +35,7 @@ priv fn twin_of(n: be.traffic.Network, ei: u64) -> Option<u64> {
 }
 
 /// Ways for every stretch of the network's roads that is over water with no designed bridge carrying it. `first` numbers them.
-pub fn water_ways(map: be.land.Terrain, n: be.traffic.Network, first: u64) -> Vec<be.land.Way> {
+pub fn water_ways(map: be.land.Terrain, n: be.traffic.Network, first: u64, survey: [be.land.Way]) -> Vec<be.land.Way> {
     let out: Vec<be.land.Way> = []
     let next = first
     for ei in 0..n.edges.len() {
@@ -57,7 +57,9 @@ pub fn water_ways(map: be.land.Terrain, n: be.traffic.Network, first: u64) -> Ve
             let al = ds * i.to_f32()
             let x = pa.x + e.dx * al + e.dz * centre
             let z = pa.z + e.dz * al - e.dx * centre
-            if !(wet_at(map, x, z) && map.road_on(x, z) is .None) { i += 1; continue }
+            // Wet, and no deck over it already, on the line or a lane's width to either side.
+            let free = map.road_on(x, z) is .None && map.road_on(x + e.dz * (width * 0.5), z - e.dx * (width * 0.5)) is .None && map.road_on(x - e.dz * (width * 0.5), z + e.dx * (width * 0.5)) is .None
+            if !(wet_at(map, x, z) && free) { i += 1; continue }
             // The run of wet stations from here, then a few dry ones on each bank.
             let j = i
             while j < steps {
@@ -69,7 +71,7 @@ pub fn water_ways(map: be.land.Terrain, n: be.traffic.Network, first: u64) -> Ve
             }
             let lo = if i > 3 { i - 3 } else { 0 }
             let hi = std.num.min(j + 3, steps)
-            let w = be.land.Way { id: next, bore: false, width, low: true }
+            let w = be.land.Way { id: next, bore: false, width, low: true, role: be.land.classify(be.land.Facts { width: 3.3 * (e.lanes + lanes2).to_f32(), lanes: e.lanes + lanes2, one: e.one, limit: e.limit, avenue: e.avenue }) }
             next += 1
             for k in lo..=hi {
                 let a = ds * k.to_f32()
@@ -102,6 +104,10 @@ pub fn water_ways(map: be.land.Terrain, n: be.traffic.Network, first: u64) -> Ve
                 }
                 w.ys.push(y)
             }
+            // Running along a deck of the survey's, over its width: that is the same bridge (its other carriageway), not one of ours.
+            let doubled = false
+            for sw in survey { if !sw.bore && sw.pts.len() > 1 && together(w.clone(), sw.clone()).0 > 0.25 { doubled = true } }
+            if doubled { next -= 1; i = hi + 1; continue }
             // A gully deeper than a culvert's headwall is the survey's business (and a viaduct's): no deck of ours there.
             let floor = y0
             for k in 0..w.pts.len() { floor = be.core.min(floor, map.height(w.pts[k].0, w.pts[k].1)) }
@@ -119,11 +125,13 @@ const SPOIL: f32 = 0.5
 /// The bridges of the map: those of the street survey, and a deck for every stretch of the network over water that the survey missed.
 /// A deck of ours that comes out other than the street's height (because the water or a neighbour's deck forces it) is left out, and the
 /// rest solved again. Returns all the ways designed.
-pub fn design_bridges(mut map: be.land.Terrain, n: be.traffic.Network, survey: str) -> Vec<be.land.Way> {
-    let ways = be.land.read_ways(survey)
-    let streets = street_roads(n)
+pub fn design_bridges(mut map: be.land.Terrain, n: be.traffic.Network, survey: str, trails: str) -> Vec<be.land.Way> {
+    let first = be.land.read_ways(survey)
+    assign_roles(mut first, n, trails)
+    let (ways, _, _) = tidy_ways(first.view_of())
+    let streets = street_roads(n, ways.view_of())
     map.use_ways(ways.clone(), streets.clone())
-    let more = water_ways(map, n, 9000000000)
+    let more = water_ways(map, n, 9000000000, ways.view_of())
     let fresh = true
     for _ in 0..3 {
         if more.is_empty() { break }
@@ -147,7 +155,7 @@ pub fn design_bridges(mut map: be.land.Terrain, n: be.traffic.Network, survey: s
                 let dx = w.pts[k + 1].0 - w.pts[k].0
                 let dz = w.pts[k + 1].1 - w.pts[k].1
                 let l = be.core.max(std.f32.sqrt(dx * dx + dz * dz), 1.0e-4)
-                if streets.hit(w.pts[k].0, w.pts[k].1, dx / l, dz / l, 2.5) { worst = 99.0 }
+                if streets.hit(w.pts[k].0, w.pts[k].1, dx / l, dz / l, 2.5, false) { worst = 99.0 }
             }
             if worst <= SPOIL { kept.push(w.clone()) }
         }
@@ -156,6 +164,16 @@ pub fn design_bridges(mut map: be.land.Terrain, n: be.traffic.Network, survey: s
         fresh = false
     }
     for w in more { ways.push(w.clone()) }
-    if !fresh { map.use_ways(ways.clone(), streets.clone()) }
-    ways
+    // The decks of the network's own are tidied with the survey's: a carriageway each way is one bridge.
+    let (all, _, _) = tidy_ways(ways.view_of())
+    streets = street_roads(n, all.view_of())
+    map.use_ways(all.clone(), streets.clone())
+    // Where one deck crosses over another with too little room between (or at the same height on another layer), the upper is raised.
+    for _ in 0..3 {
+        let found = find_conflicts(map, [])
+        if found.fixes.is_empty() { break }
+        lift_ways(mut all, found.fixes.view_of())
+        map.use_ways(all.clone(), streets.clone())
+    }
+    all
 }
