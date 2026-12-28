@@ -36,6 +36,18 @@ Not decided yet: how carrying things works. A suggestion that needs no screen: y
 pockets, a belt and a bag, each with room for so much. Open the bag and the things themselves are in it, to look through and
 take out. Weight shows in how someone walks. NPCs carry the same way, and people can see what you hold.
 
+
+## The order of work
+
+1. **Looks real, and runs at sixty pictures a second with a fifth of the card free.** Judged against photographs of Rio at three
+   distances: across a street, at arm's length, and close up (skin, hair, cloth, leaves, bark, grass, water). Colours are measured,
+   not guessed. Crowds of hundreds. Streets, bridges, wires, signs and signals as they are there.
+2. **Water by kind.** River, canal, lagoon, sea, beach, pool and puddle each know what they are, and have their own flow, colour,
+   bed, banks and growth: Rio's rivers run brown over boulders in the hills and grey between concrete walls in the city; its
+   lagoons are green and still, with mangrove; its sea is clear green over sand and dark blue beyond.
+3. **Then the game and its physics:** glass that cracks and falls by how it was hit, things that break, bullets, vehicles and bodies
+   at the level of Arma and of the best open worlds.
+
 ## First playable: a small map with a hospital
 
 One street with a few homes and a shop, and a small hospital you can walk all through: waiting room, triage, treatment rooms,
