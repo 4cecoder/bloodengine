@@ -1,0 +1,106 @@
+namespace be.land
+
+test "the fixed campus, beach, shelf road and reservoir have separate elevations" {
+    provide { std.sys.Host } {
+        let t = load(std.sys.Fs.read("assets/world/land.bin")?)?
+        assert t.height(0.0,0.0) == 5.0
+        assert t.height(2681.0,-2329.0) == 80.0
+        assert t.normal(2681.0,-2329.0).y == 1.0
+        assert t.height(0.0,1000.0) < -4.0
+        let route: Vec<(f32,f32)> = [(2323.0,-2764.0),(2410.0,-2630.0),(2450.0,-2390.0),(2470.0,-2250.0),(2520.0,-2190.0),(2570.0,-2205.0),(2620.0,-2280.0)]
+        for i in 1..route.len() {
+            let (x,z) = route[i-1]
+            let (a,b) = route[i]
+            let d = be.core.Vec3 { x: a-x, y: 0.0, z: b-z }.length()
+            let prev = t.height(x,z)
+            for j in 1..=d.to_u64() {
+                let u = j.to_f32()/d
+                let h = t.height(be.core.lerp(x,a,u),be.core.lerp(z,b,u))
+                assert be.core.abs(h-prev) < 0.11
+                prev = h
+            }
+        }
+        let pipes = t.network()
+        assert pipes[0].inlet.at.y > 350.0
+        assert pipes[4].inlet.pressure(80.0) > 470.0
+        assert pipes[4].inlet.pressure(130.0) == 0.0
+        assert pipes[9].outlet.at.y < -35.0
+        assert t.surface(3360.0,-5490.0) is .Some(_)
+        assert t.flood(405.0,-522.0,20.0) == 0.0
+        assert t.flood(405.0,-522.0,90.0) > 0.1
+        assert t.stand(2681.0,-2329.0) is .None
+        assert Ground.Sand.intake() > Ground.Soil.intake()
+    }
+}
+
+test "all reaches drain, downstream areas grow and bridges have headroom" {
+    provide { std.sys.Host } {
+        let t = load(std.sys.Fs.read("assets/world/land.bin")?)?
+        assert t.reaches > 20000 && t.spans > 100
+        let areas: Map<u64,f32> = Map.new()
+        for i in 0..t.reaches {
+            let r = t.reach(i)
+            assert r.from.y > r.to.y
+            assert r.outlet.y <= 0.0
+            assert r.flow(0.0) == 0.0 && r.flow(20.0) > r.flow(10.0)
+            areas.insert(cell(r.from.x,r.from.z),r.area_m2)
+        }
+        for i in 0..t.reaches {
+            let r = t.reach(i)
+            if r.to.y > 0.0 { assert areas.get(cell(r.to.x,r.to.z))? > r.area_m2 }
+        }
+        for i in 0..t.spans {
+            let s = t.span(i)
+            if !s.tunnel { assert s.deck >= be.core.max(0.0,be.core.max(s.a.y,s.b.y))+3.99 }
+            assert t.crossing(i).indices.len() >= 144
+        }
+    }
+}
+
+test "clipmap edges pair up inside the survey and triangles face up" {
+    provide { std.sys.Host } {
+        let t = load(std.sys.Fs.read("assets/world/land.bin")?)?
+        for budget in [8192u64,16384,65536] {
+            let m = t.tiles(2681.0,-2329.0,budget)
+            assert m.indices.len() > 3000 && m.indices.len() <= budget*3
+            assert m.normals.len() == m.positions.len()
+            let edges: Set<u64> = Set.new()
+            for i in 0..(m.indices.len()/3) {
+                let a = m.positions[m.indices[3*i].to_u64()]
+                let b = m.positions[m.indices[3*i+1].to_u64()]
+                let c = m.positions[m.indices[3*i+2].to_u64()]
+                assert b.sub(a).cross(c.sub(a)).y > 0.0
+                for (p,q) in [(a,b),(b,c),(c,a)] {
+                    if be.core.abs(p.x)<5990.0 && be.core.abs(p.z)<5990.0 && be.core.abs(q.x)<5990.0 && be.core.abs(q.z)<5990.0 {
+                        assert edges.insert(cell(p.x,p.z)*CELLS+cell(q.x,q.z))
+                    }
+                }
+            }
+            for key in edges.items_view() { assert edges.contains((key%CELLS)*CELLS+key/CELLS) }
+        }
+    }
+}
+
+test "water faces point up, the shelf has retaining faces and broken headers fail" {
+    let bad: Vec<u8> = [66,65,82,50]
+    assert (try load(move bad)).is_err()
+    provide { std.sys.Host } {
+        let t = load(std.sys.Fs.read("assets/world/land.bin")?)?
+        assert t.retaining().indices.len() > 36
+        let water = Mesh {}
+        for i in 0..t.reaches {
+            let r = t.reach(i)
+            if r.fall {
+                water.channel(r)
+                break
+            }
+        }
+        assert water.indices.len() == 42
+        for i in 0..14 {
+            let a = water.positions[water.indices[i*3].to_u64()]
+            let b = water.positions[water.indices[i*3+1].to_u64()]
+            let c = water.positions[water.indices[i*3+2].to_u64()]
+            assert b.sub(a).cross(c.sub(a)).y > 0.0
+        }
+    }
+}

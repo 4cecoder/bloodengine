@@ -1,0 +1,126 @@
+namespace be.land
+
+@derive(Copy)
+pub struct Reach {
+    pub from: be.core.Vec3
+    pub to: be.core.Vec3
+    pub outlet: be.core.Vec3
+    pub area_m2: f32
+    pub width: f32
+    pub fall: bool
+    pub pool_radius: f32
+}
+
+/// FHWA HEC-22 rational method. Constant storm lasting at least the
+/// concentration time, composite runoff coefficient for mixed catchments.
+pub fn Reach.flow(r: Reach, mm_hour: f32) -> f32 {
+    0.46 * be.core.max(mm_hour,0.0) * r.area_m2 / 3600000.0
+}
+
+pub fn Terrain.reach(t: Terrain, i: u64) -> Reach {
+    let p = RECORDS+16*i
+    let a = point(t,word(t.bytes,p))
+    let b = point(t,word(t.bytes,p+4))
+    let area = word(t.bytes,p+8).to_f32()*STEP*STEP
+    let width = be.core.min(22.0,0.55+0.003/be.core.rsqrt(area))
+    let fall = a.y-b.y > 1.6 && b.y > 0.0
+    Reach { outlet: point(t,word(t.bytes,p+12)), from: a, to: b, area_m2: area, width, fall, pool_radius: if fall { width+1.0 } else { 0.0 } }
+}
+
+/// Assumed infiltration capacity in mm/h.
+pub fn Ground.intake(g: Ground) -> f32 {
+    match g {
+        .Sand => 65.0
+        .Forest => 38.0
+        .Grass => 21.0
+        .Soil => 12.0
+        .Rock => 1.0
+        _ => 0.0
+    }
+}
+
+/// Ponding in metres after an hour, limited by the lowest street exit.
+pub fn Terrain.flood(t: Terrain, x: f32, z: f32, mm_hour: f32) -> f32 {
+    if t.ground(x,z) != .Road { return 0.0 }
+    let rim = be.core.min(be.core.min(t.height(x-24.0,z),t.height(x+24.0,z)),
+                          be.core.min(t.height(x,z-24.0),t.height(x,z+24.0)))
+    let h = t.height(x,z)
+    let sink = be.core.max(rim-h,be.core.clamp((5.0-h)*0.08,0.0,0.35))
+    be.core.min(sink,be.core.max(0.0,mm_hour-30.0)*0.003)
+}
+
+@derive(Copy, Eq)
+pub enum Facility { Reservoir, Works, Booster, Tap, Inlet, StormOutfall, Treatment, SeaOutfall }
+
+@derive(Copy)
+pub struct Node {
+    pub kind: Facility
+    pub at: be.core.Vec3
+    pub head: f32
+}
+
+priv fn Terrain.node(t: Terrain, kind: Facility, x: f32, z: f32, head: f32) -> Node {
+    Node { kind, at: be.core.Vec3 { x, y: t.height(x,z), z }, head }
+}
+
+/// Static gauge pressure in kPa downstream of this station at fixture elevation y.
+pub fn Node.pressure(n: Node, y: f32) -> f32 { 9.80665*be.core.max(0.0,n.head-y) }
+
+@derive(Copy)
+pub struct Pipe { pub inlet: Node, pub outlet: Node, pub bore_mm: u32 }
+
+/// Directional schematic. The works break the high reservoir head.
+pub fn Terrain.network(t: Terrain) -> Vec<Pipe> {
+    let lake = t.node(.Reservoir,3360.0,-5490.0,401.0)
+    let works = t.node(.Works,2000.0,-2500.0,15.0)
+    let coast = t.node(.Booster,1800.0,-2000.0,48.0)
+    let hill = t.node(.Booster,2200.0,-2600.0,128.0)
+    let hotel = t.node(.Tap,0.0,0.0,48.0)
+    let hospital = t.node(.Tap,2681.0,-2329.0,128.0)
+    let plant = t.node(.Treatment,-1600.0,-500.0,0.0)
+    [
+        Pipe { inlet: lake, outlet: works, bore_mm: 900 }
+        Pipe { inlet: works, outlet: coast, bore_mm: 600 }
+        Pipe { inlet: works, outlet: hill, bore_mm: 300 }
+        Pipe { inlet: coast, outlet: hotel, bore_mm: 400 }
+        Pipe { inlet: hill, outlet: hospital, bore_mm: 250 }
+        Pipe { inlet: t.node(.Inlet,0.0,-800.0,0.0), outlet: t.node(.StormOutfall,0.0,-1200.0,0.0), bore_mm: 900 }
+        Pipe { inlet: t.node(.Inlet,2681.0,-2329.0,0.0), outlet: t.node(.StormOutfall,1800.0,-600.0,0.0), bore_mm: 600 }
+        Pipe { inlet: hotel, outlet: plant, bore_mm: 350 }
+        Pipe { inlet: hospital, outlet: plant, bore_mm: 250 }
+        Pipe { inlet: plant, outlet: t.node(.SeaOutfall,-5120.0,5100.0,0.0), bore_mm: 1400 }
+    ]
+}
+
+/// Free surface of standing water, including the hill impoundment.
+pub fn Terrain.surface(t: Terrain, x: f32, z: f32) -> Option<f32> {
+    if (flags(t,cell(x,z)) & 64) != 0 { return .Some(401.0) }
+    if t.height(x,z) <= 0.0 { return .Some(0.0) }
+    .None
+}
+
+/// Append an overlapping water ribbon and a plunge pool below a fall.
+pub fn Mesh.channel(mut m: Mesh, r: Reach) {
+    let up = be.core.Vec3.new(0.0,1.0,0.0)
+    let end = be.core.Vec3.new(r.to.x,be.core.max(r.to.y,0.0),r.to.z)
+    let axis = end.sub(r.from)
+    let side = axis.cross(up).normalize().scale(r.width*0.5)
+    let k = m.positions.len().to_u32()
+    for p in [r.from.sub(side),end.sub(side),end.add(side),r.from.add(side)] {
+        m.positions.push(p.add(up.scale(0.14)))
+        m.normals.push(axis.cross(side).normalize().scale(-1.0))
+    }
+    m.triangle(k,k+2,k+1)
+    m.triangle(k,k+3,k+2)
+    if r.fall {
+        let center = end.add(up.scale(0.16))
+        m.positions.push(center)
+        m.normals.push(up)
+        for i in 0..12 {
+            let angle = i.to_f32()*be.core.PI/6.0
+            m.positions.push(center.add(be.core.Vec3.new(be.core.sin(angle),0.0,be.core.cos(angle)).scale(r.pool_radius)))
+            m.normals.push(up)
+            m.triangle(k+4,k+5+i.to_u32(),k+5+(i.to_u32()+1)%12)
+        }
+    }
+}

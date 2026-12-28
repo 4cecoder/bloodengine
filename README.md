@@ -31,6 +31,7 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `engine/mind` | What people know, want, decide and say, alone and in teams; partly done: see [docs/MIND.md](docs/MIND.md) |
 | `engine/crowd` | Many people at once, skinned on the graphics card; partly done: see [docs/CROWD.md](docs/CROWD.md) |
 | `engine/place` | Buildings in 3D from a text file, storey on storey, and walking about in them |
+| `engine/land` | The real land of Barra da Tijuca: heights, rock, forest, streams, bridges and water pipes: see [docs/LAND.md](docs/LAND.md) |
 | `engine/trees` | 406 kinds of tree, grown from a seed exactly as TreeGen grows them: see [docs/TREES.md](docs/TREES.md) |
 | `engine/gfx` | A window and the graphics card, on Metal so far: see [docs/RENDERING.md](docs/RENDERING.md) |
 | `engine/render` | Meshes, materials, eyes, skin that sweats, sun, soft shadows and sky, on top of `gfx` |
@@ -60,3 +61,5 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | Box3D | Physics | [MIT](licenses/Box3D-MIT.txt) |
 | NASA HEASARC BSC5P | 300 brightest stars | [Public-domain catalogue facts](licenses/BSC5P.txt) |
 | OpenStreetMap | The outline of the hospital and what stands round it, in `assets/world` | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/), © OpenStreetMap contributors |
+| OpenStreetMap | Barra's coast, water and roads in `assets/world/land.*` | © OpenStreetMap contributors, [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
+| Copernicus WorldDEM-30 | Rio's heights, adapted, in `assets/world/land.bin` | [GLO-30 licence](licenses/Copernicus-GLO-30.pdf) and [required notices](docs/LAND.md#sources) |

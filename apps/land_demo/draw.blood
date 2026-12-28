@@ -1,0 +1,113 @@
+namespace land_demo
+
+priv fn rgb(r: f32, g: f32, b: f32) -> be.core.Vec3 { be.core.Vec3.new(r,g,b) }
+
+priv fn paint(mut pixels: Vec<u8>, i: u64, c: be.core.Vec3) {
+    pixels[4*i] = be.core.clamp(c.x,0.0,255.0).to_u8()
+    pixels[4*i+1] = be.core.clamp(c.y,0.0,255.0).to_u8()
+    pixels[4*i+2] = be.core.clamp(c.z,0.0,255.0).to_u8()
+}
+
+priv fn shade(t: be.land.Terrain, x: f32, z: f32) -> be.core.Vec3 {
+    let h = t.height(x,z)
+    if h <= 0.0 {
+        let deep = be.core.clamp(-h*0.06,0.0,1.0)
+        return rgb(34.0,151.0,155.0).lerp(rgb(16.0,65.0,102.0),be.core.Vec3.splat(deep))
+    }
+    if t.surface(x,z) is .Some(_) { return rgb(44.0,134.0,135.0) }
+    let n = t.normal(x,z)
+    let color = match t.ground(x,z) {
+        .Forest => rgb(44.0,85.0,39.0)
+        .Grass => rgb(144.0,160.0,101.0)
+        .Road => rgb(150.0,145.0,134.0)
+        .Rock => rgb(149.0,125.0,101.0)
+        .Sand => rgb(248.0,218.0,162.0)
+        .Soil => rgb(100.0,106.0,69.0)
+        .Wet => rgb(61.0,139.0,150.0)
+    }
+    let light = be.core.max(0.0,n.dot(rgb(-0.76,0.56,0.33)))
+    let shadow: f32 = 1.0
+    if h > 10.0 {
+        for step in [12.0f32,27.0,60.0,120.0,240.0,480.0,960.0] {
+            if t.height(x-step*0.76,z+step*0.33)>h+step*0.56 {
+                shadow = 0.44
+                break
+            }
+        }
+    }
+    let grain = (be.core.hash_f(be.core.floor(x)+be.core.floor(z)*12347.0) & 255).to_f32()*0.00075
+    let crown: f32 = 0.0
+    if t.stand(x,z) is .Some(tree) && tree.kind == .Tree {
+        let dx = x-tree.at.x
+        let dz = z-tree.at.z
+        crown = be.core.clamp(0.18-0.052*(dx*dx+dz*dz)-0.07*dx,-0.14,0.18)
+    }
+    color.scale(0.32+light*shadow*1.08+grain+crown)
+}
+
+priv fn chart(t: be.land.Terrain) -> Vec<u8> {
+    let pixels = Vec.filled<u8>(1440*1440*4,255)
+    for j in 0..1440 {
+        for i in 0..1440 {
+            paint(mut pixels,j*1440+i,shade(t,(i.to_f32()-720.0)*8.333333,(j.to_f32()-720.0)*8.333333))
+        }
+    }
+    for i in 0..t.reaches {
+        let r = t.reach(i)
+        let x = (720.0+r.from.x*0.12).to_u64()
+        let z = (720.0+r.from.z*0.12).to_u64()
+        paint(mut pixels,z*1440+x,rgb(47.0,153.0,200.0))
+    }
+    for i in 0..t.spans {
+        let span = t.span(i)
+        let count = (span.a.distance(span.b)/4.0).to_u64()+1
+        for j in 0..=count {
+            if span.tunnel && j != 0 && j != count { continue }
+            let p = span.a.lerp(span.b,be.core.Vec3.splat(j.to_f32()/count.to_f32()))
+            let x = (720.0+p.x*0.12).to_u64()
+            let z = (720.0+p.z*0.12).to_u64()
+            paint(mut pixels,z*1440+x,rgb(235.0,199.0,144.0))
+        }
+    }
+    encode(1440,1440,pixels)
+}
+
+/// Front to back height-field projection. Each column keeps the first open sky pixel.
+priv fn vista(t: be.land.Terrain, eye: be.core.Vec3, yaw: f32, horizon: f32) -> Vec<u8> {
+    let pixels = Vec.filled<u8>(1440*810*4,255)
+    let air = rgb(201.0,220.0,230.0)
+    let s = be.core.sin(yaw)
+    let c = be.core.cos(yaw)
+    for i in 0..1440 {
+        let right = (i.to_f32()-720.0)/1120.0
+        let top: u64 = 810
+        let d: f32 = 5.0
+        while d < 15000.0 && top > 0 {
+            let x = eye.x+d*(s+right*c)
+            let z = eye.z+d*(-c+right*s)
+            if be.core.abs(x)>5998.0 || be.core.abs(z)>5998.0 { break }
+            let y = t.surface(x,z) ?? t.height(x,z)
+            let row = be.core.clamp(horizon+(eye.y-y)*1120.0/d,0.0,810.0).to_u64()
+            if row < top {
+                let fog = 1.0-be.core.exp(-d*0.000072)
+                let color = shade(t,x,z).lerp(air,be.core.Vec3.splat(fog))
+                for j in row..top { paint(mut pixels,j*1440+i,color) }
+                top = row
+            }
+            d += be.core.max(1.0,d*0.0008)
+        }
+        for j in 0..top {
+            let f = be.core.clamp((horizon-j.to_f32())/520.0,0.0,1.0)
+            paint(mut pixels,j*1440+i,air.lerp(rgb(56.0,140.0,201.0),be.core.Vec3.splat(f)))
+        }
+    }
+    encode(1440,810,pixels)
+}
+
+pub fn draw(t: be.land.Terrain, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir/map.png",chart(t))?
+    std.sys.Fs.write("$dir/barra.png",vista(t,rgb(-1600.0,470.0,1150.0),0.96,345.0))?
+    std.sys.Fs.write("$dir/gavea.png",vista(t,rgb(820.0,205.0,-620.0),1.30,586.0))?
+    std.sys.Fs.write("$dir/tijuca.png",vista(t,rgb(600.0,760.0,-1850.0),0.55,285.0))?
+}

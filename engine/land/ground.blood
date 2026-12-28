@@ -1,0 +1,107 @@
+namespace be.land
+@derive(Copy)
+pub struct BadMap {}
+
+pub const STEP: f32 = 4.5
+priv const SIDE: u64 = 2667
+priv const CELLS: u64 = SIDE * SIDE
+priv const RECORDS: u64 = 12 + 3 * CELLS
+
+pub struct Terrain {
+    priv bytes: Vec<u8>
+    pub reaches: u64
+    pub spans: u64
+}
+
+priv fn word(b: [u8], i: u64) -> u64 {
+    b[i].to_u64() + 256 * (b[i+1].to_u64() + 256 * (b[i+2].to_u64() + 256 * b[i+3].to_u64()))
+}
+
+pub fn load(move bytes: Vec<u8>) -> Terrain fails { BadMap } {
+    if bytes.len() < RECORDS || word(bytes,0) != 0x32524142 { fail BadMap {} }
+    let reaches = word(bytes,4)
+    let spans = word(bytes,8)
+    if bytes.len() != RECORDS + reaches*16 + spans*16 { fail BadMap {} }
+    for i in 0..(reaches+spans) {
+        let p = RECORDS + 16*i
+        if word(bytes,p) >= CELLS || word(bytes,p+4) >= CELLS { fail BadMap {} }
+        if i < reaches && (word(bytes,p+12) >= CELLS || word(bytes,p+8) == 0) { fail BadMap {} }
+    }
+    Terrain { bytes, reaches, spans }
+}
+
+priv fn axis(x: f32) -> f32 { be.core.clamp(x / STEP + 1333.0, 0.0, 2666.0) }
+
+priv fn cell(x: f32, z: f32) -> u64 {
+    (axis(z)+0.5).to_u64()*SIDE + (axis(x)+0.5).to_u64()
+}
+
+priv fn elevation(t: Terrain, i: u64) -> f32 {
+    let p = 12+2*i
+    (t.bytes[p].to_f32()+256.0*t.bytes[p+1].to_f32()-3000.0)*0.02
+}
+
+priv fn flags(t: Terrain, i: u64) -> u8 { t.bytes[12+2*CELLS+i] }
+
+pub fn Terrain.height(t: Terrain, x: f32, z: f32) -> f32 {
+    let u = axis(x)
+    let v = axis(z)
+    let a = std.num.min(u.to_u64(),2665)
+    let b = std.num.min(v.to_u64(),2665)
+    let i = b*SIDE+a
+    let f = u-a.to_f32()
+    be.core.lerp(be.core.lerp(elevation(t,i),elevation(t,i+1),f),
+        be.core.lerp(elevation(t,i+SIDE),elevation(t,i+SIDE+1),f),v-b.to_f32())
+}
+
+pub fn Terrain.normal(t: Terrain, x: f32, z: f32) -> be.core.Vec3 {
+    be.core.Vec3 { x: t.height(x-STEP,z)-t.height(x+STEP,z), y: 2.0*STEP,
+        z: t.height(x,z-STEP)-t.height(x,z+STEP) }.normalize()
+}
+
+@derive(Copy, Eq)
+pub enum Ground { Rock, Soil, Sand, Grass, Forest, Wet, Road }
+
+pub fn Terrain.ground(t: Terrain, x: f32, z: f32) -> Ground {
+    let i = cell(x,z)
+    let h = elevation(t,i)
+    let f = flags(t,i)
+    if h <= 0.0 || (f & 20) != 0 { return .Wet }
+    if (f & 1) != 0 { return .Road }
+    if (f & 2) != 0 || (h < 4.0 && z > -120.0) { return .Sand }
+    let up = t.normal(x,z).y
+    if up < 0.64 { return .Rock }
+    let hollow = t.height(x-STEP,z)+t.height(x+STEP,z)+t.height(x,z-STEP)+t.height(x,z+STEP)-4.0*t.height(x,z)
+    if (f & 8) != 0 && hollow > 1.5 && up > 0.95 { return .Wet }
+    if up < 0.69 || hollow < -1.0 { return .Soil }
+    if h > 24.0 { .Forest } else { .Grass }
+}
+
+@derive(Copy, Eq)
+pub enum Cover { Tree, Shrub, Boulder }
+
+@derive(Copy)
+pub struct Stand { pub at: be.core.Vec3, pub kind: Cover }
+
+/// One candidate per lattice cell. The same cell always owns the same stand.
+pub fn Terrain.stand(t: Terrain, x: f32, z: f32) -> Option<Stand> {
+    let i = cell(x,z)
+    if (flags(t,i) & 32) != 0 || (be.core.abs(x)<35.0 && be.core.abs(z)<35.0) { return .None }
+    let hash = be.core.hash_end(be.core.hash_word(be.core.HASH_START,i))
+    let p = point(t,i)
+    let a = p.x + (hash%400).to_f32()*0.01-2.0
+    let b = p.z + ((hash/400)%400).to_f32()*0.01-2.0
+    let r = (hash/160000)%100
+    let kind: Cover = match t.ground(a,b) {
+        .Forest => if r < 74 { .Tree } else { .Shrub }
+        .Rock if r < 17 => .Boulder
+        .Wet if t.height(a,b)>1.0 && t.normal(a,b).y < 0.94 && r < 45 => .Boulder
+        .Grass if r < 9 => .Shrub
+        _ => { return .None }
+    }
+    .Some(Stand { at: be.core.Vec3 { x: a, y: t.height(a,b), z: b }, kind })
+}
+
+priv fn point(t: Terrain, i: u64) -> be.core.Vec3 {
+    be.core.Vec3 { x: ((i%SIDE).to_f32()-1333.0)*STEP, y: elevation(t,i), z: ((i/SIDE).to_f32()-1333.0)*STEP }
+}
