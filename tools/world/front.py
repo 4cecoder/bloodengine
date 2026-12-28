@@ -59,9 +59,44 @@ def clear(b,p):
     return bytes(out),gone
 
 
+def shape(p):
+    """The beach's own fall, for the land's 4.5 m grid: level to the wall, a bank about two metres down in eight, then sand sloping evenly to
+    where the survey has the water. The survey (30 m cells) had the road's level run on for twenty metres and more. As `streets.grade`:
+    'FRG1', then a cell and its height, in cell order."""
+    side,step=2667,4.5
+    land=np.frombuffer((WORLD/"land.bin").read_bytes(),"<u2",side*side,12).reshape(side,side).astype("f4")*.02-60
+    d=np.gradient(p,axis=0);d/=np.linalg.norm(d,axis=1)[:,None]
+    sea=np.stack([-d[:,1],d[:,0]],1)
+    lo,hi=p.min(0)-200,p.max(0)+200
+    i=np.arange(max(0,int(lo[0]/step+1333)),min(side,int(hi[0]/step+1334)));j=np.arange(max(0,int(lo[1]/step+1333)),min(side,int(hi[1]/step+1334)))
+    out={}
+    from scipy.spatial import cKDTree
+    tree=cKDTree(p);X,Z=np.meshgrid((i-1333)*step,(j-1333)*step);q=np.stack([X.ravel(),Z.ravel()],1)
+    away,near=tree.query(q,distance_upper_bound=170)
+    look=lambda a:land[np.clip(np.round(a[...,1]/step+1333).astype(int),0,side-1),np.clip(np.round(a[...,0]/step+1333).astype(int),0,side-1)]
+    # Where the water starts on each line out to sea.
+    reach=np.arange(12,170,1.5);out_=look(p[:,None]+sea[:,None]*reach[None,:,None])
+    wet=np.where((out_<.05).any(1),reach[(out_<.05).argmax(1)],np.nan)
+    wet=np.array([np.nanmedian(wet[max(0,k-12):k+13]) if np.isfinite(wet[max(0,k-12):k+13]).any() else np.nan for k in range(len(p))])
+    for n in np.nonzero(np.isfinite(away))[0]:
+        k=near[n];o=float((q[n]-p[k])@sea[k])
+        if o<9.2 or not np.isfinite(wet[k]) or wet[k]<34 or o>=wet[k] or 0<k<len(p)-1 and abs((q[n]-p[k])@d[k])>4: continue
+        if k in (0,len(p)-1): continue
+        a=j[n//len(i)];b=i[n%len(i)];old=float(land[a,b]);top=float(look(p[k]))
+        foot=min(top,1.75);t=min(1,(o-9.2)/8);bank=top+(foot-top)*t*t*(3-2*t)
+        new=bank if o<17.2 else foot*(1-(o-17.2)/(wet[k]-17.2))
+        # Never up, and let go of the shape over the last 40 m at either end.
+        s=min(1,min(k,len(p)-1-k)/10);new=old+(min(new,old)-old)*s
+        if old-new>.03: out[int(a)*side+int(b)]=round((new+60)/.02)
+    fall=[land.flat[c]-(v*.02-60) for c,v in out.items()]
+    print(len(out),"cells of beach shaped, most",round(max(fall),1),"m down; water",round(float(np.nanmin(wet))),"to",round(float(np.nanmax(wet))),"m out")
+    return b"FRG1"+b"".join(struct.pack("<IH",c,out[c]) for c in sorted(out))
+
+
 if __name__=="__main__":
     p=smooth(line(sys.argv[1]))
     (WORLD/"front.csv").write_text("".join(f"{x:.2f},{z:.2f}\n" for x,z in p))
+    (WORLD/"front.grade").write_bytes(shape(p))
     b,gone=clear((WORLD/"city.bin").read_bytes(),p)
     (WORLD/"city.bin").write_bytes(b)
     turn=np.unwrap(np.arctan2(*np.diff(p,axis=0).T[::-1]))
