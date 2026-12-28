@@ -470,8 +470,7 @@ float3 photo_mean(texture2d<float> t) { return t.sample(ground_sampler, float2(0
 
 // What the town knows about the square of a metre at `xz`: road, pavement, other paving, trunk. Zero beyond what it has filled in.
 float4 street_at(GroundMaps gm, float2 xz, float3 eye) {
-    float valid = 1.0 - smoothstep(48.0, 60.0, distance(xz, eye.xz));
-    return gm.mask.sample(mask_sampler, xz / 160.0) * valid;
+    return gm.mask.sample(mask_sampler, xz / 160.0);
 }
 
 // How much of the paving is about `xz` within `r` metres: 0 on open ground, 1 inside.
@@ -483,41 +482,44 @@ float4 street_about(GroundMaps gm, float2 xz, float3 eye, float r) {
 float3 lawn(float3 p, float far, float w, float big, float mid, float small, GroundMaps gm, float3 eye, thread float& rough) {
     float2 xz = p.xz;
     float3 colour = float3(0.10, 0.12, 0.05);
-    if (far < 90.0) {
+    const float3 green = float3(0.60, 1.0, 0.36);
+    float3 farc = dot(gm.far.sample(ground_sampler, xz / 40.0).rgb, float3(0.3, 0.55, 0.15)) * green * 1.25;
+    if (far < 45.0) {
         float lush = smoothstep(0.30, 0.70, mid);
-        float3 a = photo(gm.grass_a, xz, 2.4), b = photo(gm.grass_b, xz, 1.3);
-        colour = mix(a, b * 1.15, 0.25 + 0.45 * lush);
-        // Dry, worn and green by the half hectare.
-        // The photographs are of dry turf: pushed towards the greens of a wet summer, more or less by the hectare.
+        colour = gm.grass_a.sample(ground_sampler, xz / 2.4).rgb;
+        if (lush > 0.25) colour = mix(colour, gm.grass_b.sample(ground_sampler, xz / 1.3 + 0.37).rgb * 1.15, 0.25 + 0.45 * lush);
+        // The photographs are of dry turf, flat: more contrast and pushed towards the greens of a wet summer, more or less by the hectare.
         float lum = dot(colour, float3(0.3, 0.55, 0.15));
-        // The photographs are flat: more contrast about their mean.
-        lum = max(lum * 0.9 + 1.7 * (lum - 0.12) * 0.5, 0.01);
-        colour = mix(colour, lum * float3(0.60, 1.0, 0.36) * 1.1, mix(0.45, 0.85, smoothstep(0.25, 0.75, big + 0.4 * (mid - 0.5)))) * (0.82 + 0.36 * small);
-        float4 here = street_at(gm, xz, eye);
-        float4 near_ = street_about(gm, xz, eye, 1.6), wide = street_about(gm, xz, eye, 3.2);
+        lum = max(lum * 0.9 + 0.85 * (lum - 0.12), 0.01);
+        colour = mix(colour, lum * green * 1.2, mix(0.6, 0.95, smoothstep(0.25, 0.75, big + 0.4 * (mid - 0.5)))) * (0.82 + 0.36 * small);
+        float valid = 1.0 - smoothstep(48.0, 60.0, distance(xz, eye.xz));
+        float4 near_ = street_about(gm, xz, eye, 1.6) * valid;
         float rag = noise2(xz * 2.7) * 0.6 + noise2(xz * 9.0) * 0.4;
-        // Along an edge the grass thins out: gravel and soil in a ragged strip, wider where the ground is dry.
-        float edge = saturate((near_.r + near_.g + near_.b) * 1.6 + (wide.r + wide.g + wide.b) * 0.5);
+        // Along an edge the grass thins out: gravel and soil in a ragged strip.
+        float edge = saturate((near_.r + near_.g + near_.b) * 2.2);
         float verge = smoothstep(0.35, 0.9, edge + 0.55 * (rag - 0.5));
-        float3 soil = photo(gm.soil, xz, 1.8) * 1.05;
-        float3 gravel = photo(gm.path, xz, 1.2);
-        colour = mix(colour, mix(soil, gravel, smoothstep(0.45, 0.75, rag)), verge * 0.85);
         // Round a trunk: litter and bare earth.
-        float trunk = saturate((near_.a * 1.3 + wide.a * 1.2) * 1.0 + 0.3 * (rag - 0.5));
-        float3 litter = photo(gm.litter, xz, 1.0) * 0.78;
-        colour = mix(colour, litter, smoothstep(0.15, 0.45, trunk) * 0.9);
-        colour = mix(colour, soil * 0.8, smoothstep(0.7, 0.95, trunk));
+        float trunk = saturate(near_.a * 2.0 + 0.3 * (rag - 0.5));
         // Worn paths: a thin winding ridge of a slow noise, across lawns, where the soil shows.
         float line = abs(noise2(xz * 0.021 + 7.0) - 0.5) + 0.01 * (noise2(xz * 0.7) - 0.5);
         float worn = (1.0 - smoothstep(0.004, 0.017, line)) * smoothstep(0.35, 0.55, mid);
-        colour = mix(colour, mix(soil, gravel, 0.35) * 0.95, worn * 0.8);
-        // Bare patches where it's dry.
-        colour = mix(colour, soil, smoothstep(0.70, 0.85, cloud2(xz * 0.13 + 21.0)) * 0.35);
-        float to_far = smoothstep(40.0, 90.0, far);
-        colour = mix(colour, dot(gm.far.sample(ground_sampler, xz / 40.0).rgb, float3(0.3, 0.55, 0.15)) * float3(0.60, 1.0, 0.36) * 1.25, to_far * 0.4);
+        float dry = smoothstep(0.70, 0.85, cloud2(xz * 0.13 + 21.0)) * 0.35;
+        float bare = saturate(verge * 0.85 + worn * 0.8 + dry);
+        if (bare > 0.02 || trunk > 0.15) {
+            float3 soil = gm.soil.sample(ground_sampler, xz / 1.8).rgb * 0.85 * float3(0.85, 0.9, 0.8);
+            float3 gravel = gm.path.sample(ground_sampler, xz / 1.2).rgb;
+            float3 earth = mix(soil, gravel, saturate(smoothstep(0.45, 0.75, rag) * verge + 0.35 * worn));
+            colour = mix(colour, earth, bare);
+            if (trunk > 0.15) {
+                float3 litter = gm.litter.sample(ground_sampler, xz / 1.0).rgb * 0.78;
+                colour = mix(colour, litter, smoothstep(0.15, 0.45, trunk) * 0.9);
+                colour = mix(colour, soil * 0.8, smoothstep(0.7, 0.95, trunk));
+            }
+        }
+        colour = mix(colour, farc, smoothstep(25.0, 45.0, far) * 0.4);
         rough = 0.96;
     } else {
-        colour = photo(gm.grass_a, xz, 6.0); float lum = dot(colour, float3(0.3, 0.55, 0.15)); colour = lum * float3(0.60, 1.0, 0.36) * 1.15;
+        colour = mix(photo(gm.grass_a, xz, 6.0).g * green * 1.15, farc, 0.4);
     }
     return colour;
 }
@@ -526,6 +528,8 @@ float3 lawn(float3 p, float far, float w, float big, float mid, float small, Gro
 void street(bool walk, float3 p, float far, float3 eye, thread float3& base, thread float& rough, thread float3& n, GroundMaps gm) {
     if (far > 140.0 || gm.asphalt.get_width() <= 4) return;
     float2 xz = p.xz;
+    // A kerb's face, or any upright side: plain concrete, not the top's picture stretched down it.
+    if (walk && abs(n.y) < 0.7) { base = float3(0.27, 0.265, 0.25) * (0.75 + 0.5 * noise2(float2(xz.x + xz.y, p.y) * 9.0)); return; }
     float seen = 1.0 - smoothstep(60.0, 140.0, far);
     float4 here = street_at(gm, xz, eye);
     float edge = 0.0;
@@ -533,8 +537,7 @@ void street(bool walk, float3 p, float far, float3 eye, thread float3& base, thr
     if (!walk) {
         // How near the road's edge: the least road about, a metre and two metres off.
         float r1 = min(min(street_at(gm, xz + float2(1.1, 0), eye).r, street_at(gm, xz - float2(1.1, 0), eye).r), min(street_at(gm, xz + float2(0, 1.1), eye).r, street_at(gm, xz - float2(0, 1.1), eye).r));
-        float r2 = min(min(street_at(gm, xz + float2(0.5, 0.5), eye).r, street_at(gm, xz - float2(0.5, 0.5), eye).r), min(street_at(gm, xz + float2(0.5, -0.5), eye).r, street_at(gm, xz - float2(0.5, -0.5), eye).r));
-        edge = (1.0 - min(r1, r2)) * step(0.5, here.r);
+        edge = (1.0 - r1) * step(0.5, here.r);
         float valid = 1.0 - smoothstep(48.0, 60.0, distance(xz, eye.xz));
         edge *= valid;
     }
@@ -554,8 +557,8 @@ void street(bool walk, float3 p, float far, float3 eye, thread float3& base, thr
         slope = nm.xy * seen * 0.9;
         // The road's direction: where the paving changes most across a few metres is across it.
         float txx = 0.0, tzz = 0.0, txz = 0.0;
-        for (int i = 0; i < 6; i++) {
-            float a = 0.5235988 * float(i);
+        for (int i = 0; i < 4; i++) {
+            float a = 0.7853982 * float(i);
             float2 e = float2(cos(a), sin(a));
             float d = street_at(gm, xz + e * 4.0, eye).r - here.r;
             txx += d * d * e.x * e.x; tzz += d * d * e.y * e.y; txz += d * d * e.x * e.y;
