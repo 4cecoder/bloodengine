@@ -158,3 +158,13 @@ last joints (`Palette.write`'s `before`), cars, doors. Without it they smear unt
 Every shader puts a place on the screen with `on_screen`, which takes it from the eye first. The city is kilometres wide, and a matrix
 that also holds the eye's place leaves depth wrong by centimetres: paint sank into roads and grass came up through them.
 
+
+## One shader can grow too big
+
+On 2026-12-28 walls and worn metal, each fine alone, gave black pictures together: the card stopped with a memory fault in the reflection
+cube's pass. Neither the number of samplers nor the textures of the rust were at fault: with its textures taken out it still failed, and
+with the code of the wear left out it didn't. We take it that the function had outgrown what the card keeps for one, though nothing says so
+outright. Car paint, lacquer and lenses now have their own function, `fs_paint` (`Draw.Paint`), and `fs_main` and `fs_solid` don't hold it.
+A new family of materials should have its own too.
+
+`BG_DEBUG=1` names the pass in which the card gave up, and saving a picture fails once it has: before that, a script said "ok" to a black one.

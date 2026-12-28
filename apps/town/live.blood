@@ -1,0 +1,71 @@
+/// Changing the game's code while it runs (docs/LIVE.md). The program that owns the window, the card and the sound stays; the code of
+/// `Game.frame`, and all it calls, comes from a module that `tools/live` builds again whenever a source file changes.
+namespace town
+
+extern service Live {
+    fn load(path: std.ffi.CStr) -> i32 = "town_live_load"
+    fn call(game: u64) -> i32 = "town_live_call"
+}
+
+/// How a picture went: 1 to go on, 0 when the window was closed, 2 when it failed, having said why.
+priv fn picture(raw: u64) -> i32 needs { be.gfx.Gpu, be.sound.Speaker, std.sys.Fs, std.sys.Stdio } {
+    std.hot.with_box_mut(raw, { mut g: Game =>
+        try { if g.frame()? { 1 } else { 0 } } catch {
+            be.gfx.GpuError { why } => { std.sys.Stdio.eprintln("graphics: $why"); 2 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: could not be read"); 2 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("a file is not text"); 2 }
+        }
+    })
+}
+
+/// What a module is entered by.
+@export("town_live_frame")
+pub fn live_frame(raw: u64) -> i32 {
+    provide { std.sys.Host, be.gfx.Native, be.gfx.Gpu.Metal, be.sound.Native, be.sound.Speaker.Host } { picture(raw) }
+}
+
+priv fn take(file: str) -> bool needs { Live } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(file) catch { _ => return false }
+        Live.load(name) == 1
+    }
+}
+
+/// Plays on, taking up the module that `file` names each time it names another. After the name may stand `world`, to have all that's
+/// drawn made again by the new code, and `shaders`, to have the card's programs made again too. `stop` ends the game, its place kept, and
+/// `shot FILE` saves the picture when there's no window.
+fn lively(move game: Game, file: str) -> Game needs { be.gfx.Gpu, be.sound.Speaker, std.sys.Fs, std.sys.Stdio, Live } {
+    let raw = std.hot.box_new(game)
+    let taken = ""
+    let loaded = false
+    let k: u64 = 0
+    while true {
+        k += 1
+        if k % 15 == 0 {
+            let said = (std.sys.Fs.read_text(file) catch { _ => "" }).trim()
+            if !said.is_empty() && said != taken {
+                taken = said.clone()
+                let w = said.split(" ")
+                if w[0] == "stop" { break }
+                if w[0] == "shot" && w.len() == 2 {
+                    std.hot.with_box_mut(raw, { mut g: Game => if g.unseen { g.r.save_png(w[1]) catch { be.gfx.GpuError { why } => std.sys.Stdio.eprintln("shot: $why") } } })
+                    continue
+                }
+                let t0 = std.perf.now_ns()
+                if take(w[0]) {
+                    loaded = true
+                    std.hot.with_box_mut(raw, { mut g: Game =>
+                        g.remake = w.contains("shaders")
+                        // As if the materials had changed, which has everything shown again.
+                        if g.remake || w.contains("world") { g.f.materials = "" }
+                        g.last = std.perf.now_ns()
+                    })
+                    std.sys.Stdio.eprintln("live: took up ${w[0]} in ${(std.perf.now_ns() - t0) / 1000} us")
+                }
+            }
+        }
+        let went = if loaded { Live.call(raw) } else { picture(raw) }
+        if went != 1 { break }
+    }
+    std.hot.box_take(raw)
+}

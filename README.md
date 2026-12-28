@@ -50,6 +50,7 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `tools/anim` | Fits Quaternius's CC0 clips to the body |
 | `tools/life` | Makes the test data for `engine/life`, and draws its pictures |
 | `apps/town` | The hospital and its campus, to walk about in, with a script to play it by: see [docs/HARNESS.md](docs/HARNESS.md) |
+| `tools/live` | Plays the game and puts each saved change into it while it runs: see [docs/LIVE.md](docs/LIVE.md) |
 | `tools/world` | Lays out the hospital, all 13 levels of it, checks that every room can be reached, and lays out the roads, garages, lots and buildings round it |
 
 Versions and what is in each: [docs/RELEASES.md](docs/RELEASES.md).
