@@ -1,0 +1,100 @@
+namespace be.light
+
+pub fn rgb(x: f32, y: f32, z: f32) -> be.core.Vec3 { be.core.Vec3.new(x, y, z) }
+
+pub fn luminance(v: be.core.Vec3) -> f32 { v.dot(rgb(0.2126, 0.7152, 0.0722)) }
+
+/// Kang et al. (2002), Planckian locus in CIE xy. Linear sRGB, unit luminance.
+pub fn kelvin(k: f32) -> be.core.Vec3 {
+    let t = be.core.clamp(k, 1667.0, 25000.0)
+    let u = 1000.0 / t
+    let x = if t <= 4000.0 { ((-0.2661239 * u - 0.2343589) * u + 0.8776956) * u + 0.17991 }
+        else { ((-3.0258469 * u + 2.1070379) * u + 0.2226347) * u + 0.24039 }
+    let y = if t <= 2222.0 { ((-1.1063814 * x - 1.3481102) * x + 2.18555832) * x - 0.20219683 }
+        else if t <= 4000.0 { ((-0.9549476 * x - 1.37418593) * x + 2.09137015) * x - 0.16748867 }
+        else { ((3.081758 * x - 5.8733867) * x + 3.75112997) * x - 0.37001483 }
+    let z = 1.0 - x - y
+    let v = rgb(3.2406 * x - 1.5372 * y - 0.4986 * z, -0.9689 * x + 1.8758 * y + 0.0415 * z,
+        0.0557 * x - 0.204 * y + 1.057 * z).max(be.core.Vec3.splat(0.0))
+    v.scale(1.0 / luminance(v))
+}
+
+@derive(Copy)
+pub struct Lamp {
+    pub at: be.core.Vec3
+    pub axis: be.core.Vec3
+    pub lumens: f32
+    pub temperature: f32
+    /// Negative for a bare bulb, 1 for Lambertian, higher for spots.
+    pub power: f32
+}
+
+/// Integrate I0 cos^n over the forward hemisphere to recover lumens.
+pub fn Lamp.lux(l: Lamp, p: be.core.Vec3, normal: be.core.Vec3) -> be.core.Vec3 {
+    let d = l.at.sub(p)
+    let r2 = be.core.max(d.dot(d), 0.000001)
+    let dir = d.scale(1.0 / std.f32.sqrt(r2))
+    let mu = -l.axis.dot(dir)
+    let shape = if l.power < 0.0 { 0.5 } else if mu <= 0.0 { 0.0 } else { (1.0 + l.power) * be.core.pow(mu, l.power) }
+    kelvin(l.temperature).scale(l.lumens * shape * be.core.saturate(dir.dot(normal)) / (2.0 * be.core.PI * r2))
+}
+
+@derive(Copy)
+pub struct Day {
+    pub sun: be.core.Vec3
+    pub beam: be.core.Vec3
+    pub sky: be.core.Vec3
+    pub moon: be.core.Vec3
+    pub lunar: f32
+    pub stars: f32
+}
+
+priv fn narrow(v: be.core.Double3) -> be.core.Vec3 { rgb(v.x.to_f32(), v.y.to_f32(), v.z.to_f32()) }
+
+/// Kasten and Young (1989) relative air mass. Remaining extinction and
+/// diffuse split are game parameters. Time uses be.sky.utc, position map metres.
+pub fn daylight(seed: u64, time: f64, x: f64, z: f64) -> Day {
+    let sky = be.sky.at(time, be.sky.Site {})
+    let air = be.weather.sample(seed, time, x, z)
+    let sun = narrow(sky.sun)
+    let moon = narrow(sky.moon)
+    let h = be.core.max(sun.y, 0.0)
+    let elevation = be.core.asin(h) * 57.29578
+    let mass = 1.0 / (h + 0.50572 * be.core.pow(elevation + 6.07995, -1.6364))
+    let cloud = air.cloud.to_f32()
+    let clear = 1.0 - cloud * cloud
+    let optical = 0.18 + 0.15 * air.haze.to_f32()
+    let direct = 127500.0 * be.core.exp(-optical * mass) * clear * be.core.saturate(h * 100.0)
+    let diffuse = (550.0 + 14500.0 * h) * be.core.exp(52.0 * be.core.min(sun.y, 0.0)) * (1.0 + 0.5 * cloud)
+    Day { sun, beam: kelvin(2500.0 + 3200.0 * be.core.saturate(h * 2.0)).scale(direct),
+        sky: kelvin(9500.0 - 3000.0 * cloud).scale(diffuse), moon,
+        lunar: 0.25 * be.core.pow(sky.lit.to_f32(), 3.0) * clear * be.core.saturate(moon.y * 4.0),
+        stars: 0.001 * clear * be.core.saturate(-sun.y * 5.0) }
+}
+
+/// ISO 2720 reflected-light calibration K=12.5. Input cd/m².
+pub fn meter(y: f32) -> f32 { be.core.log2(8.0 * be.core.max(y, 0.00001)) }
+
+pub fn camera_ev(aperture: f32, seconds: f32, iso: f32) -> f32 {
+    be.core.log2(aperture * aperture * 100.0 / (seconds * iso))
+}
+
+pub fn adapt(ev: f32, target: f32, dt: f32) -> f32 {
+    let tau: f32 = if target > ev { 0.35 } else { 2.0 }
+    ev + (target - ev) * (1.0 - be.core.exp(-be.core.max(dt, 0.0) / tau))
+}
+
+pub fn exposure(ev: f32) -> f32 { 1.0 / (1.2 * be.core.exp2(ev)) }
+
+/// Khronos PBR Neutral, adapted from PBR_Neutral/pbrNeutral.glsl (Apache 2.0).
+// Linear in and out. Folded the shoulder constants and final mix.
+pub fn neutral(linear: be.core.Vec3) -> be.core.Vec3 {
+    let x = be.core.min(linear.x, be.core.min(linear.y, linear.z))
+    let offset = if x < 0.08 { x - 6.25 * x * x } else { 0.04 }
+    let c = linear.sub(be.core.Vec3.splat(offset))
+    let peak = be.core.max(c.x, be.core.max(c.y, c.z))
+    if peak <= 0.76 { return c }
+    let mapped = 1.0 - 0.0576 / (peak - 0.52)
+    let retain = 1.0 / (1.0 + 0.15 * (peak - mapped))
+    c.scale(retain * mapped / peak).add(be.core.Vec3.splat(mapped * (1.0 - retain)))
+}

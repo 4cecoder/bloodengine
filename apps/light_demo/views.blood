@@ -1,0 +1,201 @@
+namespace light_demo
+
+priv fn v(x: f32, y: f32, z: f32) -> be.core.Vec3 { be.light.rgb(x, y, z) }
+
+priv fn reflectance(s: be.place.Stuff) -> be.core.Vec3 {
+    match s {
+        .Wood => v(0.44, 0.265, 0.14)
+        .Plaster => v(0.72, 0.73, 0.70)
+        .Trim => v(0.81, 0.83, 0.84)
+        .Cloth => v(0.075, 0.31, 0.36)
+        .Sheet => v(0.85, 0.86, 0.84)
+        .Metal => v(0.26, 0.30, 0.32)
+        .Screen => v(0.009, 0.018, 0.027)
+        .Plastic => v(0.21, 0.27, 0.32)
+        .Leaf => v(0.08, 0.28, 0.05)
+        .Stone => v(0.38, 0.32, 0.25)
+        .Red => v(0.52, 0.04, 0.03)
+        .Carpet => v(0.18, 0.24, 0.29)
+        .Lamp => v(0.0, 0.0, 0.0)
+        _ => v(0.55, 0.53, 0.51)
+    }
+}
+
+priv fn put(mut scene: be.light.Scene, b: be.place.Block, flux: be.core.Vec3) {
+    let emission = if b.stuff == .Lamp { flux.scale(1.0 / (be.core.PI * b.size.x * b.size.z)) } else { be.core.Vec3.splat(0.0) }
+    let mat = scene.paint(be.light.Paint { albedo: reflectance(b.stuff), emission })
+    scene.box(b, mat)
+}
+
+priv fn add_floor(mut scene: be.light.Scene, building: be.place.Building, flux: be.core.Vec3) {
+    for b in building.blocks { put(mut scene, b, flux) }
+    for b in building.floors { put(mut scene, b, flux) }
+    for b in building.ceilings { put(mut scene, b, flux) }
+    for leaf in building.leaves {
+        let (p, angle) = leaf.place(be.place.SHUT)
+        for b in leaf.blocks { put(mut scene, b.moved(p.x, p.y, p.z, angle), flux) }
+    }
+}
+
+@derive(Copy)
+priv struct View {
+    eye: be.core.Vec3
+    aim: be.core.Vec3
+    width: f32
+    hour: f64
+    ev: f32
+}
+
+priv fn direction(viewpoint: View, x: f32, y: f32) -> be.core.Vec3 {
+    let f = viewpoint.aim.sub(viewpoint.eye).normalize()
+    let right = f.cross(v(0.0, 1.0, 0.0)).normalize()
+    let up = right.cross(f)
+    f.add(right.scale(x * viewpoint.width)).add(up.scale(y * viewpoint.width)).normalize()
+}
+
+@derive(Copy)
+priv struct Opening {
+    at: be.core.Vec3
+    along: be.core.Vec3
+    height: f32
+    normal: be.core.Vec3
+    area: f32
+}
+
+priv struct Lighting {
+    grid: be.light.Grid
+    data: Vec<f32>
+    lamps: Vec<be.light.Panel>
+    windows: Vec<Opening>
+    day: be.light.Day
+    flux: be.core.Vec3
+}
+
+priv fn sources(s: be.place.Storey, plan: be.light.Plan, room: u64, hour: f64, flux: be.core.Vec3) -> Lighting {
+    let time = be.sky.utc(2025, 5, 10, hour + 3.0)
+    let day = be.light.daylight(42, time, 2681.0, -2329.0)
+    let grid = plan.rooms[room]
+    let data = plan.update(day, Vec.filled<be.core.Vec3>(plan.lamps.len(), flux), Vec.filled<f32>(plan.door_count(), 0.0))
+    let lamps: Vec<be.light.Panel> = []
+    for lamp in plan.lamps { if lamp.room == room { lamps.push(lamp) } }
+    let windows: Vec<Opening> = []
+    for w in s.place.windows {
+        let a = be.core.radians(w.heading)
+        let along = v(be.core.cos(a), 0.0, be.core.sin(a))
+        let n = v(-along.z, 0.0, along.x)
+        let r = s.place.rooms[room]
+        if r.contains(w.x + 0.3 * n.x, w.y + 0.3 * n.z) || r.contains(w.x - 0.3 * n.x, w.y - 0.3 * n.z) {
+            windows.push(Opening { at: v(w.x, s.floor + w.sill + w.height * 0.5, w.y), along: along.scale(w.width),
+                height: w.height, normal: n, area: w.width * w.height })
+        }
+    }
+    Lighting { grid, data, lamps, windows, day, flux }
+}
+
+/// Sample direct window light separately from the probe's bounced term.
+priv fn window_lux(l: Lighting, scene: be.light.Scene, p: be.core.Vec3, n: be.core.Vec3, mut rng: be.core.Random) -> be.core.Vec3 {
+    let sky = be.core.Vec3.splat(0.0)
+    if l.day.sky.x < 1.0 { return sky }
+    for w in l.windows {
+        let delta = w.at.sub(p)
+        let count: u64 = if delta.dot(delta) < 36.0 { 8 } else { 1 }
+        for i in 0..count {
+            let u = (i.to_f32() + rng.next_float()) / count.to_f32() - 0.5
+            let q = delta.add(w.along.scale(u)).add(v(0.0, (rng.next_float() - 0.5) * w.height, 0.0))
+            let r2 = q.dot(q)
+            let d = q.normalize()
+            let mu = n.dot(d)
+            if mu <= 0.0 || scene.cast(p, d, 1000.0).is_some() { continue }
+            let factor = mu * be.core.abs(w.normal.dot(d)) * w.area / be.core.max(r2, 0.2 * w.area)
+            sky = sky.add(l.day.dome(d).scale(factor / count.to_f32()))
+        }
+    }
+    sky
+}
+
+priv fn shade(l: Lighting, scene: be.light.Scene, eye: be.core.Vec3, d: be.core.Vec3, finish: bool, mut varnish: be.core.Vec3, mut rng: be.core.Random) -> be.core.Vec3 {
+    let .Some(h) = scene.cast(eye, d, 1000.0) else { return l.day.dome(d) }
+    let material = scene.paints[h.material]
+    if material.emission.x > 0.0 { return material.emission }
+    let n = h.normal
+    let p = eye.add(d.scale(h.distance)).add(n.scale(0.0004))
+    let disk = l.day
+    if finish {
+        // Uniform solar disc, angular radius 0.266 degrees.
+        let u = disk.sun.cross(v(0.0, 1.0, 0.0)).normalize()
+        let radius = 0.00465 * std.f32.sqrt(rng.next_float())
+        let phi = rng.next_float() * 2.0 * be.core.PI
+        disk.sun = disk.sun.add(u.scale(radius * be.core.cos(phi))).add(u.cross(disk.sun).scale(radius * be.core.sin(phi))).normalize()
+    }
+    let direct = disk.direct(scene, p, n).add(window_lux(l, scene, p, n, mut rng))
+    let lamp: f32 = 0.0
+    for panel in l.lamps {
+        let q = panel.at.sub(p)
+        let r2 = q.dot(q)
+        if r2 > 100.0 || q.y <= 0.0 || q.dot(n) <= 0.0 { continue }
+        if finish {
+            q = q.add(v(1.2 * (rng.next_float() - 0.5), 0.0, 0.6 * (rng.next_float() - 0.5)))
+            r2 = q.dot(q)
+        }
+        let r = std.f32.sqrt(r2)
+        let way = q.scale(1.0 / r)
+        if scene.cast(p, way, r - 0.002).is_none() {
+            lamp += n.dot(way) * way.y / (be.core.PI * r2 + panel.area)
+        }
+    }
+    direct = direct.add(l.flux.scale(lamp))
+    let visibility: f32 = 1.0
+    for _ in 0..6 {
+        let way = be.light.scatter(n, mut rng)
+        if scene.cast(p, way, 0.8) is .Some(contact) { visibility -= (1.0 - contact.distance / 0.8) / 6.0 }
+    }
+    let bounce = l.grid.sample(l.data, p).scale(visibility)
+    let result = material.albedo.mul(direct.add(bounce)).scale(1.0 / be.core.PI)
+    // An additional varnish lobe in the beauty views only. The comparison
+    // stays diffuse so both methods see the same material.
+    if finish && n.y > 0.99 && be.core.abs(p.y - (l.grid.y - 1.37)) < 0.01 {
+        let grain = be.core.frac(p.z * 6.0)
+        let joint = if grain < 0.012 { 0.74f32 } else { 1.0f32 }
+        let wood = 0.94 + 0.05 * be.core.sin(214.0 * p.z + 1.9 * be.core.sin(p.x * 2.0)) + 0.12 * be.core.frac(be.core.floor(p.z * 6.0) * 0.618)
+        let mirror = d.sub(n.scale(2.0 * d.dot(n))).add(be.light.scatter(n, mut rng).scale(0.055)).normalize()
+        let reflected = if scene.cast(p, mirror, 1000.0) is .Some(other) {
+            let surface = scene.paints[other.material]
+            surface.emission.add(surface.albedo.mul(bounce).scale(1.0 / be.core.PI))
+        } else { l.day.dome(mirror) }
+        let f = 0.035 + 0.38 * be.core.pow(1.0 + d.y, 5.0)
+        result = result.scale(wood * joint * (1.0 - f))
+        varnish = varnish.add(reflected.scale(f))
+    }
+    result
+}
+
+priv fn at_hour(camera: View, hour: f64) -> View {
+    let result = camera
+    result.hour = hour
+    if hour == 17.0 { result.ev = 9.4 }
+    result
+}
+
+/// Floor receivers in the aisle of 7.room01. Paths escaping to sky or
+/// landing on a luminous panel at the first scatter are direct lighting.
+priv fn receivers(scene: be.light.Scene, l: Lighting) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rng = be.core.Random.seeded(761)
+    let error: f64 = 0.0
+    let total: f64 = 0.0
+    for i in 0..6 {
+        let p = v(6.6 + (i % 2).to_f32() * 0.65, 27.831, 35.0 + (i / 2).to_f32() * 1.3)
+        let sum: f64 = 0.0
+        for _ in 0..32768 {
+            let d = be.light.scatter(v(0.0, 1.0, 0.0), mut rng)
+            let .Some(h) = scene.cast(p, d, 1000.0) else { continue }
+            if scene.paints[h.material].emission.x > 0.0 { continue }
+            sum += be.light.luminance(be.light.trace(scene, l.day, p, d, 11, mut rng)).to_f64()
+        }
+        let reference = sum * be.core.PI.to_f64() / 32768.0
+        let probe = be.light.luminance(l.grid.sample(l.data, p)).to_f64()
+        total += reference
+        error += be.core.abs_f64(probe - reference)
+        std.sys.Stdio.write_out("Floor $i indirect lux, reference ${reference.to_i64()} probe ${probe.to_i64()}\n")?
+    }
+    std.sys.Stdio.write_out("Indirect relative L1 ${error / total}\n")?
+}

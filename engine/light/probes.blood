@@ -1,0 +1,164 @@
+namespace be.light
+
+/// Room-local lattice. Coordinates are horizontal metres, y is height.
+@derive(Copy)
+pub struct Grid {
+    pub x: f32
+    pub z: f32
+    pub y: f32
+    pub dx: f32
+    pub dz: f32
+    pub nx: u64
+    pub nz: u64
+    pub base: u64
+    pub area: f32
+}
+
+pub fn Grid.point(g: Grid, i: u64) -> be.core.Vec3 {
+    rgb(g.x + (i % g.nx).to_f32() * g.dx, g.y, g.z + (i / g.nx).to_f32() * g.dz)
+}
+
+priv fn coord(x: f32, start: f32, step: f32, n: u64) -> f32 {
+    be.core.clamp((x - start) / step, 0.0, (n - 1).to_f32())
+}
+
+priv fn nearest(g: Grid, p: be.core.Vec3) -> u64 {
+    g.base + coord(p.x, g.x, g.dx, g.nx).round().to_u64() + g.nx * coord(p.z, g.z, g.dz, g.nz).round().to_u64()
+}
+
+@derive(Copy)
+priv struct Pane {
+    room: u64
+    center: be.core.Vec3
+    outward: be.core.Vec3
+    area: f32
+}
+
+@derive(Copy)
+priv struct Edge { a: u64, b: u64, gain: f32 }
+
+@derive(Copy)
+pub struct Panel { pub room: u64, pub at: be.core.Vec3, pub area: f32 }
+
+pub struct Plan {
+    pub rooms: Vec<Grid>
+    pub lamps: Vec<Panel>
+    pub count: u64
+    priv panes: Vec<Pane>
+    priv doors: Vec<Edge>
+}
+
+/// A storey keeps the source room and door order. Lamp order follows the
+/// ceiling blocks. Probe centres stay at least a half cell from shared walls.
+pub fn plan(s: be.place.Storey, building: be.place.Building) -> Plan {
+    let out = Plan { rooms: [], lamps: [], count: 0, panes: [], doors: [] }
+    for r in s.place.rooms {
+        let b = be.place.bounds(r)
+        let w = be.core.max(0.1, b.x1 - b.x0)
+        let d = be.core.max(0.1, b.y1 - b.y0)
+        let nx = be.core.max(1.0, be.core.ceil(w / 3.0)).to_u64()
+        let nz = be.core.max(1.0, be.core.ceil(d / 3.0)).to_u64()
+        let dx = w / nx.to_f32()
+        let dz = d / nz.to_f32()
+        out.rooms.push(Grid { x: b.x0 + dx * 0.5, z: b.y0 + dz * 0.5, y: s.floor + 1.4, dx, dz, nx, nz,
+            base: out.count, area: 2.0 * (w * d + (w + d) * (s.height - 0.3)) })
+        out.count += nx * nz
+    }
+    for b in building.ceilings {
+        if b.stuff != .Lamp { continue }
+        let id = s.place.room_at(b.at.x, b.at.z, 0)
+        if id != be.mind.NO_ROOM { out.lamps.push(Panel { room: id.to_u64(), at: b.at, area: b.size.x * b.size.z }) }
+    }
+    for window in s.place.windows {
+        let angle = be.core.radians(window.heading)
+        let center = rgb(window.x, s.floor + window.sill + window.height * 0.5, window.y)
+        for side in [-1.0f32, 1.0] {
+            let n = rgb(-be.core.sin(angle), 0.0, be.core.cos(angle)).scale(side)
+            let p = center.sub(n.scale(0.3))
+            let id = s.place.room_at(p.x, p.z, 0)
+            if id == be.mind.NO_ROOM || be.place.in_the_open(s.place.rooms[id.to_u64()].kind) { continue }
+            out.panes.push(Pane { room: id.to_u64(), center, outward: n, area: window.width * window.height })
+        }
+    }
+    for d in s.place.doors {
+        let a = be.core.radians(d.heading)
+        let p = rgb(d.hinge_x + 0.5 * d.width * be.core.cos(a), s.floor + 1.0, d.hinge_y + 0.5 * d.width * be.core.sin(a))
+        out.doors.push(Edge { a: nearest(out.rooms[d.a.to_u64()], p), b: nearest(out.rooms[d.b.to_u64()], p),
+            gain: be.core.min(0.23, d.width * be.place.DOOR_HEIGHT / 24.0) })
+    }
+    out
+}
+
+pub fn Plan.door_count(p: Plan) -> u64 { p.doors.len() }
+
+/// Two float4s per room. Integer fields are exactly representable up to 2^24.
+pub fn Plan.headers(p: Plan) -> Vec<f32> {
+    let data: Vec<f32> = []
+    for g in p.rooms {
+        for v in [g.x, g.z, g.dx, g.dz, g.nx.to_f32(), g.nz.to_f32(), g.base.to_f32(), g.y] { data.push(v) }
+    }
+    data
+}
+
+/// Sources change independently. Lamp input is RGB lumens, door input is
+/// open fraction. Output is indirect RGB illuminance plus a reserved float.
+pub fn Plan.update(p: Plan, day: Day, lamps: [be.core.Vec3], open: [f32]) -> Vec<f32> {
+    let black = be.core.Vec3.splat(0.0)
+    let flux = Vec.filled<be.core.Vec3>(p.rooms.len(), black)
+    let probes = Vec.filled<be.core.Vec3>(p.count, black)
+    let sky = day.sky.add(be.core.Vec3.splat(day.stars))
+    for w in p.panes {
+        let g = p.rooms[w.room]
+        // Vertical glazing sees half the dome and half the ground.
+        let ground = sky.add(day.beam.scale(be.core.saturate(day.sun.y))).scale(0.18)
+        let incident = sky.add(ground).scale(0.5).add(day.beam.scale(be.core.saturate(day.sun.dot(w.outward))))
+            .add(be.core.Vec3.splat(day.lunar * be.core.saturate(day.moon.dot(w.outward))))
+        let energy = incident.scale(w.area * 0.90)
+        flux[w.room] = flux[w.room].add(energy.scale(0.70))
+        let k = nearest(g, w.center)
+        // Near glass, only part of the first bounce returns into the room.
+        // Keep a third of the local term (calibrated on the room01 floor).
+        probes[k] = probes[k].add(energy.scale(0.10 / (g.dx * g.dz * 4.0)))
+    }
+    for i in 0..p.lamps.len() {
+        let l = p.lamps[i]
+        let g = p.rooms[l.room]
+        flux[l.room] = flux[l.room].add(lamps[i].scale(0.65))
+        let k = nearest(g, l.at)
+        probes[k] = probes[k].add(lamps[i].scale(0.35 / (g.dx * g.dz * 4.0)))
+    }
+    // Integrating enclosure: sum rho + rho^2 + ... separately by colour.
+    let gain = rgb(1.33, 1.08, 0.92)
+    for i in 0..p.rooms.len() {
+        let g = p.rooms[i]
+        let mean = flux[i].scale(1.0 / g.area)
+        for j in g.base..g.base + g.nx * g.nz { probes[j] = probes[j].add(mean).mul(gain) }
+    }
+    // Pairwise conservative exchange in stable plan order.
+    for i in 0..p.doors.len() {
+        let e = p.doors[i]
+        let flow = probes[e.a].sub(probes[e.b]).scale(e.gain * be.core.saturate(open[i]))
+        probes[e.a] = probes[e.a].sub(flow)
+        probes[e.b] = probes[e.b].add(flow)
+    }
+    let data = Vec.with_capacity<f32>(p.count * 4)
+    for v in probes { data.push(v.x); data.push(v.y); data.push(v.z); data.push(0.0) }
+    data
+}
+
+priv fn read(data: [f32], k: u64) -> be.core.Vec3 { rgb(data[4 * k], data[4 * k + 1], data[4 * k + 2]) }
+
+pub fn Grid.sample(g: Grid, data: [f32], p: be.core.Vec3) -> be.core.Vec3 {
+    let u = coord(p.x, g.x, g.dx, g.nx)
+    let v = coord(p.z, g.z, g.dz, g.nz)
+    let x = u.to_u64()
+    let z = v.to_u64()
+    let a = g.base + z * g.nx + x
+    let b = if x + 1 < g.nx { a + 1 } else { a }
+    let dz: u64 = if z + 1 < g.nz { g.nx } else { 0 }
+    let fx = be.core.frac(u)
+    let fz = be.core.frac(v)
+    let top = read(data, a).scale(1.0 - fx).add(read(data, b).scale(fx))
+    let bottom = read(data, a + dz).scale(1.0 - fx).add(read(data, b + dz).scale(fx))
+    top.scale(1.0 - fz).add(bottom.scale(fz))
+}

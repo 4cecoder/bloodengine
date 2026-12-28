@@ -1,0 +1,157 @@
+namespace be.light
+
+@derive(Copy)
+pub struct Paint {
+    pub albedo: be.core.Vec3
+    pub emission: be.core.Vec3 = be.core.Vec3 {}
+}
+
+@derive(Copy)
+pub struct Triangle {
+    pub a: be.core.Vec3
+    pub b: be.core.Vec3
+    pub c: be.core.Vec3
+    pub material: u64
+}
+
+@derive(Copy)
+priv struct Node {
+    low: be.core.Vec3
+    high: be.core.Vec3
+    first: u64
+    end: u64
+    skip: u64
+}
+
+pub struct Scene {
+    pub triangles: Vec<Triangle> = []
+    pub paints: Vec<Paint> = []
+    priv nodes: Vec<Node> = []
+}
+
+pub fn Scene.paint(mut scene: Scene, paint: Paint) -> u64 {
+    scene.paints.push(paint)
+    scene.paints.len() - 1
+}
+
+/// Six closed faces, including the undersides omitted by some display meshes.
+pub fn Scene.box(mut scene: Scene, b: be.place.Block, material: u64) {
+    let axes = b.axes()
+    let half = [axes[0].scale(0.5 * b.size.x), axes[1].scale(0.5 * b.size.y), axes[2].scale(0.5 * b.size.z)]
+    let middle = b.at.add(half[1])
+    for k in 0..3 {
+        let u = half[(k + 1) % 3]
+        let v = half[(k + 2) % 3]
+        for sign in [-1.0f32, 1.0] {
+            let center = middle.add(half[k].scale(sign))
+            let a = center.sub(u).sub(v)
+            let c = center.add(u).add(v)
+            scene.triangles.push(Triangle { a, b: center.add(u).sub(v), c, material })
+            scene.triangles.push(Triangle { a, b: center.sub(u).add(v), c, material })
+        }
+    }
+}
+
+priv fn centroid(t: Triangle) -> be.core.Vec3 { t.a.add(t.b).add(t.c).scale(1.0 / 3.0) }
+
+/// Depth first, with the index after each subtree for stackless traversal.
+priv fn split(mut scene: Scene, first: u64, end: u64, depth: u64) {
+    let low = be.core.Vec3.splat(1.0e30)
+    let high = low.scale(-1.0)
+    let left = low
+    let right = high
+    for i in first..end {
+        let t = scene.triangles[i]
+        low = low.min(t.a.min(t.b).min(t.c))
+        high = high.max(t.a.max(t.b).max(t.c))
+        left = left.min(centroid(t))
+        right = right.max(centroid(t))
+    }
+    let index = scene.nodes.len()
+    let leaf = end - first <= 6 || depth >= 40
+    scene.nodes.push(Node { low, high, first, end: if leaf { end } else { first }, skip: index + 1 })
+    if leaf { return }
+    let span = right.sub(left)
+    let axis = if span.x >= span.y && span.x >= span.z { rgb(1.0, 0.0, 0.0) }
+        else if span.y > span.z { rgb(0.0, 1.0, 0.0) } else { rgb(0.0, 0.0, 1.0) }
+    let plane = left.add(right).dot(axis) * 0.5
+    let mid = first
+    for i in first..end {
+        if centroid(scene.triangles[i]).dot(axis) < plane {
+            let temp = scene.triangles[mid]
+            scene.triangles[mid] = scene.triangles[i]
+            scene.triangles[i] = temp
+            mid += 1
+        }
+    }
+    if mid == first || mid == end { mid = (first + end) / 2 }
+    split(mut scene, first, mid, depth + 1)
+    split(mut scene, mid, end, depth + 1)
+    let stop = scene.nodes.len()
+    scene.nodes[index].skip = stop
+}
+
+pub fn Scene.build(mut scene: Scene) {
+    scene.nodes.clear()
+    let count = scene.triangles.len()
+    if count > 0 { split(mut scene, 0, count, 0) }
+}
+
+@derive(Copy)
+pub struct Hit {
+    pub distance: f32
+    pub normal: be.core.Vec3
+    pub material: u64
+}
+
+priv fn inverse(x: f32) -> f32 { if x == 0.0 { 1.0e30 } else { 1.0 / x } }
+
+/// Möller–Trumbore (1997), two-sided. Directions are unit vectors.
+pub fn Scene.cast(scene: Scene, p: be.core.Vec3, d: be.core.Vec3, limit: f32) -> Option<Hit> {
+    let inv = rgb(inverse(d.x), inverse(d.y), inverse(d.z))
+    let i: u64 = 0
+    let nearest = limit
+    let hit: Option<Hit> = .None
+    while i < scene.nodes.len() {
+        let node = scene.nodes[i]
+        // A parallel ray exactly on the maximum face must not exit at t=0.
+        let parallel = d.x == 0.0 || d.y == 0.0 || d.z == 0.0
+        let a = node.low.sub(p).mul(inv)
+        let b = node.high.sub(p).mul(inv)
+        let lo = a.min(b)
+        let hi = a.max(b)
+        if parallel {
+            if d.x == 0.0 && p.x == node.high.x { hi.x = 1.0e30 }
+            if d.y == 0.0 && p.y == node.high.y { hi.y = 1.0e30 }
+            if d.z == 0.0 && p.z == node.high.z { hi.z = 1.0e30 }
+        }
+        if be.core.max(0.0, be.core.max(lo.x, be.core.max(lo.y, lo.z))) > be.core.min(nearest, be.core.min(hi.x, be.core.min(hi.y, hi.z))) {
+            i = node.skip
+            continue
+        }
+        i += 1
+        for j in node.first..node.end {
+            let t = scene.triangles[j]
+            let u = t.b.sub(t.a)
+            let v = t.c.sub(t.a)
+            let w = d.cross(v)
+            let det = u.dot(w)
+            if be.core.abs(det) < 0.00000001 { continue }
+            let delta = p.sub(t.a)
+            let x = delta.dot(w) / det
+            if x < 0.0 || x > 1.0 { continue }
+            let q = delta.cross(u)
+            let y = d.dot(q) / det
+            if y < 0.0 || x + y > 1.0 { continue }
+            let distance = v.dot(q) / det
+            if distance > 0.00005 && distance < nearest {
+                nearest = distance
+                let n = u.cross(v).normalize()
+                hit = .Some(Hit { distance, normal: if det > 0.0 { n } else { n.scale(-1.0) }, material: t.material })
+            }
+        }
+    }
+    hit
+}
+
+pub fn Scene.new() -> Scene { Scene {} }

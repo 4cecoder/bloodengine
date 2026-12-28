@@ -1,0 +1,77 @@
+namespace be.light.tests
+
+test "photometric inverse square, beam normalization and colour temperature" {
+    let l = be.light.Lamp { at: v(0.0, 2.0, 0.0), axis: v(0.0, -1.0, 0.0), lumens: 400.0 * be.core.PI, temperature: 3000.0, power: -1.0 }
+    let n = v(0.0, 1.0, 0.0)
+    let far = l.lux(gray(0.0), n)
+    assert far.x > far.z && be.core.abs(be.light.luminance(far) - 25.0) < 0.001
+    l.power = 1.0
+    assert be.core.abs(be.light.luminance(l.lux(n, n)) - 400.0) < 0.01
+    l.power = 8.0
+    assert be.core.abs(be.light.luminance(l.lux(n, n)) - 1800.0) < 0.01
+    assert l.lux(n.scale(3.0), l.axis).length() == 0.0
+    let blue = be.light.kelvin(9000.0)
+    assert blue.z > blue.x && be.core.abs(be.light.luminance(blue) - 1.0) < 0.0001
+}
+
+test "exposure in stops, split time adaptation, neutral shoulder" {
+    let ev = be.light.camera_ev(8.0, 1.0 / 128.0, 100.0)
+    assert be.core.abs(ev - 13.0) < 0.0001
+    assert be.core.abs(be.light.meter(1024.0) - ev) < 0.0001
+    let once = be.light.adapt(4.0, ev, 0.5)
+    let twice = be.light.adapt(be.light.adapt(4.0, ev, 0.25), ev, 0.25)
+    assert once > 4.0 && once < ev && be.core.abs(once - twice) < 0.0001
+    assert be.light.adapt(ev, 4.0, 0.5) > 10.0
+    let white = be.light.neutral(gray(100.0))
+    assert white.x > 0.99 && white.x < 1.0 && white.y == white.x
+    assert be.core.abs(be.light.neutral(gray(0.8)).x - 0.76) < 0.0001
+}
+
+test "Rio daylight, moonlight and stars use the same UTC and weather" {
+    let noon = be.light.daylight(42, be.sky.utc(2025, 5, 10, 15.0), 2681.0, -2329.0)
+    let night = be.light.daylight(42, be.sky.utc(2025, 5, 13, 3.0), 2681.0, -2329.0)
+    assert noon.sun.y > 0.6 && noon.beam.x > 50000.0 && noon.stars == 0.0
+    assert night.sun.y < 0.0 && night.beam.x == 0.0 && night.stars > 0.0 && night.lunar > 0.05
+}
+
+test "probe buffers change with the sun, individual panels and door without rebuilding" {
+    let all = be.place.storeys("""
+place Two rooms
+level 1 floor=0 h=3.5
+room a 0,0 4,0 4,4 0,4
+room b 4,0 8,0 8,4 4,4
+wall 4,0 4,4 h=3.2 t=0.2
+door ab rooms=a,b hinge=4,1 width=1 heading=90
+window 1,0 width=1 heading=0 sill=1 h=1.5
+""")?
+    let plan = be.light.plan(all[0], be.place.build_storey(all, 0))
+    let headers = plan.headers()
+    assert headers.len() == 16 && headers[6] == 0.0 && headers[14] == 4.0
+    assert plan.lamps.len() == 8 && plan.count == 8
+    let lamps = Vec.filled<be.core.Vec3>(plan.lamps.len(), gray(0.0))
+    let day = field(10000.0, 0.0)
+    let away = plan.update(day, lamps, [0.0])
+    day.sun.z = -day.sun.z
+    let shut = plan.update(day, lamps, [0.0])
+    let opened = plan.update(day, lamps, [1.0])
+    assert shut.len() == 32 && shut[0] > away[0] && shut[16] == 0.0 && opened[16] > 0.0
+    lamps[4] = v(1000.0, 500.0, 200.0)
+    let lit = plan.update(day, lamps, [0.0])
+    assert lit[0] == shut[0] && lit[16] > lit[17] && lit[17] > lit[18]
+    let g = plan.rooms[1]
+    assert g.sample(lit, g.point(0)).x == lit[16]
+    assert g.sample(lit, v(-100.0, 1.0, -100.0)).x == lit[16]
+    assert g.sample(lit, v(6.0, 1.0, 2.0)).x < lit[16]
+}
+
+// Original Khronos pbrNeutral.glsl evaluated with Clang float vectors.
+test "Khronos PBR Neutral dark toe, high chroma and highlight compression" {
+    for (input, expected) in [
+        (v(0.05, 0.1, 0.4), v(0.015625, 0.065625, 0.365625))
+        (v(3.0, 0.5, 0.2), v(0.976393402, 0.340840012, 0.264573604))
+        (v(0.0, 12.0, 0.01), v(0.619624078, 0.994982600, 0.619936883))
+        (v(100.0, 4.0, 1.0), v(0.999420762, 0.938841224, 0.936948121))
+    ] {
+        assert be.light.neutral(input).sub(expected).length() < 0.000001
+    }
+}

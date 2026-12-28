@@ -1,0 +1,184 @@
+namespace light_demo
+
+priv fn byte(x: f32) -> u8 {
+    let y = if x <= 0.0031308 { 12.92 * x } else { 1.055 * be.core.pow(x, 1.0 / 2.4) - 0.055 }
+    (255.0 * be.core.saturate(y) + 0.5).to_u8()
+}
+
+priv fn pixel(mut bytes: Vec<u8>, radiance: be.core.Vec3, scale: f32) {
+    let c = be.light.neutral(radiance.scale(scale))
+    bytes.push(byte(c.x))
+    bytes.push(byte(c.y))
+    bytes.push(byte(c.z))
+    bytes.push(255)
+}
+
+priv fn save(name: str, w: u64, h: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("apps/light_demo/${name}.png", raster_demo.encode(w.to_u32(), h.to_u32(), bytes))?
+}
+
+priv fn picture(name: str, camera: View, scene: be.light.Scene, l: Lighting, compare: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let w: u64 = if compare { 128 } else { 512 }
+    let h = w * 5 / 8
+    let pixels: Vec<u8> = []
+    let film: Vec<be.core.Vec3> = []
+    let gloss: Vec<be.core.Vec3> = []
+    let reference: Vec<u8> = []
+    let difference: Vec<u8> = []
+    let scale = be.light.exposure(camera.ev)
+    let error: f64 = 0.0
+    let total: f64 = 0.0
+    let begin = std.perf.now_ns()
+    for y in 0..h {
+        for x in 0..w {
+            let rng = be.core.Random.seeded((y * w + x).to_i64())
+            let d = direction(camera, (x.to_f32() + 0.5) / w.to_f32() - 0.5, (h.to_f32() * 0.5 - y.to_f32() - 0.5) / w.to_f32())
+            let c = be.core.Vec3.splat(0.0)
+            let varnish = be.core.Vec3.splat(0.0)
+            let samples: u64 = if compare { 16 } else { 4 }
+            for i in 0..samples {
+                let ray = if compare { d } else {
+                    let u = x.to_f32() + ((i % 2).to_f32() + rng.next_float()) * 0.5
+                    let t = y.to_f32() + ((i / 2).to_f32() + rng.next_float()) * 0.5
+                    direction(camera, u / w.to_f32() - 0.5, (h.to_f32() * 0.5 - t) / w.to_f32())
+                }
+                c = c.add(shade(l, scene, camera.eye, ray, !compare, mut varnish, mut rng))
+            }
+            c = c.scale(1.0 / samples.to_f32())
+            film.push(c)
+            gloss.push(varnish.scale(1.0 / samples.to_f32()))
+            if compare {
+                let sum = be.core.Vec3.splat(0.0)
+                for _ in 0..1024 { sum = sum.add(be.light.trace(scene, l.day, camera.eye, d, 12, mut rng)) }
+                let value = sum.scale(1.0 / 1024.0)
+                pixel(mut reference, value, scale)
+                let diff = c.sub(value).abs()
+                pixel(mut difference, diff, scale * 4.0)
+                if scene.cast(camera.eye, d, 1000.0) is .Some(hit) && scene.paints[hit.material].emission.x == 0.0 {
+                    total += be.light.luminance(value).to_f64()
+                    error += be.core.abs(be.light.luminance(c) - be.light.luminance(value)).to_f64()
+                }
+            }
+        }
+    }
+    let balance = if name == "corridor" { v(0.75, 1.02, 1.57) } else { v(0.95, 1.0, 1.07) }
+    for i in 0..film.len() {
+        if compare { pixel(mut pixels, film[i], scale); continue }
+        // Small bilateral reconstruction in linear light.
+        let a = film[i]
+        let weight: f32 = 0.0
+        let sum = be.core.Vec3.splat(0.0)
+        for row in 0..7 {
+            for col in 0..7 {
+                let x = (i % w).to_i64() + col.to_i64() - 3
+                let y = (i / w).to_i64() + row.to_i64() - 3
+                if x < 0 || x >= w.to_i64() || y < 0 || y >= h.to_i64() { continue }
+                let b = film[y.to_u64() * w + x.to_u64()]
+                let delta = a.sub(b).length() / (a.length() + b.length() + 0.01)
+                let dx = col.to_f32() - 3.0
+                let dy = row.to_f32() - 3.0
+                let k = 1.0 / (1.0 + 0.3 * (dx * dx + dy * dy) + 3500.0 * delta * delta * delta * delta)
+                weight += k
+                sum = sum.add(b.scale(k))
+            }
+        }
+        let color = sum.scale(1.0 / weight)
+        // Filter only the noisy reflected lobe, constrained to floor pixels.
+        if gloss[i].x > 0.0 {
+            let spec = be.core.Vec3.splat(0.0)
+            let norm: f32 = 0.0
+            for row in 0..15 {
+                for col in 0..11 {
+                    let x = (i % w).to_i64() + col.to_i64() - 5
+                    let y = (i / w).to_i64() + row.to_i64() - 7
+                    if x < 0 || x >= w.to_i64() || y < 0 || y >= h.to_i64() { continue }
+                    let b = gloss[y.to_u64() * w + x.to_u64()]
+                    if b.x <= 0.0 { continue }
+                    let k = (6.0 - be.core.abs(col.to_f32() - 5.0)) * (8.0 - be.core.abs(row.to_f32() - 7.0))
+                    spec = spec.add(b.scale(k))
+                    norm += k
+                }
+            }
+            color = color.add(spec.scale(1.0 / norm))
+        }
+        pixel(mut pixels, color.mul(balance), scale)
+    }
+    let ms = (std.perf.now_ns() - begin) / 1000000
+    save(name, w, h, pixels)?
+    if compare {
+        save("reference", w, h, reference)?
+        save("difference", w, h, difference)?
+        std.sys.Stdio.write_out("Relative surface L1 ${error / total}\n")?
+    }
+    std.sys.Stdio.write_out("$name ${ms} ms, ${l.windows.len()} windows, ${l.lamps.len()} panels, DNI ${be.light.luminance(l.day.beam)} lx\n")?
+}
+
+priv fn benchmark(all: [be.place.Storey]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let plans: Vec<be.light.Plan> = []
+    let count: u64 = 0
+    let rooms: u64 = 0
+    let panels: u64 = 0
+    let doors: u64 = 0
+    let setup: u64 = 0
+    for i in 0..all.len() {
+        let b = be.place.build_storey(all, i)
+        let start = std.perf.now_ns()
+        let plan = be.light.plan(all[i], b)
+        setup += std.perf.now_ns() - start
+        count += plan.count
+        rooms += plan.rooms.len()
+        panels += plan.lamps.len()
+        doors += plan.door_count()
+        plans.push(plan)
+    }
+    let begin = std.perf.now_ns()
+    let check: f32 = 0.0
+    for step in 0..100 {
+        let day = be.light.daylight(42, be.sky.utc(2025, 5, 10, 11.0 + step.to_f64() / 10.0), 2681.0, -2329.0)
+        for p in plans {
+            let lights = Vec.filled<be.core.Vec3>(p.lamps.len(), be.core.Vec3.splat(3000.0))
+            let data = p.update(day, lights, Vec.filled<f32>(p.door_count(), 0.5))
+            check += data[0]
+        }
+    }
+    let us = (std.perf.now_ns() - begin) / 100000
+    std.sys.Stdio.write_out("$rooms rooms $panels panels $doors doors $count probes ${count * 16 + rooms * 32} bytes. Plan ${setup / 1000} us, update ${us} us, checksum $check\n")?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, be.mind.PlaceError } {
+    let all = be.place.storeys(std.sys.Fs.read_text("assets/world/hospital.txt")?)?
+    let args = std.os.args()
+    if args.len() == 0 || args[0] == "bench" { benchmark(all)? }
+    let patient = View { eye: v(6.85, 29.35, 38.7), aim: v(5.45, 29.0, 35.5), width: 1.65, hour: 12.0, ev: 10.4 }
+    for (name, room, camera) in [
+        ("room08", "7.room01", at_hour(patient, 8.0))
+        ("room12", "7.room01", at_hour(patient, 12.0))
+        ("room17", "7.room01", at_hour(patient, 17.0))
+        ("corridor", "7.hall_back", View { eye: v(6.4, 29.4, 41.4), aim: v(15.0, 29.35, 41.9), width: 1.65, hour: 22.0, ev: 7.0 })
+        ("lobby", "1.lobby", View { eye: v(25.0, 1.6, 75.6), aim: v(37.0, 1.8, 71.0), width: 1.7, hour: 10.0, ev: 9.2 })
+        ("probes", "7.room01", at_hour(patient, 12.0))
+    ] {
+        if args.len() > 0 && args[0] != name && !(args[0] == "floor" && name == "probes") { continue }
+        let level: u64 = if name == "lobby" { 0 } else { 6 }
+        let flux = be.light.kelvin(4000.0).scale(3100.0)
+        let b = be.place.build_storey(all, level)
+        let plan = be.light.plan(all[level], b)
+        let scene = be.light.Scene.new()
+        add_floor(mut scene, b, flux)
+        if level == 0 { add_floor(mut scene, be.place.build_storey(all, 1), flux) }
+        scene.build()
+        for i in 0..all[level].place.rooms.len() {
+            if all[level].place.rooms[i].name == room {
+                let l = sources(all[level], plan, i, camera.hour, flux)
+                if name == "probes" {
+                    for hour in [8.0f64, 12.0, 17.0] {
+                        std.sys.Stdio.write_out("Rio hour $hour\n")?
+                        receivers(scene, sources(all[level], plan, i, hour, flux))?
+                    }
+                }
+                if args.len() > 0 && args[0] == "floor" { continue }
+                picture(name, camera, scene, l, name == "probes")?
+            }
+        }
+    }
+}

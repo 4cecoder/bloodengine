@@ -1,0 +1,73 @@
+namespace be.light.tests
+
+priv fn v(x: f32, y: f32, z: f32) -> be.core.Vec3 { be.light.rgb(x, y, z) }
+priv fn gray(x: f32) -> be.core.Vec3 { be.core.Vec3.splat(x) }
+priv fn field(beam: f32, sky: f32) -> be.light.Day {
+    be.light.Day { sun: v(0.0, 1.0, 1.0).normalize(), beam: gray(beam), sky: gray(sky),
+        moon: v(0.0, -1.0, 0.0), lunar: 0.0, stars: 0.0 }
+}
+
+test "white furnace returns unit radiance for a lossless diffuse plane" {
+    let s = be.light.Scene.new()
+    let m = s.paint(be.light.Paint { albedo: gray(1.0) })
+    s.triangles.push(be.light.Triangle { a: v(-1.0, 0.0, -1.0), b: v(0.0, 0.0, 1.0), c: v(1.0, 0.0, -1.0), material: m })
+    s.build()
+    let rng = be.core.Random.seeded(17)
+    for _ in 0..512 {
+        let l = be.light.trace(s, field(0.0, be.core.PI), v(0.0, 1.0, 0.0), v(0.0, -1.0, 0.0), 2, mut rng)
+        assert l.sub(gray(1.0)).length() < 0.00001
+    }
+}
+
+test "CIE 171 case 5.6 scenario 1 ceiling J and G reflected fraction" {
+    let s = be.light.Scene.new()
+    let m = s.paint(be.light.Paint { albedo: gray(0.8) })
+    s.box(be.place.block(0.0, -0.01, 0.0, 0.5, 0.01, 0.5, 0.0, .Tile), m)
+    s.build()
+    let rng = be.core.Random.seeded(88)
+    let day = field(std.f32.sqrt(2.0), 0.0)
+    for (offset, expected) in [(0.25f32, 0.864f32), (1.75, 0.491)] {
+        let total: f32 = 0.0
+        for _ in 0..500000 {
+            let d = be.light.scatter(v(0.0, -1.0, 0.0), mut rng)
+            // Black surround. Only paths through the 50 cm patch contribute.
+            let p = v(offset, 3.0, 0.0)
+            if s.cast(p, d, 10.0).is_some() {
+                total += be.light.trace(s, day, p, d, 1, mut rng).x
+            }
+        }
+        let percent = total * be.core.PI * 100.0 / (500000.0 * 0.8)
+        assert be.core.abs(percent - expected) < 0.045
+    }
+}
+
+test "BVH handles a turned block, near and far limits, and parallel rays" {
+    let s = be.light.Scene.new()
+    let m = s.paint(be.light.Paint { albedo: gray(0.6) })
+    s.box(be.place.block(0.0, 0.0, 3.0, 2.0, 1.0, 0.2, be.core.PI * 0.5, .Wood), m)
+    s.build()
+    let p = v(0.0, 0.5, 0.0)
+    let d = v(0.0, 0.0, 1.0)
+    assert s.cast(p, d, 1.99).is_none()
+    assert s.cast(v(0.2, 0.5, 0.0), d, 6.0).is_none()
+    let .Some(h) = s.cast(p, d, 3.0) else { assert false; return }
+    assert be.core.abs(h.distance - 2.0) < 0.001 && h.normal.z < -0.99
+}
+
+test "nearest of many boxes agrees with their front faces and deterministic replay" {
+    let s = be.light.Scene.new()
+    for k in 0..48 {
+        let index = (k * 17) % 48
+        let m = s.paint(be.light.Paint { albedo: gray(0.0), emission: gray(index.to_f32() + 1.0) })
+        s.box(be.place.block((index % 8).to_f32(), 0.0, 2.0 + (index / 8).to_f32(), 0.5, 1.0, 0.5, 0.0, .Lamp), m)
+    }
+    s.build()
+    let rng = be.core.Random.seeded(31)
+    for i in 0..8 {
+        let p = v(i.to_f32() + 0.25, 0.5, 0.0)
+        let d = v(0.0, 0.0, 1.0)
+        let c = be.light.trace(s, field(0.0, 0.0), p, d, 4, mut rng)
+        assert c.x == i.to_f32() + 1.0
+        assert c.x.to_bits() == be.light.trace(s, field(0.0, 0.0), p, d, 4, mut rng).x.to_bits()
+    }
+}
