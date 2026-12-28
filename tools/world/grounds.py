@@ -16,7 +16,7 @@ import json, math, random, sys
 import numpy as np
 import shapely
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
-from shapely.ops import unary_union
+from shapely.ops import unary_union, split
 
 MAIN = 269645404                        # the hospital itself
 KX, KY = 111320 * math.cos(math.radians(35.5767)), 110950
@@ -122,6 +122,12 @@ def old_wings(shape, high):
 
 
 def house(p, h, storeys, look):
+    # A taller wing in a courtyard must not share a footprint with the lower roof.
+    if p.interiors:
+        x = Polygon(p.interiors[0]).representative_point().x
+        for part in split(p, LineString([(x,p.bounds[1]-1),(x,p.bounds[3]+1)])).geoms:
+            house(part,h,storeys,look)
+        return
     p = shapely.geometry.polygon.orient(Polygon(p.exterior).simplify(.25))
     c = list(p.exterior.coords)[:-1]
     out.append(f'house h={num(h)} storeys={storeys} look={look} {pts(c)}')
@@ -168,7 +174,16 @@ def main():
         x, y = s.minimum_rotated_rectangle.centroid.coords[0]
         turn = math.atan2(r[k + 1][1] - r[k][1], r[k + 1][0] - r[k][0])
         long, wide = max(a, b), min(a, b)
-        decks.append(rect(x, y, long + 12, wide, turn))
+        # Find the nearest clear landing, including the stair enclosure.
+        fixed = unary_union(solid + homes + decks + [wings, keep])
+        options = sorted((a*a+b*b,a,b) for a in range(-40,41) for b in range(-40,41) if a*a+b*b<=1600)
+        for _,dx,dz in options:
+            candidate = rect(x+dx,y+dz,long+12,wide,turn)
+            if candidate.distance(fixed) >= .8: break
+        else: raise ValueError(f'garage {i}: no clear site within 40 m')
+        x,y = x+dx,y+dz
+        if dx or dz: print('garage shift',i,dx,dz)
+        decks.append(candidate)
         up = max(3, min(6, round((high.over(s, 80) or 9) / 3.1) + 1))
         out.append(f'garage {num(x)},{num(y)} turn={num(math.degrees(turn))} long={num(long)} wide={num(wide)} levels={up}')
         print('garage', i, round(long), 'x', round(wide), 'levels', up)
@@ -244,9 +259,9 @@ def main():
         h = max(4.2, min(high.over(p, 60) or rnd.choice((4.5, 8, 12)), 40))
         house(p, h, max(1, round(h / 3.8)), rnd.choice(('brick', 'panel', 'outside', 'stone')))
     for p in homes: cottage(p, rnd.choice((3.0, 3.2, 5.6)))
-    head = ['# The ground round the hospital, made by tools/world/grounds.py: don\'t edit. Map data (c) OpenStreetMap contributors, ODbL.',
-            '# Plan points are the hospital\'s own, as in hospital.txt. This moves with the hospital; it isn\'t Windsor Tower\'s ground.']
-    open('assets/world/grounds.txt', 'w').write('\n'.join(head + out) + '\n')
+    import grade
+    grade.campus(out, ways, sys.argv[2], tarmac, paths, gutter, apron, world)
+    grade.hotel()
     print(len(out), 'lines', len(bays), 'bays', cars, 'cars', len(solid), 'buildings', len(homes), 'cottages', len(aisles), 'aisles')
 
 

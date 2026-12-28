@@ -1,0 +1,175 @@
+/// A 32 m tile owns its candidates even when a neighbouring tile is absent.
+namespace be.land
+
+@derive(Copy, Eq)
+pub enum Group { Emergent, Canopy, Palm, Understorey, TreeFern, Shrub, Fern, Herb, Liana, Epiphyte, RockPlant, StreetTree, Garden, Mown }
+
+@derive(Copy)
+pub struct Plant {
+    pub group: Group
+    pub at: be.core.Vec3
+    pub turn: f32
+    pub height: f32
+    pub diameter: f32
+    pub seed: u64
+}
+
+@derive(Copy, Eq)
+pub enum Use { Avenue, Street, Path, Building, Power, Channel, Approach, View, Clearing, Garden }
+
+/// A segment with rounded ends. Supply nearby features including the tile's 24 m halo.
+@derive(Copy)
+pub struct Reserve {
+    pub kind: Use
+    pub a: be.core.Float2
+    pub b: be.core.Float2
+    pub half_width: f32
+}
+
+pub fn Reserve.margin(r: Reserve, p: be.core.Float2) -> f32 {
+    let d = r.b.sub(r.a)
+    let k = be.core.saturate(p.sub(r.a).dot(d)/be.core.max(0.0001,d.dot(d)))
+    let gap: f32 = match r.kind {
+        .Avenue => 4.0
+        .Street => 2.0
+        .Building => 3.0
+        .Power => 7.0
+        .Channel => 3.0
+        .Approach => 12.0
+        .Path => 0.8
+        _ => 0.0
+    }
+    p.sub(r.a.add(d.mul(be.core.Float2.splat(k)))).length()-r.half_width-gap
+}
+
+@derive(Copy)
+pub struct Habitat {
+    pub stems: f32
+    pub large: f32
+    pub canopy: f32
+    pub leaf_area: f32
+    pub edge: f32
+    pub light: f32
+    pub moist: f32
+}
+
+/// Alves et al. (2010), table 3. Live stems/ha above 4.8 and 10 cm DBH.
+pub fn habitat(y: f32, n: be.core.Vec3, wet: bool, distance: f32) -> Habitat {
+    let low = be.core.saturate((400.0-y)/300.0)
+    let high = be.core.saturate((y-400.0)/600.0)
+    let wind = be.core.saturate(0.4*low+0.6*high+n.z*0.55)
+    let edge = be.core.saturate(1.0-distance/18.0)
+    let moist = be.core.saturate((if wet { 0.9 } else { 0.55 })-0.3*n.x-0.25*wind)
+    let light = be.core.saturate(0.48+0.35*n.x+0.4*edge)
+    let density = be.core.saturate((n.y-0.65)*5.0)*(1.0-0.36*edge)
+    Habitat {
+        stems: (1727.0-497.0*low-4.0*high)*density
+        large: (818.0-208.0*low+13.0*high)*density
+        canopy: (20.0+2.0*moist-6.0*high-4.0*wind)*(1.0-0.55*edge)
+        leaf_area: (4.2+0.5*moist)*(1.0-0.3*edge)
+        edge,light,moist
+    }
+}
+
+priv fn unit(seed: u64, shift: u32) -> f32 { ((seed>>shift)&1023).to_f32()/1024.0 }
+
+priv fn plant(group: Group, p: be.core.Vec3, height: f32, diameter: f32, seed: u64) -> Plant {
+    Plant { group, at: p, turn: unit(seed,50)*be.core.TAU, height, diameter, seed }
+}
+
+priv fn populate(t: Terrain, x: f32, z: f32, seed: u64, zones: [Reserve], mut out: Vec<Plant>) {
+    if be.core.abs(x)>5990.0 || be.core.abs(z)>5990.0 { return }
+    let p = be.core.Vec3.new(x,t.height(x,z),z)
+    let ground = t.ground(x,z)
+    if p.y<=0.0 || ground==.Wet || ground==.Road || ground==.Sand { return }
+    let distance: f32 = 20.0
+    let garden = false
+    let street = false
+    let surveyed = false
+    for g in t.sites {
+        let a = g.local(x,z)
+        if !g.contains(a) { continue }
+        let mask = g.mask(a)
+        if (mask&128)!=0 || (mask&63)<2 { return }
+        distance = be.core.min(distance,(mask&63).to_f32())
+        surveyed = true
+        garden = (mask&64)==0
+    }
+    let i = cell(x,z)
+    if !surveyed && ((flags(t,i)&32)!=0 || (be.core.abs(x)<65.0 && be.core.abs(z)<75.0)) { return }
+    // Include the road or channel's whole raster cell, even near a tile boundary.
+    for j in 0..5 {
+        for k in 0..5 {
+            let a = x+(j.to_f32()-2.0)*STEP
+            let b = z+(k.to_f32()-2.0)*STEP
+            let id = cell(a,b)
+            let f = flags(t,id)
+            if (f&21)==0 && elevation(t,id)>0.0 { continue }
+            let q = point(t,id)
+            let dx = be.core.max(0.0,be.core.abs(x-q.x)-STEP*0.5)
+            let dz = be.core.max(0.0,be.core.abs(z-q.z)-STEP*0.5)
+            let d = std.f32.sqrt(dx*dx+dz*dz)
+            if d<1.5 || ((f&4)!=0 && d<4.5) { return }
+            if (f&1)!=0 && d<6.0 { street = true }
+            distance = be.core.min(distance,d)
+        }
+    }
+    for zone in zones {
+        let d = zone.margin(be.core.Float2.new(x,z))
+        if zone.kind==.Garden {
+            if d<=0.0 { garden=true }
+        } else {
+            if d<0.45 { return }
+            if (zone.kind==.Street || zone.kind==.Avenue) && d<4.0 { street=true }
+            distance = be.core.min(distance,d)
+        }
+    }
+    let r = unit(seed,20)
+    let size = unit(seed,30)
+    let v = unit(seed,40)
+    if ground==.Rock {
+        if r<0.18 { out.push(plant(.RockPlant,p,0.08+0.42*size,0.0,seed)) }
+        return
+    }
+    if garden || street || ground==.Grass {
+        if street && r<0.095 { out.push(plant(.StreetTree,p,4.0+size*4.0,0.24,seed)) }
+        else if garden && r<0.39 { out.push(plant(.Garden,p,0.3+size*1.2,0.0,seed)) }
+        else { out.push(plant(.Mown,p,0.04+size*0.05,0.0,seed)) }
+        return
+    }
+    let h = habitat(p.y,t.normal(x,z),(flags(t,i)&8)!=0,distance)
+    if r*2500.0 < h.stems {
+        let large = r*2500.0<h.large
+        let group: Group = if v<0.008 { .TreeFern } else if v<0.14 { .Palm } else if !large { .Understorey } else if size>0.94 { .Emergent } else { .Canopy }
+        let tall = h.canopy*(if large { 0.6+size*0.53 } else { 0.18+size*0.34 })
+        let trunk = if large { 0.10+size*size*0.49 } else { 0.048+size*0.052 }
+        out.push(plant(group,p,tall,trunk,seed))
+        let other = be.core.hash_end(seed)
+        if large && unit(other,0)<0.55*h.moist {
+            let y = unit(other,10)*tall*0.5+1.0
+            let vine = unit(other,20)<0.4
+            out.push(plant(if vine { .Liana } else { .Epiphyte },p.add(be.core.Vec3.new(trunk*0.5,y,0.0)),if vine { y } else { 0.35 },0.0,other))
+        }
+    }
+    let under = be.core.hash_word(seed,1727)
+    if unit(under,0)<0.3+0.55*h.edge+0.15*h.light {
+        let q = be.core.Vec3.new(x+0.22,t.height(x+0.22,z),z)
+        if t.ground(q.x,q.z)==ground {
+            let group: Group = if unit(under,10)<0.28+0.5*h.edge { .Shrub } else if h.moist>0.42 { .Fern } else { .Herb }
+            out.push(plant(group,q,if group==.Shrub { 0.5+v*1.6 } else { 0.1+v*0.55 },0.0,under))
+        }
+    }
+}
+
+pub fn Terrain.forest(t: Terrain, tx: i32, tz: i32, zones: [Reserve]) -> Vec<Plant> {
+    let out: Vec<Plant> = []
+    if tx < -188 || tx > 187 || tz < -188 || tz > 187 { return out }
+    let key = (tx+188).to_u64()*376+(tz+188).to_u64()
+    for j in 0..256 {
+        let seed = be.core.hash_end(be.core.hash_word(be.core.HASH_START,key*256+j))
+        // Jitter stays at least 36 cm inside a two-metre cell.
+        populate(t,tx.to_f32()*32.0+(j%16).to_f32()*2.0+0.36+unit(seed,0)*1.28,
+            tz.to_f32()*32.0+(j/16).to_f32()*2.0+0.36+unit(seed,10)*1.28,seed,zones,mut out)
+    }
+    out
+}

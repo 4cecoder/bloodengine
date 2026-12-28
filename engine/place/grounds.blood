@@ -1,6 +1,9 @@
-/// What stands round a building, from a file: level ground of any shape, kerbs, markings, garages, parked cars, and buildings that
+/// What stands round a building, from a file: graded ground, kerbs, markings, garages, parked cars, and buildings that
 /// are only seen from outside. A line each:
 ///
+///     grade x0 z0 pitch columns rows datum   row heights in millimetres relative to datum
+///     row y ...
+///     face STUFF x,y x,y x,y                 on the grade
 ///     flat STUFF height x,y x,y x,y          a triangle, facing up
 ///     kerb x,y x,y                           between road and pavement
 ///     mark line|yellow x,y turn long wide    paint on the road
@@ -13,10 +16,46 @@
 /// Metres and degrees, in the same plan as the building's own file.
 namespace be.place
 
+/// Rise in metres relative to the main threshold. Cells split NW to SE.
+pub struct Grade {
+    pub x: f32 = 0.0
+    pub z: f32 = 0.0
+    pub step: f32 = 1.0
+    pub nx: u64 = 0
+    pub nz: u64 = 0
+    pub datum: f32 = 0.0
+    pub heights: Vec<f32> = []
+}
+
+pub fn Grade.height(g: Grade, x: f32, z: f32) -> f32 {
+    if g.nx==0 { return 0.0 }
+    (g.linear_height(x-1.0,z)+g.linear_height(x+1.0,z)+g.linear_height(x,z-1.0)+g.linear_height(x,z+1.0))*0.25
+}
+
+priv fn Grade.linear_height(g: Grade, x: f32, z: f32) -> f32 {
+    if g.nx < 2 || g.nz < 2 || g.heights.len() != g.nx*g.nz { return 0.0 }
+    let u = be.core.clamp((x-g.x)/g.step,0.0,(g.nx-1).to_f32())
+    let v = be.core.clamp((z-g.z)/g.step,0.0,(g.nz-1).to_f32())
+    let i = std.num.min(u.to_u64(),g.nx-2)
+    let j = std.num.min(v.to_u64(),g.nz-2)
+    let a = u-i.to_f32()
+    let b = v-j.to_f32()
+    let k = j*g.nx+i
+    let y = g.heights[k]
+    let other = g.heights[k+g.nx+1]-y
+    if a>b { y+b*other+(a-b)*(g.heights[k+1]-y) }
+    else { y+a*other+(b-a)*(g.heights[k+g.nx]-y) }
+}
+
+priv fn Grade.lift(g: Grade, p: be.core.Vec3) -> be.core.Vec3 {
+    be.core.Vec3.new(p.x,p.y+g.height(p.x,p.z),p.z)
+}
+
 pub struct Grounds {
+    pub grade: Grade = Grade {}
     pub blocks: Vec<Block>
     pub cars: Vec<Car>
-    /// Level triangles: what of, and three corners each.
+    /// Surface triangles: what of, and three corners each.
     /// What's under a roof but open at the sides.
     pub covers: Vec<Block>
     pub flats: Vec<(Stuff, be.core.Vec3, be.core.Vec3, be.core.Vec3)>
@@ -51,8 +90,32 @@ pub fn Grounds.parse(text: str) -> Grounds fails { be.mind.PlaceError } {
         let kind = ws[0].clone()
         let least: u64 = if kind == "flat" { 6 } else if kind == "kerb" { 3 } else if kind == "mark" { 6 } else if kind == "car" { 4 } else if kind == "house" { 7 } else if kind == "thing" { 5 } else { 2 }
         if ws.len() < least { fail be.mind.PlaceError { line: at, why: "a $kind needs ${least - 1} words after it" } }
-        if kind == "flat" {
-            let up = be.core.Vec3.new(0.0, be.mind.number(ws[2], at)?, 0.0)
+        if kind == "grade" {
+            if ws.len() != 7 || g.grade.nx > 0 { fail be.mind.PlaceError { line: at, why: "invalid grade header" } }
+            let nx = std.num.parse_u64(ws[4]) catch { _ => { fail be.mind.PlaceError { line: at, why: "invalid grade dimension" } } }
+            let nz = std.num.parse_u64(ws[5]) catch { _ => { fail be.mind.PlaceError { line: at, why: "invalid grade dimension" } } }
+            let step = be.mind.number(ws[3],at)?
+            if nx < 2 || nz < 2 || nx > 10000 || nz > 10000 || !(step > 0.0) { fail be.mind.PlaceError { line: at, why: "invalid patch dimensions" } }
+            g.grade = Grade { x: be.mind.number(ws[1],at)?, z: be.mind.number(ws[2],at)?, step, nx, nz, datum: be.mind.number(ws[6],at)? }
+            continue
+        }
+        if kind == "row" {
+            if ws.len() != g.grade.nx+1 { fail be.mind.PlaceError { line: at, why: "wrong grade row width" } }
+            for j in 1..ws.len() { g.grade.heights.push(be.mind.number(ws[j],at)?*0.001) }
+            continue
+        }
+        if g.grade.heights.len() != g.grade.nx*g.grade.nz { fail be.mind.PlaceError { line: at, why: "incomplete grade" } }
+        let first = g.blocks.len()
+        if kind == "face" {
+            if ws.len() != 5 { fail be.mind.PlaceError { line: at, why: "face needs three points" } }
+            let a = g.grade.lift(spot(ws[2],at)?)
+            let b = g.grade.lift(spot(ws[3],at)?)
+            let c = g.grade.lift(spot(ws[4],at)?)
+            let turned = b.sub(a).cross(c.sub(a)).y < 0.0
+            g.flats.push((stuff_named(ws[1],at)?,a,if turned { c } else { b },if turned { b } else { c }))
+        } else if kind == "flat" {
+            let base = spot(ws[3],at)?
+            let up = be.core.Vec3.new(0.0,g.grade.height(base.x,base.z)+be.mind.number(ws[2],at)?,0.0)
             let a = spot(ws[3], at)?.add(up)
             let b = spot(ws[4], at)?.add(up)
             let c = spot(ws[5], at)?.add(up)
@@ -69,13 +132,18 @@ pub fn Grounds.parse(text: str) -> Grounds fails { be.mind.PlaceError } {
             g.blocks.push(block(p.x, 0.02, p.z, be.mind.number(ws[4], at)?, 0.006, be.mind.number(ws[5], at)?, be.core.radians(be.mind.number(ws[3], at)?), stuff_named(ws[1], at)?))
         } else if kind == "car" {
             let p = spot(ws[1], at)?
-            g.cars.push(Car { at: be.core.Vec3.new(p.x, 0.02, p.z), turn: be.core.radians(be.mind.number(ws[2], at)?), seed: be.mind.number(ws[3], at)?.to_u64() })
+            let turn = be.core.radians(be.mind.number(ws[2], at)?)
+            let c = be.core.cos(turn)
+            let s = be.core.sin(turn)
+            let dx = (g.grade.height(p.x+1.4*c,p.z+1.4*s)-g.grade.height(p.x-1.4*c,p.z-1.4*s))/2.8
+            let dz = (g.grade.height(p.x-0.8*s,p.z+0.8*c)-g.grade.height(p.x+0.8*s,p.z-0.8*c))/1.6
+            g.cars.push(Car { at: g.grade.lift(be.core.Vec3.new(p.x, 0.02, p.z)), turn, tilt: be.core.Float2.new(dx,dz), seed: be.mind.number(ws[3], at)?.to_u64() })
         } else if kind == "garage" {
             let p = spot(ws[1], at)?
             let turn = be.core.radians(be.mind.number_or(ws, "turn", 0.0, at)?)
             let made = Garage { long: be.mind.number_or(ws, "long", 60.0, at)?, wide: be.mind.number_or(ws, "wide", 36.0, at)?, levels: be.mind.number_or(ws, "levels", 3.0, at)?.to_u64() }
             if made.long < 2.0 * ramp_long() + 28.0 && made.levels > 2 && made.long < ramp_long() + 30.0 { fail be.mind.PlaceError { line: at, why: "a garage this short has no room for its ramps" } }
-            g.covers.push(block(p.x, -0.1, p.z, made.long, (made.levels - 1).to_f32() * DECK - 0.1, made.wide, turn, .Concrete))
+            g.covers.push(block(p.x, g.grade.height(p.x,p.z)-0.1, p.z, made.long, (made.levels - 1).to_f32() * DECK - 0.1, made.wide, turn, .Concrete))
             let (blocks, spots) = made.build()
             for b in blocks { g.blocks.push(b.moved(p.x, 0.0, p.z, turn)) }
             let c = be.core.cos(turn)
@@ -86,12 +154,12 @@ pub fn Grounds.parse(text: str) -> Grounds fails { be.mind.PlaceError } {
                 let seed = (i * 7919 + g.blocks.len()) * 2654435761 % 4294967296
                 if seed / 16 % 100 >= (if level == 0 { 78 } else if level + 1 == made.levels { 22 } else { 58 }) { continue }
                 let q = spots[i].at
-                g.cars.push(Car { at: be.core.Vec3.new(p.x + q.x * c - q.z * s, q.y, p.z + q.x * s + q.z * c), turn: turn + spots[i].turn + (if seed / 4096 % 4 == 0 { be.core.PI } else { 0.0 }), seed: seed / 65536 })
+                g.cars.push(Car { at: be.core.Vec3.new(p.x + q.x * c - q.z * s, q.y+g.grade.height(p.x,p.z), p.z + q.x * s + q.z * c), turn: turn + spots[i].turn + (if seed / 4096 % 4 == 0 { be.core.PI } else { 0.0 }), seed: seed / 65536 })
             }
         } else if kind == "house" {
             let corners: Vec<be.core.Vec3> = []
             for w in ws { if w.contains(",") { corners.push(spot(w, at)?) } }
-            house(corners, be.mind.number_or(ws, "h", 6.0, at)?, be.mind.number_or(ws, "storeys", 2.0, at)?.to_u64(), facing(be.mind.value_of(ws, "look") ?? "") ?? .Outside, mut g.blocks)
+            house(corners, be.mind.number_or(ws, "h", 6.0, at)?, be.mind.number_or(ws, "storeys", 2.0, at)?.to_u64(), facing(be.mind.value_of(ws, "look") ?? "") ?? .Outside, !ws.contains("door=none"), mut g.blocks)
         } else if kind == "cottage" {
             let p = spot(ws[1], at)?
             let turn = be.core.radians(be.mind.number_or(ws, "turn", 0.0, at)?)
@@ -101,7 +169,22 @@ pub fn Grounds.parse(text: str) -> Grounds fails { be.mind.PlaceError } {
             let y = be.mind.number(ws[3], at)?
             for b in furniture(ws[1]) { g.blocks.push(b.moved(p.x, y, p.z, be.core.radians(be.mind.number(ws[4], at)?))) }
         } else { fail be.mind.PlaceError { line: at, why: "no such line as $kind" } }
+        if g.grade.nx > 0 && first < g.blocks.len() {
+            let p = spot(ws[if kind == "thing" || kind == "mark" { 2 } else if kind == "house" { 4 } else { 1 }],at)?
+            let y = g.grade.height(p.x,p.z)
+            for j in first..g.blocks.len() {
+                if kind == "kerb" || kind == "mark" {
+                    let b = g.blocks[j]
+                    let d = b.axes()[0].scale(b.size.x*0.5)
+                    let h0 = g.grade.height(b.at.x-d.x,b.at.z-d.z)
+                    let h1 = g.grade.height(b.at.x+d.x,b.at.z+d.z)
+                    g.blocks[j].at.y += (h0+h1)*0.5
+                    g.blocks[j].rise = h1-h0
+                } else { g.blocks[j].at.y += y }
+            }
+        }
     }
+    if g.grade.heights.len() != g.grade.nx*g.grade.nz { fail be.mind.PlaceError { line: at, why: "missing grade rows" } }
     g
 }
 
@@ -116,11 +199,11 @@ priv fn pane(at: be.core.Vec3, turn: f32, wide: f32, high: f32, mut out: Vec<Blo
 }
 
 /// Walls round `corners`, a band at each floor, and windows in even rows. The first side long enough gets the door.
-priv fn house(corners: [be.core.Vec3], h: f32, storeys: u64, look: Stuff, mut out: Vec<Block>) {
+priv fn house(corners: [be.core.Vec3], h: f32, storeys: u64, look: Stuff, entrance: bool, mut out: Vec<Block>) {
     let n = corners.len()
     let sum: f32 = 0.0
     for i in 0..n { sum += corners[i].x * corners[(i + 1) % n].z - corners[(i + 1) % n].x * corners[i].z }
-    let door = true
+    let door = entrance
     let tall = h / be.core.max(storeys.to_f32(), 1.0)
     for i in 0..n {
         // So that the inside is on the +z side of a wall that runs along +x.
@@ -158,7 +241,7 @@ priv fn cottage(long: f32, wide: f32, h: f32, seed: u64) -> Vec<Block> {
     let look: Stuff = match seed % 4 { 0 => .Brick, 1 => .Outside, 2 => .Trim, _ => .Stone }
     let hx = long * 0.5
     let hz = wide * 0.5
-    house([be.core.Vec3.new(-hx, 0.0, -hz), be.core.Vec3.new(hx, 0.0, -hz), be.core.Vec3.new(hx, 0.0, hz), be.core.Vec3.new(-hx, 0.0, hz)], h, if h > 4.5 { 2 } else { 1 }, look, mut out)
+    house([be.core.Vec3.new(-hx, 0.0, -hz), be.core.Vec3.new(hx, 0.0, -hz), be.core.Vec3.new(hx, 0.0, hz), be.core.Vec3.new(-hx, 0.0, hz)], h, if h > 4.5 { 2 } else { 1 }, look, true, mut out)
     let up = hz * 0.62
     let over: f32 = 0.45
     for s in [-1.0f32, 1.0] {
@@ -178,7 +261,7 @@ priv fn cottage(long: f32, wide: f32, h: f32, seed: u64) -> Vec<Block> {
     out
 }
 
-/// The level ground as triangles.
+/// The graded ground as triangles.
 pub fn Grounds.floor(g: Grounds) -> Solid {
     let out = Solid { points: [], normals: [], indices: [], runs: [] }
     for stuff in STUFFS {
@@ -188,7 +271,7 @@ pub fn Grounds.floor(g: Grounds) -> Solid {
             for p in [a, b, c] {
                 out.indices.push(out.points.len().to_u32())
                 out.points.push(p)
-                out.normals.push(be.core.Vec3.new(0.0, 1.0, 0.0))
+                out.normals.push(b.sub(a).cross(c.sub(a)).normalize())
             }
         }
         let count = out.indices.len().to_u32() - first
@@ -217,4 +300,29 @@ test "a wrong line in the ground's file is named" {
     let said: u64 = 0
     let g = Grounds.parse("kerb 0,0 1,0\nflat lava 0 0,0 1,0 0,1") catch { be.mind.PlaceError { line, why } => { said = line; assert why.contains("lava"); Grounds { blocks: [], cars: [], covers: [], flats: [] } } }
     assert said == 2 && g.blocks.len() == 0
+}
+
+test "the rendered split is also the walking floor, even below the datum" {
+    let g = Grounds.parse("grade 0 0 8 2 2 80\nrow -2000 -1600\nrow -1700 -1300\nface road 0,0 8,0 8,8\nface grass 0,0 0,8 8,8\ncar 4,4 0 3")?
+    assert be.core.abs(g.grade.height(4.0,4.0)+1.65)<0.001
+    let floor = g.floor()
+    assert floor.normals[0].y < 1.0 && floor.normals[0].y > 0.99
+    let ground = Ground.new([])
+    ground.grade = g.grade.clone()
+    let player = ground.walk(Body { at: be.core.Vec3.new(4.0,-1.65,4.0), falling: 0.0 },be.core.Vec3.ZERO,[],0.016)
+    assert be.core.abs(player.at.y+1.65)<0.001
+    assert g.cars[0].tilt.x>0.04 && g.cars[0].at.y < -1.6
+    assert (try Grounds.parse("grade 0 0 8 2 2 80\nrow 0 0")).is_err()
+}
+
+test "hospital and Windsor Tower forecourts meet their doors" {
+    provide { std.sys.Host } {
+        let g = Grounds.parse(std.sys.Fs.read_text("assets/world/grounds.txt")?)?
+        assert g.grade.datum >= 65.0 && g.grade.datum <= 95.0
+        assert g.grade.height(51.7,78.0)==0.0 && g.grade.height(-11.0,20.0)==0.0
+        assert g.grade.height(320.0,-110.0)<0.0 && g.covers.len()==3
+        assert DECK/ramp_long()<=0.08001
+        let w = Grounds.parse(std.sys.Fs.read_text("assets/world/windsor_graded.txt")?)?
+        assert w.grade.datum==5.0 && w.grade.height(0.0,30.0)==0.0
+    }
 }

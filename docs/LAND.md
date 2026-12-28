@@ -17,17 +17,67 @@ Metres east +x, south +z, up +y. Sea level is zero. Windsor Tower remains at 23.
 (x,z) = (0,0), on a 70 m square pad at y = 5. Projection uses 110770 m per degree latitude and
 111320 cos(23.0116°) per degree longitude. Samples span ±5998.5 m on each axis.
 
-The hospital pad centre is (2681,80,−2329). Its axes are 15° clockwise on the map. For campus metres
-(u,v) **relative to the pad centre**, add (0.965926u − 0.258819v, 0.258819u + 0.965926v) to (2681,−2329).
-The inner pad is 144 × 132 m. Six-metre benches follow the Rio slope across 350 × 550 m.
-The grading pass alone cuts up to 10.52 m and fills up to 23.44 m against the pregraded surface.
-The approach climbs from (2323,−2764) to (2620,−2280) at 8.81% nominal, under 11% on the sampled centreline.
-The site is an engineered approximation. It does not reproduce the Asheville DEM or register individual garages.
+The base map keeps the old 80 m shelf for compatibility. Attach both one-metre patches before sampling
+the finished world. The hospital's north tower centre (57,39) maps to (2681,76.487,−2329).
+Rotate plan offsets −75° in x,z. Windsor Tower's floor stays at 5 m. Its plan origin is (2.75,−48.58)
+with a 12.7° turn. The two sites use separate grounds files.
+
+## Engineered sites
+
+From the root with the bake dependencies below plus Clarabel 0.11.1, run
+
+```sh
+python tools/world/grounds.py ~/mission/mission.json ~/mission/mission_roofs.npz
+python tools/world/grade_test.py
+blood run --release land_demo.main -- --section /tmp/trees.csv
+python tools/world/grade_draw.py /tmp/views /tmp/trees.csv
+```
+
+The Python solve keeps sparse optimization and geometry operations out of play. The campus target blends
+15% local lidar relief into Rio where available. The quadratic objective penalizes squared earthwork,
+curvature and deviations from 1.8% crossfall. Level footprints and junctions share elevation knots.
+Eight-metre knots, averaged over four one-metre offsets, give short vertical transitions. Slopes are
+bounded in both axes. Limits are 5% on footpaths, 8% for ambulance and garage access, 12% on streets
+and 25% on the hill approach. Its cubic tie-in peaks at 22.65% sampled. The old route through buildings
+ends at the first campus street. Garage 1082335197 moved (−1,−6) m. Core cut and fill estimates
+are 2.686 and 2.692 million m³, excluding perimeter banks. No street moved sideways.
+
+Methods draw on [convex vertical alignment](https://doi.org/10.1111/mice.12879),
+[directional costs](https://perso.liris.cnrs.fr/egalin/Articles/2010-roads.pdf),
+[road hierarchy](https://perso.liris.cnrs.fr/eric.guerin/download/pg2011.pdf) and
+[slope-aware settlement](https://perso.liris.cnrs.fr/egalin/Articles/2012-villages.pdf).
+The hotel street and the campus access links are modeled. The current solver levels long footprints,
+including the garages. Older wings share pads where they touch. Only exposed facades get entrances.
+
+Town reads `grounds.txt` or `windsor_graded.txt`. A grade header gives x,z, spacing, columns, rows
+and datum. Rows are relative millimetres. Face records share plan vertices at material boundaries.
+Walking uses the same interpolant below and above zero. The outer transition is in the land patch only.
+`Terrain.attach` takes either `hospital.grade` or `windsor.grade`. GRD1 has little-endian u16 dimensions,
+i16 local minima and six i32 values for world origin and anchor in cm and cosine/sine in millionths.
+Planes in row order store u16 elevation (cm + 6000), u8 setback (low six bits in metres, then margin
+and retaining flags) and u16 drains (depth in cm shifted by three, direction 1–4 for −x,+x,−z,+z,
+zero at perimeter). The soil model assumes 1:2 fill and 1:1.5 cut, with retained lifts below 4 m.
+Every interior cell has a falling invert. This assumes an inlet and unlimited capacity. Culverts replace
+surface reaches inside patches. Perimeter discharge into individual downstream channels is unresolved.
+
+## Forest tiles
+
+`Terrain.forest(tx,tz,reserves)` owns a half-open 32 m square. Pass nearby segments including a 24 m halo
+for extra buildings, road classes, paths, power lines, channels, views, clearings and gardens.
+The map and patches supply raster exclusions. No city-wide utility or building inventory is assumed.
+Trunks stay 36 cm inside their own two-metre cells. The result gives group, position, turn, height,
+diameter and seed. Climbers and epiphytes use the host stem. No plant geometry is included.
+
+[Serra do Mar plot means, table 3](https://www.esalq.usp.br/lcb/lerf/divulgacao/recomendados/artigos/alves2010.pdf)
+give 1230/610, 1727/818 and 1723/831 stems per hectare ≥4.8/10 cm DBH for lowland, submontane and
+montane forest. [Aspect-dependent LAI](https://www.ipef.br/publicacoes/scientia/v50_2022/2318-1222-scifor-50-e3855.pdf)
+anchors the 4.2–4.7 interior range. Heights, wind, light, the 18 m edge response and understory mix
+are approximations. `--forest-bench` measures placement only, without drawing or loading models.
 
 ## Sources
 
 - © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). The derived map database
-  `assets/world/land.*` is offered under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
+  (land.*, *.grade and grounds files) is offered under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
   Preserve the notices and share adapted databases under those terms. Shore and road ways come from
   `rio_shore.json` and `rio_roads.json`. The supplied relations lacked members. `land.lakes.json` stores
   their OSM API geometry by relation ID, outer then inner lists of ways, each a list of longitude/latitude pairs.
@@ -98,6 +148,7 @@ four u32 values (two end indices, biased deck height, tunnel flag). Indices star
 
 ## Needs
 
-Place needs to supply the local building anchor and fit the campus roads and garages to the benches.
+The local town still needs the outer patch, streamed vegetation and a sloping grass renderer.
+Vehicle turning envelopes, stair landings at exterior facades and basement excavation need separate checks.
 Weather can pass rainfall directly in mm/h. Physics needs to register deck and wall colliders separately.
 Render needs streaming, vegetation instances and water animation. The current horizon ends at the map boundary.
