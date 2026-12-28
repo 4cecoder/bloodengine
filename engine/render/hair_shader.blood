@@ -24,6 +24,19 @@ vertex HairVOut vs_hair(HairIn v [[stage_in]], constant Frame& f [[buffer(4)]], 
     o.info = v.info;
     o.size = v.size;
     o.along = v.dir.w;
+    if (v.info.w > 5.5) {
+        // A single strand: the two vertices of a pair lie on the same point, and are pulled apart across the view to a pixel's width at
+        // least. The strand's true share of that pixel goes on as `size.z`, which the fragment turns into coverage.
+        float3 tw = normalize(o.t);
+        float3 toeye = f.cam.xyz - w.xyz;
+        float3 side = cross(tw, toeye);
+        side = dot(side, side) > 1e-12 ? normalize(side) : float3(0.0, 1.0, 0.0);
+        float px = length(toeye) * 2.0 * f.screen.x / max(f.view_proj[0][0], 0.05);
+        float half_w = max(0.5 * v.size.x, 0.6 * px);
+        w.xyz += side * v.info.y * half_w;
+        o.world = w.xyz;
+        o.size.z = min(1.0, v.size.x / (2.0 * half_w));
+    }
     o.clip = on_screen(f, w.xyz);
     return o;
 }
@@ -81,6 +94,25 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
     float far = length(f.cam.xyz - in.world);
     float cov = 1.0, strand = id, cell = 0.0, edge = 0.5;
     float ago = along;
+    bool single = kind > 5.5;
+    uint sbits = 15u;
+    bool brow = kind > 4.5 && kind < 5.5;
+    if (single) {
+        // A strand under a pixel wide is a share of the pixel, taken by chance: the steady picture settles it over its frames, and four
+        // samples take it as that many bits. Nothing is shaded for what isn't taken, so the cost is that of what is seen.
+        cov = in.size.z;
+        if (f.still.y > 0.5) {
+            if (cov <= ign(in.clip.xy + f.still.x * 7.0)) discard_fragment();
+        } else {
+            uint bits = 0;
+            float r = ign(in.clip.xy + id);
+            int first = int(r * 4.0);
+            int taken = int(cov * 4.0 + fract(r * 17.0) + 0.0);
+            for (int q = 0; q < 4; q++) if (q < taken) bits |= (1u << ((first + q) & 3));
+            if (bits == 0) discard_fragment();
+            sbits = bits;
+        }
+    }
     if (kind < 0.5) {
         // A card is a picture of a lock of hair (the atlas, drawn by tools/scan/hair_atlas.py): thousands of strands, dense at the root and
         // thinning to the tip, so that the picture's own smaller sizes fade the strands out as they get under a pixel. Eight locks sit in
@@ -119,6 +151,8 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
         cov = saturate(depth) * thin * mix(0.30 + 1.4 * grain, 1.0, thin * thin);
         strand = 11.0;
         ago = 0.2;
+    } else if (single) {
+        strand = id;
     } else if (kind < 2.5 || kind > 4.5) {
         float k = abs(across);
         cov = (1.0 - k * k) * (1.0 - 0.85 * along * along) * (kind > 4.5 ? 0.6 : 1.0);
@@ -140,14 +174,15 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
     }
     // Greyed strands carry no pigment. Dark ones have a little less colour than their neighbours.
     float h1 = hash21(float2(strand, seed * 91.0 + 5.0)), h2 = hash21(float2(strand + 0.5, seed * 53.0 + 9.0));
-    float3 col = m.base.rgb * (0.62 + 0.76 * h1) * (kind > 4.5 ? 0.7 : 1.0);
+    float3 col = m.base.rgb * (0.62 + 0.76 * h1) * (brow ? 0.7 : 1.0);
     // Even black hair is not black: its albedo is a few per cent, which is what lets the strands and the waves show.
     col = max(col, float3(0.022, 0.021, 0.020) * (0.6 + 0.8 * h1));
-    if (kind < 4.5) col = col * mix(float3(1.0), float3(1.08, 0.98, 0.88), h2 * (1.0 - saturate(dot(col, float3(0.3, 0.6, 0.1)) * 4.0)));
+    if (!brow && kind < 4.5 || single) col = col * mix(float3(1.0), float3(1.08, 0.98, 0.88), h2 * (1.0 - saturate(dot(col, float3(0.3, 0.6, 0.1)) * 4.0)));
     float silver = (kind < 3.5 || kind > 4.5) ? step(h2, grey * (kind == 1.0 ? 0.85 : (kind == 2.0 ? 0.6 : 1.0))) : 0.0;
     if (kind == 1.0) silver = 0.0;
     if (kind == 3.0) silver = step(h2, grey);
-    if (kind > 4.5) silver = step(h2, grey * 0.4);
+    if (brow) silver = step(h2, grey * 0.4);
+    if (single) silver = step(h2, grey);
     col = mix(col, float3(0.34, 0.33, 0.31) * (0.7 + 0.5 * h1), silver);
     // The paint under the hair greys evenly, never in cells of its own.
     if (kind == 1.0) col = mix(col, float3(0.30, 0.29, 0.28), grey * 0.4);
@@ -155,11 +190,11 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
     col = mix(col, col * float3(1.3, 1.15, 1.0) + 0.006, smoothstep(0.6, 1.0, ago) * 0.35 * (1.0 - silver));
     float root = mix(0.5, 1.0, smoothstep(0.0, 0.30, along));
     if (kind > 1.5 && kind < 2.5) root = mix(0.55, 1.0, along);
-    if (kind > 0.5 && kind < 1.5) root = 0.42;
+    if (kind > 0.5 && kind < 1.5) root = 0.30;
     if (kind > 2.5 && kind < 3.5) root = 0.55;
     // The inner layers lie in the shade of the outer ones.
     float inner = mix(0.40, 1.0, smoothstep(0.0, 0.85, depth));
-    if (kind > 0.5 && kind < 1.5) inner = 0.7;
+    if (kind > 0.5 && kind < 1.5) inner = 0.55;
     if (kind == 4.0) {
         // A rope: bands where the strands twist, and a dip between its turns.
         float band = 0.5 + 0.5 * sin(along * span / 0.0125 * 6.2831853 + across * 1.2);
@@ -183,13 +218,19 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
     float gain = 0.5 * (0.6 + 0.4 * shine) * (1.0 - 0.5 * curl);
     // Behind the hair the sun gets through only as TT, and less where the hair is thick.
     // A brow or lash is one fibre against skin: the light through it is not seen as its own warm glow.
-    float thru = kind > 4.5 ? 0.12 : 1.0;
+    float thru = brow ? 0.12 : 1.0;
     float3 spec = (lb.front * wrap + lb.through * thru * mix(0.35, 1.0, saturate(1.0 - depth * 0.5))) * gain / PI;
     float ao = soft_shade(in.clip.xy, shades, f);
     float3 amb = ambient_at(in.world, nh, f) * col * mix(0.55, 1.0, ao) * 1.15;
     // Sky mirrored faintly off the cuticle, widest at grazing angles.
     float gl = pow(1.0 - saturate(dot(nh, v)), 3.0);
     float3 sky = ambient_at(in.world, reflect(-v, nh), f) * (0.02 + 0.10 * shine) * gl;
+    // The sky off the strand's own surface: a fibre is a cylinder, so the normal that faces the eye is the eye's part across the strand,
+    // and the sky seen in it changes with the strand's direction, which is what makes strands glint one by one under an overcast sky.
+    float3 np = normalize(v - t * dot(v, t) + float3(1e-5, 0.0, 0.0));
+    float3 sky_r = reflect(-v, np);
+    float sheen = hair_fresnel(saturate(dot(np, v))) * (0.22 + 1.1 * shine) * (1.0 - 0.45 * curl);
+    sky += ambient_at(in.world, sky_r, f) * sheen * (brow ? 0.4 : 1.0);
     float3 c = ((diff + spec) * sun + amb * (0.8 + 0.2 * saturate(ndl)) + sky) * root * inner;
     c = fog(c, in.world, f, heaven);
     float4 shown = f.refl.y > 0.5 ? float4(c, 1.0) : float4(finish(c, in.clip.xy, f), 1.0);
@@ -198,11 +239,12 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
     // for every pixel, so that nothing can make a dotted pattern.
     float soft = fwidth(cov) + 0.12;
     // (Paint, shell and stubble are smooth already, and their share of cover is the share of samples.)
-    if (kind < 0.5 || kind > 1.5 && kind < 2.5 || kind > 4.5) cov = saturate((cov - 0.42) / soft + 0.5);
+    if (kind < 0.5 || kind > 1.5 && kind < 2.5 || brow) cov = saturate((cov - 0.42) / soft + 0.5);
     uint mask = 0;
     for (int s = 0; s < 4; s++) if (cov > (float(s) + 0.5) * 0.25) mask |= (1u << s);
     if (cov >= 0.98) mask = 15u;
     if (f.still.y > 0.5) mask = cov > ign(in.clip.xy + f.still.x) ? 15u : 0u;
+    if (single) mask = sbits;
     HairOut o; o.colour = shown; o.mask = mask;
     return o;
 }
