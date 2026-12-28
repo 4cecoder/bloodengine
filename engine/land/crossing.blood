@@ -150,6 +150,53 @@ priv struct Chain {
     way: u64 = 0
 }
 
+/// The roads the traffic network drives, as straight pieces with how far from the line each reaches: what a bridge must clear and keep
+/// its piers out of. Built by the town, which knows the network; `index` makes them findable.
+pub struct Roads {
+    pub from: Vec<(f32, f32)> = []
+    pub to: Vec<(f32, f32)> = []
+    pub half: Vec<f32> = []
+    cells: Vec<Vec<u64>> = []
+}
+
+pub fn Roads.add(mut r: Roads, ax: f32, az: f32, bx: f32, bz: f32, half: f32) {
+    r.from.push((ax, az))
+    r.to.push((bx, bz))
+    r.half.push(half)
+}
+
+priv fn square(v: f32) -> u64 { be.core.clamp(be.core.floor(v / 32.0) + 188.0, 0.0, 375.0).to_u64() }
+
+pub fn Roads.index(mut r: Roads) {
+    let cells: Vec<Vec<u64>> = []
+    for _ in 0..376 * 376 { cells.push([]) }
+    for i in 0..r.from.len() {
+        let a = r.from[i]
+        let b = r.to[i]
+        for gz in square(be.core.min(a.1, b.1) - r.half[i])..=square(be.core.max(a.1, b.1) + r.half[i]) {
+            for gx in square(be.core.min(a.0, b.0) - r.half[i])..=square(be.core.max(a.0, b.0) + r.half[i]) { cells[gz * 376 + gx].push(i) }
+        }
+    }
+    r.cells = cells
+}
+
+/// Whether a column `radius` wide at x, z stands in a road that does not run the way (dx, dz) does: one that crosses under a bridge,
+/// not the one it carries.
+pub fn Roads.hit(r: Roads, x: f32, z: f32, dx: f32, dz: f32, radius: f32) -> bool {
+    if r.cells.is_empty() { return false }
+    for i in r.cells[square(z) * 376 + square(x)] {
+        let a = r.from[i]
+        let b = r.to[i]
+        let ex = b.0 - a.0
+        let ez = b.1 - a.1
+        let len = be.core.max(hypot(ex, ez), 1.0e-4)
+        if be.core.abs((ex * dx + ez * dz) / len) > 0.8 { continue }
+        let u = be.core.clamp(((x - a.0) * ex + (z - a.1) * ez) / (len * len), 0.0, 1.0)
+        if hypot(a.0 + ex * u - x, a.1 + ez * u - z) < r.half[i] + radius { return true }
+    }
+    false
+}
+
 /// A way of the street survey (`street-spans.csv`): a deck or a bore, its width and its points with the road's height at each.
 pub struct Way {
     pub id: u64
@@ -515,6 +562,7 @@ priv struct Lines {
     mouth_a: Vec<bool> = []
     mouth_b: Vec<bool> = []
     runs: Vec<Run> = []
+    roads: Roads
 }
 
 /// Every chord of the survey that is not a tunnel: both ends and the road's height on it.
@@ -546,8 +594,8 @@ priv fn Chords.at(c: Chords, x: f32, z: f32) -> f32 {
     best
 }
 
-priv fn Terrain.lines(t: Terrain, chains: Vec<Chain>) -> Lines {
-    let all = Lines {}
+priv fn Terrain.lines(t: Terrain, chains: Vec<Chain>, roads: Roads) -> Lines {
+    let all = Lines { roads: roads.clone() }
     let chords = t.chords()
     for chain in chains {
         let core = chain.pts.clone()
@@ -608,8 +656,16 @@ priv fn Terrain.lines(t: Terrain, chains: Vec<Chain>) -> Lines {
                 // A deck of the street survey is a structure the whole way along, not only where it is over something.
                 if by_way && !path { lifted = true }
             }
-            up.push(lifted)
-            low.push(seen[i].water > NOTHING || hollow || lifted)
+            // Over a road that crosses under it, away from the deck's ends where roads simply join: clear of it by the headroom.
+            let over = false
+            if by_way && i >= first + 3 && i + 3 <= last {
+                let a = line[i - 1]
+                let b = line[i + 1]
+                let l = be.core.max(hypot(b.0 - a.0, b.1 - a.1), 1.0e-4)
+                over = roads.hit(line[i].0, line[i].1, (b.0 - a.0) / l, (b.1 - a.1) / l, 0.0)
+            }
+            up.push(lifted || over)
+            low.push(seen[i].water > NOTHING || hollow || lifted || over)
         }
         // Runs of those, with gaps under thirty metres closed; the road has to be one, or the crossing long.
         let index = all.line.len()
@@ -785,9 +841,16 @@ priv fn Terrain.design(t: Terrain, all: Lines, run: Run, landmark: bool) -> Opti
                 s = if s - wet_lo.to_f32() * STATION < wet_hi.to_f32() * STATION - s { wet_lo.to_f32() * STATION - 3.0 } else { wet_hi.to_f32() * STATION + 3.0 }
             }
             let margin = be.core.min(8.0, 0.2 * (b.to - b.from).to_f32() * STATION)
-            let ok = s > b.from.to_f32() * STATION + margin && s < b.to.to_f32() * STATION - margin
-            for p in b.piers { if be.core.abs(p - s) < margin { ok = false } }
-            if ok { b.piers.push(s) }
+            // Along the span to the nearest place that is clear of the lanes below, within a quarter of it.
+            for shift in [0.0f32, 2.0, -2.0, 4.0, -4.0, 6.0, -6.0, 8.0, -8.0] {
+                let sp = s + shift
+                let q = std.num.min((sp / STATION).to_u64(), b.x.len() - 2)
+                let l = be.core.max(hypot(b.x[q + 1] - b.x[q], b.z[q + 1] - b.z[q]), 1.0e-4)
+                if all.roads.hit(b.x[q], b.z[q], (b.x[q + 1] - b.x[q]) / l, (b.z[q + 1] - b.z[q]) / l, 1.4) { continue }
+                let ok = sp > b.from.to_f32() * STATION + margin && sp < b.to.to_f32() * STATION - margin
+                for p in b.piers { if be.core.abs(p - sp) < margin { ok = false } }
+                if ok { b.piers.push(sp); break }
+            }
         }
     }
     let fill: f32 = 0.0
@@ -797,19 +860,19 @@ priv fn Terrain.design(t: Terrain, all: Lines, run: Run, landmark: bool) -> Opti
 }
 
 /// All the crossings the survey's chords come to, designed.
-pub fn Terrain.solve(t: Terrain) -> Vec<Bridge> { t.solve_chains(t.twins(t.chains())) }
+pub fn Terrain.solve(t: Terrain) -> Vec<Bridge> { t.solve_chains(t.twins(t.chains()), Roads {}) }
 
 /// The bridges for the decks of the street survey, each way designed on its own line at its own surveyed height.
-pub fn Terrain.solve_ways(t: Terrain, ways: [Way]) -> Vec<Bridge> { t.solve_chains(t.way_chains(ways)) }
+pub fn Terrain.solve_ways(t: Terrain, ways: [Way], roads: Roads) -> Vec<Bridge> { t.solve_chains(t.way_chains(ways), roads) }
 
 /// Replaces the bridges with those for these ways, and the land's reach to them.
-pub fn Terrain.use_ways(mut t: Terrain, ways: [Way]) {
-    t.bridges = t.solve_ways(ways)
+pub fn Terrain.use_ways(mut t: Terrain, ways: [Way], roads: Roads) {
+    t.bridges = t.solve_ways(ways, roads)
     t.index_bridges()
 }
 
-priv fn Terrain.solve_chains(t: Terrain, chains: Vec<Chain>) -> Vec<Bridge> {
-    let all = t.lines(chains)
+priv fn Terrain.solve_chains(t: Terrain, chains: Vec<Chain>, roads: Roads) -> Vec<Bridge> {
+    let all = t.lines(chains, roads)
     // One landmark: the longest crossing of open water.
     let mark = all.runs.len()
     let longest: f32 = 350.0
@@ -948,13 +1011,15 @@ pub fn Terrain.floor(t: Terrain, x: f32, z: f32, y: f32) -> f32 {
     let h = t.height(x, z)
     if t.bridge_cells.is_empty() || t.bridge_cells[bucket(x, z)].is_empty() { return h }
     let top = h
+    // Of the decks one is on or just under, the one nearest the feet: a footway beside a road is not the road's own deck.
+    let gap: f32 = 1.0e9
     for f in t.fixes(x, z) {
         let b = t.bridges[f.bridge]
         let sa = b.from.to_f32() * STATION
         let sb = b.to.to_f32() * STATION
         if f.s < sa || f.s > sb || be.core.abs(f.d) > b.half { continue }
         let deck = b.top(f.s)
-        if y >= deck - 0.7 && deck > top { top = deck }
+        if y >= deck - 0.7 && deck > h && be.core.abs(deck - y) < gap { gap = be.core.abs(deck - y); top = deck }
     }
     top
 }
