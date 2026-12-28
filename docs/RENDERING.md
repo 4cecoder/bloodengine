@@ -39,6 +39,19 @@ would implement.
    the normal and biased by slope. The floor fades into the horizon colour with distance.
    Tone mapping (ACES fit) happens in the shader, before the resolve, then a little noise, then the sRGB target encodes.
 
+## Steady pictures
+
+`Renderer.steady(w, h, offscreen, 0.67)` draws one sample a pixel at 0.67 of the width, each frame moved by part of a pixel (Halton's
+2 and 3), and the card gathers them into one full-size picture by depth and `fs_motion` (how far each pixel has come). On macOS that
+is MetalFX's temporal scaler (`Gpu.steady`); `Renderer.new` still draws with four samples, as does a card that can't. RCAS
+(`fs_crisp`, AMD, MIT) sharpens the result. Grain in shaders must move on with `Frame.still.x`, and photographs take a finer size
+(`bias`). At the model street: 20 ms of the card to 14, main pass 18 to 9.6, scaler 1.9. A picture on its own takes 24 frames to
+settle, which `shot` does. In the window the share drawn follows the card (`sharpness_for`, apps/town/pace.blood); `--pace FILE`
+writes down pictures a second, the slowest and what the card took, each half second.
+
+Not there: motion of things that move by themselves (people, cars, leaves), which only the scaler's own guard keeps from smearing;
+FSR 2 (`reference/fsr2`, MIT) for cards without MetalFX.
+
 ## Cost (M-series, 2560x1600 offscreen, machine busy)
 
 Posing the body on the CPU is 2.5 to 3.5 ms (`Model.pose` plus normals), upload 0.07 ms, encoding about 2 ms, the card
