@@ -1,0 +1,408 @@
+namespace town
+
+@derive(Copy, Eq)
+enum Errand { Home, Duty, Buy, Eat, Sit, Shelter }
+
+@derive(Copy)
+struct Routine {
+    task: Errand = .Sit
+    saved: Option<Errand> = .None
+    served: u32 = 0
+    paused: u32 = 0
+    day_bought: u32 = 0xffffffff
+    lunch: u32 = 0xffffffff
+    arrived: u32 = 0
+    goal: u64 = NONE
+    attention: u32 = 0
+    look: be.core.Vec3 = be.core.Vec3.ZERO
+    speaking: bool = false
+}
+
+struct Rounds {
+    minds: be.mind.World
+    mesh: be.people.Mesh
+    book: be.people.Book = be.people.Book.new()
+    bank: be.people.Bank
+    leaves: Vec<u64> = []
+    homes: Vec<be.core.Vec3> = []
+    staff: be.people.People = be.people.People {}
+    plans: Vec<Routine> = []
+    line: be.people.Line = be.people.Line {}
+    elapsed: f32 = 0.0
+    last: u32 = 0
+    clock: u32 = 0
+    rain: bool = false
+    turns: u32 = 0
+}
+
+priv const POSTS: str = """
+job clerk rank=1 hours=8-17 break=12-13
+job guard rank=1 hours=17-1 break=21-22
+job porter rank=1 hours=6-14 break=11-12
+"""
+
+fn rounds(all: [be.place.Storey], text: str) -> Rounds fails { be.mind.PlaceError } {
+    let ground = all[0..1]
+    let floor = ""
+    for row in text.lines() {
+        if row.starts_with("level 2 ") { break }
+        if row.starts_with("link ") && (row.contains("kind=stairs") || row.contains("kind=lift")) { continue }
+        floor.push("$row\n")
+    }
+    let minds = be.mind.World.new(17, floor, POSTS) catch {
+        be.mind.CatalogueError { line, why } => fail be.mind.PlaceError { line, why }
+        _ => ?
+    }
+    minds.logging = false
+    minds.populate(6, 200)
+    let r = Rounds { minds, mesh: be.people.building(ground), bank: be.people.bank(ground) }
+    for i in 0..6u64 {
+        r.minds.job[i] = (i%3).to_u32()
+        let near = be.people.point(40.0+4.0*i.to_f32(),0.0,69.0+2.0*(i%2).to_f32())
+        let cell = r.mesh.near(0,near,be.people.FOOT,2.0) ?? fail be.mind.PlaceError { line: 0, why: "no walkable lobby" }
+        let at = r.mesh.position(cell)
+        r.staff.add(be.people.trip([be.people.Stop { at, level: 0 }],be.people.FOOT,1.2,be.people.IDLE))
+        r.plans.push(Routine {})
+    }
+    r.staff.sync(mut r.minds)
+    r
+}
+
+/// A shift or a missed meal can outrank the trip underway. Rain interrupts
+/// the walk home only. Reconsider the saved destination when the rain lifts.
+fn Rounds.choose(r: Rounds, i: u64) -> Errand {
+    let w = r.minds
+    let hour = w.hour()
+    let day = w.tick/be.mind.TICKS_PER_DAY
+    let hunger = w.need(i,be.mind.FOOD)
+    let tired = w.need(i,be.mind.REST)
+    let duty = w.traits[5*i+be.mind.CONSC]
+    let outgoing = w.traits[5*i+be.mind.EXTRA]
+    let p = r.plans[i]
+    let post = w.on_shift(i)
+    let break_time = w.on_break(i)
+    if hunger>0.76+0.12*duty || (break_time && p.lunch!=day) { return .Eat }
+    if tired>0.79+0.15*duty { return .Sit }
+    if post { return .Duty }
+    if p.saved==.Some(.Buy) && p.day_bought!=day && hour>=6.0 && hour<22.0 { return .Buy }
+    if break_time { return .Sit }
+    let off = if w.job[i]==1 { 13.0f32 } else if w.job[i]==2 { 14.0 } else { 17.0 }
+    if p.day_bought!=day && be.mind.in_hours(hour,off,off+1.0+outgoing) { return .Buy }
+    if be.mind.in_hours(hour,off,off+0.3+outgoing) { return .Sit }
+    if r.rain && ((w.y[i]<78.0 && w.x[i]>0.0) || p.task==.Shelter) { return .Shelter }
+    .Home
+}
+
+priv fn Rounds.destination(mut r: Rounds, i: u64, task: Errand) -> be.core.Vec3 {
+    let n = i.to_f32()
+    let lane = (i/3).to_f32()
+    match task {
+        .Home => if r.homes.is_empty() { be.people.point(45.0+3.0*n,0.0,92.0) } else { r.homes[i] }
+        .Duty => match r.minds.job[i] {
+            0 => be.people.point(54.0+4.0*lane,0.0,57.5)
+            1 => be.people.point(51.0+11.0*lane,0.0,75.0)
+            _ => be.people.point(65.0+3.0*lane,0.0,52.0)
+        }
+        .Buy => r.line.slot(i.to_u32(),be.people.point(104.0,0.0,57.0),be.people.point(-1.0,0.0,0.0))
+        .Eat => be.people.point(92.0+3.0*n,0.0,66.8)
+        .Sit => be.people.point(81.0+3.0*(i%3).to_f32(),0.0,67.5+lane*3.4)
+        .Shelter => be.people.point(47.0+1.3*n,0.0,73.5)
+    }
+}
+
+fn Rounds.plan(mut r: Rounds, i: u64) {
+    // Finish traversing a threshold before yielding or changing plans.
+    if !r.mesh.parking(0,r.staff.feet[i],be.people.FOOT) { return }
+    let task = r.choose(i)
+    let old = r.plans[i].task
+    if task!=old {
+        let resume = r.plans[i].saved == .Some(task)
+        if resume {
+            r.plans[i].served = r.plans[i].paused
+            r.plans[i].saved = .None
+        } else {
+            if task==.Shelter || task==.Eat || task==.Sit && (old==.Duty || old==.Buy) {
+                r.plans[i].saved = .Some(old)
+                r.plans[i].paused = r.plans[i].served
+            }
+            r.plans[i].served = 0
+        }
+        if old==.Buy { r.line.leave(i.to_u32()) }
+        r.plans[i].task = task
+        r.plans[i].goal = NONE
+        r.plans[i].speaking = false
+        r.plans[i].arrived = 0
+    }
+    let goal = r.destination(i,task)
+    let to = r.mesh.near(0,goal,be.people.FOOT,2.0) ?? return
+    if task==old && to==r.plans[i].goal && r.staff.bodies[i].stalled<3.0 { return }
+    let at = r.staff.feet[i]
+    // A queue or a seated neighbour is an obstacle for this search.
+    // Save only the affected cells and restore in reverse for overlaps.
+    let tile = r.mesh.tiles[0]
+    let from = tile.cell(at)
+    let saved: Vec<(u64,u8)> = []
+    for j in 0..r.staff.feet.len() {
+        if j==i || (r.staff.bodies[j].pose.speed>0.05 && r.staff.bodies[i].stalled<1.0) { continue }
+        let p = r.staff.feet[j]
+        let centre = tile.cell(p)
+        let reach = be.core.min(0.86,at.sub(p).length()-0.025)
+        if reach<0.25 { continue }
+        for z in 0..15u64 {
+            for x in 0..15u64 {
+                let n = centre+z*tile.width+x
+                let base = 7*tile.width+7
+                if n<base || n-base>=r.mesh.fit.len() { continue }
+                let k = n-base
+                if k==to || k==from || r.mesh.fit[k]==0 || tile.center(k).sub(p).lengthsq()>reach*reach { continue }
+                saved.push((k,r.mesh.fit[k]))
+                r.mesh.fit[k] = 0
+            }
+        }
+    }
+    let path = r.mesh.route(from,to,be.people.FOOT,false)
+    for j in 0..saved.len() {
+        let (k,value) = saved[saved.len()-1-j]
+        r.mesh.fit[k] = value
+    }
+    if path.is_empty() { return }
+    path[0].at = at
+    let sit = task==.Sit || task==.Eat
+    let speed = r.minds.speed[i]*(if r.rain && at.z>78.0 { 1.3 } else { 1.0 })
+    let trip = be.people.trip(path,be.people.FOOT,speed,if sit { be.people.SIT } else { be.people.IDLE })
+    let resource = if sit { to } else { NONE }
+    if !r.book.submit(i,resource,trip,r.mesh,mut r.bank,mut r.staff) { return }
+    r.plans[i].goal = to
+    r.plans[i].arrived = 0
+}
+
+fn Rounds.service(mut r: Rounds, i: u64, seconds: f32) {
+    let p = r.plans[i]
+    if r.book.waiting(i) || p.goal==NONE || r.staff.feet[i].sub(r.mesh.position(p.goal)).length()>0.22 { return }
+    let day = r.minds.tick/be.mind.TICKS_PER_DAY
+    r.plans[i].arrived += 1
+    let task = p.task
+    if task==.Buy && r.line.join(i.to_u32())!=0 { return }
+    r.plans[i].served += 1
+    if task==.Buy && p.served>=80 {
+        r.plans[i].day_bought = day
+        r.line.leave(i.to_u32())
+    }
+    if task==.Eat && p.served>=120 {
+        r.minds.needs[i*be.mind.NEEDS+be.mind.FOOD] = 0.04
+        r.plans[i].lunch = day
+    }
+    if task==.Sit || task==.Home {
+        let k = i*be.mind.NEEDS+be.mind.REST
+        r.minds.needs[k] = be.core.max(0.0,r.minds.needs[k]-seconds/1200.0)
+    }
+}
+
+/// Form one conversation per local cluster. Its turn is shared by every
+/// listener, so reciprocal pairs cannot both take the floor.
+fn Rounds.talk(mut r: Rounds) {
+    let busy = Vec.filled<bool>(r.plans.len(),false)
+    for i in 0..r.plans.len() { r.plans[i].speaking = false }
+    for i in 0..r.plans.len() {
+        if busy[i] || r.plans[i].arrived<5 || r.plans[i].task==.Home { continue }
+        let group: Vec<u64> = [i]
+        for j in i+1..r.plans.len() {
+            if busy[j] || r.plans[j].arrived<5 || r.staff.feet[i].sub(r.staff.feet[j]).length()>3.6 { continue }
+            if r.minds.room[i]==r.minds.room[j] { group.push(j) }
+        }
+        if group.len()<2 { continue }
+        let slot = r.turns.to_u64()%group.len()
+        let speaker = group[slot]
+        let other = group[(slot+1)%group.len()]
+        r.plans[speaker].speaking = true
+        r.minds.speak(speaker,other,be.mind.SP_TELL,be.mind.NONE)
+        for j in group {
+            busy[j] = true
+            let at = r.staff.feet[if j==speaker { other } else { speaker }]
+            r.plans[j].look = at.add(be.people.point(0.0,1.4,0.0))
+            r.plans[j].attention = 30
+        }
+    }
+    r.turns += 1
+}
+
+fn Town.time_of_day(mut t: Town, day: Day) {
+    if t.rounds.is_empty() { return }
+    let clock = (day.hour()*36000.0).to_u32()
+    if t.rounds[0].clock/100!=clock/100 || t.rounds[0].clock==0 {
+        t.rounds[0].rain = be.weather.sample(day.seed,day.time,0.0,0.0).rain>0.25
+        t.pool.rain = t.rounds[0].rain
+    }
+    t.rounds[0].clock = clock
+}
+
+fn Rounds.advance(mut r: Rounds, dt: f32, observer: be.core.Vec3, mut doors: Vec<Door>) {
+    r.elapsed += dt
+    if r.elapsed<be.people.DT { return }
+    r.elapsed -= be.people.DT
+    let before = r.minds.tick
+    let day = before/be.mind.TICKS_PER_DAY
+    let time = day*be.mind.TICKS_PER_DAY+r.clock
+    if time+432000<before { time += be.mind.TICKS_PER_DAY }
+    r.minds.tick = std.num.max(before+1,time)
+    let seconds = if before==0 { 0.1 } else { (r.minds.tick-before).to_f32()*0.1 }
+    r.minds.watchers = [(observer.x,observer.z)]
+    r.minds.direct()
+    r.last += 1
+    for i in 0..r.plans.len() {
+        if r.plans[i].attention>0 { r.plans[i].attention -= 1 }
+        r.minds.needs_step(i,seconds)
+        if r.last%10==1 || seconds>1.0 { r.plan(i) }
+        r.service(i,seconds)
+    }
+    if r.last%30==0 { r.talk() }
+    // Import manual openings. Only a requested hold goes back to the
+    // town, which owns the physical leaf and the closer at 60 Hz.
+    for k in 0..r.bank.doors.len() {
+        if r.bank.doors[k].car is .Some(_) { continue }
+        r.bank.doors[k].now = doors[r.leaves[k]].now
+        r.bank.doors[k].since = doors[r.leaves[k]].since
+    }
+    r.book.dispatch(mut r.staff)
+    r.staff.step(r.mesh,mut r.bank)
+    for k in 0..r.bank.doors.len() {
+        let d = r.bank.doors[k]
+        if d.car is .None && d.since==0.0 && d.now.goal!=0.0 {
+            doors[r.leaves[k]].now.goal = d.now.goal
+            doors[r.leaves[k]].since = 0.0
+        }
+    }
+    r.staff.sync(mut r.minds)
+}
+
+fn Rounds.intent(r: Rounds, i: u64, sit: u32, talk: u32) -> be.crowd.Intent {
+    let pose = r.staff.bodies[i].pose
+    let prev = r.staff.previous[i]
+    let a = be.core.saturate(r.elapsed/be.people.DT)
+    let at = prev.at.add(pose.at.sub(prev.at).scale(a))
+    let it = be.crowd.Intent.standing(at,pose.heading)
+    let plan = r.plans[i]
+    if plan.speaking { it.speech = 1+r.last%30 }
+    it.speed = pose.speed
+    if pose.activity==be.people.SIT { it.clip = if plan.speaking { talk } else { sit } }
+    if plan.attention>0 { it.looking = true; it.look = plan.look }
+    it
+}
+
+// Stand in for the physical leaf updates in Town.step.
+priv fn Rounds.run_shift(mut r: Rounds, mut doors: Vec<Door>, ticks: u32) {
+    for _ in 0..ticks {
+        r.advance(0.1,be.core.Vec3.ZERO,mut doors)
+        for k in 0..doors.len() {
+            if doors[k].now.goal!=0.0 { doors[k].now = doors[k].leaf.swing(doors[k].now,[],0.1) }
+        }
+    }
+}
+
+test "staff take their posts, interrupt for food and return to work" {
+    provide { std.sys.Host } {
+        let t = Town.read(Files { place: std.sys.Fs.read_text("assets/world/hospital.txt")?, grounds: std.sys.Fs.read_text("assets/world/grounds.txt")?, front: "", materials: "" }, "1")?
+        let r = t.rounds[0]
+        assert r.homes.len()==6
+        let home = r.mesh.near(0,r.homes[0],be.people.FOOT,1.5) ?? NONE
+        assert home!=NONE
+        let route = r.mesh.route(r.mesh.tiles[0].cell(r.staff.feet[0]),home,be.people.FOOT,false)
+        assert !route.is_empty()
+        assert !t.homes.room(r.mesh.position(home)).is_empty()
+        r.clock = 9*36000
+        r.run_shift(mut t.doors,650)
+        assert r.plans[0].task==.Duty && r.plans[0].arrived>0
+        let post = r.plans[0].goal
+        let done = r.plans[0].served
+        r.minds.needs[be.mind.FOOD] = 0.99
+        r.run_shift(mut t.doors,11)
+        assert r.plans[0].task==.Eat && r.plans[0].saved==.Some(.Duty)
+        r.run_shift(mut t.doors,1500)
+        assert r.minds.need(0,be.mind.FOOD)<0.2
+        assert r.plans[0].goal==post && r.plans[0].saved is .None && r.plans[0].served>=done
+        // Jump to the end of the shift with everyone fed and rested.
+        r.minds.tick = 17*36000
+        for k in 0..r.minds.needs.len() { r.minds.needs[k] = 0.1 }
+        r.clock = 17*36000
+        r.run_shift(mut t.doors,10)
+        assert r.plans[1].task==.Duty && r.plans[0].task==.Buy
+        assert r.line.ids.len()==2
+        r.rain = true
+        r.minds.tick = 23*36000
+        r.minds.y[0] = 68.0
+        assert r.choose(0)==.Shelter
+        r.rain = false
+        assert r.choose(0)==.Home
+        for i in 0..3u64 {
+            r.staff.feet[i] = be.people.point(40.0+i.to_f32(),0.0,69.0)
+            r.staff.bodies[i].pose.at = r.staff.feet[i]
+            r.plans[i].task = .Sit
+            r.plans[i].arrived = 10
+        }
+        r.staff.sync(mut r.minds)
+        r.turns = 0
+        r.talk()
+        assert r.plans[0].speaking && !r.plans[1].speaking && r.plans[2].look.x==40.0
+        assert r.intent(0,0,0).speech>0 && r.intent(1,0,0).speech==0
+        r.talk()
+        assert !r.plans[0].speaking && r.plans[1].speaking && r.plans[2].look.x==41.0
+        assert r.minds.rel(0,1).fam>0.0
+    }
+}
+
+/// Join the west pavement to the forecourt on the same 12.5 cm grid.
+/// Keep the building's clearance and gate ids verbatim on the overlap.
+fn Rounds.commute(mut r: Rounds, homes: Homes, grade: be.place.Grade, solids: [be.place.Block], doors: [Door]) {
+    for k in 0..r.bank.doors.len() { r.leaves.push(k) }
+    for flat in homes.flats {
+        if flat.style!="brick" { continue }
+        let m = be.people.Mesh {}
+        let t = m.tile(be.place.Box2 {x0: -46.0,y0:0.0,x1:114.0,y1:96.0},0.0)
+        let old = r.mesh.tiles[0]
+        let axis = be.shape.axis(flat.turn)
+        let inward = be.shape.left(axis)
+        for z in 1..t.rows-1 {
+            for x in 1..t.width-1 {
+                let k = z*t.width+x
+                let p = t.center(k)
+                let j = old.cell(p)
+                if r.mesh.fit[j]>0 || (p.x>=0.0 && p.z<78.0) {
+                    m.fit[k] = r.mesh.fit[j]
+                    m.gate[k] = r.mesh.gate[j]
+                    m.height[k] = r.mesh.height[j]
+                } else if p.x<10.0 && p.z>32.0 {
+                    m.fit[k] = be.people.FOOT
+                    let q = p.sub(flat.origin)
+                    let inside = be.core.abs(q.dot(axis))<flat.width*0.5 && be.core.abs(q.dot(inward))<flat.depth*0.5
+                    m.height[k] = if inside { flat.origin.y } else { grade.height(p.x,p.z) }
+                }
+            }
+        }
+        for b in solids {
+            if b.at.x-b.size.length()*0.5<10.0 { m.stamp(t,b,false) }
+        }
+        for i in 0..doors.len() {
+            let l = doors[i].leaf
+            if l.hinge.sub(flat.origin).length()>12.0 || l.hinge.x> -20.0 { continue }
+            let gate = r.bank.first.len().to_u32()-1
+            r.leaves.push(i)
+            r.bank.doors.push(be.people.Door { leaf:l.clone(), car:.None })
+            r.bank.first.push(r.bank.doors.len())
+            let centre = l.middle()
+            let a = be.shape.axis(l.heading)
+            for row in 0..19 {
+                for col in 0..19 {
+                    let p = centre.add(be.people.point((col.to_f32()-9.0)*0.125,0.0,(row.to_f32()-9.0)*0.125))
+                    let j = t.cell(p)
+                    let d = t.center(j).sub(centre)
+                    if be.core.abs(d.dot(a))<=l.wide*0.5 && be.core.abs(d.dot(be.shape.left(a)))<0.18 { m.gate[j] = gate }
+                }
+            }
+        }
+        r.mesh = m
+        for i in 0..6u64 {
+            r.homes.push(flat.origin.add(axis.scale(0.1+1.85*(i%3).to_f32())).add(inward.scale(2.0+2.0*(i/3).to_f32())))
+        }
+        break
+    }
+}

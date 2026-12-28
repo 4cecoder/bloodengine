@@ -63,8 +63,10 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | MakeHuman | The toes, from its body mesh | [CC0](licenses/MakeHuman-assets-CC0-1.0.txt) |
 | NeuralShaders | Skin, sweat and water on it | [Apache 2.0](licenses/NeuralShaders-Apache-2.0.txt) |
 | VROOOM | The rasterizer in `engine/raster` | [Apache 2.0](licenses/VROOOM-Apache-2.0.txt) |
+| [Bloodshot](https://github.com/anomalyco/bloodshot) | Cloth contact, hair and speech animation | [MIT](licenses/Bloodshot-MIT.txt) |
 | NeDO | Cloth, and the weights of its network | [Apache 2.0](licenses/NeDO-Apache-2.0.txt) |
 | Warp | Two routines in the cloth | [Apache 2.0](licenses/Warp-Apache-2.0.txt) |
+| [Bloodshot](https://github.com/anomalyco/bloodshot) | Movement mechanics, contact scoring, swept collision | [MIT](licenses/Bloodshot-MIT.txt) |
 | Box3D | Physics | [MIT](licenses/Box3D-MIT.txt) |
 | [Bloodshot](https://github.com/anomalyco/bloodshot) | Parts of simulation, materials and shapes, as each file says | [MIT](licenses/Bloodshot-MIT.txt) |
 | NASA HEASARC BSC5P | 300 brightest stars | [Public-domain catalogue facts](licenses/BSC5P.txt) |

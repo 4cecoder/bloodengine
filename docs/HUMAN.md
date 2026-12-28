@@ -47,3 +47,20 @@ let normals = body.normals(vertices)
 `tools/human/golden.py` runs Google's own code to make `engine/human/fixtures`: models cut down to a few hundred
 vertices, with where Google puts them. Run it again if the file format changes. It needs `reference/gnm`, and numpy,
 etils, jaxtyping, absl-py, typeguard and immutabledict.
+
+## Hair and speech in the crowd
+
+The near groom adds 48 short flyaways to the cap, 192 triangles per head.
+[Bloodshot](https://github.com/anomalyco/bloodshot/tree/bb6c29a/src/sim/organic)
+(MIT, bb6c29a) supplies the triangle sampling, tangent frame and three knots from
+`groom_fuzz.blood` and `groom3d.blood`. The knots become ribbons at build time.
+We sample a fixed set of scalp triangles and skip the film renderer's density tables.
+For a (0.6, 0.8, 0) normal, the original frame routine and the port both give
+(0, 0, -1) and (-0.8, 0.6, 0).
+
+The speech timing is in Bloodshot's [rig/viseme.blood](https://github.com/anomalyco/bloodshot/blob/bb6c29a/src/character/rig/viseme.blood).
+Life maps weighted cues to the existing face network and adds a blink at a pause.
+A scratch harness ran the original sampling and scoring maths. The regression test
+checks all 30 frames and the blink at zero-based frame 14. The town plays one silent
+greeting pattern per turn. Mouth shapes use whole-face expressions, so brows can move too.
+There is no audio alignment. Gaits.find now takes named clips in ClipNames.

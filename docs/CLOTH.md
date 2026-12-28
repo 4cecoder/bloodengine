@@ -116,3 +116,9 @@ contact clearance. Town skirts use rigid hip space and keep opaque trousers unde
 `blood run --release looks.main` times four runs of 300 frames at each size and samples the final strain of each run.
 The crowd test checks every edge on every step of a separate 120-step sequence with a swinging capsule and gusts.
 Removing the limiter fails that test. Changing the age gate and the twelve-panel limit also failed the crowd tests.
+
+Quick uses the side test from [Bloodshot](https://github.com/anomalyco/bloodshot/blob/bb6c29a/src/sim/xpbd/self_collision.blood)
+(MIT, bb6c29a). Overlapping particles that traded sides separate along their previous normal.
+The spatial hash still misses particles that pass completely through between samples.
+At a 10 mm gap, displacements of -3 and +3 mm along the old normal gave the same
+13 and 7 mm corrections as the original routine in a separate Blood harness.

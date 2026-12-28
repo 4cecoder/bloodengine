@@ -1,0 +1,104 @@
+// adapted from Bloodshot, MIT, src/geometry/mesh/sweep3d.blood
+namespace be.place
+
+@derive(Copy)
+struct Sweep3D { pub center:be.core.Vec3, pub width:f32, pub depth:f32 }
+
+fn section3d(p:be.core.Vec3,width:f32,depth:f32) -> Sweep3D { Sweep3D { center:p,width,depth } }
+
+priv fn oval_at(a:Sweep3D,b:Sweep3D,c:Sweep3D,d:Sweep3D,t:f32) -> Sweep3D {
+    let u=1.0-t
+    let f=t*t*(3.0-2.0*t)
+    let x=0.5*t*u*u
+    let y= -0.5*t*t*u
+    let p=b.center.add(c.center.sub(b.center).scale(f))
+        .add(c.center.sub(a.center).scale(x)).add(d.center.sub(b.center).scale(y))
+    let w=b.width+(c.width-b.width)*f+x*(c.width-a.width)+y*(d.width-b.width)
+    let h=b.depth+(c.depth-b.depth)*f+x*(c.depth-a.depth)+y*(d.depth-b.depth)
+    section3d(p,be.core.max(w,0.000001),be.core.max(h,0.000001))
+}
+
+priv fn oval_point(points:[Sweep3D],k:u64,f:f32) -> Sweep3D {
+    let lo=if k==0 { k } else { k-1 }
+    let hi=std.num.min(points.len-1,k+2)
+    oval_at(points[lo],points[k],points[k+1],points[hi],f)
+}
+
+fn Solid.sweep(mut m:Solid,stuff:Stuff,knots:[Sweep3D],wide:be.core.Vec3,sides:u64,steps:u64) {
+    if knots.len<2 || sides<3 || steps==0 { return }
+    let base=m.points.len()
+    let length=(knots.len-1)*steps
+    let first_index=m.indices.len().to_u32()
+
+    let cs: Vec<f32> = []; let sn: Vec<f32> = []
+    for h in 0..sides {
+        let a=be.core.TAU*h.to_f32()/sides.to_f32()
+        cs.push(be.core.cos(a)); sn.push(be.core.sin(a))
+    }
+    let across=wide.normalize()
+    let first=across
+    let last=across
+    for i in 0..length+1 {
+        let j=std.num.min(knots.len-2,i/steps)
+        let u=(i-j*steps).to_f32()/steps.to_f32()
+        let section=oval_point(knots,j,u)
+        let lo=oval_point(knots,j,u-0.003)
+        let hi=oval_point(knots,j,u+0.003)
+        let axis=hi.center.sub(lo.center).normalize()
+        if i==0 { first=axis }
+        last=axis
+        across=across.sub(axis.scale(axis.dot(across))).normalize()
+        if across.length()<0.5 {
+            let ref=if be.core.abs(axis.y)<0.8 { be.core.Vec3.new(0.0,1.0,0.0) } else { be.core.Vec3.new(1.0,0.0,0.0) }
+            across=axis.cross(ref).normalize()
+        }
+        let depth=axis.cross(across).normalize()
+        for h in 0..sides {
+            let x=cs[h]; let y=sn[h]
+            let p=section.center.add(across.scale(x*section.width)).add(depth.scale(y*section.depth))
+            let n=across.scale(x/section.width).add(depth.scale(y/section.depth)).normalize()
+            m.points.push(p); m.normals.push(n)
+        }
+    }
+    // Use the curved wall, including the change in radius, for the final
+    // shading normal. Preserve the radial fallback at an inside crease.
+    for i in 0..length+1 {
+        let lo=if i==0 { 0u64 } else { i-1 }
+        let hi=std.num.min(length,i+1)
+        for j in 0..sides {
+            let a=base+i*sides+j
+            let b=base+i*sides+(j+1)%sides
+            let l=base+i*sides+(j+sides-1)%sides
+            let along=m.points[base+hi*sides+j].sub(m.points[base+lo*sides+j])
+            let n=m.points[b].sub(m.points[l]).cross(along).normalize()
+            if n.dot(m.normals[a])>0.0 { m.normals[a]=n }
+            if i==length { continue }
+            for k in [a,b,b+sides,a,b+sides,a+sides] { m.indices.push(k.to_u32()) }
+        }
+    }
+    let cap=m.points.len()
+    m.points.push(knots[0].center); m.normals.push(first.scale(-1.0))
+    m.points.push(knots[knots.len-1].center); m.normals.push(last)
+    for k in 0..sides {
+        let a=base+k
+        let b=base+(k+1)%sides
+        for j in [cap,b,a,cap+1,a+length*sides,b+length*sides] { m.indices.push(j.to_u32()) }
+    }
+    m.runs.push((stuff,first_index,m.indices.len().to_u32()-first_index))
+}
+
+test "Bloodshot cubic spine and radii at a quarter span" {
+    let a = section3d(be.core.Vec3.ZERO,0.01,0.01)
+    let b = section3d(be.core.Vec3.new(0.3,0.0,0.0),0.015,0.1)
+    let c = section3d(be.core.Vec3.new(0.5,0.0,0.0),0.04,0.02)
+    let d = section3d(be.core.Vec3.new(0.6,0.0,0.0),0.01,0.01)
+    let v = oval_at(a,b,c,d,0.25)
+    assert v.center.x==0.359375 && be.core.abs(v.width-0.021132812)<0.000001
+    assert be.core.abs(v.depth-0.09031251)<0.000001
+}
+
+/// A lightly tapered limb, with a knot at the joint.
+pub fn Solid.limb(mut s: Solid,stuff: Stuff,a: be.core.Vec3,b: be.core.Vec3,c: be.core.Vec3,r: f32) {
+    s.sweep(stuff,[section3d(a,r,r),section3d(b,0.81*r,0.81*r),section3d(c,0.64*r,0.64*r)],
+        be.core.Vec3.new(0.0,0.0,1.0),7,2)
+}

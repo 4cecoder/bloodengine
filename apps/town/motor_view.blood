@@ -1,9 +1,11 @@
 namespace town
 
 @derive(Copy)
-struct Slot { object: u64 = NONE, stamp: u64 = NONE, layout: u64 = NONE }
+struct Slot { detail: u64 = NONE, object: u64 = NONE, stamp: u64 = NONE, layout: u64 = NONE }
 
 struct MotorView {
+    dust: u64 = NONE
+    dust_tick: u64 = NONE
     slots: Vec<Slot> = []
     terrain: u64 = NONE
     trees: u64 = NONE
@@ -32,12 +34,17 @@ priv fn Shown.replace_mesh(mut s: Shown,index: u64,shape: be.place.Solid,casts: 
     index
 }
 
-priv fn Ride.stamp(v: Ride,tick: u64) -> u64 {
+priv fn Ride.stamp(v: Ride,tick: u64,detail: u64) -> u64 {
     let c = v.car
     let cab = c.cabin
     let h = be.core.hash_word(be.core.HASH_START,v.broken)
-    for x in [v.balance.foot,v.door,c.speed,c.steer,c.fuel,v.dent.y,c.fl.angle,c.fr.angle,c.rl.angle,c.rr.angle,c.fl.travel,c.fr.travel,c.rl.travel,c.rr.travel] {
-        h = be.core.hash_word(h,x.to_bits().to_u64())
+    for x in [v.door,v.dent.x,v.dent.y,v.dent.z] { h = be.core.hash_word(h,x.to_bits().to_u64()) }
+    // Smooth distant tyres have no rotating details. Keep their mesh
+    // cached as the chassis moves, except on two-wheelers with riders.
+    if detail<2 || v.bike() {
+        for x in [v.balance.shift,v.balance.foot,c.speed,c.steer,c.fuel,c.fl.angle,c.fr.angle,c.rl.angle,c.rr.angle,c.fl.travel,c.fr.travel,c.rl.travel,c.rr.travel] {
+            h = be.core.hash_word(h,x.to_bits().to_u64())
+        }
     }
     for b in [cab.occupied!=0,cab.lights,cab.brake_lights,cab.reverse_lights,cab.blink(tick,1),cab.blink(tick,-1),v.fallen,v.glass,v.urgent && tick%24<12] {
         h = be.core.hash_word(h,if b { 1 } else { 0 })
@@ -45,17 +52,36 @@ priv fn Ride.stamp(v: Ride,tick: u64) -> u64 {
     be.core.hash_word(h,v.door_id)
 }
 
+// Hold the current mesh near each boundary as the camera bobs or backs up.
+priv fn detail_at(distance: f32,previous: u64) -> u64 {
+    let gates = [9.0f32,29.0,82.0]
+    for i in 0..3u64 {
+        let factor: f32 = if previous==NONE { 1.0 } else if previous<=i { 1.1 } else { 0.9 }
+        if distance<gates[i]*factor { return i }
+    }
+    3
+}
+
+test "a parked car holds its detail while the viewer moves around a boundary" {
+    assert detail_at(9.4,0)==0 && detail_at(8.7,1)==1
+    assert detail_at(11.0,0)==1 && detail_at(7.0,1)==0
+    assert detail_at(36.0,1)==2 && detail_at(91.0,2)==3
+}
+
 fn Shown.vehicles(mut s: Shown,m: MotorPool,at: be.core.Vec3) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     while s.motors.slots.len()<m.rides.len() { s.motors.slots.push(Slot {}) }
     for i in 0..m.rides.len() {
         let v = m.rides[i]
         let slot = s.motors.slots[i]
-        let seen = !v.hidden && v.at().sub(at).length()<135.0
+        let distance = v.at().sub(at).length()
+        let seen = !v.hidden && distance<135.0
         if slot.object!=NONE { s.scene.objects[slot.object].visible = seen }
         if !seen { continue }
-        let stamp = v.stamp(m.tick)
+        let detail = if i==m.seated || v.door>0.0 { 0u64 } else { detail_at(distance,slot.detail) }
+        let stamp = be.core.hash_word(v.stamp(m.tick,detail),detail)
         if slot.object==NONE || slot.stamp!=stamp {
             let frame = v.frame(m.tick)
+            frame.detail = detail
             let shape = frame.mesh()
             let layout = v.broken
             for bit in [frame.rider,frame.glass,frame.siren,frame.lamps[0],frame.lamps[1],frame.lamps[2],frame.lamps[3]] {
@@ -63,12 +89,13 @@ fn Shown.vehicles(mut s: Shown,m: MotorPool,at: be.core.Vec3) needs { be.gfx.Gpu
             }
             // A broken pane or a different lamp material changes the runs.
             // All other poses share indices, so upload vertices only.
-            if slot.object!=NONE && layout==slot.layout {
+            if slot.object!=NONE && detail==slot.detail && layout==slot.layout {
                 s.scene.objects[slot.object].mesh.update(shape.points,shape.normals)?
             } else {
                 slot.object = s.replace_mesh(slot.object,shape,true)?
                 slot.layout = layout
             }
+            slot.detail = detail
             slot.stamp = stamp
             s.motors.slots[i] = slot
         }
@@ -88,15 +115,22 @@ fn Shown.vehicles(mut s: Shown,m: MotorPool,at: be.core.Vec3) needs { be.gfx.Gpu
         model = model.mul(be.core.Float4x4.trs_quat(lift,pitch.mul(roll),be.core.Vec3.new(1.0,1.0,1.0)))
         s.scene.objects[slot.object].model = model
     }
+    if s.motors.dust_tick!=m.tick/3 {
+        let old = s.motors.dust
+        let trail = m.trail()
+        if old!=NONE { s.scene.objects[old].visible = false }
+        if !trail.is_empty() { s.motors.dust = s.replace_mesh(old,be.place.solid(trail),false)? }
+        s.motors.dust_tick = m.tick/3
+    }
     if !m.campus { return }
     if !s.self_.is_empty() {
         for i in 0..m.people.len() {
             s.self_[0].crowd.set(i+1, crossing_pose(m.people, i))
         }
     } else if s.motors.pose_tick!=m.tick/5 && !m.people.is_empty() {
-        let blocks = figures(m.people)
+        let shape = figures(m.people)
         let old = s.motors.crossing
-        s.motors.crossing = s.replace_mesh(old,be.place.solid(blocks),true)?
+        s.motors.crossing = s.replace_mesh(old,shape,true)?
         s.motors.pose_tick = m.tick/5
     }
     if m.city.is_empty() || s.motors.centre.sub(at).length()<32.0 { return }
@@ -137,7 +171,8 @@ fn District.skirt(d: District,at: be.core.Vec3) -> be.place.Solid {
     g.floor()
 }
 
-fn figures(people: [Walker]) -> Vec<be.place.Block> {
+fn figures(people: [Walker]) -> be.place.Solid {
+    let limbs = be.place.solid([])
     let out: Vec<be.place.Block> = []
     for i in 0..people.len() {
         let w = people[i]
@@ -146,20 +181,72 @@ fn figures(people: [Walker]) -> Vec<be.place.Block> {
         let turn = be.core.atan2(facing.z,facing.x)
         let shirt: be.place.Stuff = match i%3 { 0 => .Cloth, 1 => .PaintBlue, _ => .Sheet }
         if w.intent==.Hurt {
-            out.push(be.place.block(p.x,p.y,p.z,1.45,0.24,0.4,turn,shirt))
-            out.push(be.place.block(0.84,0.0,0.0,0.21,0.2,0.2,0.0,.Wood).moved(p.x,p.y,p.z,turn))
+            out.push(be.place.block(p.x,p.y,p.z,1.45,0.24,0.4,turn,shirt).as(.Soft(0.115)))
+            out.push(be.place.block(0.814,0.0,0.0,0.23,0.21,0.207,0.0,.Wood).as(.Ball).moved(p.x,p.y,p.z,turn))
             continue
         }
         let kneel: f32 = if w.intent==.Help && w.velocity.length()<0.05 { 0.41 } else { 0.0 }
-        let stride = be.core.sin(w.stride*4.8)*be.core.min(1.0,w.velocity.length())
+        let phase = w.stride*4.8
+        let pace = be.core.saturate(w.velocity.length())
+        let step = be.core.sin(phase)*pace
+        let bob = 0.037*step*step
+        let h = bob-kneel
+        let ahead = be.core.Vec3.new(be.core.cos(turn),0.0,be.core.sin(turn))
+        let right = be.core.Vec3.new(-ahead.z,0.0,ahead.x)
+        let up = be.core.Vec3.new(0.0,1.0,0.0)
         for side in [-1.0f32,1.0] {
-            out.push(be.place.block(side*stride*0.12,0.0,side*0.106,0.17,0.85-kneel,0.15,0.0,.PaintBlack).moved(p.x,p.y,p.z,turn))
-            let phone = w.intent==.Call && side>0.0
-            out.push(be.place.block(-side*stride*0.13,if phone { 1.28 } else { 0.81-kneel },side*0.242,0.12,if phone { 0.38 } else { 0.58 },0.104,0.0,shirt).moved(p.x,p.y,p.z,turn))
+            let hip = p.add(right.scale(side*0.099)).add(up.scale(0.864+h))
+            let lift = be.core.max(0.0,side*be.core.cos(phase))*pace*0.143
+            let ankle = p.add(right.scale(side*0.115)).add(ahead.scale(side*(step*0.29+kneel*0.59))).add(up.scale(0.082+lift))
+            let knee = hip.add(ankle).scale(0.5).add(ahead.scale(0.072+lift+0.54*kneel))
+            if kneel>0.0 {
+                if side>0.0 {
+                    ankle = p.add(right.scale(0.129)).sub(ahead.scale(0.372)).add(up.scale(0.082))
+                    knee = p.add(right.scale(0.125)).add(ahead.scale(0.043)).add(up.scale(0.083))
+                } else {
+                    ankle = p.sub(right.scale(0.14)).add(ahead.scale(0.429)).add(up.scale(0.082))
+                    knee = hip.add(ahead.scale(0.397))
+                }
+            }
+            limbs.limb(.PaintBlack,hip,knee,ankle,0.084)
+            out.push(be.place.block(ankle.x+0.049*ahead.x,ankle.y-0.081,ankle.z+0.049*ahead.z,0.239,0.102,0.121,turn,.Rubber).as(.Soft(0.039)))
+            let shoulder = p.add(right.scale(side*0.192)).add(up.scale(1.343+h))
+            let elbow = shoulder.add(ahead.scale(-side*step*0.113)).sub(up.scale(0.267))
+            let hand = elbow.add(ahead.scale(0.081-side*step*0.165+kneel*0.62)).sub(up.scale(0.247))
+            if w.intent==.Call && side>0.0 {
+                elbow = elbow.add(ahead.scale(0.162)).add(up.scale(0.125))
+                hand = shoulder.add(up.scale(0.201)).sub(right.scale(0.086))
+                out.push(be.place.block(hand.x,hand.y-0.04,hand.z,0.075,0.146,0.021,turn,.Screen))
+            }
+            if kneel>0.0 {
+                elbow = shoulder.add(ahead.scale(0.224)).sub(up.scale(0.251))
+                hand = elbow.add(ahead.scale(0.204)).sub(up.scale(0.22))
+            }
+            if w.intent==.Retreat { hand = shoulder.add(ahead.scale(0.37)).add(right.scale(side*0.15)) }
+            limbs.limb(shirt,shoulder,elbow,hand,0.058)
+            out.push(be.place.block(hand.x,hand.y-0.06,hand.z,0.088,0.125,0.078,turn,.Wood).as(.Ball))
         }
-        out.push(be.place.block(p.x,p.y+0.82-kneel,p.z,0.24,0.62,0.39,turn,shirt))
-        out.push(be.place.block(p.x,p.y+1.44-kneel,p.z,0.205,0.25,0.18,turn+w.gaze,.Wood))
-        out.push(be.place.block(0.105,1.55-kneel,0.0,0.04,0.047,0.054,0.0,.Wood).moved(p.x,p.y,p.z,turn+w.gaze))
+        out.push(be.place.block(p.x,p.y+0.794+h,p.z,0.251,0.644,0.41,turn,shirt).as(.Soft(0.117)))
+        out.push(be.place.block(p.x,p.y+1.417+h,p.z,0.211,0.275,0.191,turn+w.gaze,.Wood).as(.Ball))
+        out.push(be.place.block(p.x,p.y+1.589+h,p.z,0.224,0.111,0.198,turn+w.gaze,.PaintBlack).as(.Dome))
+        out.push(be.place.block(0.105,1.535+h,0.0,0.04,0.047,0.054,0.0,.Wood).as(.Ball).moved(p.x,p.y,p.z,turn+w.gaze))
     }
-    out
+    let body = be.place.solid(out)
+    let base = body.points.len().to_u32()
+    let first = body.indices.len().to_u32()
+    for p in limbs.points { body.points.push(p) }
+    for n in limbs.normals { body.normals.push(n) }
+    for i in limbs.indices { body.indices.push(i+base) }
+    for (stuff,offset,count) in limbs.runs { body.runs.push((stuff,first+offset,count)) }
+    body
+}
+
+test "wheel rotation changes nearby vertices while distant hubs stay cached" {
+    let v = Ride.make(.Hatch,be.core.Vec3.ZERO,0.0,1)
+    let near = v.stamp(0,0)
+    let far = v.stamp(0,2)
+    v.car.fl.angle = 1.7
+    assert near!=v.stamp(0,0) && far==v.stamp(0,2)
+    v.car.cabin.lights = true
+    assert far!=v.stamp(0,2)
 }

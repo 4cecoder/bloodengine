@@ -5,10 +5,14 @@ struct Me {
     crowd: be.crowd.Crowd
     /// Which way the body faces, which lags behind the head.
     facing: f32
+    sit: u32
+    talk: u32
 }
 
+priv fn clip(lib: be.anim.Library, name: str) -> u32 { match lib.clip(name) { .Some(i) => i.to_u32(), .None => be.crowd.NO_CLIP } }
+
 /// None if the body hasn't been built on this machine (tools/human/build.sh): then the player is only a pair of eyes.
-fn embody(p: Player, walkers: [Walker]) -> Option<Me> needs { be.gfx.Gpu, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError, std.sys.IoError } {
+fn embody(p: Player, walkers: [Walker], days: [Rounds]) -> Option<Me> needs { be.gfx.Gpu, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError, std.sys.IoError } {
     let files: Vec<Vec<u8>> = []
     for path in ["assets/human/body.behuman", "assets/human/body_lod.belod", "assets/anim/ual.beanim", "assets/human/faces.benet", "assets/human/headset.benet"] {
         if !std.sys.Fs.exists(path)? { std.sys.Stdio.eprintln("no body: $path is missing (tools/human/build.sh)"); return .None }
@@ -17,6 +21,8 @@ fn embody(p: Player, walkers: [Walker]) -> Option<Me> needs { be.gfx.Gpu, std.sy
     try {
         let m = be.human.Model.load(files[0].clone())?
         let lib = be.anim.Library.load(files[2].clone())?
+        let sit = clip(lib, "Sitting_Idle_Loop")
+        let talk = clip(lib,"Sitting_Talking_Loop")
         let kit = be.life.Kit.make(m, be.human.Net.load(files[3])?, be.human.Net.load(files[4])?, lib)?
         // Someone whose eyes are as high as the player's.
         let who = FIRST
@@ -28,13 +34,17 @@ fn embody(p: Player, walkers: [Walker]) -> Option<Me> needs { be.gfx.Gpu, std.sy
             let off = be.core.abs(shape.joints[m.joint("left_eye") ?? 0].y - floor - (be.place.TALL - 0.12))
             if off < best { best = off; who = seed }
         }
-        let crowd = be.crowd.Crowd.new(files[0], files[1], kit, walkers.len().to_u32()+1)?
+        let staff: u64 = if days.is_empty() { 0 } else { days[0].staff.feet.len() }
+        let crowd = be.crowd.Crowd.new(files[0], files[1], kit, (walkers.len()+staff).to_u32()+1)?
         let me = crowd.add(who, be.crowd.Intent.standing(p.body.at, p.yaw + be.core.PI))?
         crowd.self_ = .Some(me)
         for i in 0..walkers.len() {
             crowd.add(FIRST + 100 + i.to_i64(), crossing_pose(walkers, i))?
         }
-        .Some(Me { crowd, facing: p.yaw })
+        for i in 0..staff {
+            crowd.add(FIRST+200+i.to_i64(),days[0].intent(i,sit,talk))?
+        }
+        .Some(Me { crowd, facing: p.yaw, sit, talk })
     } catch {
         be.human.BadModel { why } => { std.sys.Stdio.eprintln("no body: $why"); .None }
         be.anim.BadAnim { why } => { std.sys.Stdio.eprintln("no body: $why"); .None }
@@ -43,7 +53,6 @@ fn embody(p: Player, walkers: [Walker]) -> Option<Me> needs { be.gfx.Gpu, std.sy
         be.gfx.GpuError { why } => fail be.gfx.GpuError { why }
     }
 }
-
 
 /// Who the player may be: one of the thirty from here.
 priv const FIRST: i64 = 1000
@@ -68,6 +77,10 @@ fn Me.follow(mut s: Me, p: Player, outside: bool, dt: f32) -> be.crowd.Intent {
     let at = be.core.Vec3.new(p.body.at.x, p.ground, p.body.at.z).sub(ahead.scale(if outside { 0.0 } else { 0.17 + 0.17 * down + (if low { 0.12 } else { 0.0 }) }))
     let it = be.crowd.Intent.standing(at, s.facing + be.core.PI)
     it.speed = p.speed.length()
+    it.air = p.air
+    it.climb = p.climb
+    it.balance = p.balance
+    if p.climb.kind != 0 { it.heading = p.climb.heading; it.at = p.body.at }
     it.crawl = p.body.tall == CRAWLING
     it.crouch = low
     it
@@ -89,7 +102,10 @@ fn crossing_pose(people: [Walker], i: u64) -> be.crowd.Intent {
     it.speed = w.velocity.length()
     it.prone = w.intent == .Hurt
     if w.intent == .Help && it.speed < 0.05 { it.crouch = true }
-    if w.intent == .Look || w.target != NONE {
+    if w.attention>0 && w.target==NONE && !w.memory.is_empty() {
+        it.looking = true
+        it.look = w.memory[w.memory.len()-1].at.add(be.core.Vec3.new(0.0,0.7,0.0))
+    } else if w.intent == .Look || w.target != NONE {
         let a = heading + w.gaze
         it.looking = true
         it.look = if w.target != NONE { people[w.target].at } else { w.at.add(be.core.Vec3.new(4.0*be.core.sin(a), 1.55, 4.0*be.core.cos(a))) }
@@ -111,4 +127,10 @@ test "crossing bodies face travel, look both ways and crouch beside the injured"
     assert crossing_pose([w.clone()], 0).crouch
     w.intent = .Hurt
     assert crossing_pose([w.clone()], 0).prone
+}
+
+fn Town.support(t: Town, at: be.core.Vec3) -> f32 {
+    let soil: Option<f32> = .None
+    if !t.land.is_empty() && !t.land[0].inside(at.x,at.z) { soil = .Some(t.land[0].height(at.x,at.z)) }
+    t.ground.support(at,soil)
 }

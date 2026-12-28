@@ -125,7 +125,7 @@ priv fn through(m: [f32], joint: u64, v: be.core.Vec3, point: bool) -> be.core.V
 }
 
 /// Works out the matrices for where someone is now (`near` for their eyes and gaze too), into `p.to`.
-priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Vec3) {
+priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Vec3, terrain: bool, ground: (be.core.Vec3) -> f32) {
     let kit = s.kit
     let base = if p.intent.clip != NO_CLIP {
         let lib = kit.lib
@@ -140,9 +140,16 @@ priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Ve
     let hips = be.core.Vec3 { x: 0.0, y: base.root.y, z: 0.0 }
     let placed = p.life.layer(kit, be.anim.Pose { turns: base.turns, root: hips })
     if p.intent.clip == NO_CLIP { placed = p.motion.pose(p.body,s.limits,p.neutral.joints,placed) } else { p.motion = be.movement.State.new() }
+    let climbing = p.intent.climb.kind != 0
+    let falling = p.intent.air.active() || climbing
+    if climbing { placed = p.intent.climb.pose(p.body,s.limits,p.neutral.joints,placed) }
+    if p.intent.air.active() { placed = p.recovery.pose(p.intent.air,p.body,s.limits,p.neutral.joints,placed) }
+    if !falling && p.intent.balance.impulse.length() > 0.0 { placed = p.intent.balance.pose(p.intent.heading,p.body,s.limits,placed) }
+    let planting = !falling && terrain && p.intent.clip == NO_CLIP
+    if planting { placed = be.movement.plant(p.body,s.limits,placed,p.intent.at,p.intent.heading,dt,ground) }
     let turns: Vec<be.core.Vec3> = []
     let root = placed.root
-    if near {
+    if near && !falling {
         let target: Option<be.core.Vec3> = if p.intent.looking { .Some(rotate_about_y(-p.intent.heading, p.intent.look.sub(p.intent.at))) } else { .None }
         let watching = be.ik.look_at(p.body, s.limits, placed, mut p.gaze, target, dt, 1.0)
         turns = watching.rotations()
@@ -154,7 +161,7 @@ priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Ve
         turns = placed.rotations()
     }
     s.sk.matrices(s.m.parents, p.neutral.joints, turns, root, mut p.to)
-    settle(p.soles, 0.008, p.life.ground_speed() > 2.6, mut p.to)
+    if !planting && !falling { settle(p.soles, 0.008, p.life.ground_speed() > 2.6, mut p.to) }
 }
 
 /// The eye of the person in the world: where the eyeball is in their body, carried by the matrices, then turned and moved with them.
@@ -179,6 +186,10 @@ pub fn Crowd.leave(mut c: Crowd, mut scene: be.render.Scene) {
 /// `scene.objects`, after whatever is there when it is first called, and replaced each time. `height` is the picture's
 /// height in pixels.
 pub fn Crowd.frame(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u32, height: u32, mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    c.frame_on(dt,camera,width,height,mut scene,false,{ at => at.y })?
+}
+
+pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u32, height: u32, mut scene: be.render.Scene, terrain: bool, probe: (be.core.Vec3) -> f32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     if c.placed { scene.objects.truncate(c.base) } else { c.base = scene.objects.len() }
     c.placed = true
     c.frame_no += 1
@@ -261,12 +272,12 @@ pub fn Crowd.frame(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u32, 
             c.people[i].taken = target
             if !c.people[i].have_pose {
                 c.people[i].motion = be.movement.State.new()
-                sample(s, mut c.people[i], level == 0, dt, cam)
+                sample(s, mut c.people[i], level == 0, dt, cam, terrain, probe)
                 c.people[i].from = c.people[i].to.clone()
                 c.people[i].have_pose = true
             } else {
                 c.people[i].from = c.people[i].to.clone()
-                sample(s, mut c.people[i], level == 0, dt * every.to_f32(), cam)
+                sample(s, mut c.people[i], level == 0, dt * every.to_f32(), cam, terrain, probe)
             }
             c.people[i].since = 0
             c.stats.posed += 1

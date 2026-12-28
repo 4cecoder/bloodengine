@@ -1,0 +1,72 @@
+/// adapted from Bloodshot, MIT, src/character/motion/mechanics.blood
+/// adapted from Bloodshot, MIT, src/character/motion/dynamics.blood
+/// adapted from Bloodshot, MIT, src/character/rig/math3.blood
+/// adapted from Bloodshot, MIT, src/character/solve/ground_detect.blood
+/// adapted from Bloodshot, MIT, src/character/solve/retarget.blood
+namespace be.movement
+
+/// One sample of perf_dyn_effort. Keep the two accumulators instead of three clip-length arrays.
+@derive(Copy)
+struct Muscle {
+    activation: f32 = 0.0
+    fatigue: f32 = 0.0
+}
+
+fn Muscle.load(mut m: Muscle, demand: f32, dt: f32) -> f32 {
+    let target = be.core.saturate(demand)
+    let tau: f32 = if target > m.activation { 0.060 } else { 0.160 }
+    m.activation += (1.0-be.core.exp(-dt/tau))*(target-m.activation)
+    let effort = be.core.saturate(m.activation/(1.0-0.35*m.fatigue))
+    m.fatigue = be.core.saturate(m.fatigue+(m.activation-0.05)*dt/(if m.activation > 0.05 { 90.0 } else { 240.0 }))
+    effort
+}
+
+/// perf_ground_detect, using measured travel of the sole instead of image landmarks.
+fn support_score(now: Foot, previous: be.core.Vec3, dt: f32) -> f32 {
+    if now.at.y > 0.16 { return 0.0 }
+    let sv = now.at.sub(previous).length()/(dt*0.31)
+    let cv = be.core.max(now.at.y,0.0)/0.034
+    be.core.exp(-sv*sv-cv*cv)
+}
+
+/// perf_mech_shoulder with the rig's atan2 angle, in radians. The arm target is already eased.
+fn shoulder(b: be.ik.Body, mut p: be.anim.Pose, mut fk: be.ik.Fk, left: bool, target: be.core.Vec3, weight: f32) {
+    let joint = if left { b.left_shoulder } else { b.right_shoulder }
+    let side: f32 = if left { 1.0 } else { -1.0 }
+    let arm = if left { b.left_arm } else { b.right_arm }
+    let local = be.ik.rotate(be.ik.inverse(fk.turns[b.spine_3]),target.sub(fk.at[arm.root])).normalize()
+    let elevation = be.core.atan2(local.cross(be.ik.UP).length(),-local.y)
+    let deg = be.core.PI/180.0
+    let z = be.core.clamp((elevation-55.0*deg)*0.22,0.0,24.0*deg)*side*weight
+    let y = be.core.clamp(local.z*0.20,-0.10,0.20)*(-side)*weight
+    let q = be.ik.mul(fk.turns[b.spine_3],be.ik.mul(be.ik.about(Z,z),be.ik.about(be.ik.UP,y)))
+    b.turn_to(mut p,mut fk,joint,fk.turns[joint].slerp(q,weight))
+}
+
+/// perf_ret_reach_frame's reachable endpoint. be.ik handles the pole and elbow limits.
+fn reachable(origin: be.core.Vec3, target: be.core.Vec3, limb: be.ik.Limb) -> be.core.Vec3 {
+    let raw = target.sub(origin)
+    let length = raw.length()
+    if length < 1.0e-8 { return origin }
+    let distance = be.core.clamp(length,be.core.abs(limb.upper-limb.lower)+1.0e-6,limb.upper+limb.lower)
+    origin.add(raw.scale(distance/length))
+}
+
+test "contact weight falls with either clearance or sole speed" {
+    let f = Foot {}
+    assert support_score(f,f.at,0.02) == 1.0
+    assert be.core.abs(support_score(f,X.scale(0.0062),0.02)-0.36787944) < 0.00001
+    f.at.y = 0.034
+    assert be.core.abs(support_score(f,f.at,0.02)-0.36787944) < 0.00001
+}
+
+test "streaming activation matches Bloodshot perf_dyn_effort at 60 Hz" {
+    let m = Muscle {}
+    let dt: f32 = 1.0/60.0
+    let _ = m.load(0.0,dt)
+    assert be.core.abs(m.load(0.83,dt)-0.2013039434) < 0.000002
+    for _ in 0..118u64 { let _ = m.load(0.83,dt) }
+    assert be.core.abs(m.load(0.83,dt)-0.8348824753) < 0.000002
+    for _ in 0..29u64 { let _ = m.load(0.0,dt) }
+    assert be.core.abs(m.load(0.0,dt)-0.0366978012) < 0.000002
+}

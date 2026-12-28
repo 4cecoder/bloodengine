@@ -1,0 +1,68 @@
+namespace be.movement
+
+/// A collision gives a change of velocity in world space. The walker still clips the resulting step against walls.
+@derive(Copy)
+pub struct Balance {
+    pub impulse: be.core.Vec3 = be.core.Vec3.ZERO
+    pub time: f32 = 0.0
+    pub trip: bool = false
+}
+
+pub fn Balance.hit(mut s: Balance, kick: be.core.Vec3, trip: bool) {
+    let v = be.core.Vec3.new(kick.x,0.0,kick.z)
+    if v.length() < 0.1 { return }
+    s.impulse = v.scale(be.core.min(1.0,3.2/v.length()))
+    s.time = 0.0
+    s.trip = trip
+}
+
+pub fn Balance.step(mut s: Balance, dt: f32) -> be.core.Vec3 {
+    let before = be.core.saturate(s.time/0.32)
+    s.time += dt
+    let after = be.core.saturate(s.time/0.32)
+    let delta = s.impulse.scale(0.16*(after-before)*(2.0-before-after))
+    if s.time >= 0.83 { s = Balance {} }
+    delta
+}
+
+pub fn Balance.pose(s: Balance, heading: f32, b: be.ik.Body, lim: be.ik.Limits, base: be.anim.Pose) -> be.anim.Pose {
+    let p = be.ik.copy(base)
+    let t = s.time
+    let v = yaw(-heading,s.impulse)
+    let power = be.core.saturate(v.length()/2.6)
+    let dir = v.normalize()
+    let weight = be.ik.smooth(t,0.0,0.105)*(1.0-be.ik.smooth(t,0.24,0.8))
+    let tip = weight*(if s.trip { 0.98 } else { 0.12+power*0.39 })
+    let initial = b.forward(base)
+    p.root.y -= tip*0.32
+    add_turn(mut p,b.hips,be.ik.UP,tip*dir.z)
+    add_turn(mut p,b.hips,X,-tip*dir.x)
+    let fk = b.forward(p)
+    for i in 0..2u64 {
+        let l = if i == 0 { b.left_leg } else { b.right_leg }
+        let foot = initial.at[l.end]
+        let lead = (i == 0) == (v.x >= 0.0)
+        let phase = be.core.saturate((t-(if lead { 0.04 } else { 0.36 }))/0.32)
+        let lift = be.core.sin(phase*be.core.PI)
+        if lead {
+            foot = foot.add(dir.scale(0.34*power*be.ik.smooth(phase,0.0,1.0)*(1.0-be.ik.smooth(t,0.49,0.81))))
+            if s.trip { foot.z -= 0.28*lift }
+        }
+        foot.y += lift*power*(if s.trip { 0.23 } else { 0.14 })
+        b.solve(lim,mut p,mut fk,l,be.ik.Goal { at: foot, pole: .Some(Z), turn: .Some(initial.turns[l.end]) })
+    }
+    arms(b,lim,mut p,mut fk,if s.trip { 0.5 } else { 0.0 },weight*power)
+    p
+}
+
+test "a knock gives the same recovery distance at two sample rates and then expires" {
+    for n in [30u64,60] {
+        let s = Balance {}
+        s.hit(be.core.Vec3.new(-2.0,3.0,0.0),false)
+        let at = be.core.Vec3.ZERO
+        for _ in 0..n { at = at.add(s.step(1.0/n.to_f32())) }
+        assert be.core.abs(at.x+0.32) < 0.0001 && at.y == 0.0
+        assert s.impulse.length() == 0.0
+    }
+}
+

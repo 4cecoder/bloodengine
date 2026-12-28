@@ -259,6 +259,8 @@ def main():
         h = max(4.2, min(high.over(p, 60) or rnd.choice((4.5, 8, 12)), 40))
         house(p, h, max(1, round(h / 3.8)), rnd.choice(('brick', 'panel', 'outside', 'stone')))
     for p in homes: cottage(p, rnd.choice((3.0, 3.2, 5.6)))
+    # Stop on the uphill side of the campus bus route.
+    out.extend(['thing bus_shelter 151,96.98 .1 75', 'thing bus_sign 153.35,96.76 .1 75', 'thing street_bin 148.62,97.6 .1 75', 'thing bench 154,113.22 .1 -105'])
     import grade
     grade.campus(out, ways, sys.argv[2], tarmac, paths, gutter, apron, world)
     grade.hotel()

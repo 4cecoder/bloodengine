@@ -85,3 +85,19 @@ The run ends at 0.1 m lift-off with rotation at 1.08 times flap stall speed,
 flaps up. Climb and glide come from the trimmed polar and excess power.
 The larger aircraft lack independent validation of those figures. The gear
 uses one sprung datum. No engine-out asymmetry, structural damage or certification model.
+
+## Contact and replication
+
+Town sweeps the current aircraft against building blocks and parked aircraft after each
+flight tick. Boxes cover the cabin, tail or wings and a conservative square around a
+spinning rotor. The sweep holds the final attitude fixed. An impact removes incoming
+normal speed and damps rotation. It leaves a small skin before contact. Existing overlaps
+can escape. Ground and landing gear still use the flight model. No deformation, blade-level
+contact, moving vehicle impacts or angular sweep. Box projection and entry skin come from
+[Bloodshot](https://github.com/anomalyco/bloodshot) (MIT, rigid collision and CCD).
+
+`Craft.snapshot(id)` returns a versioned 185-byte little-endian datagram for an id assigned
+by the host. `read_snapshot` constructs a replica and `Craft.receive` accepts newer ticks
+of the same kind and id. Records carry all controls, flags, targeting and aero state.
+Tests send all six kinds over `be.net.Loopback` and compare the next twelve ticks.
+The transport is caller-supplied. Town has no remote aircraft session or authority service.

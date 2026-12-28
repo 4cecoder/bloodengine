@@ -3,7 +3,16 @@ namespace town
 @derive(Copy, Eq)
 enum Intent { Look, Walk, Hurry, Retreat, Rest, Hurt, Help, Call }
 
+@derive(Copy, Eq)
+enum Incident { Horn, Crash, Fall, Aid }
+
+@derive(Copy)
+struct Seen { actor: u64, action: Incident, at: be.core.Vec3, tick: u64 }
+
 struct Walker {
+    memory: Vec<Seen> = []
+    attention: u64 = 0
+    rain: bool = false
     at: be.core.Vec3
     from_: be.core.Vec3
     to: be.core.Vec3
@@ -90,7 +99,9 @@ priv fn Walker.decide(mut w: Walker, g: Gap, together: bool) {
         return
     }
     if w.intent==.Look {
-        w.gaze = if w.wait%72<36 { -1.18 } else { 1.18 }
+        let glance: u64 = if w.jaywalk { 15 } else { 36 }
+        let head: f32 = if (w.wait/glance)%2==0 { -1.18 } else { 1.18 }
+        w.gaze = be.core.movetowards(w.gaze,head,if w.jaywalk { 0.245 } else { 0.21 })
         if !together || !w.accepts(g) { return }
         w.intent = .Walk; w.wait = 0
     }
@@ -115,6 +126,7 @@ priv fn motion(w: Walker,people: [Walker]) -> be.core.Vec3 {
     let speed: f32 = match w.intent {
         .Walk => 1.25+0.6*w.impatience, .Hurry => 2.75, .Retreat => 3.3, .Help | .Call => 2.6, _ => 0.0
     }
+    if w.rain && w.intent==.Walk { speed *= 1.24 }
     if speed==0.0 { return be.core.Vec3.ZERO }
     let goal = if w.target!=NONE { people[w.target].at } else if w.intent==.Retreat { w.from_ } else { w.to }
     let diff = goal.sub(w.at)
@@ -124,7 +136,14 @@ priv fn motion(w: Walker,people: [Walker]) -> be.core.Vec3 {
     for other in people {
         let d = w.at.sub(other.at)
         let r = d.length()
-        if r<0.01 || r>1.8 { continue }
+        if r<0.01 || r>3.4 { continue }
+        // Opposite walkers each give way on their own right, before
+        // their radial repulsion can stop them nose to nose.
+        let right = be.core.Vec3.new(-desire.z,0.0,desire.x).normalize()
+        let across = d.dot(right)
+        if d.dot(desire)<0.0 && desire.dot(other.velocity)< -0.2 && be.core.abs(across)<0.78 {
+            force = force.add(right.scale(4.2*(1.0-be.core.abs(across)/0.78)))
+        }
         force = force.add(d.scale(3.4*be.core.exp((0.6-r)/0.18)/r))
     }
     let velocity = w.velocity.add(force.scale(TICK))
@@ -134,17 +153,18 @@ priv fn motion(w: Walker,people: [Walker]) -> be.core.Vec3 {
 fn MotorPool.aid(mut m: MotorPool,id: u64) {
     for role in [Intent.Call,Intent.Help] {
         let nearest = NONE
-        let near: f32 = 85.0
+        let near: f32 = 28.0
         for i in 0..m.people.len() {
             let w = m.people[i]
             if w.intent==.Hurt || w.target!=NONE { continue }
             let dist = w.at.sub(m.people[id].at).length()
-            if dist<near { nearest = i; near = dist }
+            if dist<near && m.witness(w.at,m.people[id].at) { nearest = i; near = dist }
         }
         if nearest==NONE { continue }
         m.people[nearest].target = id
         m.people[nearest].intent = role
         m.people[nearest].wait = 0
+        m.notice(nearest,.Aid,m.people[nearest].at,15.0)
     }
 }
 
@@ -153,14 +173,24 @@ fn MotorPool.walkers(mut m: MotorPool,g: be.place.Grade) {
     let gaps: Vec<Gap> = []
     for w in m.people { gaps.push(gap(w,m.rides)) }
     let hurt: Vec<u64> = []
+    // Decide from the same snapshot. A partner leaving first used to
+    // change what the next walker saw at the kerb in this tick.
+    let ready: Vec<bool> = []
+    for i in 0..m.people.len() {
+        let probe = m.people[i]
+        probe.wait += 1
+        ready.push(probe.intent!=.Look || probe.accepts(gaps[i]))
+    }
     for i in 0..m.people.len() {
         let together = true
         let group = m.people[i].group
         if group!=NONE {
             for j in 0..m.people.len() {
-                if j!=i && m.people[j].group==group && m.people[j].intent==.Look && !m.people[j].accepts(gaps[j]) { together = false }
+                if j!=i && m.people[j].group==group && !ready[j] { together = false }
             }
         }
+        m.people[i].rain = m.rain
+        if m.people[i].attention>0 { m.people[i].attention -= 1 }
         let was = m.people[i].intent
         m.people[i].decide(gaps[i],together)
         if was!=.Hurt && m.people[i].intent==.Hurt { hurt.push(i) }
@@ -172,7 +202,7 @@ fn MotorPool.walkers(mut m: MotorPool,g: be.place.Grade) {
             m.people[i].intent = .Help
         }
     }
-    for i in hurt { m.aid(i) }
+    for i in hurt { m.notice(i,.Fall,m.people[i].at,28.0); m.aid(i) }
     let velocities: Vec<be.core.Vec3> = []
     for w in m.people { velocities.push(motion(w,m.people)) }
     for i in 0..m.people.len() {
@@ -195,4 +225,60 @@ fn MotorPool.yield_to_people(m: MotorPool,v: Ride) -> bool {
         if be.core.abs(lateral)<2.1 || be.core.abs(future)<2.1 || future*lateral<0.0 { return true }
     }
     false
+}
+
+/// Sense the event where it happened, even beyond the listener's audio mix.
+/// A continuous horn is one memory, and a casualty takes priority over noise.
+fn MotorPool.notice(mut m: MotorPool, actor: u64, action: Incident, at: be.core.Vec3, reach: f32) {
+    for i in 0..m.people.len() {
+        if m.people[i].at.sub(at).lengthsq()>reach*reach { continue }
+        if (action==.Fall || action==.Aid) && !m.witness(m.people[i].at,at) { continue }
+        let n = m.people[i].memory.len()
+        if n>0 {
+            let last = m.people[i].memory[n-1]
+            if action==.Horn && (m.people[i].attention>0 || last.actor==actor && last.action==action && m.tick-last.tick<180) { continue }
+        }
+        if n==8 {
+            for k in 1..n { m.people[i].memory[k-1] = m.people[i].memory[k] }
+            m.people[i].memory.truncate(7)
+        }
+        m.people[i].memory.push(Seen { actor, action, at, tick:m.tick })
+        m.people[i].attention = if action==.Horn { 48 } else { 150 }
+    }
+}
+
+test "a nearby horn interrupts gaze once, an accident stays in memory and rain quickens a crossing" {
+    let m = MotorPool.new(be.place.Grounds { flats:[], blocks:[], cars:[], covers:[] },[])
+    let goal = be.people.point(0.0,0.0,15.0)
+    m.people.push(walker(be.core.Vec3.ZERO,goal,NONE,0.8,0.2))
+    m.notice(7,.Horn,goal,24.0)
+    m.notice(7,.Horn,goal,24.0)
+    m.notice(8,.Crash,goal.scale(5.0),40.0)
+    assert m.people[0].memory.len()==1 && crossing_pose(m.people,0).look.z==15.0
+    m.notice(9,.Crash,goal,40.0)
+    assert m.people[0].memory[1].actor==9 && m.people[0].memory[0].action==.Horn
+    m.people[0].intent = .Walk
+    let dry = motion(m.people[0],m.people)
+    m.people[0].rain = true
+    assert motion(m.people[0],m.people).z>dry.z
+}
+
+fn MotorPool.witness(m: MotorPool, from_: be.core.Vec3, to: be.core.Vec3) -> bool {
+    m.obstacles.visible(from_.add(be.people.point(0.0,1.55,0.0)),to.add(be.people.point(0.0,0.4,0.0)))
+}
+
+test "a wall hides a casualty but cannot silence a horn" {
+    let wall = be.place.Block { at:be.people.point(0.0,0.0,4.0),size:be.people.point(6.0,2.0,0.2),turn:0.2,stuff:.Brick }
+    let m = MotorPool { obstacles:barriers([wall]) }
+    let at = be.core.Vec3.ZERO
+    for z in [0.0f32,8.0,3.0,30.0] {
+        m.people.push(walker(be.people.point(0.0,0.0,z),at,NONE,0.6,0.2))
+    }
+    m.people[0].intent = .Hurt
+    m.notice(0,.Fall,at,28.0)
+    m.aid(0)
+    assert m.people[1].memory.is_empty() && m.people[1].target==NONE
+    assert m.people[2].intent==.Call && m.people[3].target==NONE
+    m.notice(5,.Horn,at,24.0)
+    assert m.people[1].memory.len()==1 && m.people[1].memory[0].actor==5
 }

@@ -107,5 +107,60 @@ A separate return behind the arch hides the road. The door hinges stay at x = 0.
 The lids can be posed by the caller. Dents deform the shell before it swings about its hinges.
 The triangle order stays fixed across poses so town can update just the vertices.
 
-The saloon still has the original wheels and cabin, one detail level and simple under-bonnet shapes.
-The static `cars` batch still uses the old model.
+The [CPU views](saloon.png) show the closed car and all six panels open. Glass is opaque in this check.
+Under-bonnet shapes are simplified.
+
+## Road wheels
+
+Original sections revolved around the axle form the tyre, rim, recessed disc and hub.
+`Vehicle.rim` selects five spokes, split pairs, pressed steel or seven spokes.
+The wheel follows suspension, yaw and spin. Grooves run round the tyre. Individual tread blocks are omitted. See the [CPU views](rims.png).
+
+## Cabin
+
+The saloon has upholstered bolsters, seat mounts, head restraints, a centre console,
+a continuous steering rim and a gauge binnacle. The pillars stay with the shell.
+Six panes have opposed surfaces 6 mm apart. Their edges sit inside the window trim.
+
+## Street mix
+
+[Ten street silhouettes](street-vehicles.png) use original profiles. Parked models, wheel designs
+and paint come from the parking seed. White, silver and black are weighted more heavily than
+blue and red. These weights are artistic choices. A taxi wears yellow with a blue waist stripe.
+The SUV and pickup keep the saloon footprint. The pickup has a short open bed.
+Commercial vehicles use rounded panels and a raked front. Their cargo areas are still simplified.
+
+## Distance
+
+[CPU comparison](car-range.png) at equal scale. The five-spoke saloon uses 24,428, 5,676, 1,236
+and 200 triangles. Other shells vary. Town switches at 9, 29 and 82 m, with a 10 percent band
+to prevent repeated changes. Occupied player vehicles and opening doors keep full detail.
+Grounds batches the same models at level 2. Distant cars omit the cabin and the last level drops
+the hubs. There is no crossfade. Check the transitions in motion on Metal.
+
+## Street furniture
+
+The [CPU cutaway](bus-stop.png) hides the transparent panels. Original forms give the stop
+a sloped canopy, slatted bench, blue bin and a bus pictogram. The elbow is a swept quarter circle.
+The layout beside the scheduled campus stop is authored, not surveyed.
+
+## Riders, crossings and impact effects
+
+[Bloodshot](https://github.com/anomalyco/bloodshot), MIT, provided the following routines.
+The licence is in [Bloodshot-MIT.txt](../licenses/Bloodshot-MIT.txt).
+
+- `src/geometry/mesh/sweep3d.blood` supplies cubic oval sweeps with transported axes
+  for handlebars, guards, torsos and [walking and helping poses](crossing-poses.png).
+  The vehicle surfaces retain their own regular knot grids so wheel and door motion preserve index order.
+- `src/sim/fracture/glass_craze.blood` and `spall_flakes.blood` supply radial drift,
+  broken stress rings and chipped edges. [The saloon windscreen](ride-effects.png) keeps laminated
+  glass at the two closest levels. Side panes disappear on impact. There are no loose shards.
+- `src/sim/pyro/dust.blood` supplies the quintic release integral and swept kernel.
+  High slip sheds a maximum of 96 translucent grains. They settle and clear after 46 ticks.
+  This approximation has no pressure grid or surface moisture input.
+
+A source comparison on Linux checks the sweep at one quarter span, ten-bit flake sampling
+and the release fraction over the middle half of an event. The latter is 0.79296875.
+Bicycle feet follow opposite crank positions. Motorcycle pegs stay fixed.
+Waiting groups decide from one snapshot. Opposing walkers move right before they meet.
+The figures use simple geometry and the bicycle cadence follows the rear wheel even while coasting.

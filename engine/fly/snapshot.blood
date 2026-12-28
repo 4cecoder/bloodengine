@@ -1,0 +1,134 @@
+/// Fixed little-endian record. The caller assigns a stable id independent of the occupied slot.
+namespace be.fly
+
+pub const SNAPSHOT_BYTES: u64 = 185
+priv const FORMAT: u32 = 0x01594c46
+
+pub fn Craft.snapshot(c: Craft, id: u32) -> Vec<u8> {
+    let w = be.net.Writer.new(SNAPSHOT_BYTES)
+    w.put_u32(FORMAT)
+    w.put_u32(id)
+    w.put_u64(c.tick)
+    w.put_u32(c.kind)
+    w.put_u32(c.sound)
+    let flags: u8 = 0
+    if c.occupied { flags += 1 }
+    if c.on_ground { flags += 2 }
+    if c.input.engine { flags += 4 }
+    if c.input.gear { flags += 8 }
+    w.put_u8(flags)
+    for x in [
+        c.at.x, c.at.y, c.at.z, c.velocity.x, c.velocity.y,
+        c.velocity.z, c.rate.x, c.rate.y, c.rate.z, c.tilt.x,
+        c.tilt.y, c.tilt.z, c.target.x, c.target.y, c.target.z,
+        c.yaw, c.bank, c.pitch, c.fuel, c.rpm,
+        c.phase, c.power, c.inflow, c.lift, c.torque,
+        c.tail, c.tail_torque, c.stall, c.vortex, c.gear,
+        c.compression, c.door, c.airspeed, c.input.collective, c.input.pitch,
+        c.input.roll, c.input.pedals, c.input.throttle, c.input.flap, c.input.brake
+    ] { w.put_u32(x.to_bits()) }
+    assert !w.overflow && w.len() == SNAPSHOT_BYTES
+    w.bytes().to_vec()
+}
+
+pub fn read_snapshot(move bytes: Vec<u8>, id: u32) -> Option<Craft> {
+    if bytes.len() != SNAPSHOT_BYTES { return .None }
+    let r = be.net.Reader.new(bytes)
+    if r.get_u32() != FORMAT || r.get_u32() != id { return .None }
+    let tick = r.get_u64()
+    let kind = r.get_u32()
+    if kind > JET { return .None }
+    let c = spawn(kind,be.core.Vec3.ZERO,0.0)
+    c.tick = tick
+    c.sound = r.get_u32()
+    let flags = r.get_u8()
+    if flags > 15 { return .None }
+    c.occupied = flags & 1 != 0
+    c.on_ground = flags & 2 != 0
+    c.input.engine = flags & 4 != 0
+    c.input.gear = flags & 8 != 0
+    let values: Vec<f32> = Vec.with_capacity(40)
+    for _ in 0..40u64 {
+        let x = std.f32.from_bits(r.get_u32())
+        if !be.core.is_finite(x) { return .None }
+        values.push(x)
+    }
+    c.at.x = values[0]
+    c.at.y = values[1]
+    c.at.z = values[2]
+    c.velocity.x = values[3]
+    c.velocity.y = values[4]
+    c.velocity.z = values[5]
+    c.rate.x = values[6]
+    c.rate.y = values[7]
+    c.rate.z = values[8]
+    c.tilt.x = values[9]
+    c.tilt.y = values[10]
+    c.tilt.z = values[11]
+    c.target.x = values[12]
+    c.target.y = values[13]
+    c.target.z = values[14]
+    c.yaw = values[15]
+    c.bank = values[16]
+    c.pitch = values[17]
+    c.fuel = values[18]
+    c.rpm = values[19]
+    c.phase = values[20]
+    c.power = values[21]
+    c.inflow = values[22]
+    c.lift = values[23]
+    c.torque = values[24]
+    c.tail = values[25]
+    c.tail_torque = values[26]
+    c.stall = values[27]
+    c.vortex = values[28]
+    c.gear = values[29]
+    c.compression = values[30]
+    c.door = values[31]
+    c.airspeed = values[32]
+    c.input.collective = values[33]
+    c.input.pitch = values[34]
+    c.input.roll = values[35]
+    c.input.pedals = values[36]
+    c.input.throttle = values[37]
+    c.input.flap = values[38]
+    c.input.brake = values[39]
+    if r.failed || r.left() != 0 || c.fuel < 0.0 || c.fuel > aircraft(kind).fuel || c.gear < 0.0 || c.gear > 1.0 { return .None }
+    .Some(c)
+}
+
+/// A stale, malformed or misrouted packet leaves the local state untouched.
+pub fn Craft.receive(mut c: Craft, move data: Vec<u8>, id: u32) -> bool {
+    let .Some(newer) = read_snapshot(data,id) else { return false }
+    if newer.kind != c.kind || newer.tick <= c.tick { return false }
+    c = newer
+    true
+}
+
+test "all six aircraft resume bit for bit through a datagram" {
+    let wire = be.net.Loopback.new(9)
+    assert wire.open(1) && wire.open(2)
+    for k in 0..6u64 {
+        let a = spawn(k.to_u32(),v(5.0,130.0,11.0),0.12)
+        let b = a.clone()
+        a.occupied = true
+        a.velocity = v(1.0,-2.0,38.0)
+        let u = Input { collective: 0.6, roll: 0.12, pitch: -0.1, gear: false, flap: 0.2 }
+        let breeze = v(-3.0,0.0,1.0)
+        for _ in 0..14u64 { a.step(u,0.0,breeze) }
+        let packet = a.snapshot(37)
+        wire.send(1,be.net.Address.loopback(2),packet)
+        let .Some(d) = wire.receive(2,256) else { assert false; return }
+        assert b.receive(d.data,37)
+        assert !b.receive(packet.clone(),37)
+        assert read_snapshot(packet.clone(),38) is .None
+        assert read_snapshot(packet[0..180].to_vec(),37) is .None
+        let bad = packet.clone()
+        for j in 25..29u64 { bad[j] = 255 }
+        assert read_snapshot(bad,37) is .None
+        for _ in 0..12u64 { a.step(u,0.0,breeze); b.step(u,0.0,breeze) }
+        let source = a.snapshot(37)
+        let remote = b.snapshot(37)
+        for i in 0..SNAPSHOT_BYTES { assert source[i] == remote[i] }
+    }
+}

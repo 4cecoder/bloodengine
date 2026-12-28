@@ -1,0 +1,84 @@
+// adapted from Bloodshot, MIT, src/sim/fracture/glass_craze.blood
+// adapted from Bloodshot, MIT, src/sim/fracture/spall_flakes.blood
+namespace be.body
+
+priv fn flake_bits(h: u32,shift: u32) -> f32 {
+    ((h>>shift)&1023u32).to_f32()*(1.0/1023.0)
+}
+
+priv fn sample(seed: u64,k: u64) -> f32 {
+    flake_bits((be.core.hash_word(seed,k)&4294967295).to_u32(),12)
+}
+
+// Evaluate the laminated pattern on the same curved surface as the windscreen.
+// Narrow strips replace the film renderer's texture splats.
+priv fn fracture_point(p: Pose,uv: be.core.Vec3) -> be.core.Vec3 {
+    let q = screen(p,1.0,uv.y,uv.x)
+    q.x += 0.007
+    q.y += 0.007
+    q
+}
+
+priv fn crack(mut s: Skin,p: Pose,a: be.core.Vec3,b: be.core.Vec3,width: f32) {
+    let d = b.sub(a)
+    let off = xyz(-d.y,d.x,0.0).normalize().scale(width)
+    for q in [a,b] {
+        s.points.push(fracture_point(p,q.add(off)))
+        s.points.push(fracture_point(p,q.sub(off)))
+    }
+    s.panel(Pose {},6,.Bright,2,2,true)
+}
+
+fn craze(mut s: Skin,p: Pose) {
+    let seed = be.core.hash_word(be.core.HASH_START,p.dent.z.to_bits().to_u64())
+    let centre = xyz(be.core.clamp(p.dent.z*0.55,-0.42,0.42),0.47,0.0)
+    let rays: u64 = 13
+    let steps: u64 = 6
+    let nodes: Vec<be.core.Vec3> = []
+    for r in 0..rays {
+        let base = (r.to_f32()+0.35*(2.0*sample(seed,r*31)-1.0))*be.core.TAU/rays.to_f32()
+        let length = 0.36*(0.64+0.56*sample(seed,r*31+1))
+        let ph1 = be.core.TAU*sample(seed,r*31+5)
+        let ph2 = be.core.TAU*sample(seed,r*31+7)
+        let drift: f32 = 0.0
+        let prev = centre
+        for k in 1..=steps {
+            let f = k.to_f32()/steps.to_f32()
+            drift += 0.065*(2.0*sample(seed,r*31+k*2+3)-1.0)
+            let wave = (0.055*be.core.sin(f*9.5+ph1)+0.028*be.core.sin(f*23.0+ph2))*std.f32.sqrt(f)
+            let angle = base+drift+wave
+            let dir = xyz(be.core.cos(angle),be.core.sin(angle),0.0)
+            let q = centre.add(dir.scale(length*f*std.f32.sqrt(std.f32.sqrt(f))))
+            crack(mut s,p,prev,q,0.003*(1.0-0.35*f))
+            if k==3 {
+                let fork = angle+0.26+0.35*sample(seed,r*97+k+900)
+                crack(mut s,p,q,q.add(xyz(be.core.cos(fork),be.core.sin(fork),0.0).scale(length*0.16)),0.0018)
+            }
+            nodes.push(q)
+            prev = q
+        }
+    }
+    for r in 0..rays {
+        for k in [0u64,1,3] {
+            if (r+3*k)%5==0 { continue }
+            let a = nodes[r*steps+k]
+            let b = nodes[((r+1)%rays)*steps+k]
+            // One layer of spall's tilted bowls gives the chipped centre its uneven edge.
+            let x = sample(seed,r*9)-0.5
+            let y = sample(seed,r*9+1)-0.5
+            let bowl = 1.2*(x*x+y*y)+1.3*((sample(seed,r*9+2)-0.5)*x+(sample(seed,r*9+3)-0.5)*y)
+            crack(mut s,p,a,b,if k==0 { 0.012+0.009*bowl } else { 0.0017 })
+        }
+    }
+}
+
+test "flake sampling agrees with Bloodshot and cracks follow the impact side" {
+    assert be.core.abs(flake_bits(748291,2)-0.68817204)<0.000001
+    let a = Skin {}
+    let b = Skin {}
+    craze(mut a,Pose { dent:xyz(2.0,0.22,0.81) })
+    craze(mut b,Pose { dent:xyz(2.0,0.22,-0.81) })
+    assert a.points.len()==b.points.len() && a.indices.len()>500
+    assert a.points[0].z>0.25 && b.points[0].z< -0.25
+    for q in a.points { assert q.y>0.86 && q.y<1.52 && be.core.abs(q.z)<0.85 }
+}

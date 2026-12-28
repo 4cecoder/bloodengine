@@ -1,0 +1,194 @@
+namespace be.movement
+
+pub const STEP: u32 = 1
+pub const VAULT: u32 = 2
+pub const MANTLE: u32 = 3
+pub const HANG: u32 = 4
+pub const LADDER: u32 = 5
+pub const FENCE: u32 = 6
+
+@derive(Copy)
+pub struct Climb {
+    pub kind: u32 = 0
+    pub start: be.core.Vec3 = be.core.Vec3.ZERO
+    pub edge: be.core.Vec3 = be.core.Vec3.ZERO
+    pub heading: f32 = 0.0
+    pub across: f32 = 0.4
+    pub time: f32 = 0.0
+    pub shift: f32 = 0.0
+    pub left: f32 = 0.0
+    pub right: f32 = 0.0
+    pub spacing: f32 = 0.3
+    pub finish: f32 = 0.0
+}
+
+priv fn empty_at(blocks: [be.place.Block], at: be.core.Vec3) -> bool {
+    for b in blocks {
+        if b.top(at) <= at.y+0.02 || b.at.y > at.y+1.76 { continue }
+        let d = at.sub(b.at)
+        let axes = b.axes()
+        if be.core.abs(d.dot(axes[0])) < b.size.x*0.5+0.22 && be.core.abs(d.dot(axes[2])) < b.size.z*0.5+0.22 { return false }
+    }
+    true
+}
+
+/// Probe the near face of each oriented box. The near edge and landing both need headroom.
+pub fn ledge(blocks: [be.place.Block], at: be.core.Vec3, heading: f32) -> Climb {
+    let forward = yaw(heading,Z)
+    let best = Climb {}
+    let nearest: f32 = 0.74
+    for b in blocks {
+        let axes = b.axes()
+        let along = be.core.abs(forward.dot(axes[0])) > 0.9
+        let normal = if along { axes[0] } else { axes[2] }
+        if normal.dot(forward) < 0.0 { normal = normal.scale(-1.0) }
+        if normal.dot(forward) < 0.9 { continue }
+        let side = be.ik.UP.cross(normal)
+        let width = if along { b.size.z } else { b.size.x }
+        let depth = if along { b.size.x } else { b.size.z }
+        let off = at.sub(b.at).dot(side)
+        let dist = b.at.sub(at).dot(normal)-0.5*depth
+        if dist < 0.02 || dist >= nearest || be.core.abs(off)+0.22 > width*0.5 { continue }
+        let edge = at.add(normal.scale(dist))
+        edge.y = b.top(edge)
+        let h = edge.y-at.y
+        if h <= 0.24 || h > 2.08 { continue }
+        let kind = if h < 0.55 { STEP } else if depth < 0.58 { if h < 1.12 { VAULT } else { FENCE } } else if h > 1.55 { HANG } else { MANTLE }
+        let spacing: f32 = 0.3
+        if b.size.y < 0.12 && depth < 0.18 {
+            let count: u64 = 0
+            for rung in blocks {
+                let delta = rung.at.sub(b.at)
+                if be.core.abs(delta.dot(normal)) > 0.04 || be.core.abs(delta.dot(side)) > 0.04 || rung.size.y > 0.12 { continue }
+                if delta.y > 0.19 && delta.y < 0.41 { spacing = delta.y }
+                edge.y = be.core.max(edge.y,rung.top(edge))
+                count += 1
+            }
+            if count >= 4 { kind = LADDER }
+        }
+        let over = kind == VAULT || kind == FENCE || kind == LADDER
+        let across = if over { depth+0.33 } else { 0.32 }
+        let end = edge.add(normal.scale(across))
+        if over && kind != LADDER { end.y = at.y }
+        if !empty_at(blocks,end) || !empty_at(blocks,edge) { continue }
+        nearest = dist
+        best = Climb { kind, start: at, edge, heading: be.core.atan2(normal.x,normal.z), left: width*0.5-off-0.22, right: width*0.5+off-0.22, across, spacing, finish: end.y }
+    }
+    best
+}
+
+pub fn Climb.duration(c: Climb) -> f32 {
+    match c.kind { STEP => 0.52, VAULT => 0.78, LADDER => 1.0+be.core.max(0.0,c.edge.y-c.start.y-1.4)/0.75, FENCE => 1.54, _ => 1.28 }
+}
+
+pub fn Climb.position(c: Climb) -> be.core.Vec3 {
+    let t = be.core.saturate(c.time/c.duration())
+    let edge = c.edge.add(yaw(c.heading,X.scale(c.shift)))
+    let high = c.kind == LADDER || c.kind == HANG
+    let foot = edge.sub(yaw(c.heading,Z.scale(0.29)))
+    foot.y = if high { be.core.max(c.start.y,edge.y-1.78) } else { c.start.y }
+    let approach = if c.kind == LADDER { be.core.max(0.1,c.duration()-1.0) } else { 0.22*c.duration() }
+    let start = c.start.add(foot.sub(c.start).scale(be.core.saturate(c.time/approach)))
+    if c.kind == HANG { return start }
+    let u = if c.kind == LADDER { be.core.saturate(c.time-approach) } else { t }
+    let out = start.add(edge.add(yaw(c.heading,Z.scale(c.across))).sub(start).scale(be.ik.smooth(u,0.39,0.89)))
+    let over = c.kind == FENCE || c.kind == VAULT
+    let top = edge.y+(if over { 0.08 } else { 0.0 })
+    out.y = be.core.lerp(start.y,top,be.ik.smooth(u,0.13,0.57))+(c.finish-top)*be.ik.smooth(u,0.8,1.0)
+    out
+}
+
+/// Hold the edge until forward is pressed. Sideways motion stops short of either end.
+pub fn Climb.step(mut c: Climb, ahead: f32, side: f32, dt: f32) -> be.core.Vec3 {
+    c.time += dt
+    if c.kind == HANG && c.time > 0.3 {
+        c.shift = be.core.clamp(c.shift-side*dt*0.65,-c.right,c.left)
+        if ahead > 0.5 {
+            c.start = c.position()
+            c.edge = c.edge.add(yaw(c.heading,X.scale(c.shift)))
+            c.shift = 0.0
+            c.kind = MANTLE
+            c.time = 0.0
+        }
+    }
+    let pos = c.position()
+    if c.kind != HANG && c.time >= c.duration() { c.kind = 0 }
+    pos
+}
+
+pub fn Climb.pose(c: Climb, b: be.ik.Body, lim: be.ik.Limits, rest: [be.core.Vec3], base: be.anim.Pose) -> be.anim.Pose {
+    let p = be.ik.copy(base)
+    let t = c.time/c.duration()
+    let climbing = c.kind == LADDER && c.time < c.duration()-1.0
+    let held = climbing || c.kind == HANG
+    let u = if held { 0.0 } else if c.kind == LADDER { c.time-c.duration()+1.0 } else { t }
+    let fold = be.core.sin(be.core.PI*be.core.saturate(u))
+    p.root = be.core.Vec3.new(0.0,-0.04-0.34*fold,0.0)
+    add_turn(mut p,b.hips,be.ik.UP,0.12+0.56*fold)
+    let fk = b.forward(p)
+    let edge = yaw(-c.heading,c.edge.sub(c.position()))
+    for i in 0..2u64 {
+        let sign: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let arm = if i == 0 { b.left_arm } else { b.right_arm }
+        let leg = if i == 0 { b.left_leg } else { b.right_leg }
+        let hand = be.core.Vec3.new(sign*0.19,edge.y,edge.z)
+        // In a traverse each hand stays put for half a cycle while the other reaches.
+        if c.kind == HANG {
+            let slide = be.core.frac(c.shift/0.24+0.5*i.to_f32())
+            hand.x += 0.24*(be.ik.smooth(slide,0.25,0.75)-slide)
+        }
+        let foot = be.core.Vec3.new(sign*0.12,rest[leg.end].y,sign*0.07)
+        if climbing {
+            let phase = be.core.frac((edge.y-1.5)/(2.0*c.spacing)+0.5*i.to_f32())
+            let reach = 2.0*c.spacing*(phase-be.ik.smooth(phase,0.27,0.67))
+            hand.y = 1.5+reach
+            foot.y = hand.y-4.0*c.spacing+0.08
+            foot.z = edge.z-0.09
+        } else if held {
+            foot.y += 0.32+0.06*sign
+            foot.z = edge.z-0.10
+        } else {
+            let lift = be.ik.smooth(u,0.03+0.16*i.to_f32(),0.34+0.16*i.to_f32())
+            foot.y += be.core.max(0.0,edge.y)*lift+fold*0.16
+            foot.z += fold*(0.26+0.11*sign)
+            if foot.y < edge.y+0.06 { foot.z = be.core.min(foot.z,edge.z-0.12) }
+        }
+        let grip = if held { 1.0 } else if c.kind == STEP { 0.0 } else { 1.0-be.ik.smooth(u,0.32,0.66) }
+        if grip > 0.0 {
+            shoulder(b,mut p,mut fk,i == 0,hand,grip)
+            hand = reachable(fk.at[arm.root],hand,arm)
+            let start = fk.at[arm.end]
+            b.solve(lim,mut p,mut fk,arm,be.ik.Goal { at: start.add(hand.sub(start).scale(grip)), pole: .Some(be.core.Vec3.new(sign,-0.6,-0.6)) })
+        }
+        b.solve(lim,mut p,mut fk,leg,be.ik.Goal { at: foot, pole: .Some(if held || edge.y > 0.52 { be.core.Vec3.new(sign,0.0,0.16) } else { Z }), turn: .Some(be.anim.Quat.IDENTITY) })
+    }
+    base.mix(p,be.ik.smooth(c.time,0.0,0.12)*(1.0-be.ik.smooth(u,0.78,1.0)))
+}
+
+test "ledge selection respects reach, landing clearance and the ends of a handhold" {
+    let block = be.place.Block { at: be.core.Vec3.new(0.0,0.0,0.85), size: be.core.Vec3.new(2.0,1.85,1.0), turn: 0.0, stuff: .Metal }
+    let c = ledge([block],be.core.Vec3.ZERO,0.0)
+    assert c.kind == HANG
+    let _ = c.step(0.0,1.0,2.0)
+    assert c.shift == -c.right
+    let _ = c.step(1.0,0.0,0.016)
+    assert c.kind == MANTLE
+    let end = c.step(0.0,0.0,1.5)
+    assert c.kind == 0 && be.core.abs(end.y-1.85)<0.001 && end.z > 0.35
+    let ceiling = block
+    ceiling.at.y = 2.1
+    assert ledge([block,ceiling],be.core.Vec3.ZERO,0.0).kind == 0
+    assert ledge([block],be.core.Vec3.new(0.0,0.0,-1.0),0.0).kind == 0
+    block.size.y = 0.4
+    assert ledge([block],be.core.Vec3.ZERO,0.0).kind == STEP
+    block.at.z = 0.42
+    block.size.z = 0.14
+    block.size.y = 0.95
+    assert ledge([block],be.core.Vec3.ZERO,0.0).kind == VAULT
+    block.size.y = 1.45
+    assert ledge([block],be.core.Vec3.ZERO,0.0).kind == FENCE
+    let rungs: Vec<be.place.Block> = []
+    block.size.y = 0.04
+    for i in 1..11u64 { block.at.y = 0.3*i.to_f32(); rungs.push(block) }
+    assert ledge(rungs,be.core.Vec3.ZERO,0.0).kind == LADDER
+}

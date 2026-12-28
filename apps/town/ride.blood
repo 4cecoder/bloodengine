@@ -19,6 +19,8 @@ struct Ride {
     shell: be.place.Shell
     paint: be.place.Stuff
     owner: u64
+    style: u64 = 0
+    model: be.place.Model = .Saloon
     hour: u64 = 24
     drift: u64 = 0
     previous: be.core.Vec3 = be.core.Vec3.ZERO
@@ -63,18 +65,21 @@ fn Ride.make(k: be.drive.Kind, at: be.core.Vec3, turn: f32, owner: u64) -> Ride 
         .Van => .Van, .Bus => .Bus, .Ambulance => .Ambulance, .Moto => .Motorcycle,
         .Bike => .Bicycle, .Fishing => .Boat, _ => .Car
     }
-    let paint: be.place.Stuff = if k==.Taxi { .Yellow } else if k==.Ambulance { .CarWhite } else {
-        match owner%5 { 0 => .CarRed, 1 => .CarBlack, 2 => .CarWhite, 3 => .CarBlue, _ => .CarSilver }
+    let paint: be.place.Stuff = if k==.Taxi { .Yellow } else if k==.Ambulance || k==.Bus { .CarWhite } else { be.place.street_paint(owner) }
+    let model: be.place.Model = match k {
+        .Taxi => .Taxi, .Hatch => .Hatch, .Pickup => .Pickup,
+        .Saloon => if owner%6==0 { .Utility } else { .Saloon }, _ => .Saloon
     }
     let car = be.drive.Car { kind:k,x:at.x,y:at.y,z:at.z,yaw:be.core.PI*0.5-turn }
-    Ride { car, shell, paint, owner }
+    Ride { car, shell, paint, owner, model, style:owner }
 }
 
 fn Ride.frame(v: Ride, tick: u64) -> be.place.Vehicle {
     let c = v.car
     let cab = c.cabin
-    let picture = be.place.Vehicle { shell:v.shell,paint:v.paint,steer:c.steer,broken:v.broken,glass:v.glass,
+    let picture = be.place.Vehicle { shell:v.shell,model:v.model,rim:be.place.street_rim(v.style),paint:v.paint,steer:c.steer,broken:v.broken,glass:v.glass,
         speed:be.core.abs(c.speed),fuel:be.core.saturate(c.fuel/40.0),dent:v.dent,fallen:v.fallen,siren:v.urgent && tick%24<12 }
+    picture.shift = v.balance.shift
     picture.foot = v.balance.foot
     picture.rider = cab.occupied!=0
     picture.doors[v.door_id] = v.door
@@ -88,6 +93,8 @@ fn Ride.frame(v: Ride, tick: u64) -> be.place.Vehicle {
 }
 
 struct MotorPool {
+    dust: Vec<Grain> = []
+    rain: bool = false
     rides: Vec<Ride> = []
     seated: u64 = NONE
     seat: u64 = 0
@@ -107,6 +114,7 @@ struct MotorPool {
 
 fn MotorPool.sound(mut m: MotorPool, id: u64, kind: Noise, level: f32, pitch: f32) {
     let at = m.rides[id].at()
+    if kind==.Impact { m.notice(id,.Crash,at,40.0) }
     m.sounds.push(Sound { id,at,kind,level,pitch })
 }
 
@@ -262,7 +270,9 @@ fn MotorPool.new(g: be.place.Grounds, solids: [be.place.Block]) -> MotorPool {
     for c in g.cars {
         let r = Ride.make(.Saloon,c.at,c.turn,m.rides.len()+1)
         r.tilt = c.tilt
-        r.paint = match c.seed%4 { 0 => .CarBlue, 1 => .CarWhite, 2 => .CarSilver, _ => .CarBlack }
+        r.style = c.seed
+        r.paint = be.place.street_paint(c.seed)
+        r.model = be.place.street_model(c.seed)
         // These two surveyed bays face the same exit aisle. Other owners
         // keep their cars here until their own trips are scheduled.
         if m.campus && be.core.abs(c.at.x-221.23)<0.1 && be.core.abs(c.at.z+1.66)<0.1 {
@@ -398,6 +408,7 @@ fn Ride.drive(mut v: Ride, g: be.place.Grade, u: be.drive.Input, tick: u64) {
 
 priv fn MotorPool.advance(mut m: MotorPool,mut p: Player,c: Controls,g: be.place.Ground,more: [be.place.Block]) {
     m.tick += 1
+    m.settle()
     let hour = (8+m.tick/216000)%24
     m.walkers(g.grade)
     if m.seated!=NONE && m.rides[m.seated].fallen { let _ = m.leave(mut p,g,more) }
@@ -477,9 +488,11 @@ priv fn MotorPool.advance(mut m: MotorPool,mut p: Player,c: Controls,g: be.place
             if i==m.taxi && m.fare>0 && m.tick%60==0 { m.fare += (m.speed()*0.32).to_u64() }
             if m.rides[i].fallen { let _ = m.leave(mut p,g,more) }
         }
+        if m.rides[i].car.cabin.horn { m.notice(i,.Horn,at,24.0) }
         if at.sub(p.body.at).length()<90.0 {
             let rpm = m.rides[i].car.rpm
             let slip = be.core.abs(m.rides[i].car.fl.lateral)+be.core.abs(m.rides[i].car.fr.slip)
+            m.shed(i,at,be.core.max(slip,be.core.abs(m.rides[i].car.rl.slip)))
             if m.rides[i].shell!=.Bicycle { m.sound(i,.Engine,0.2+u.gas*0.8,rpm/2000.0) }
             if slip>0.13 { m.sound(i,.Tyre,be.core.saturate(slip),1.0) }
             if m.rides[i].car.cabin.horn { m.sound(i,.Horn,1.0,1.0) }

@@ -25,6 +25,7 @@ struct Controls {
     crawl: bool = false
     crouch: bool = false
     jump: bool = false
+    climb: bool = false
     horn: bool = false
     light: bool = false
     hail: bool = false
@@ -55,6 +56,10 @@ fn sounds_like(s: Option<be.place.Stuff>, inside: bool) -> be.sound.Under {
 }
 
 struct Player {
+    balance: be.movement.Balance = be.movement.Balance {}
+    climb: be.movement.Climb = be.movement.Climb {}
+    air: be.movement.Air = be.movement.Air {}
+    health: be.mind.Body = be.mind.Body.well()
     body: be.place.Body
     yaw: f32
     pitch: f32
@@ -83,6 +88,7 @@ priv const CROUCHED: f32 = 1.15
 const CRAWLING: f32 = 0.82
 
 struct Town {
+    rounds: Vec<Rounds> = []
     pool: MotorPool
     flight: Flight = Flight {}
     all: Vec<be.place.Storey>
@@ -125,11 +131,19 @@ fn Town.read(files: Files, last: str) -> Town fails { be.mind.PlaceError } {
     if campus { homes.hospital(front,mut solids)? }
     for k in g.blocks { if be.core.min(k.size.x, k.size.z) >= 0.05 && k.size.y > 0.01 { solids.push(k) } }
     let pool = MotorPool.new(g,solids)
+    let flight = hangar(all,built.len(),g.grade,[])
+    let residents: Vec<Rounds> = []
+    if campus && place.contains("room 1.lobby ") {
+        let day = rounds(all,place)?
+        assert day.bank.doors.len() <= doors.len()
+        for i in 0..day.bank.doors.len() { assert day.bank.doors[i].leaf.name == doors[i].leaf.name }
+        day.commute(homes,g.grade,solids,doors)
+        residents.push(day)
+    }
     let ground = be.place.Ground.new(solids)
     ground.excavation = pit
     ground.grade = g.grade.clone()
-    let flight = hangar(all,built.len(),g.grade,[])
-    Town { flight, pool, all, built, homes, grounds: g, doors, cars, ground }
+    Town { rounds: residents, flight, pool, all, built, homes, grounds: g, doors, cars, ground }
 }
 
 /// Which storey someone at height `y` is on.
@@ -206,7 +220,8 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
     let ahead = be.core.Vec3.new(-be.core.sin(p.yaw), 0.0, -be.core.cos(p.yaw))
     let right = be.core.Vec3.new(-ahead.z, 0.0, ahead.x)
     let here = p.body.at
-    let flying = t.pool.seated==NONE && t.flight.advance(mut p,c,dt,t.grounds.grade,t.land)
+    if !t.rounds.is_empty() { t.rounds[0].advance(dt,here,mut t.doors) }
+    let flying = t.pool.seated==NONE && t.flight.advance(mut p,c,dt,t.grounds.grade,t.land,t.ground)
     if !flying && c.use_ && t.pool.seated==NONE && t.pool.nearest(here,0)==NONE && t.pool.nearest(here,1)==NONE { let _ = t.use_(p) }
 
     let more: Vec<be.place.Block> = []
@@ -233,19 +248,25 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
     for i in 0..t.doors.len() {
         let at = t.doors[i].leaf.middle()
         let far = at.sub(here).length()
-        if far > 45.0 || be.core.abs(at.y - here.y) > 6.0 { t.doors[i].now = t.doors[i].leaf.at_rest(); continue }
+        let attended = !t.rounds.is_empty() && (i<t.rounds[0].bank.doors.len() || at.x<0.0)
+        let nearby = false
+        if attended {
+            for feet in t.rounds[0].staff.feet { if feet.sub(at).lengthsq()<4.0 { nearby = true; break } }
+        }
+        if !nearby && (far > 45.0 || be.core.abs(at.y - here.y) > 6.0) { t.doors[i].now = t.doors[i].leaf.at_rest(); continue }
         t.doors[i].since += dt
         let now = t.doors[i].now
         if t.doors[i].car is .Some((k, stop)) {
             // The car's doors take the landing's along.
             now.open = if t.cars[k].here() == .Some(stop) { t.cars[k].gape() } else { 0.0 }
         } else {
-            if t.doors[i].leaf.action == .Sliding { now.goal = if far < 3.6 { 1.0 } else { 0.0 } }
+            if t.doors[i].leaf.action == .Sliding { now.goal = if far < 3.6 || nearby { 1.0 } else { 0.0 } }
             // Let go of, a door shuts itself.
-            else if now.goal != 0.0 && t.doors[i].leaf.make != .Stall && t.doors[i].since > 2.5 && far > 1.4 { now.goal = 0.0 }
+            else if now.goal != 0.0 && t.doors[i].leaf.make != .Stall && t.doors[i].since > 2.5 && far > 1.4 && !nearby { now.goal = 0.0 }
             if now.open == 0.0 && now.goal == 0.0 && now.speed == 0.0 && far > 3.0 { continue }
             let who: Vec<be.core.Vec3> = []
             if !p.fly { who.push(here) }
+            if nearby { for feet in t.rounds[0].staff.feet { who.push(feet) } }
             now = t.doors[i].leaf.swing(now, who, dt)
             if !p.fly { back = back.add(t.doors[i].leaf.presses(now, here)) }
         }
@@ -269,6 +290,19 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
     }
     // Legs start and stop a body in a few tenths of a second, and hardly steer it in the air.
     let standing = p.body.falling == 0.0
+    if standing && c.climb && p.climb.kind == 0 && !p.air.active() && !p.health.dead {
+        p.climb = be.movement.ledge(t.ground.nearby(here,2.0),here,p.yaw+be.core.PI)
+    }
+    if p.climb.kind != 0 {
+        if c.crouch { p.climb.kind = 0 } else {
+            p.yaw = p.climb.heading-be.core.PI
+            p.speed = be.core.Vec3.ZERO
+            p.body.at = p.climb.step(c.ahead,c.side,dt)
+            p.ground = p.body.at.y
+            return
+        }
+    }
+    if p.air.hard() || p.health.dead { wish = be.core.Vec3.ZERO } else { wish = wish.scale(1.0-0.5*p.health.pain) }
     let tall = if c.crawl { CRAWLING } else if c.crouch { CROUCHED } else { be.place.TALL }
     if tall <= p.body.tall || t.ground.clear_above(p.body,tall) { p.body.tall = tall }
     let top = if p.body.tall == CRAWLING { 0.57 } else if p.body.tall < be.place.TALL { CREEP } else if c.ahead <= 0.0 { WALK } else if c.sprint { 7.2 } else if c.run { RUN } else if c.jog { 3.2 } else { WALK }
@@ -276,8 +310,9 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
     p.speed = p.speed.add(wish.scale(top).sub(p.speed).scale(be.core.min(grip * dt, 1.0)))
     p.speed.y = 0.0
     if p.speed.length() < 0.02 { p.speed = be.core.Vec3.ZERO }
-    if c.jump && standing && p.body.tall == be.place.TALL { p.body.falling = -be.place.JUMP }
-    let stride = p.speed.scale(dt)
+    if c.jump && !p.air.active() && !p.health.dead && standing && p.body.tall == be.place.TALL { p.body.falling = -be.place.JUMP }
+    if standing && back.length() > 0.4 && p.balance.impulse.length() == 0.0 { p.balance.hit(back.scale(1.55),false) }
+    let stride = p.speed.scale(dt).add(p.balance.step(dt))
     let soil: Option<f32> = .None
     if !t.land.is_empty() {
         t.stems.nearby(t.land[0],here,mut more)
@@ -286,9 +321,20 @@ fn Town.step(mut t: Town, mut p: Player, c: Controls, dt: f32) {
     }
     let fell = p.body.falling
     p.body = t.ground.walk_on(p.body,stride,more,dt,soil)
+    let wound = p.air.step(p.body.at.y,p.body.falling,p.speed.dot(ahead),dt)
+    if wound > 0.0 {
+        p.health.hurt = true
+        p.health.wound = be.core.max(wound,p.health.wound)
+        p.health.pain = be.core.max(p.health.pain,wound)
+    }
+    if p.health.hurt { p.health = p.health.advance(dt,0.0) }
     if fell > 1.2 && p.body.falling == 0.0 { p.steps.push(Footfall { on: t.under(p), loud: be.core.min(0.5 + 0.15 * fell, 1.5), hurry: 2.0, left: false }) }
     // A wall takes the speed that went into it.
     let went = be.core.Vec3.new(p.body.at.x - here.x, 0.0, p.body.at.z - here.z).scale(1.0 / dt)
+    if standing && p.balance.impulse.length() == 0.0 && !p.air.active() {
+        let lost = p.speed.sub(went)
+        if lost.length() > 1.35 { p.balance.hit(lost.scale(-0.58),false) } else if p.speed.length() > 3.8 && p.body.at.y-here.y > 0.025 { p.balance.hit(p.speed.scale(0.53),true) }
+    }
     if went.length() < p.speed.length() * 0.95 { p.speed = went }
     if standing {
         // A foot comes down every three quarters of a metre, left and right in turn.
@@ -359,4 +405,12 @@ test "jog, sprint and crawl change the same walker and recover standing clearanc
     assert p.body.tall == CRAWLING && p.speed.length() < CREEP && p.eyes < CRAWLING
     t.step(mut p,Controls {},1.0/60.0)
     assert p.body.tall == be.place.TALL
+}
+
+test "landing from a roof injures the player through the body simulation" {
+    let t = Town.read(Files { front: "", materials: "", grounds: "", place: "place Test\nlevel 1 floor=0 h=3\nroom a 0,0 60,0 60,8 0,8 kind=corridor group=x\n" }, "") catch { be.mind.PlaceError { line, why } => { assert why == ""; return } }
+    let p = Player.at(be.core.Vec3.new(100.0,9.0,100.0),0.0,0.0)
+    let full = p.health.blood
+    for _ in 0..150u64 { t.step(mut p,Controls {},1.0/60.0) }
+    assert p.air.hard() && p.health.hurt && p.health.blood < full
 }

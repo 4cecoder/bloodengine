@@ -87,3 +87,39 @@ relative sweeps. It can stop in a bottleneck. Speeds use
 and a [load energy approximation](https://www.dst.defence.gov.au/sites/default/files/publications/documents/DSTO-TR-2765.pdf#page=49).
 [Injury slows gait](https://pubmed.ncbi.nlm.nih.gov/30890177/). The linear pain
 multiplier is a game assumption.
+
+## Hospital routines in town
+
+Six workers share a west-side flat and take turns on reception, security and porter shifts.
+`apps/town/rounds.blood` uses the mind director, needs, shift and speech systems, the pedestrian
+mesh and door bank, and the crowd's Life playback. Choices run once a second and movement at 10 Hz.
+The window and scripts feed Rio time and rain. The mesh joins level one to the pavement and the brick flat.
+The trip test checks a route into the flat, then walks a clerk to work, interrupts for food and checks resumption.
+The shop line uses the same Line as the lifts. The clock can run faster than walking.
+
+Crossing walkers keep their traffic and casualty roles. Up to eight local memories record the actor,
+place and tick of horns, impacts, falls and help. A noise redirects gaze without cancelling a trip.
+Conversations use mind speech acts and gaze, without audible dialogue. Chair contact uses the sitting
+clip without pelvis IK. Indoor staff and street walkers are still separate groups.
+
+## Contested trips
+
+Book takes a ticket for the destination and every door and lift on a mesh route together.
+An older conflicting ticket wins. Waiting spots and destinations must clear thresholds.
+Pass the same place number for different approaches to one seat. Dispatch when requests
+or arrivals change, then cancel or rebook after use. A route that never finishes can
+block its followers. This deliberately trades lift throughput for predictable progress.
+
+Run the release people_demo with `--conflicts`. In two generated storeys with ten lifts,
+100 people competed for chairs and beds every two hours for 24 simulated hours.
+All 1,200 visits and returns finished, zero stuck at the two-hour deadline. The longest
+queue was 642.9 simulated seconds. Setup and 85,776 active 10 Hz steps took 6.432 s here
+(75 microseconds per active step). Empty periods skip ahead once everyone is back and
+the doors shut. This measures movement and arbitration without drawing or minds.
+
+The distinction between hearing an event and witnessing it follows the perception and
+response ideas in the founder's GuardPerception, PoliceMechanic and npc_behaviour_engine
+notes (read only, no code copied). A fall or aid requires sight through the street's
+static barrier grid. A horn or crash carries through walls. The two closest eligible
+witnesses within 28 metres call and help. The sight test approximates solids by boxes,
+ignores moving cars and treats panes and sheers as transparent.

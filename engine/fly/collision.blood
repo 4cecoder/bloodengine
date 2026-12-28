@@ -1,0 +1,117 @@
+/// adapted from Bloodshot, MIT, src/sim/rigid/ccd.blood
+/// adapted from Bloodshot, MIT, src/sim/rigid/collide_obb.blood
+namespace be.fly
+
+@derive(Copy)
+pub struct Impact {
+    pub fraction: f32 = 1.0
+    pub normal: be.core.Vec3 = be.core.Vec3.ZERO
+    pub speed: f32 = 0.0
+}
+
+priv struct Box {
+    centre: be.core.Vec3
+    half: be.core.Vec3
+    axes: Vec<be.core.Vec3>
+}
+
+priv fn Box.radius(b: Box, axis: be.core.Vec3) -> f32 {
+    b.half.x*be.core.abs(axis.dot(b.axes[0]))+b.half.y*be.core.abs(axis.dot(b.axes[1]))+b.half.z*be.core.abs(axis.dot(b.axes[2]))
+}
+
+/// Intersect the time intervals of overlap on the 15 separating axes of a pair of boxes.
+priv fn sweep(a: Box, b: Box, delta: be.core.Vec3, mut hit: Impact) {
+    let offset = a.centre.sub(b.centre)
+    let enter: f32 = -1.0e9
+    let leave = hit.fraction
+    let normal = be.core.Vec3.ZERO
+    for i in 0..15u64 {
+        let axis = if i < 3 { a.axes[i] } else if i < 6 { b.axes[i-3] } else { a.axes[(i-6)/3].cross(b.axes[i%3]) }
+        if axis.lengthsq() < 0.0000001 { continue }
+        axis = axis.normalize()
+        let extent = a.radius(axis)+b.radius(axis)
+        let d = offset.dot(axis)
+        let speed = delta.dot(axis)
+        if be.core.abs(speed) < 0.0000001 {
+            if be.core.abs(d) >= extent { return }
+            continue
+        }
+        let first = (-extent-d)/speed
+        let last = (extent-d)/speed
+        let near = be.core.min(first,last)
+        if near > enter {
+            enter = near
+            normal = if speed > 0.0 { axis.scale(-1.0) } else { axis }
+        }
+        leave = be.core.min(leave,be.core.max(first,last))
+        if leave < enter { return }
+    }
+    // A spawn inside a box must still be able to leave it.
+    if enter < -0.0001 || enter >= hit.fraction || leave < 0.0 { return }
+    hit.fraction = be.core.max(0.0,enter)
+    hit.normal = normal
+}
+
+/// Sweep from the wheel datum before the integration step, holding the new attitude fixed.
+pub fn Craft.collide(mut c: Craft, before: be.core.Vec3, obstacles: [Solid]) -> Impact {
+    let delta = c.at.sub(before)
+    let hit = Impact {}
+    if obstacles.is_empty() || delta.lengthsq() < 1.0e-12 { return hit }
+    let orientation = c.orientation()
+    let parts = c.solid()
+    if c.kind < SINGLE && c.rpm > 0.2 {
+        let a = aircraft(c.kind)
+        parts.push(Solid { at: c.at.add(v(0.0,0.28*a.length,0.0)), size: v(a.span,0.08,a.span), yaw: c.yaw })
+    }
+    for part in parts {
+        let d = part.at.sub(c.at)
+        let local = v(d.dot(lateral(c.yaw)),d.y+part.size.y*0.5,d.dot(forward(c.yaw)))
+        let a = Box { centre: before.add(orientation.rotate(local)), half: part.size.scale(0.5), axes: [orientation.right(),orientation.up(),orientation.forward()] }
+        for wall in obstacles {
+            let b = Box { centre: wall.at.add(v(0.0,wall.size.y*0.5,0.0)), half: wall.size.scale(0.5), axes: [lateral(wall.yaw),v(0.0,1.0,0.0),forward(wall.yaw)] }
+            sweep(a,b,delta,mut hit)
+        }
+    }
+    if hit.fraction < 1.0 {
+        hit.speed = be.core.max(0.0,-c.velocity.dot(hit.normal))
+        let safe = ccd_safe_toi(hit.fraction,delta.length(),0.04)
+        c.at = before.add(delta.scale(safe))
+        c.velocity = c.velocity.add(hit.normal.scale(1.08*hit.speed))
+        c.rate = c.rate.scale(0.65)
+        c.target = c.at
+        if hit.speed > 1.0 { c.sound += 32 }
+    }
+    hit
+}
+
+test "wing tips catch a thin obstacle between ticks and leave tangential velocity" {
+    let c = spawn(SINGLE,v(0.0,0.0,10.0),0.0)
+    c.velocity = v(1.0,0.0,90.0)
+    let wall = Solid { at: v(4.8,0.0,5.0), size: v(0.2,3.0,0.04), yaw: 0.0 }
+    let hit = c.collide(be.core.Vec3.ZERO,[wall])
+    assert hit.speed == 90.0 && c.at.z < 5.0 && c.velocity.z < 0.0 && c.velocity.x == 1.0
+    let before = c.at
+    c.at.z -= 1.0
+    assert c.collide(before,[wall]).fraction == 1.0
+    c.at = v(0.0,4.0,10.0)
+    assert c.collide(v(0.0,4.0,0.0),[wall]).fraction == 1.0
+}
+
+test "a spinning rotor reaches beyond the cabin" {
+    let c = spawn(RESCUE,v(0.0,0.0,6.0),0.0)
+    let wall = Solid { at: v(4.0,0.0,9.0), size: v(0.4,5.0,0.4), yaw: 0.4 }
+    c.rpm = 0.0
+    assert c.collide(be.core.Vec3.ZERO,[wall]).fraction == 1.0
+    c.rpm = 1.0
+    assert c.collide(be.core.Vec3.ZERO,[wall]).fraction < 1.0
+}
+
+priv fn ccd_safe_toi(hit_toi: f32, travel: f32, min_r: f32) -> f32 {
+    let skin = be.core.min(1.0e-4,min_r*0.02)
+    if travel > 1.0e-6 { be.core.max(hit_toi-skin/travel,0.0) } else { 0.0 }
+}
+
+test "entry skin matches Bloodshot ccd_safe_toi" {
+    assert ccd_safe_toi(0.55,0.32,0.04) == 0.5496875
+    assert ccd_safe_toi(0.55,0.0,0.04) == 0.0
+}

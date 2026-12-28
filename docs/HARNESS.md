@@ -18,6 +18,8 @@ everything held and 1 if not.
 | `look YAW PITCH`, `turn D` | Looks that way, in degrees. Yaw 0 looks to -z, 90 to -x; a positive pitch looks down |
 | `go X Z [run]` | Walks straight to a point; fails if something is in the way for a second and a half |
 | `walk S [AHEAD] [SIDE]`, `jog S`, `run S`, `sprint S`, `creep S`, `crawl S` | Holds the keys for S seconds; ahead and side are from -1 to 1 |
+| `climb S [AHEAD] [SIDE]` | Seek a ledge, hold forward to pull up or side to traverse |
+| `push X Z`, `trip` | Apply a world velocity change or trip forward, then advance with `wait S` |
 | `jump [AHEAD]`, `wait S` | |
 | `use` | E: the lift button looked at, or else the nearest door; a lift's door calls it |
 | `press NAME` | In a lift: the button of that floor. On a landing: `up` or `down` |

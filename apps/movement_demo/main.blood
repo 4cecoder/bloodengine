@@ -11,7 +11,7 @@ priv fn line(mut pixels: Vec<u8>, a: be.core.Vec3, b: be.core.Vec3, radius: f32,
             for x in (p.x-radius).to_u64()..(p.x+radius+1.0).to_u64() {
                 let dx = x.to_f32()-p.x
                 let dy = y.to_f32()-p.y
-                if x >= W || y >= H || dx*dx+dy*dy > radius*radius { continue }
+                if x >= W || y >= pixels.len()/(W*4) || dx*dx+dy*dy > radius*radius { continue }
                 let i = (y*W+x)*4
                 pixels[i] = (colour >> 16).to_u8()
                 pixels[i+1] = ((colour >> 8) & 255).to_u8()
@@ -54,8 +54,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError 
     let lib = be.anim.Library.load(std.sys.Fs.read("assets/anim/ual.beanim")?) catch { be.anim.BadAnim { why } => { std.sys.Stdio.eprintln(why); return 1 }, _ => ? }
     let shape = m.shape([])
     let b = be.ik.Body.new(m,shape) catch { be.ik.NoJoint { name } => { std.sys.Stdio.eprintln(name); return 1 } }
-    let g = be.life.Gaits.find(lib,m,shape,"Idle_Loop","Walk_Loop","Jog_Fwd_Loop","Sprint_Loop") catch { be.life.NoGait { why } => { std.sys.Stdio.eprintln(why); return 1 } }
+    let g = be.life.Gaits.find(lib,m,shape,be.life.ClipNames { idle:"Idle_Loop",walk:"Walk_Loop",jog:"Jog_Fwd_Loop",sprint:"Sprint_Loop" }) catch { be.life.NoGait { why } => { std.sys.Stdio.eprintln(why); return 1 } }
     let legs = lib.leg_ratio(m,shape)
+    terrain(b,shape,g,lib,legs)?
+    landings(b,shape,g,lib,legs)?
+    climbing(b,shape,g,lib,legs)?
+    balance(b,shape,g,lib,legs)?
     let pixels: Vec<u8> = []
     for _ in 0..W*H*4 { pixels.push(255) }
     let speeds = [0.0f32,1.9,1.9,3.2,5.2,7.2,3.2,0.0,1.0,0.57,-1.9,1.9]
@@ -90,4 +94,106 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError 
     let ms = (std.perf.now_ns()-start).to_f64()/20000000.0
     std.sys.Stdio.write_out("200 poses in $ms ms, checksum $sum\n")?
     0
+}
+
+priv fn hill(row: u64, z: f32) -> f32 {
+    match row {
+        0 => 0.13*be.core.sin(3.0*z)
+        1 => 0.28*z
+        2 => if z > 0.0 { 0.18 } else { 0.0 }
+        _ => 0.15*be.core.floor(z/0.38)
+    }
+}
+
+priv fn terrain(b: be.ik.Body, shape: be.human.Shape, g: be.life.Gaits, lib: be.anim.Library, legs: f32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pixels: Vec<u8> = Vec.filled(W*504*4,255)
+    for row in 0..4u64 {
+        let s = be.movement.State.new()
+        for n in 0..96u64 {
+            let z = n.to_f32()/60.0-1.0
+            let origin = be.core.Vec3.new(0.0,hill(row,z),z)
+            s.advance(be.movement.Input { at: origin, heading: 0.0, dt: 1.0/60.0, legs })
+            if n%8 != 7 || n < 32 { continue }
+            let col = n/8-4
+            let lim = be.ik.Limits.human()
+            let out = be.movement.plant(b,lim,s.pose(b,lim,shape.joints,s.base(g,lib,legs)),origin,0.0,0.016,{ a => hill(row,a.z) })
+            draw(mut pixels,row,col,1.57,b,b.forward(out))
+            for k in 0..110u64 {
+                let x = k.to_f32()-55.0
+                let pos = be.core.Vec3.new(col.to_f32()*120.0+60.0+x,row.to_f32()*120.0+110.0-54.0*(hill(row,z+x/54.0)-origin.y),0.0)
+                if pos.y < 503.0 { line(mut pixels,pos,pos,1.0,0x269457) }
+            }
+        }
+    }
+    std.sys.Fs.write("apps/movement_demo/terrain.png",raster_demo.encode(W.to_u32(),504,pixels))?
+}
+
+priv fn landings(b: be.ik.Body, shape: be.human.Shape, g: be.life.Gaits, lib: be.anim.Library, legs: f32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pixels: Vec<u8> = Vec.filled(W*720*4,255)
+    let s = be.movement.State.new()
+    s.advance(be.movement.Input { at: be.core.Vec3.ZERO, heading: 0.0, dt: 0.016, legs })
+    let lim = be.ik.Limits.human()
+    let base = s.pose(b,lim,shape.joints,s.base(g,lib,legs))
+    for row in 0..6u64 {
+        let r = be.movement.Recovery.new()
+        for col in 0..8u64 {
+            let u = col.to_f32()/7.0
+            let a = if row < 2 { be.movement.Air { down: if row == 0 { -3.0+6.1*u } else { 0.1+9.0*u }, time: 0.02+0.6*u } } else {
+                be.movement.Air { hit: if row < 4 { 6.0 } else { 10.0 }, front: row == 4, roll: row == 3, time: u*(if row >= 4 { 2.96 } else if row == 3 { 0.9 } else { 0.62 }) }
+            }
+            let pose = r.pose(a,b,lim,shape.joints,base)
+            draw(mut pixels,row,col,if row < 2 { 0.63 } else { 1.55 },b,b.forward(pose))
+        }
+    }
+    std.sys.Fs.write("apps/movement_demo/air.png",raster_demo.encode(W.to_u32(),720,pixels))?
+}
+
+priv fn climbing(b: be.ik.Body, shape: be.human.Shape, g: be.life.Gaits, lib: be.anim.Library, legs: f32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pixels: Vec<u8> = Vec.filled(W*840*4,255)
+    let s = be.movement.State.new()
+    s.advance(be.movement.Input { at: be.core.Vec3.ZERO, heading: 0.0, dt: 0.016, legs })
+    let lim = be.ik.Limits.human()
+    let base = s.pose(b,lim,shape.joints,s.base(g,lib,legs))
+    let heights = [0.42f32,0.91,1.28,1.91,3.0,1.54,1.91]
+    for row in 0..7u64 {
+        let h = heights[row]
+        let over = row == 1 || row == 5
+        let c = be.movement.Climb { kind: if row == 6 { be.movement.HANG } else { row.to_u32()+1 }, edge: be.core.Vec3.new(0.0,h,0.34), finish: if over { 0.0 } else { h }, across: if over { 0.48 } else { 0.34 }, left: 0.6, right: 0.6 }
+        for col in 0..8u64 {
+            let _ = c.step(0.0,if row == 6 { -0.8 } else { 0.0 },c.duration()/8.1)
+            let pose = c.pose(b,lim,shape.joints,base)
+            let pos = c.position()
+            let x = col.to_f32()*120.0+60.0
+            let y = row.to_f32()*120.0+110.0
+            if row != 6 {
+                let edge = x+(0.34-pos.z)*54.0
+                let top = y-(h-pos.y)*54.0
+                let end = be.core.min(x+56.0,edge+(if over { 8.1 } else { 44.0 }))
+                if top > y-110.0 { line(mut pixels,be.core.Vec3.new(edge,top,0.0),be.core.Vec3.new(end,top,0.0),1.5,0x349665) }
+                line(mut pixels,be.core.Vec3.new(edge,be.core.max(top,y-105.0),0.0),be.core.Vec3.new(edge,y,0.0),1.0,0x349665)
+            }
+            let fk = b.forward(pose)
+            if row == 6 { for j in 0..fk.at.len() { fk.at[j].x += c.shift-0.2 } }
+            draw(mut pixels,row,col,if row == 6 { 0.0 } else { 1.57 },b,fk)
+        }
+    }
+    std.sys.Fs.write("apps/movement_demo/climb.png",raster_demo.encode(W.to_u32(),840,pixels))?
+}
+
+priv fn balance(b: be.ik.Body, shape: be.human.Shape, g: be.life.Gaits, lib: be.anim.Library, legs: f32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pixels: Vec<u8> = Vec.filled(W*360*4,255)
+    let s = be.movement.State.new()
+    s.advance(be.movement.Input { at: be.core.Vec3.ZERO, heading: 0.0, dt: 0.016, legs })
+    let lim = be.ik.Limits.human()
+    let base = s.pose(b,lim,shape.joints,s.base(g,lib,legs))
+    for row in 0..3u64 {
+        let k = be.movement.Balance {}
+        k.hit(match row { 0 => be.core.Vec3.new(2.7,0.0,0.0), 1 => be.core.Vec3.new(0.0,0.0,-1.6), _ => be.core.Vec3.new(0.0,0.0,2.5) },row == 2)
+        for col in 0..8u64 {
+            let pose = k.pose(0.0,b,lim,base)
+            draw(mut pixels,row,col,if row == 0 { 0.0 } else { 1.42 },b,b.forward(pose))
+            let _ = k.step(0.115)
+        }
+    }
+    std.sys.Fs.write("apps/movement_demo/balance.png",raster_demo.encode(W.to_u32(),360,pixels))?
 }

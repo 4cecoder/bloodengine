@@ -1,0 +1,81 @@
+// adapted from Bloodshot, MIT, src/sim/pyro/dust.blood
+namespace town
+
+// A bounded trail in world space. At town scale the tyres shed grains under
+// slip rather than sourcing a pressure grid for an entire street.
+@derive(Copy)
+struct Grain { at: be.core.Vec3, velocity: be.core.Vec3, floor: f32, born: u64, size: f32 }
+
+priv fn released(t: f32) -> f32 {
+    let u = be.core.saturate(t)
+    u*u*u*(10.0+u*(-15.0+6.0*u))
+}
+
+fn MotorPool.settle(mut m: MotorPool) {
+    let keep: u64 = 0
+    for i in 0..m.dust.len() {
+        let g = m.dust[i]
+        if m.tick-g.born>=46 { continue }
+        g.velocity = g.velocity.scale(0.976)
+        g.velocity.y -= 2.2*TICK
+        g.at = g.at.add(g.velocity.scale(TICK))
+        if g.at.y<g.floor { g.at.y = g.floor; g.velocity.y = 0.0 }
+        m.dust[keep] = g
+        keep += 1
+    }
+    m.dust.truncate(keep)
+}
+
+fn MotorPool.shed(mut m: MotorPool,id: u64,previous: be.core.Vec3,slip: f32) {
+    let v = m.rides[id]
+    if v.shell==.Boat || be.core.abs(v.car.speed)<3.0 || slip<0.16 || m.tick%3!=0 { return }
+    let d = v.body().size
+    let delta = v.at().sub(previous).scale(3.0)
+    let steps = std.num.min(5u64,1+be.core.min(4.0,delta.length()/0.19).to_u64())
+    let side = if v.bike() { 0.0 } else if m.tick%6==0 { 1.0 } else { -1.0 }
+    let p = v.local(be.core.Vec3.new(-d.x*0.31,0.048,side*(d.z*0.5-0.075)))
+    for k in 0..steps {
+        if m.dust.len()>=96 { break }
+        let u = (k.to_f32()+0.5)/steps.to_f32()
+        let q = 2.0*u-1.0
+        let kernel = (1.0-q*q)*(1.0-q*q)
+        let mass = released((k+1).to_f32()/steps.to_f32())-released(k.to_f32()/steps.to_f32())
+        let at = p.sub(delta.scale(1.0-u))
+        let h = be.core.hash_word(m.tick+id,k)
+        let jitter = (h%1024).to_f32()/512.0-1.0
+        let velocity = v.body().axes()[2].scale(0.69*side+0.42*jitter)
+        velocity.y = 0.82+0.47*jitter
+        m.dust.push(Grain { at,velocity,floor:at.y-0.04,born:m.tick,
+            size:(0.032+0.078*be.core.saturate(slip*2.0))*std.f32.sqrt(mass*kernel) })
+    }
+}
+
+fn MotorPool.trail(m: MotorPool) -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    for g in m.dust {
+        let age = (m.tick-g.born).to_f32()/46.0
+        let radius = g.size*(1.0+age)*(1.0-released(age))
+        if radius<0.004 { continue }
+        out.push(be.place.block(g.at.x,g.at.y,g.at.z,radius*2.6,radius*1.5,radius*2.6,0.0,.Sheer).as(.Ball))
+    }
+    out
+}
+
+test "wheel release matches Bloodshot, stays bounded, settles and clears" {
+    assert released(0.75)-released(0.25)==0.79296875
+    let m = MotorPool.new(be.place.Grounds { blocks:[],cars:[],covers:[],flats:[] },[])
+    let v = Ride.make(.Hatch,be.core.Vec3.ZERO,0.0,1)
+    v.car.speed = 18.0
+    m.rides.push(v)
+    let old = be.core.Vec3.new(-0.3,0.0,0.0)
+    m.shed(0,old,0.05)
+    assert m.dust.is_empty()
+    for _ in 0..40 { m.shed(0,old,0.54) }
+    assert m.dust.len()==96 && !m.trail().is_empty()
+    for _ in 0..46 {
+        m.tick += 1
+        m.settle()
+        for g in m.dust { assert g.at.y>=g.floor }
+    }
+    assert m.dust.is_empty()
+}

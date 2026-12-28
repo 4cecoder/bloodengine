@@ -1,0 +1,180 @@
+namespace be.people
+
+/// An appointment includes the passage to it. A single ticket orders all
+/// contested resources, so two opposite routes cannot acquire half each.
+priv struct Ticket {
+    order: u64
+    place: u64
+    end: be.core.Vec3
+    radius: f32
+    route: Trip
+    gates: Vec<u32> = []
+    cars: Vec<u32> = []
+    waiting: bool = true
+}
+
+pub struct Book {
+    priv serial: u64 = 0
+    priv tickets: Vec<Ticket> = []
+}
+
+pub fn Book.new() -> Book { Book {} }
+
+pub fn Book.waiting(q: Book, i: u64) -> bool {
+    i<q.tickets.len() && q.tickets[i].order!=0 && q.tickets[i].waiting
+}
+
+/// A stop must leave the whole opening usable on both sides. The same
+/// rule applies to a waiting point and the target, including a lift lobby.
+pub fn Mesh.parking(m: Mesh, level: u64, p: be.core.Vec3, mode: u8) -> bool {
+    if level>=m.tiles.len() { return false }
+    let t = m.tiles[level]
+    let k = t.cell(p)
+    if m.fit[k]<mode || be.core.abs(p.y-m.height[k])>be.place.STEP { return false }
+    let margin = radius(mode)+0.55
+    let (x0,x1,z0,z1) = span(t,p,margin,margin)
+    for z in z0..z1 {
+        for x in x0..x1 {
+            let j = t.base+z*t.width+x
+            if m.gate[j]!=NONE && m.position(j).sub(p).lengthsq()<margin*margin { return false }
+        }
+    }
+    true
+}
+
+priv fn shares(a: Ticket, b: Ticket) -> bool {
+    if a.place!=std.u64.MAX && a.place==b.place { return true }
+    let gap = a.radius+b.radius+0.08
+    if a.end.sub(b.end).lengthsq()<gap*gap { return true }
+    for g in a.gates { for h in b.gates { if g==h { return true } } }
+    for c in a.cars { for d in b.cars { if c==d { return true } } }
+    false
+}
+
+/// Release a cancelled request, including any landing call. A body already
+/// in a car must finish leaving before accepting a new task.
+pub fn Book.cancel(mut q: Book, i: u64, mut bank: Bank) {
+    if i>=q.tickets.len() { return }
+    q.tickets[i].order = 0
+    for j in 0..bank.lines.len() { bank.lines[j].leave(i.to_u32()) }
+}
+
+/// Submit once per change of plan. Use the same place number for both
+/// approaches to one chair or bed. MAX means a free-standing destination.
+pub fn Book.submit(mut q: Book, i: u64, place: u64, t: Trip, m: Mesh, mut bank: Bank, mut s: People) -> bool {
+    if i>=s.bodies.len() || t.stops.is_empty() || s.bodies[i].car!=NONE { return false }
+    let p = s.bodies[i].pose
+    let end = t.stops[t.stops.len()-1]
+    if !m.parking(p.level,p.at,t.mode) || !m.parking(end.level,end.at,t.mode) { return false }
+    if t.stops[0].at.sub(p.at).length()>0.15 || t.stops[0].level!=p.level { return false }
+    q.serial += 1
+    let a = Ticket { order:q.serial, place, end:end.at, radius:radius(t.mode), route:t.clone() }
+    for stop in t.stops {
+        if stop.level>=m.tiles.len() || m.fit[m.tiles[stop.level].cell(stop.at)]<t.mode { return false }
+        if stop.action==DOOR {
+            let g = stop.id.to_u64()
+            if g+1>=bank.first.len() || bank.first[g]==bank.first[g+1] { return false }
+            a.gates.push(stop.id)
+            if bank.doors[bank.first[g]].car is .Some(c) { a.cars.push(c.to_u32()) }
+        }
+        if stop.action==RIDE {
+            if stop.id.to_u64()>=bank.cars.len() { return false }
+            a.cars.push(stop.id)
+        }
+    }
+    let idle = trip([Stop { at:p.at, level:p.level }],t.mode,1.0,IDLE)
+    q.cancel(i,mut bank)
+    while q.tickets.len()<=i {
+        q.tickets.push(Ticket { order:0, place:std.u64.MAX, end:p.at, radius:0.0, route:idle.clone() })
+    }
+    q.tickets[i] = a
+    s.bodies[i].trip = idle
+    s.bodies[i].time = 0.0
+    s.bodies[i].stalled = 0.0
+    true
+}
+
+/// Earlier conflicting requests go first even when their owner is still
+/// waiting. Disjoint journeys can start together. Release passage on arrival,
+/// retaining the seat until departure.
+pub fn Book.dispatch(mut q: Book, mut s: People) {
+    for i in 0..q.tickets.len() {
+        if q.tickets[i].order==0 || q.tickets[i].waiting { continue }
+        if s.bodies[i].time>=s.bodies[i].trip.duration && s.feet[i].sub(q.tickets[i].end).length()<0.2 {
+            q.tickets[i].gates.clear()
+            q.tickets[i].cars.clear()
+        }
+    }
+    for i in 0..q.tickets.len() {
+        if !q.waiting(i) { continue }
+        let ready = for j in 0..q.tickets.len() {
+            let before = q.tickets[j].order
+            if before!=0 && before<q.tickets[i].order && shares(q.tickets[i],q.tickets[j]) { break false }
+        } else { true }
+        if !ready { continue }
+        q.tickets[i].waiting = false
+        s.bodies[i].trip = q.tickets[i].route.clone()
+        s.bodies[i].time = 0.0
+        s.bodies[i].stalled = 0.0
+    }
+}
+
+test "a chair or bed has one owner even with different approach cells" {
+    let all = be.place.storeys("room a 0,0 20,0 20,10 0,10\n")?
+    let m = building(all)
+    let bank = bank(all)
+    let s = People {}
+    let book = Book {}
+    for i in 0..4u64 {
+        let start = Stop { at:point(2.0+i.to_f32()*3.0,0.03,2.0),level:0 }
+        let end = Stop { at:point(start.at.x,0.03,6.0),level:0 }
+        let t = trip([start,end],FOOT,1.3,if i<2 { SIT } else { LIE })
+        let _ = s.add(t)
+        assert book.submit(i,i/2,t,m,mut bank,mut s)
+    }
+    book.dispatch(mut s)
+    assert !book.waiting(0) && book.waiting(1) && !book.waiting(2) && book.waiting(3)
+    for _ in 0..50 { s.step(m,mut bank) }
+    book.dispatch(mut s)
+    assert book.waiting(1) && book.waiting(3)
+    assert s.feet[1].z==2.0 && s.feet[3].z==2.0
+    book.cancel(0,mut bank)
+    book.cancel(3,mut bank)
+    book.dispatch(mut s)
+    assert !book.waiting(1) && s.bodies[1].trip.duration>0.0
+    assert s.bodies[3].trip.duration==0.0
+}
+
+test "an older request wins all its gates together and a cancelled lift call yields" {
+    let all = be.place.storeys(halls())?
+    let m = building(all)
+    let bank = bank(all)
+    let s = People {}
+    let book = Book {}
+    for i in 0..3u64 {
+        let t = visit(m,i,false)
+        let _ = s.add(t)
+        assert book.submit(i,i,t,m,mut bank,mut s)
+    }
+    let a = book.tickets[0]
+    let b = book.tickets[1]
+    assert a.gates.len()>=2 && !a.cars.is_empty()
+    a.gates.clear()
+    assert shares(a,b)
+    a.cars.clear()
+    assert !shares(a,b)
+    a.gates = [b.gates[1],b.gates[0]]
+    assert shares(a,b)
+    book.dispatch(mut s)
+    assert !book.waiting(0) && book.waiting(1) && book.waiting(2)
+    let _ = bank.lines[0].join(0)
+    book.cancel(0,mut bank)
+    book.dispatch(mut s)
+    assert bank.lines[0].ids.is_empty() && !book.waiting(1) && book.waiting(2)
+    let d = bank.doors[0].leaf.middle()
+    assert !m.parking(0,d,FOOT)
+    assert !m.parking(0,point(-2.0,0.0,-1.0),FOOT)
+    let blocked = trip([s.bodies[2].trip.stops[0],Stop { at:d,level:0 }],FOOT,1.0,SIT)
+    assert !book.submit(2,2,blocked,m,mut bank,mut s)
+    assert book.waiting(2)
+}

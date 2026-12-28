@@ -2,10 +2,17 @@
 namespace be.body
 
 @derive(Copy, Eq)
-pub enum Finish { Paint, Glass, Black, Bright, Plate, Lens }
+pub enum Finish { Paint, Glass, Black, Bright, Plate, Lens, Stripe }
 
 @derive(Copy)
 pub struct Pose {
+    pub cracked: bool = false
+    pub detail: u64 = 0
+    pub rear: f32 = -1.58
+    pub roof_back: f32 = -0.97
+    pub lift: f32 = 0.0
+    pub bed: bool = false
+    pub stripe: bool = false
     pub doors: [f32;4] = [0.0,0.0,0.0,0.0]
     pub bonnet: f32 = 0.0
     pub boot: f32 = 0.0
@@ -19,7 +26,7 @@ pub struct Skin {
     pub runs: Vec<(Finish,u64,u32,u32)> = []
 }
 
-priv fn xyz(x: f32,y: f32,z: f32) -> be.core.Vec3 { be.core.Vec3.new(x,y,z) }
+fn xyz(x: f32,y: f32,z: f32) -> be.core.Vec3 { be.core.Vec3.new(x,y,z) }
 
 priv fn cubic(a: f32,b: f32,c: f32,d: f32,t: f32) -> f32 {
     let u = 1.0-t
@@ -29,8 +36,21 @@ priv fn cubic(a: f32,b: f32,c: f32,d: f32,t: f32) -> f32 {
 priv fn side(i: u64) -> f32 { if i%2==0 { -1.0 } else { 1.0 } }
 
 // Parts 0..3 are doors, 4 and 5 are lids, 6 is the fixed shell.
-priv fn Skin.panel(mut s: Skin,pose: Pose,part: u64,finish: Finish,cols: u64,rows: u64,flip: bool) {
+fn Skin.panel(mut s: Skin,pose: Pose,part: u64,finish: Finish,cols: u64,rows: u64,flip: bool) {
     let start = s.points.len()-cols*rows
+    // Keep the end knots of every row, including both edges of each shut line.
+    // The side windows also supply the door frame rails below.
+    let stride: u64 = if pose.detail>=2 { 1 } else if pose.detail==0 { 2 } else { 3 }
+    let dx = if cols==9 && rows==11 { 1u64 } else { stride }
+    let dy = if cols==9 && rows==11 { 1u64 } else { stride }
+    let nx = (cols-2)/dx+2
+    let ny = (rows-2)/dy+2
+    for j in 0..ny {
+        for i in 0..nx {
+            s.points[start+j*nx+i] = s.points[start+std.num.min(j*dy,rows-1)*cols+std.num.min(i*dx,cols-1)]
+        }
+    }
+    s.points.truncate(start+nx*ny)
     let first = s.indices.len().to_u32()
     let axis = xyz(0.0,0.0,1.0)
     let pivot = be.core.Vec3.ZERO
@@ -44,7 +64,7 @@ priv fn Skin.panel(mut s: Skin,pose: Pose,part: u64,finish: Finish,cols: u64,row
         pivot = xyz(0.99,0.89,0.0)
         a = pose.bonnet
     } else if part==5 {
-        pivot = xyz(-1.58,0.96,0.0)
+        pivot = xyz(pose.rear,0.96,0.0)
         a = -pose.boot
     }
     let q = be.core.Quat.axis_angle(axis,a)
@@ -58,12 +78,12 @@ priv fn Skin.panel(mut s: Skin,pose: Pose,part: u64,finish: Finish,cols: u64,row
         s.points[i] = if a==0.0 { p } else { pivot.add(q.rotate(p.sub(pivot))) }
         s.normals.push(be.core.Vec3.ZERO)
     }
-    for j in 0..rows-1 {
-        for i in 0..cols-1 {
-            let b = start+j*cols+i
-            let r = b+(if flip { cols } else { 1 })
-            let u = b+(if flip { 1 } else { cols })
-            let e = b+cols+1
+    for j in 0..ny-1 {
+        for i in 0..nx-1 {
+            let b = start+j*nx+i
+            let r = b+(if flip { nx } else { 1 })
+            let u = b+(if flip { 1 } else { nx })
+            let e = b+nx+1
             for k in [b,r,u,u,r,e] { s.indices.push(k.to_u32()) }
             let n = s.points[e].sub(s.points[b]).cross(s.points[u].sub(s.points[r]))
             for k in [b,r,u,e] { s.normals[k] = s.normals[k].add(n) }
@@ -72,13 +92,13 @@ priv fn Skin.panel(mut s: Skin,pose: Pose,part: u64,finish: Finish,cols: u64,row
     for i in start..s.points.len() { s.normals[i] = s.normals[i].normalize() }
     let count = s.indices.len().to_u32()-first
     s.runs.push((finish,part,first,count))
-    if part<6 && finish==.Paint {
-        let n = cols*rows
+    if pose.detail==0 && ((part<6 && finish==.Paint) || finish==.Glass) {
+        let n = nx*ny
         for j in start..start+n {
             s.points.push(s.points[j].sub(s.normals[j].scale(0.006)))
             s.normals.push(s.normals[j].scale(-1.0))
         }
-        s.runs.push((.Black,part,first+count,count))
+        s.runs.push((if finish==.Glass { Finish.Glass } else { Finish.Black },part,first+count,count))
         for j in 0..count { s.indices.push(s.indices[(first+count-1-j).to_u64()]+n.to_u32()) }
     }
 }
@@ -124,6 +144,18 @@ priv fn sides(mut s: Skin,p: Pose,i: u64) {
             }
         }
         s.panel(p,part,.Paint,count+1,9,sign<0.0)
+        if p.stripe {
+            for y in [0.645f32,0.716] {
+                for j in 0..count+1 {
+                    let x = be.core.lerp(lo,hi,j.to_f32()/count.to_f32())
+                    let t = be.core.saturate((y-arch(x))/(belt(x)-arch(x)))
+                    let a = flank(x,t,sign)
+                    a.z += sign*0.007
+                    s.points.push(a)
+                }
+            }
+            s.panel(p,part,.Stripe,count+1,2,sign<0.0)
+        }
         if part<4 {
             for edge in [lo,hi] {
                 for j in 0..9u64 {
@@ -161,42 +193,42 @@ priv fn deck(x: f32,z: f32) -> be.core.Vec3 {
     xyz(x+bow*nose*(0.44-z*z*z*z),belt(x)+0.045*(1.0-z*z),z*(width(x)-0.023))
 }
 
-priv fn roof(t: f32,z: f32) -> be.core.Vec3 {
-    xyz(be.core.lerp(-0.97,0.32,t),cubic(1.383,1.488,1.486,1.385,t)+0.047*(1.0-z*z),z*cubic(0.647,0.692,0.692,0.651,t))
+priv fn roof(p: Pose,t: f32,z: f32) -> be.core.Vec3 {
+    xyz(be.core.lerp(p.roof_back,0.32+p.lift,t),p.lift*(1.0-3.0*t*(1.0-t))+cubic(1.383,1.488,1.486,1.385,t)+0.047*(1.0-z*z),z*cubic(0.647,0.692,0.692,0.651,t))
 }
 
-priv fn screen(end: f32,t: f32,z: f32) -> be.core.Vec3 {
-    let a = deck(if end>0.0 { 0.99 } else { -1.58 },z)
-    let b = roof(if end>0.0 { 1.0 } else { 0.0 },z)
+fn screen(p: Pose,end: f32,t: f32,z: f32) -> be.core.Vec3 {
+    let a = deck(if end>0.0 { 0.99 } else { p.rear },z)
+    let b = roof(p,if end>0.0 { 1.0 } else { 0.0 },z)
     xyz(be.core.lerp(a.x,b.x,t)+end*t*(1.0-t)*(0.06+0.12*(1.0-z*z)),
         be.core.lerp(a.y,b.y,t)+0.07*t*(1.0-t),be.core.lerp(a.z,b.z,t)+0.055*z*t*(1.0-t))
 }
 
 priv fn canopy(mut s: Skin,p: Pose) {
     for j in 0..13u64 {
-        for k in 0..17u64 { s.points.push(roof(j.to_f32()/12.0,k.to_f32()/8.0-1.0)) }
+        for k in 0..17u64 { s.points.push(roof(p,j.to_f32()/12.0,k.to_f32()/8.0-1.0)) }
     }
     s.panel(p,6,.Paint,17,13,false)
     for end in [-1.0f32,1.0] {
         for (lo,hi,finish) in [(-1.0f32,-0.926f32,Finish.Paint),(-0.926,0.926,.Glass),(0.926,1.0,.Paint)] {
             for j in 0..11u64 {
-                for k in 0..17u64 { s.points.push(screen(end,j.to_f32()/10.0,be.core.lerp(lo,hi,k.to_f32()/16.0))) }
+                for k in 0..17u64 { s.points.push(screen(p,end,j.to_f32()/10.0,be.core.lerp(lo,hi,k.to_f32()/16.0))) }
             }
-            s.panel(p,6,finish,17,11,end>0.0)
+            s.panel(p,if end>0.0 && finish==.Glass { 11 } else { 6 },finish,17,11,end>0.0)
         }
     }
     for i in 0..2u64 {
         let sign = side(i)
-        for (lo,hi,part) in [(-1.58f32,-1.26f32,6u64),(-1.26,-0.28,i+2),(-0.28,0.7,i),(0.7,0.99,6)] {
+        for (lo,hi,part) in [(p.rear,-1.26f32,6u64),(-1.26,-0.28,i+2),(-0.28,0.7,i),(0.7,0.99,6)] {
             for j in 0..11u64 {
                 let t = j.to_f32()/10.0
-                let left = screen(-1.0,t,sign)
-                let right = screen(1.0,t,sign)
+                let left = screen(p,-1.0,t,sign)
+                let right = screen(p,1.0,t,sign)
                 for k in 0..9u64 {
                     let x = be.core.lerp(lo,hi,k.to_f32()/8.0)
-                    let f = (x+1.58)/2.57
+                    let f = (x-p.rear)/(0.99-p.rear)
                     let a = deck(x,sign)
-                    let b = roof(f,sign)
+                    let b = roof(p,f,sign)
                     let h = t*(1.0-t)
                     s.points.push(xyz(be.core.lerp(left.x,right.x,f),be.core.lerp(a.y,b.y,t)+0.07*h,
                         be.core.lerp(a.z,b.z,t)+sign*0.055*h))
@@ -238,8 +270,9 @@ priv fn face(end: f32,z: f32,t: f32,depth: f32) -> be.core.Vec3 {
 priv fn ends(mut s: Skin,p: Pose,end: f32) {
     let front = end>0.0
     let lid: u64 = if front { 4 } else { 5 }
-    let hinge: f32 = if front { 0.99 } else { -1.58 }
+    let hinge: f32 = if front { 0.99 } else { p.rear }
     for (lo,hi,part) in [(-1.0f32,-0.772f32,6u64),(-0.772,0.772,lid),(0.772,1.0,6)] {
+        if part==5 && p.bed { continue }
         for j in 0..13u64 {
             for k in 0..13u64 {
                 let x = be.core.lerp(hinge,end*2.14,j.to_f32()/12.0)
@@ -327,8 +360,10 @@ priv fn ends(mut s: Skin,p: Pose,end: f32) {
 }
 
 pub fn saloon(p: Pose) -> Skin {
+    if p.detail>=2 { return distant(p) }
     let s = Skin {}
     canopy(mut s,p)
+    if p.cracked { craze(mut s,p) }
     for i in 0..2u64 { sides(mut s,p,i) }
     for end in [-1.0f32,1.0] { ends(mut s,p,end) }
     s
@@ -342,8 +377,8 @@ test "saloon shut lines stay together and leave space over the tyres" {
             assert deck(x,sign).sub(flank(x,1.0,sign)).length()<0.0001
         }
     }
-    assert roof(0.5,0.0).y>roof(0.5,1.0).y+0.04
-    assert screen(1.0,0.5,0.0).x>screen(1.0,0.5,1.0).x+0.02
+    assert roof(Pose {},0.5,0.0).y>roof(Pose {},0.5,1.0).y+0.04
+    assert screen(Pose {},1.0,0.5,0.0).x>screen(Pose {},1.0,0.5,1.0).x+0.02
 }
 
 test "moving each skin keeps vertex order and outward normals" {
@@ -377,4 +412,88 @@ test "moving each skin keeps vertex order and outward normals" {
         let n = a.points[j].sub(a.points[i]).cross(a.points[k].sub(a.points[i]))
         assert n.dot(a.normals[i].add(a.normals[j]).add(a.normals[k]))>0.0
     }
+}
+
+test "six panes have inward faces six millimetres behind the outer glass" {
+    let s = saloon(Pose { doors:[0.8,0.0,0.0,0.0] })
+    let panes: u64 = 0
+    for (finish,_,first,count) in s.runs {
+        if finish!=.Glass { continue }
+        if panes%2==0 {
+            let i = s.indices[first.to_u64()].to_u64()
+            let j = s.indices[(first+2*count-1).to_u64()].to_u64()
+            assert s.normals[i].dot(s.normals[j])< -0.999
+            assert be.core.abs(s.points[i].sub(s.points[j]).length()-0.006)<0.00001
+        }
+        panes += 1
+    }
+    assert panes==12
+}
+
+/// At street distance evaluate only the profile knots needed for the outline.
+priv fn distant(p: Pose) -> Skin {
+    let s = Skin {}
+    let far = p.detail>=3
+    let n: u64 = if far { 1 } else { 4 }
+    let m: u64 = if far { 2 } else { 4 }
+    let plain = Pose { detail:2,dent:p.dent }
+    // Already sampled at the desired resolution.
+    for end in [-1.0f32,1.0] {
+        for j in 0..n+1 {
+            for k in 0..m+1 { s.points.push(screen(p,end,j.to_f32()/n.to_f32(),2.0*k.to_f32()/m.to_f32()-1.0)) }
+        }
+        s.panel(plain,6,.Glass,m+1,n+1,end>0.0)
+        for j in 0..n+1 {
+            for k in 0..m+1 {
+                let x = be.core.lerp(if end>0.0 { 0.99 } else { p.rear },end*2.14,j.to_f32()/n.to_f32())
+                s.points.push(deck(x,2.0*k.to_f32()/m.to_f32()-1.0))
+            }
+        }
+        s.panel(plain,6,if p.bed && end<0.0 { .Black } else { .Paint },m+1,n+1,end<0.0)
+        for j in 0..n+1 {
+            for k in 0..m+1 { s.points.push(face(end,2.0*k.to_f32()/m.to_f32()-1.0,j.to_f32()/n.to_f32(),0.0)) }
+        }
+        s.panel(plain,6,.Paint,m+1,n+1,end>0.0)
+        let count: u64 = if far { 6 } else { 24 }
+        for j in 0..n+1 {
+            for k in 0..count+1 {
+                let x = 4.28*k.to_f32()/count.to_f32()-2.14
+                let a = flank(x,j.to_f32()/n.to_f32(),end)
+                if j==0 { a.y = 0.21 }
+                if j>0 && j<n { a.y = be.core.lerp(0.21,belt(x),j.to_f32()/n.to_f32()) }
+                s.points.push(a)
+            }
+        }
+        s.panel(plain,6,.Paint,count+1,n+1,end<0.0)
+        if p.stripe {
+            for y in [0.645f32,0.716] {
+                for k in 0..count+1 {
+                    let x = 4.28*k.to_f32()/count.to_f32()-2.14
+                    s.points.push(xyz(x,y,end*(width(x)+0.042)))
+                }
+            }
+            s.panel(plain,6,.Stripe,count+1,2,end<0.0)
+        }
+        for (lo,hi,finish) in [(p.rear,-1.26f32,Finish.Paint),(-1.26,-0.28,.Glass),(-0.28,0.7,.Glass),(0.7,0.99,.Paint)] {
+            for j in 0..n+1 {
+                for k in 0..n+1 {
+                    let x = be.core.lerp(lo,hi,k.to_f32()/n.to_f32())
+                    let f = (x-p.rear)/(0.99-p.rear)
+                    let t = j.to_f32()/n.to_f32()
+                    let a = deck(x,end)
+                    let b = roof(p,f,end)
+                    let l = screen(p,-1.0,t,end)
+                    let r = screen(p,1.0,t,end)
+                    s.points.push(xyz(be.core.lerp(l.x,r.x,f),be.core.lerp(a.y,b.y,t)+0.07*t*(1.0-t),
+                        be.core.lerp(a.z,b.z,t)+end*0.055*t*(1.0-t)))
+                }
+            }
+            s.panel(plain,6,finish,n+1,n+1,end<0.0)
+        }
+    }
+    for j in 0..m+1 {
+        for k in 0..m+1 { s.points.push(roof(p,j.to_f32()/m.to_f32(),2.0*k.to_f32()/m.to_f32()-1.0)) }
+    }
+    s.panel(plain,6,.Paint,m+1,m+1,false)
+    s
 }

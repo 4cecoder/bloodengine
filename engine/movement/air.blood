@@ -1,0 +1,115 @@
+/// Down is positive, as in be.place.Body. The collider owns flight, the pose follows it.
+namespace be.movement
+
+@derive(Copy)
+pub struct Air {
+    pub down: f32 = 0.0
+    pub peak: f32 = 0.0
+    pub time: f32 = 0.0
+    pub hit: f32 = 0.0
+    pub front: bool = true
+    pub roll: bool = false
+}
+
+pub fn Air.hard(a: Air) -> bool { a.hit >= 9.0 }
+pub fn Air.active(a: Air) -> bool { a.down != 0.0 || a.hit > 0.0 }
+
+/// Return a wound only on the touch-down tick.
+pub fn Air.step(mut a: Air, y: f32, down: f32, forward: f32, dt: f32) -> f32 {
+    if down != 0.0 {
+        if a.down == 0.0 { a = Air { peak: y } }
+        a.time += dt
+        a.peak = be.core.max(a.peak,y)
+        a.down = down
+    } else if a.down != 0.0 {
+        let drop = be.core.max(0.0,a.peak-y)
+        a.hit = be.core.max(a.down,std.f32.sqrt(19.62*drop))
+        a.down = 0.0
+        a.time = 0.0
+        a.front = forward >= 0.0
+        a.roll = forward > 2.8 && a.hit > 4.6 && !a.hard()
+        return be.core.saturate((drop-2.2)/8.0)
+    } else if a.hit > 0.0 {
+        a.time += dt
+        if a.time >= (if a.hard() { 3.0 } else if a.roll { 0.9 } else { 0.62 }) { a = Air {} }
+    }
+    0.0
+}
+
+fn arms(b: be.ik.Body, lim: be.ik.Limits, mut p: be.anim.Pose, mut fk: be.ik.Fk, guard: f32, open: f32) {
+    for i in 0..2u64 {
+        let l = if i == 0 { b.left_arm } else { b.right_arm }
+        let sign: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let wing = fk.at[l.root].add(be.core.Vec3.new(sign*0.53,-0.12,0.17))
+        let cover = fk.at[b.head].add(be.ik.rotate(fk.turns[b.head],be.core.Vec3.new(sign*0.11,0.02,0.11)))
+        let at = wing.add(cover.sub(wing).scale(guard))
+        shoulder(b,mut p,mut fk,i == 0,at,open)
+        let start = fk.at[l.end]
+        b.solve(lim,mut p,mut fk,l,be.ik.Goal { at: start.add(at.sub(start).scale(open)), pole: .Some(be.core.Vec3.new(sign,-1.0,0.1)) })
+    }
+}
+
+pub struct Recovery {
+    priv bodies: Vec<Doll> = []
+}
+
+pub fn Recovery.new() -> Recovery { Recovery {} }
+
+pub fn Recovery.pose(mut r: Recovery, a: Air, b: be.ik.Body, lim: be.ik.Limits, rest: [be.core.Vec3], base: be.anim.Pose) -> be.anim.Pose {
+    if !a.hard() { r.bodies = [] }
+    if !a.active() { return be.ik.copy(base) }
+    let p = be.ik.copy(base)
+    let t = a.time
+    let launch = a.down != 0.0
+    let brace = be.core.saturate((a.down-1.8)/4.0)
+    let fold = if launch { 0.0 } else { be.core.saturate(t/0.10)*(1.0-be.ik.smooth(t,0.13,0.62)) }
+    let heavy = be.core.saturate(a.hit/8.0)
+    let step = fold*be.core.saturate((a.hit-3.5)/2.0)
+    let tuck = if a.roll { be.core.sin(be.core.PI*t/0.9) } else { 0.0 }
+    let up = be.ik.smooth(t,1.1,2.95)
+    let low = if a.hard() { 1.0-up } else { 0.0 }
+    let pitch = if a.roll { be.core.TAU*be.ik.smooth(t,0.05,0.85) } else if a.hard() { (if a.front { 1.45 } else { -1.45 })*low } else { 0.46*fold*heavy+0.18*brace }
+    p.root.y -= 0.37*fold*heavy*(1.0-low)*(1.0-tuck)+0.57*tuck+0.70*low
+    add_turn(mut p,b.hips,be.ik.UP,pitch)
+    add_turn(mut p,b.spine_2,be.ik.UP,0.8*tuck)
+    add_turn(mut p,b.neck,be.ik.UP,0.58*be.core.max(tuck,low))
+    let fk = b.forward(p)
+    for i in 0..2u64 {
+        let leg = if i == 0 { b.left_leg } else { b.right_leg }
+        let sign: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let lift = if launch { be.ik.smooth(t,0.0,0.16)*(0.17+sign*0.07)*(1.0-0.7*brace) } else { 0.0 }
+        let foot = be.core.Vec3.new(sign*0.13,rest[leg.end].y+lift,sign*(0.1+step*0.24+lift))
+        let bent = fk.at[leg.root].add(be.ik.rotate(fk.turns[b.hips],be.core.Vec3.new(0.0,-0.36,-0.25)))
+        let goal = foot.add(bent.sub(foot).scale(tuck))
+        goal.z -= low*(if a.front { 0.62 } else { -0.62 })
+        b.solve(lim,mut p,mut fk,leg,be.ik.Goal { at: goal, pole: .Some(be.ik.rotate(fk.turns[b.hips],Z)), turn: .Some(be.anim.Quat.IDENTITY) })
+    }
+    if a.hard() {
+        if r.bodies.is_empty() || r.bodies[0].time > t { r.bodies = [doll(a.front,a.hit)] }
+        r.bodies[0].drive(t,b,rest,mut p,1.0-be.ik.smooth(t,0.9,1.65))
+        fk = b.forward(p)
+    }
+    arms(b,lim,mut p,mut fk,be.core.max(low,be.core.max(tuck,brace)),if launch { be.core.saturate(t*8.0) } else { be.core.max(low,be.core.max(tuck,fold)) })
+    if a.hard() {
+        let solved = b.forward(p)
+        let clear = be.core.min(solved.at[b.head].y-0.13,be.core.min(solved.at[b.left_arm.end].y,solved.at[b.right_arm.end].y)-0.04)
+        p.root.y -= be.core.min(0.0,clear)
+    }
+    if a.roll {
+        let solved = b.forward(p)
+        let bottom: f32 = 9.0
+        for j in [b.head,b.neck,b.hips,b.left_leg.mid,b.right_leg.mid,b.left_leg.end,b.right_leg.end,b.spine_2] { bottom = be.core.min(bottom,solved.at[j].y) }
+        p.root.y += 0.105-bottom
+    }
+    base.mix(p,if launch { be.core.saturate(t*16.0) } else if a.hard() { 1.0-up } else { 1.0-be.ik.smooth(t,if a.roll { 0.78 } else { 0.37 },if a.roll { 0.9 } else { 0.62 }) })
+}
+
+test "height hurts once and recovery releases the walker" {
+    let a = Air {}
+    assert a.step(6.0,0.1,-1.0,0.016) == 0.0
+    let _ = a.step(0.0,10.8,-1.0,0.016)
+    assert a.step(0.0,0.0,-1.0,0.016) > 0.4 && a.hard() && !a.front
+    assert a.step(0.0,0.0,0.0,3.1) == 0.0 && !a.active()
+    let _ = a.step(1.6,1.0,4.0,0.016)
+    assert a.step(0.0,0.0,4.0,0.016) == 0.0 && a.roll
+}

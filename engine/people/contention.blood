@@ -1,0 +1,128 @@
+namespace be.people
+
+/// Two matching levels, ten lift lobbies. The waiting points are along
+/// the back wall. Nobody can reach the service rooms without changing floor.
+priv fn halls() -> str {
+    let file = "place Transfer\n"
+    for level in 0..2u64 {
+        file.push("level $level floor=${level*4} h=4\n")
+        for i in 0..10u64 {
+            let x = i*16
+            let a = x+6
+            let b = x+10
+            let y = x+16
+            file.push("room lobby${level}_$i $x,0 $y,0 $y,10 $x,10 kind=lobby\n")
+            file.push("room car${level}_$i $a,10 $b,10 $b,14 $a,14 kind=lift\n")
+            file.push("wall $x,10 $y,10 h=3 t=0.2\n")
+            file.push("door gate${level}_$i rooms=lobby${level}_$i,car${level}_$i hinge=${x+7},10 width=2 heading=0\n")
+        }
+    }
+    file
+}
+
+priv fn visit(m: Mesh, i: u64, bed: bool) -> Trip {
+    let x = (i/10).to_f32()*16.0
+    let base = x+1.25+1.5*(i%10).to_f32()
+    let start = m.tiles[0].cell(point(base,0.0,1.4))
+    let aisle = m.tiles[0].cell(point(base,0.0,3.5))
+    let target = m.tiles[1].cell(point(x+(if bed { 6.5 } else { 9.5 }),4.0,5.0))
+    let stops: Vec<Stop> = [Stop { at:m.position(start),level:0 }]
+    let outward = m.route(aisle,target,FOOT,true)
+    let home = m.route(target,aisle,FOOT,true)
+    assert !outward.is_empty() && !home.is_empty()
+    for p in outward { stops.push(p) }
+    let hold = stops.len()
+    stops.push(Stop { at:m.position(target),level:1,action:if bed { LIE } else { SIT } })
+    for k in 1..home.len() { stops.push(home[k]) }
+    stops.push(stops[0])
+    let t = trip(stops,FOOT,pace(20+i%58,0.0,0.0,0.0),IDLE)
+    let dwell: f32 = if bed { 12.0 } else { 6.0 }
+    for j in hold..t.ends.len() { t.ends[j] += dwell }
+    t.duration += dwell
+    t
+}
+
+@derive(Copy)
+pub struct Audit {
+    pub completed: u64 = 0
+    pub stuck: u64 = 0
+    pub active_ticks: u64 = 0
+    pub worst_wait: u64 = 0
+    pub longest_stop: f32 = 0.0
+    pub visits: u64 = 0
+}
+
+/// Advance the shared 10 Hz clock to midnight. Skip only quiet intervals
+/// after every return and automatic door closure, before the next departure.
+pub fn conflict_day() -> Audit fails { be.mind.PlaceError } {
+    let all = be.place.storeys(halls())?
+    let m = building(all)
+    let b = bank(all)
+    let s = People {}
+    let q = Book {}
+    let report = Audit {}
+    let routes: Vec<Trip> = []
+    for i in 0..100u64 {
+        let t = visit(m,i,i%2==0)
+        let _ = s.add(trip([t.stops[0]],FOOT,1.0,IDLE))
+        routes.push(t)
+    }
+    let tick: u64 = 0
+    for wave in 0..12u64 {
+        let start = wave*72000
+        assert tick<=start
+        tick = start
+        let done = Vec.filled<bool>(100,false)
+        let served = Vec.filled<bool>(100,false)
+        let remaining: u64 = 100
+        for n in 0..100u64 {
+            let i = (n+wave*13)%100
+            assert q.submit(i,2*(i/10)+i%2,routes[i],m,mut b,mut s)
+        }
+        q.dispatch(mut s)
+        while tick<start+72000 {
+            tick += 1
+            report.active_ticks += 1
+            s.step(m,mut b)
+            let changed = false
+            for i in 0..100u64 {
+                if done[i] { continue }
+                let a = s.bodies[i]
+                let k = m.tiles[a.pose.level].cell(a.pose.at)
+                assert m.fit[k]>=FOOT
+                if q.waiting(i) {
+                    assert m.gate[k]==NONE
+                    report.worst_wait = std.num.max(report.worst_wait,tick-start)
+                    continue
+                }
+                if a.pose.activity!=SIT && a.pose.activity!=LIE { report.longest_stop = be.core.max(report.longest_stop,a.stalled) }
+                if m.gate[k]!=NONE { assert a.stalled<5.0 }
+                if !served[i] && (a.pose.activity==LIE || a.pose.activity==SIT) {
+                    assert a.pose.level==1 && m.gate[k]==NONE
+                    served[i] = true
+                    report.visits += 1
+                }
+                if a.time<a.trip.duration { continue }
+                assert served[i] && a.pose.at.sub(routes[i].stops[0].at).length()<0.1
+                q.cancel(i,mut b)
+                done[i] = true
+                changed = true
+                remaining -= 1
+                report.completed += 1
+            }
+            if changed { q.dispatch(mut s) }
+            if remaining==0 {
+                let shut = for d in b.doors { if d.now.open!=0.0 || d.now.goal!=0.0 { break false } } else { true }
+                if shut { break }
+            }
+        }
+        if remaining>0 { report.stuck = remaining; return report }
+    }
+    report
+}
+
+test "100 people finish twelve contested trips each in a day" {
+    let a = conflict_day()?
+    assert a.completed==1200 && a.visits==1200 && a.stuck==0
+    assert a.worst_wait>0 && a.active_ticks<864000
+}
