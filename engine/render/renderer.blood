@@ -23,6 +23,16 @@ pub struct Renderer {
     pub inner: f32
     priv shown_w: u32
     priv shown_h: u32
+    /// Pictures made steady (`Renderer.steady`): each is drawn small, with one sample a pixel and moved by part of one, and the card
+    /// gathers them into a clean one of full size, `clean`, by how far each pixel has come (`motion`).
+    pub still: bool = false
+    priv clean: be.gfx.Texture = be.gfx.NONE_TEXTURE
+    priv motion: be.gfx.Texture = be.gfx.NONE_TEXTURE
+    priv move_pass: be.gfx.Pipeline
+    priv copy_out: be.gfx.Pipeline
+    /// The last picture's view, from its eye and without the jitter.
+    priv last_turn: be.core.Float4x4 = be.core.Float4x4.IDENTITY
+    priv drawn: u64 = 0
     /// The enlarged picture of an offscreen renderer that draws smaller, and the two enlarging pipelines (into it, into the window).
     priv out: be.gfx.Texture
     priv up_out: be.gfx.Pipeline
@@ -90,13 +100,18 @@ pub struct Renderer {
 priv fn Renderer.fit(mut r: Renderer, shown_w: u32, shown_h: u32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let width = std.num.max((shown_w.to_f32() * r.inner + 0.5).to_u32(), 1)
     let height = std.num.max((shown_h.to_f32() * r.inner + 0.5).to_u32(), 1)
-    let out = if r.offscreen && r.inner != 1.0 { be.gfx.Gpu.texture(shown_w, shown_h, .Rgba8Srgb, true, true, 1)? } else { be.gfx.NONE_TEXTURE }
+    let out = if r.offscreen && (r.inner != 1.0 || r.still) { be.gfx.Gpu.texture(shown_w, shown_h, .Rgba8Srgb, true, true, 1)? } else { be.gfx.NONE_TEXTURE }
     if r.out.id != be.gfx.NONE_TEXTURE.id { be.gfx.Gpu.free_texture(r.out) }
     r.out = out
     r.shown_w = shown_w
     r.shown_h = shown_h
-    let colour = be.gfx.Gpu.texture(width, height, .Rgba8Srgb, false, true, r.samples)?
-    let depth = be.gfx.Gpu.texture(width, height, .Depth32f, false, true, r.samples)?
+    if r.still {
+        for t in [r.clean, r.motion] { if t.id != be.gfx.NONE_TEXTURE.id { be.gfx.Gpu.free_texture(t) } }
+        r.clean = be.gfx.Gpu.steady_target(shown_w, shown_h)?
+        r.motion = be.gfx.Gpu.texture(width, height, .Rg16f, true, true, 1)?
+    }
+    let colour = be.gfx.Gpu.texture(if r.still { 1 } else { width }, if r.still { 1 } else { height }, .Rgba8Srgb, false, true, r.samples)?
+    let depth = be.gfx.Gpu.texture(width, height, .Depth32f, r.still, true, r.samples)?
     let hist_a = be.gfx.Gpu.texture(width, height, .Rgba8Srgb, true, true, 1)?
     let hist_b = be.gfx.Gpu.texture(width, height, .Rgba8Srgb, true, true, 1)?
     let small = be.gfx.Gpu.texture_mipped(std.num.max(width / 2, 1), std.num.max(height / 2, 1), .Rgba8Srgb)?
@@ -120,9 +135,20 @@ priv fn Renderer.fit(mut r: Renderer, shown_w: u32, shown_h: u32) needs { be.gfx
 }
 
 /// `offscreen` renders to a texture and needs no window; otherwise open the window first.
-pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs { be.gfx.Gpu } fails { be.gfx.GpuError } { made(width, height, offscreen, false)? }
+
+/// One that gathers its picture over several frames, drawn at `inner` times the size: clean edges for less than half the work. Where
+/// the card can't, it's as `new` is. A picture on its own needs about sixteen frames to settle.
+pub fn Renderer.steady(width: u32, height: u32, offscreen: bool, inner: f32) -> Renderer needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     be.gfx.Gpu.open()?
-    let samples = 4
+    let r = made(width, height, offscreen, be.gfx.Gpu.can_steady())?
+    if r.still { r.scale(inner)? }
+    r
+}
+
+priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    be.gfx.Gpu.open()?
+    let samples: u32 = if still { 1 } else { 4 }
     let attrs: Vec<be.gfx.Attribute> = [
         be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 0 }
         be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 1 }
@@ -245,13 +271,17 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
     let down = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_down")
     down.color = .Some(.Rgba8Srgb)
     // Puts the finished picture in the window.
-    let present = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_present")
+    let present = be.gfx.PipelineDesc.new(MSL, "vs_sky", if still { "fs_crisp" } else { "fs_present" })
     present.color = .Some(.Bgra8Srgb)
     // The same when the card has drawn smaller: enlarged with a cubic filter, into the window or into a picture.
     let up_win = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_enlarge")
     up_win.color = .Some(.Bgra8Srgb)
     let up_out = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_enlarge")
     up_out.color = .Some(.Rgba8Srgb)
+    let copy_out = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_crisp")
+    copy_out.color = .Some(.Rgba8Srgb)
+    let move_pass = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_motion")
+    move_pass.color = .Some(.Rg16f)
     let shade_pass = be.gfx.PipelineDesc.new("$MSL$SHADE_MSL", "vs_sky", "fs_shade")
     shade_pass.color = .Some(.Rgba16f)
     let smooth_pass = be.gfx.PipelineDesc.new("$MSL$SHADE_MSL", "vs_sky", "fs_shade_smooth")
@@ -342,6 +372,7 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
         be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 1 }
     ]
     let r = Renderer {
+        still, copy_out: be.gfx.Gpu.pipeline(copy_out)?, move_pass: be.gfx.Gpu.pipeline(move_pass)?
         width, height, samples, offscreen, inner: 1.0, shown_w: width, shown_h: height, out: be.gfx.NONE_TEXTURE
         up_win: be.gfx.Gpu.pipeline(up_win)?, up_out: be.gfx.Gpu.pipeline(up_out)?
         shadow_map: be.gfx.Gpu.texture(SHADOW_SIZE, SHADOW_SIZE, .Depth32f, true, true, 1)?
@@ -406,11 +437,33 @@ priv fn cube_faces(at: be.core.Vec3) -> Vec<be.core.Float4x4> {
 @derive(Copy)
 priv struct Mirrors { on: bool, past: bool, cube: bool }
 
-priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, height: u32, prev_vp: be.core.Float4x4, clouds: Overhead, mirrors: Mirrors) -> Vec<f32> {
-    let vp = camera.projection(aspect).mul(camera.view())
+/// How this frame of a steady picture is shifted, in clip space, and how far its grain has moved on.
+@derive(Copy)
+priv struct Still { on: bool = false, x: f32 = 0.0, y: f32 = 0.0, grain: f32 = 0.0 }
+
+/// The `i`th number of Halton's sequence in a base, 0 to 1: places that fill a pixel evenly however many are taken.
+priv fn halton(index: u64, base: u64) -> f32 {
+    let i = index
+    let f: f32 = 1.0
+    let out: f32 = 0.0
+    while i > 0 {
+        f /= base.to_f32()
+        out += f * (i % base).to_f32()
+        i /= base
+    }
+    out
+}
+
+priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, height: u32, prev_vp: be.core.Float4x4, clouds: Overhead, mirrors: Mirrors, still: Still) -> Vec<f32> {
+    let lens = camera.projection(aspect)
+    // Clip x and y move by so much of w, which is minus z.
+    lens.c2.x -= still.x
+    lens.c2.y -= still.y
+    let vp = lens.mul(camera.view())
     let out: Vec<f32> = []
     push_matrix(mut out, vp)
-    push_matrix(mut out, vp.inverse())
+    // From the camera, not from the middle of the map, whose size would drown the last few digits.
+    push_matrix(mut out, lens.mul(camera.turned()).inverse())
     push_matrix(mut out, light_matrix(scene))
     push_vec4(mut out, camera.position(), 1.0)
     push_vec4(mut out, scene.sun.toward, 0.0)
@@ -453,6 +506,10 @@ priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, h
         push_vec4(mut out, be.core.Vec3.new(be.core.cos(l.turn), be.core.sin(l.turn), l.x), l.z)
         push_vec4(mut out, be.core.Vec3.new(1.0 / (l.cell * l.side), 0.5, 1.0), 0.0)
     } else { for _ in 0..8u64 { out.push(0.0) } }
+    out.push(still.grain)
+    out.push(if still.on { 1.0 } else { 0.0 })
+    out.push(still.x)
+    out.push(still.y)
     out
 }
 
@@ -483,7 +540,7 @@ priv fn ball_in_view(p: be.core.Vec3, r: f32, consts: [f32], at: u64, level: boo
 
 /// What a picture would draw, the most triangles first: how many, which object, and how far its nearest side is.
 pub fn Renderer.weigh(r: Renderer, scene: Scene, camera: Camera) -> Vec<(u64, u64, f32)> {
-    let consts = frame_constants(scene, camera, r.width.to_f32() / std.num.max(r.height, 1).to_f32(), r.width, r.height, r.last_vp, r.clouds, Mirrors { on: false, past: false, cube: false })
+    let consts = frame_constants(scene, camera, r.width.to_f32() / std.num.max(r.height, 1).to_f32(), r.width, r.height, r.last_vp, r.clouds, Mirrors { on: false, past: false, cube: false }, Still {})
     let out: Vec<(u64, u64, f32)> = []
     for i in 0..scene.objects.len() {
         let o = scene.objects[i]
@@ -530,16 +587,6 @@ priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>, from_: 
     }
     be.gfx.Gpu.end_pass()
     if !shading { return }
-    // The shade reads places from the camera, so its inverse is of the view with the camera at the origin (see `place_at`).
-    let m = be.core.Float4x4 {
-        c0: be.core.Float4.new(consts[0], consts[1], consts[2], consts[3]), c1: be.core.Float4.new(consts[4], consts[5], consts[6], consts[7])
-        c2: be.core.Float4.new(consts[8], consts[9], consts[10], consts[11]), c3: be.core.Float4.new(consts[12], consts[13], consts[14], consts[15])
-    }
-    let near_eye = m.mul(be.core.Float4x4.translate(be.core.Vec3.new(consts[48], consts[49], consts[50]))).inverse()
-    let shade_consts = consts.clone()
-    let t: Vec<f32> = []
-    push_matrix(mut t, near_eye)
-    for i in 0..16u64 { shade_consts[16 + i] = t[i] }
     for step in 0..2u64 {
         let p = be.gfx.Pass.new()
         p.color = if step == 0 { r.shade_raw } else { r.shades }
@@ -548,7 +595,7 @@ priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>, from_: 
         be.gfx.Gpu.begin_pass(p)?
         be.gfx.Gpu.set_pipeline(if step == 0 { r.shade_pass } else { r.smooth_pass })
         be.gfx.Gpu.set_texture(0, if step == 0 { r.half_depth } else { r.shade_raw })
-        be.gfx.Gpu.fragment_constants(0, shade_consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
         be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
         be.gfx.Gpu.end_pass()
     }
@@ -557,7 +604,7 @@ priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>, from_: 
 /// Draws one frame and shows it (in the window) or finishes it (offscreen).
 pub fn Renderer.frame(mut r: Renderer, scene: Scene, camera: Camera) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let at = camera.position()
-    let dir = camera.target.sub(at).normalize()
+    let dir = camera.ahead()
     // After a cut (the first frame, a teleport, a quick turn) the last picture shows somewhere else: draw twice, so the second has one
     // to read, and make the whole environment cube.
     let cut = r.frames == 0 || at.sub(r.last_at).length() > 2.0 || dir.dot(r.last_dir) < 0.9
@@ -588,7 +635,7 @@ priv fn Renderer.cube_pass(r: Renderer, scene: Scene, consts: Vec<f32>, first: u
         let face = (first + k) % 6
         let fc = consts.clone()
         let vp = faces[face]
-        let inv = vp.inverse()
+        let inv = vp.mul(be.core.Float4x4.translate(be.core.Vec3.new(consts[48], consts[49], consts[50]))).inverse()
         let at: u64 = 0
         for m in [vp, inv] {
             let t: Vec<f32> = []
@@ -637,7 +684,14 @@ priv fn Renderer.cube_pass(r: Renderer, scene: Scene, consts: Vec<f32>, first: u
 priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: bool, past_ok: bool, last: bool) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let aspect = r.width.to_f32() / std.num.max(r.height, 1).to_f32()
     let mirrors = Mirrors { on: scene.reflections && scene.probe != 4, past: past_ok && scene.reflections, cube: scene.reflections && scene.probe != 2 }
-    let consts = frame_constants(scene, camera, aspect, r.width, r.height, r.last_vp, r.clouds, mirrors)
+    let still = Still {}
+    let nudge = (0.0f32, 0.0f32)
+    if r.still {
+        let i = r.drawn % 32 + 1
+        nudge = (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
+        still = Still { on: true, x: 2.0 * nudge.0 / r.width.to_f32(), y: -2.0 * nudge.1 / r.height.to_f32(), grain: (r.drawn % 64).to_f32() * 5.588238 }
+    }
+    let consts = frame_constants(scene, camera, aspect, r.width, r.height, r.last_vp, r.clouds, mirrors, still)
     let writing = if r.cur == 0 { r.hist_a } else { r.hist_b }
     let from_ = viewer(camera)
 
@@ -682,11 +736,12 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
     }
 
     let pass = be.gfx.Pass.new()
-    pass.color = r.colour
+    pass.color = if r.still { writing } else { r.colour }
     pass.depth = r.depth
+    pass.keep_depth = r.still
     pass.clear_color = .Some((0.0, 0.0, 0.0, 1.0))
     pass.clear_depth = .Some(1.0)
-    pass.resolve = writing
+    if !r.still { pass.resolve = writing }
     be.gfx.Gpu.label("main")
     be.gfx.Gpu.begin_pass(pass)?
     be.gfx.Gpu.set_pipeline(r.sky)
@@ -825,13 +880,33 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
     r.last_vp = camera.projection(aspect).mul(camera.view())
     r.cur = 1 - r.cur
     if !last { return }
-    if r.offscreen && r.inner != 1.0 {
+    if r.still {
+        let at = camera.position()
+        let turn = camera.projection(aspect).mul(camera.turned())
+        let past: Vec<f32> = []
+        // Worked out between the two eyes, not from the middle of the map, for the sake of the last few digits.
+        push_matrix(mut past, (if all_faces { turn } else { r.last_turn.mul(be.core.Float4x4.translate(at.sub(r.last_at))) }))
+        let mp = be.gfx.Pass.new()
+        mp.color = r.motion
+        be.gfx.Gpu.label("motion")
+        be.gfx.Gpu.begin_pass(mp)?
+        be.gfx.Gpu.set_pipeline(r.move_pass)
+        be.gfx.Gpu.set_texture(0, r.depth)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(1, past)
+        be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+        be.gfx.Gpu.end_pass()
+        be.gfx.Gpu.steady(writing, r.depth, r.motion, r.clean, nudge, all_faces)?
+        r.last_turn = turn
+        r.drawn += 1
+    }
+    if r.offscreen && (r.inner != 1.0 || r.still) {
         let up = be.gfx.Pass.new()
         up.color = r.out
         be.gfx.Gpu.label("enlarge")
         be.gfx.Gpu.begin_pass(up)?
-        be.gfx.Gpu.set_pipeline(r.up_out)
-        be.gfx.Gpu.set_texture(0, writing)
+        be.gfx.Gpu.set_pipeline(if r.still { r.copy_out } else { r.up_out })
+        be.gfx.Gpu.set_texture(0, if r.still { r.clean } else { writing })
         be.gfx.Gpu.fragment_constants(0, [r.shown_w.to_f32(), r.shown_h.to_f32()])
         be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
         be.gfx.Gpu.end_pass()
@@ -840,9 +915,9 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
         let show = be.gfx.Pass.new()
         show.window = true
         be.gfx.Gpu.begin_pass(show)?
-        be.gfx.Gpu.set_pipeline(if r.inner != 1.0 { r.up_win } else { r.present })
+        be.gfx.Gpu.set_pipeline(if r.inner != 1.0 && !r.still { r.up_win } else { r.present })
         be.gfx.Gpu.fragment_constants(0, [r.shown_w.to_f32(), r.shown_h.to_f32()])
-        be.gfx.Gpu.set_texture(0, writing)
+        be.gfx.Gpu.set_texture(0, if r.still { r.clean } else { writing })
         be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
         be.gfx.Gpu.end_pass()
         be.gfx.Gpu.present()
@@ -853,7 +928,7 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
 pub fn Renderer.pixels(r: Renderer) -> Vec<u8> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     if !r.offscreen { fail be.gfx.GpuError { why: "only an offscreen renderer can be read back" } }
     let out: Vec<u8> = Vec.filled(r.shown_w.to_u64() * r.shown_h.to_u64() * 4, 0)
-    be.gfx.Gpu.read_texture(if r.inner != 1.0 { r.out } else if r.cur == 0 { r.hist_b } else { r.hist_a }, mut out)?
+    be.gfx.Gpu.read_texture(if r.inner != 1.0 || r.still { r.out } else if r.cur == 0 { r.hist_b } else { r.hist_a }, mut out)?
     out
 }
 
