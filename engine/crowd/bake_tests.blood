@@ -1,0 +1,159 @@
+/// The baked bodies of the throng, checked on the real body when the machine has it (tools/human/build.sh, and `lod.py` with
+/// `--levels=700,150` for body_throng.belod): their dress, their size in triangles, and their cycles.
+namespace be.crowd
+
+priv fn baker() -> Option<Baker> needs { std.sys.Fs } fails { std.sys.IoError, be.human.BadModel, be.anim.BadAnim, be.life.Missing, CrowdError } {
+    let names = ["assets/human/body.behuman", "assets/human/body_throng.belod", "assets/anim/ual.beanim", "assets/human/faces.benet", "assets/human/headset.benet"]
+    for n in names { if !std.sys.Fs.exists(n)? { return .None } }
+    let body = std.sys.Fs.read(names[0])?
+    let m = be.human.Model.load(body.clone())?
+    let lib = be.anim.Library.load(std.sys.Fs.read(names[2])?)?
+    if lib.clip("LayToIdle") is .Some(k) { lib.hold_first(k, "BedRest") }
+    let kit = be.life.Kit.make(m, be.human.Net.load(std.sys.Fs.read(names[3])?)?, be.human.Net.load(std.sys.Fs.read(names[4])?)?, lib)?
+    .Some(Baker.new(body, std.sys.Fs.read(names[1])?, kit)?)
+}
+
+test "sixteen bodies stand for the street: two of each age and sex, dressed, in no skirt, children among them" {
+    provide { std.sys.Host } {
+        let .Some(b) = baker()? else { return }
+        let seeds = pick_bodies(b.m)
+        assert seeds.len() == 16
+        let per: Vec<u64> = Vec.filled(8, 0)
+        let kids: u64 = 0
+        for s in seeds {
+            let look = street(b.m, s)
+            per[bucket_of(look.person.age, look.person.feminine).to_u64()] += 1
+            assert !look.skirt && look.cutting.bottom != .Brief
+            if look.person.age < 18 { kids += 1 }
+        }
+        for k in 0..8u64 { assert per[k] == 2 }
+        assert kids == 4
+        // The same bodies on every machine.
+        assert pick_bodies(b.m) == seeds
+    }
+}
+
+test "a baked body is dressed and small: a shirt, trousers or shorts, hair, skin and shoes, within the triangles asked" {
+    provide { std.sys.Host } {
+        let .Some(b) = baker()? else { return }
+        let seeds = pick_bodies(b.m)
+        let fewest: u64 = 100000
+        let most: u64 = 0
+        let far_most: u64 = 0
+        let far_fewest: u64 = 100000
+        for s in seeds {
+            let w = b.wearer(s)?
+            let made = b.bodies(w)
+            let seen: [bool; 9] = [false; 9]
+            for i in 0..made.near.len() { seen[std.f32.from_bits(made.near.vertices[i * 12 + 3]).to_u64()] = true }
+            // Skin, hair, a top, something below, shoes; a child as much as anybody; and nothing of underwear for the clothed.
+            assert seen[0] && seen[1] && seen[2] && seen[3]
+            // Closed shoes are painted on.
+            assert seen[4] || w.look.cutting.shoe != .Trainer
+            assert !seen[6]
+            let tn = made.near.indices.len() / 3
+            let tf = made.far.indices.len() / 3
+            fewest = std.num.min(fewest, tn)
+            most = std.num.max(most, tn)
+            far_most = std.num.max(far_most, tf)
+            far_fewest = std.num.min(far_fewest, tf)
+            // Joints stay within a byte, and the same joint list serves both.
+            assert made.joints.len() < 200 && made.joints.len() > 20
+            for i in 0..made.far.len() {
+                let j = made.far.vertices[i * 12 + 8]
+                for k in 0..4u32 { assert ((j >> (8 * k)) & 255).to_u64() < made.joints.len() }
+            }
+        }
+        assert fewest >= 800 && most <= 1500
+        assert far_fewest >= 150 && far_most <= 300
+    }
+}
+
+test "a walk cycle closes on itself, keeps the feet on the floor and does not slide them" {
+    provide { std.sys.Host } {
+        let .Some(b) = baker()? else { return }
+        let seeds = pick_bodies(b.m)
+        let (sources, missing) = cycle_sources(b.kit, 1.0)
+        for s in [seeds[0], seeds[9]] {
+            let w = b.wearer(s)?
+            let made = b.bodies(w)
+            let src = CycleSource { speed: b.kit.gaits.walk_speed() * w.legs, clip: NO_CLIP }
+            let all = b.cycles(mut w, made.joints, [src])
+            let j = made.joints.len()
+            let frames = be.render.THRONG_FRAMES
+            assert all.len() == frames * j * 12
+            let size = be.core.clamp(w.legs, 0.6, 1.5)
+            let d = stride_of(src.speed, size) / frames.to_f32()
+            // The frame after the last is the first: the jump across is no bigger than between two neighbours.
+            let step: f32 = 0.0
+            let wrap: f32 = 0.0
+            for k in 0..frames {
+                let next = (k + 1) % frames
+                let moved: f32 = 0.0
+                for x in 0..j * 12 { moved = be.core.max(moved, be.core.abs(all[next * j * 12 + x] - all[k * j * 12 + x])) }
+                if k == frames - 1 { wrap = moved } else { step = be.core.max(step, moved) }
+            }
+            assert wrap < step * 1.6 + 0.01
+            // Feet: never under the floor by more than a centimetre or two, and any point of a foot that is down stays where it is on the ground.
+            let down: u64 = 0
+            let slid: f32 = 0.0
+            let feet: Vec<u64> = []
+            for v in 0..made.near.len() { if std.f32.from_bits(made.near.vertices[v * 12 + 1]) < 0.09 { feet.push(v) } }
+            let before: Vec<f32> = Vec.filled(feet.len(), -9.0)
+            let drift: Vec<f32> = Vec.filled(feet.len(), 0.0)
+            let low_all: f32 = 9.0
+            for k in 0..frames {
+                for i in 0..feet.len() {
+                    let (p, _) = made.near.posed(feet[i], all, k * j)
+                    low_all = be.core.min(low_all, p.y)
+                    if p.y < 0.012 {
+                        if before[i] > -8.0 { drift[i] += p.z - before[i] + d; slid = be.core.max(slid, be.core.abs(drift[i])); down += 1 }
+                        before[i] = p.z
+                    } else { before[i] = -9.0; drift[i] = 0.0 }
+                }
+            }
+            assert low_all > -0.03
+            assert down >= 40
+            // However long a foot is down, it ends within four centimetres of where the ground says.
+            assert slid < 0.04
+        }
+        assert missing.is_empty() || missing.len() < 6
+    }
+}
+
+test "the baked body is posed as the card's own body is, by four joints in place of eight, to within three centimetres" {
+    provide { std.sys.Host } {
+        let .Some(b) = baker()? else { return }
+        let seeds = pick_bodies(b.m)
+        let w = b.wearer(seeds[3])?
+        let made = b.bodies(w)
+        let src = CycleSource { speed: b.kit.gaits.walk_speed() * w.legs, clip: NO_CLIP }
+        let all = b.cycles(mut w, made.joints, [src])
+        let j = made.joints.len()
+        // The same frame, over every skin joint, through the level's own eight joints.
+        let w2 = b.wearer(seeds[3])?
+        let full = b.cycle(mut w2, src)
+        let l = b.levels[0]
+        let rest: Vec<be.core.Vec3> = []
+        for k in l.keep { rest.push(w.shape.vertices[k.to_u64()]) }
+        let normals = vertex_normals(rest, l.indices)
+        let worst: f32 = 0.0
+        let checked: u64 = 0
+        // Skin vertices of the mesh are the first ones, in the order of the level's own; match them by place at rest.
+        for v in 0..made.near.len() {
+            let at = v * 12
+            let rp = be.core.Vec3 { x: std.f32.from_bits(made.near.vertices[at]), y: std.f32.from_bits(made.near.vertices[at + 1]), z: std.f32.from_bits(made.near.vertices[at + 2]) }
+            if std.f32.from_bits(made.near.vertices[at + 3]) != 0.0 { continue }
+            let k: u64 = 0
+            let found = false
+            for i in 0..rest.len() { if rest[i].sub(rp).length() < 0.00001 { k = i; found = true; break } }
+            if !found { continue }
+            let (p, _) = made.near.posed(v, all, 7 * j)
+            let (q, _) = be.render.skinned(b.influence[0].0, b.influence[0].1, full[7], k, rest[k], normals[k])
+            worst = be.core.max(worst, p.sub(q).length())
+            checked += 1
+        }
+        assert checked > 300
+        assert worst < 0.03
+    }
+}

@@ -1,0 +1,379 @@
+/// Bodies for the throng, baked: a person of the street at two levels of detail (a body and a simpler one for far off) in their own
+/// shape and clothes, as one mesh with a joint list and a part number for each vertex, and a few cycles of poses (stand, walk, run,
+/// sit, talk, lie, dance) sampled from the same code that moves people near, into matrices. The clothes are the ones the near people
+/// wear, cut by the same `cut` for the coarser levels of `body_throng.belod`; shoes are painted on the foot, since a lofted
+/// shoe costs more triangles than a whole far person. Nothing here needs the card.
+namespace be.crowd
+
+/// How many bodies, and how many wardrobe entries to draw colours and prints from.
+pub const THRONG_BODIES: u64 = 16
+pub const THRONG_WARDROBE: u64 = 192
+/// The simpler body's levels in the file.
+priv const NEAR_LEVEL: u64 = 0
+priv const FAR_LEVEL: u64 = 1
+
+/// What the files give: the model, its skeleton, the clips and faces, and the two levels of the throng.
+pub struct Baker {
+    pub m: be.human.Model
+    pub sk: Skeleton
+    pub kit: be.life.Kit
+    pub limits: be.ik.Limits
+    pub average: be.human.Shape
+    priv levels: Vec<Level>
+    priv covers: Vec<Cover>
+    priv skins: Vec<Vec<Range>>
+    priv groups: Vec<Vec<u16>>
+    priv indices: Vec<Vec<u32>>
+    priv eyes: Vec<Vec<Range>>
+    priv influence: Vec<(Vec<u32>, Vec<f32>)>
+    priv patterns: Vec<(u64, u64, Pattern)>
+}
+
+/// `body` is body.behuman, `levels` body_throng.belod (two levels), and `kit` as `Kit.make` gives it.
+pub fn Baker.new(body: [u8], levels: [u8], move kit: be.life.Kit) -> Baker fails { be.human.BadModel, CrowdError } {
+    let m = be.human.Model.load(body.to_vec())?
+    let sk = Skeleton.read(body)?
+    let simpler = Level.read(levels, m.vertex_count())?
+    if simpler.len() != 2 { fail CrowdError { why: "the throng needs a file of two bodies" } }
+    let average = m.shape([])
+    let b = Baker { m, sk, kit, limits: be.ik.Limits.human(), average: average.clone(), levels: simpler, covers: [], skins: [], groups: [], indices: [], eyes: [], influence: [], patterns: [] }
+    for i in 0..2u64 {
+        let l = b.levels[i]
+        b.covers.push(cover(b.m, b.sk, b.average, l.keep))
+        let idx = l.indices.clone()
+        let parts = part_ranges(l)
+        let (lots, masks) = sort_skin(mut idx, parts[0], b.covers[i])
+        b.skins.push(lots)
+        b.groups.push(masks)
+        b.indices.push(idx)
+        let eyes: Vec<Range> = [parts[1], parts[2]]
+        b.eyes.push(eyes)
+        b.influence.push((l.joints.clone(), l.weights.clone()))
+    }
+    b
+}
+
+/// One vertex on its way to the card, with global joint numbers.
+@derive(Copy)
+priv struct Bit { at: be.core.Vec3, part: u32, normal: be.core.Vec3, joints: [u64; 4], weights: [f32; 4] }
+
+/// A mesh in the making: vertices with global joints, and triangles.
+priv struct Making { bits: Vec<Bit>, indices: Vec<u32> }
+
+/// The four joints that hold a vertex hardest, from the eight the card's own bodies have.
+priv fn strongest(joints: [u32], weights: [f32], v: u64) -> ([u64; 4], [f32; 4]) {
+    let j: [u64; 4] = [0; 4]
+    let w: [f32; 4] = [0.0; 4]
+    for i in 0..be.render.INFLUENCES {
+        let x = weights[v * be.render.INFLUENCES + i]
+        if x <= w[3] { continue }
+        let k: u64 = 3
+        while k > 0 && x > w[k - 1] { w[k] = w[k - 1]; j[k] = j[k - 1]; k -= 1 }
+        w[k] = x
+        j[k] = joints[v * be.render.INFLUENCES + i].to_u64()
+    }
+    (j, w)
+}
+
+/// Whether a lot of skin that some garments cover is seen on someone who wears `worn`: when nothing they wear covers it, or when only the shoe does
+/// (it is painted on, in the shoe's colour).
+priv fn bare_in(group: u16, worn: u16, closed_shoes: bool) -> bool {
+    let over = group & worn
+    over == 0 || closed_shoes && over == SHOE_BIT
+}
+
+priv fn Baker.pattern(mut b: Baker, level: u64, cutting: Cutting) -> Pattern {
+    let key = cutting.key()
+    for i in 0..b.patterns.len() { if b.patterns[i].0 == level && b.patterns[i].1 == key { return b.patterns[i].2.clone() } }
+    let keep = b.levels[level].keep.clone()
+    let p = cut(b.m, b.sk, b.average, keep, b.indices[level], cutting)
+    b.patterns.push((level, key, p.clone()))
+    p
+}
+
+/// What part a skin vertex is: hair on the crown (and at the back, for long hair), a shoe on a foot that wears a closed one, skin otherwise.
+priv fn skin_part(b: Baker, level: u64, v: u64, at: be.core.Vec3, shape: be.human.Shape, cutting: Cutting, haircut: be.human.Cut) -> u32 {
+    let eye = shape.joints[b.m.joint("left_eye") ?? 0]
+    if b.covers[level].head[v] && haircut != .Bald {
+        let short = haircut == .Buzz || haircut == .Fade
+        if short {
+            if at.y > eye.y + 0.095 { return be.render.PART_HAIR }
+        } else if at.y > eye.y + 0.07 || at.y > eye.y - 0.07 && at.z < eye.z - 0.045 { return be.render.PART_HAIR }
+    }
+    if cutting.shoe == .Trainer && b.covers[level].mask[v] & SHOE_BIT != 0 { return be.render.PART_SHOES }
+    be.render.PART_SKIN
+}
+
+/// The body of `shape` in its clothes at `level`.
+priv fn Baker.dress(mut b: Baker, level: u64, shape: be.human.Shape, look: Street) -> Making {
+    let l = b.levels[level]
+    let skin: Vec<be.core.Vec3> = Vec.with_capacity(l.vertices)
+    for k in l.keep { skin.push(shape.vertices[k.to_u64()]) }
+    let normals = vertex_normals(skin, l.indices)
+    let worn = look.cutting.worn_bits(true)
+    let closed = look.cutting.shoe == .Trainer
+    let out = Making { bits: [], indices: [] }
+    let none: u32 = 0xffffffff
+    let map: Vec<u32> = Vec.filled(l.vertices, none)
+    let triangles: Vec<u32> = []
+    for k in 0..b.skins[level].len() {
+        let lot = b.skins[level][k]
+        if k >= 2 && !bare_in(b.groups[level][k - 2], worn, closed) { continue }
+        for i in 0..lot.count.to_u64() { triangles.push(b.indices[level][lot.first.to_u64() + i]) }
+    }
+    // The eyes' outsides, dark, so that the face has no holes.
+    let dark: Vec<u32> = []
+    for e in b.eyes[level] { for i in 0..e.count.to_u64() { dark.push(b.indices[level][e.first.to_u64() + i]) } }
+    let inf = b.influence[level].clone()
+    for pass in 0..2u64 {
+        let list = if pass == 0 { triangles.clone() } else { dark.clone() }
+        for v in list {
+            let k = v.to_u64()
+            if map[k] == none {
+                map[k] = out.bits.len().to_u32()
+                let (j, w) = strongest(inf.0, inf.1, k)
+                let part = if pass == 1 { be.render.PART_WHITE } else { skin_part(b, level, k, skin[k], shape, look.cutting, look.cut) }
+                out.bits.push(Bit { at: skin[k], part, normal: normals[k], joints: j, weights: w })
+            }
+            out.indices.push(map[k])
+        }
+    }
+    // The clothes: the shirt, the trousers and a coat, sewn for this body.
+    let pattern = b.pattern(level, look.cutting)
+    let sewn = pattern.sew(skin, normals)
+    pattern.hang(mut sewn, look.seed)
+    let cloth_normals = vertex_normals(sewn, pattern.indices)
+    let cmap: Vec<u32> = Vec.filled(pattern.from.len(), none)
+    for (g, part) in [(SHIRT, be.render.PART_TOP), (TROUSERS, be.render.PART_BOTTOM), (OUTER, be.render.PART_COAT)] {
+        if g == OUTER && !look.cutting.coat { continue }
+        let (first, count) = pattern.parts[g]
+        for i in 0..count.to_u64() {
+            let v = pattern.indices[first.to_u64() + i].to_u64()
+            if cmap[v] == none {
+                cmap[v] = out.bits.len().to_u32()
+                let (j, w) = strongest(inf.0, inf.1, pattern.from[v].to_u64())
+                out.bits.push(Bit { at: sewn[v], part, normal: cloth_normals[v], joints: j, weights: w })
+            }
+            out.indices.push(cmap[v])
+        }
+    }
+    out
+}
+
+/// A person to be drawn and posed: no card needed.
+pub struct Wearer {
+    pub look: Street
+    pub shape: be.human.Shape
+    pub legs: f32
+    priv body: be.ik.Body
+    priv life: be.life.Life
+    priv motion: be.movement.State
+    priv soles: Vec<Sole>
+}
+
+pub fn Baker.wearer(b: Baker, seed: i64) -> Wearer fails { CrowdError } {
+    let look = street(b.m, seed)
+    let shape = look.person.shape(b.m)
+    let body = be.ik.Body.new(b.m, shape) catch { be.ik.NoJoint { name } => fail CrowdError { why: "the body has no $name" } }
+    Wearer { look, shape, legs: b.kit.lib.leg_ratio(b.m, shape), body, life: be.life.Life.born(seed, b.kit), motion: be.movement.State.new(), soles: soles(b.sk, body, shape) }
+}
+
+/// Where the card would put each skin joint, for this person at `at` facing `heading` (in their own space, which is `at` zero), `dt` after
+/// the last time, playing `clip` at `clock` (or walking, if `clip` is `NO_CLIP`).
+priv fn Baker.matrices(b: Baker, mut w: Wearer, at: be.core.Vec3, dt: f32, clip: u32, clock: f32, runs: bool) -> Vec<f32> {
+    let kit = b.kit
+    let base = if clip != NO_CLIP {
+        let lib = kit.lib
+        let dur = lib.duration(clip.to_u64())
+        let t = if dur > 0.0 { clock - dur * be.core.floor(clock / dur) } else { 0.0 }
+        lib.sample(clip.to_u64(), t, true).stride(w.legs)
+    } else {
+        w.motion.advance(be.movement.Input { at, heading: 0.0, dt, legs: w.legs, crouch: false, crawl: false })
+        w.motion.base(kit.gaits, kit.lib, w.legs)
+    }
+    let hips = be.core.Vec3 { x: 0.0, y: base.root.y, z: 0.0 }
+    let placed = w.life.layer(kit, be.anim.Pose { turns: base.turns, root: hips })
+    if clip == NO_CLIP { placed = w.motion.pose(w.body, b.limits, w.shape.joints, placed) } else { w.motion = be.movement.State.new() }
+    let out: Vec<f32> = []
+    b.sk.matrices(b.m.parents, w.shape.joints, placed.rotations(), placed.root, mut out)
+    let sole: f32 = if w.look.cutting.shoe == .Trainer { 0.008 } else { 0.013 }
+    settle(w.soles, sole, runs, mut out)
+    out
+}
+
+/// What each cycle is made of: a speed to go at (in metres a second, 0 for none), or a clip to play. `None` clip and no speed is standing.
+@derive(Copy)
+pub struct CycleSource { pub speed: f32, pub clip: u32 }
+
+priv fn clip_or(kit: be.life.Kit, name: str, mut missing: Vec<str>) -> u32 {
+    match kit.lib.clip(name) { .Some(i) => i.to_u32(), .None => { missing.push(name.clone()); NO_CLIP } }
+}
+
+/// The sources of the `CYCLES` cycles, in order, from the clips the library has; and the names of any it hasn't.
+pub fn cycle_sources(kit: be.life.Kit, legs: f32) -> (Vec<CycleSource>, Vec<str>) {
+    let missing: Vec<str> = []
+    let out: Vec<CycleSource> = [
+        CycleSource { speed: 0.0, clip: NO_CLIP }
+        CycleSource { speed: kit.gaits.walk_speed() * legs, clip: NO_CLIP }
+        CycleSource { speed: kit.gaits.jog_speed() * legs, clip: NO_CLIP }
+        CycleSource { speed: kit.gaits.sprint_speed() * legs, clip: NO_CLIP }
+        CycleSource { speed: 0.0, clip: clip_or(kit, "Idle_Talking_Loop", mut missing) }
+        CycleSource { speed: 0.0, clip: clip_or(kit, "Sitting_Idle_Loop", mut missing) }
+        CycleSource { speed: 0.0, clip: clip_or(kit, "Crouch_Idle_Loop", mut missing) }
+        CycleSource { speed: 0.0, clip: clip_or(kit, "BedRest", mut missing) }
+        CycleSource { speed: 0.0, clip: clip_or(kit, "Dance_Loop", mut missing) }
+    ]
+    (out, missing)
+}
+
+/// The matrices of the frames of one cycle for one person: `THRONG_FRAMES` frames of every skin joint, 12 numbers each, the last frame a
+/// step before the first (the frame after it is the first).
+pub fn Baker.cycle(b: Baker, mut w: Wearer, source: CycleSource) -> Vec<Vec<f32>> {
+    let frames = be.render.THRONG_FRAMES
+    let out: Vec<Vec<f32>> = []
+    if source.clip != NO_CLIP {
+        let dur = b.kit.lib.duration(source.clip.to_u64())
+        for k in 0..frames { out.push(b.matrices(mut w, be.core.Vec3.ZERO, 0.0, source.clip, dur * k.to_f32() / frames.to_f32(), false)) }
+        return out
+    }
+    let at = be.core.Vec3.ZERO
+    w.motion = be.movement.State.new()
+    if source.speed <= 0.0 {
+        // Standing: the idle clip through its loop.
+        let dur = idle_length(b.kit)
+        let dt = dur / frames.to_f32()
+        for k in 0..frames + 8 {
+            let m = b.matrices(mut w, at, dt, NO_CLIP, 0.0, false)
+            if k >= 8 { out.push(m) }
+        }
+        return out
+    }
+    // Going: a step cycle of `frames` equal parts of the stride, started where the phase comes round to nought.
+    let v = source.speed
+    let size = be.core.clamp(w.legs, 0.6, 1.5)
+    let d = stride_of(v, size) / frames.to_f32()
+    let dt = d / v
+    let n: u64 = 0
+    let started = false
+    for k in 0..frames * 4 {
+        at = at.add(be.core.Vec3.new(0.0, 0.0, d))
+        let m = b.matrices(mut w, at, dt, NO_CLIP, 0.0, v > 2.6)
+        if !started && k >= frames * 2 && (w.motion.phase < 0.5 / frames.to_f32() || w.motion.phase > 1.0 - 0.5 / frames.to_f32()) { started = true }
+        if started && n < frames { out.push(m); n += 1 }
+    }
+    // If the phase never came round to nought (it should), take the last of the run.
+    while n < frames { out.push(out[out.len() - 1].clone()); n += 1 }
+    out
+}
+
+/// How long the idle clip is, in seconds.
+priv fn idle_length(kit: be.life.Kit) -> f32 {
+    match kit.lib.clip("Idle_Loop") { .Some(i) => kit.lib.duration(i), .None => 4.0 }
+}
+
+priv fn push_bits(mut mesh: be.render.ThrongMesh, made: Making, remap: [u64]) {
+    for b in made.bits {
+        let j: [u64; 4] = [0; 4]
+        for k in 0..4u64 { j[k] = if b.weights[k] > 0.0 { remap[b.joints[k]] } else { 0 } }
+        mesh.push(b.at, b.part, b.normal, j, b.weights)
+    }
+    for i in made.indices { mesh.indices.push(i) }
+}
+
+/// A body baked: the meshes and the skin joints they use.
+pub struct Bodies { pub near: be.render.ThrongMesh, pub far: be.render.ThrongMesh, pub joints: Vec<u64> }
+
+/// The two meshes for the person `w` is. Joint numbers in them are positions in `joints`.
+pub fn Baker.bodies(mut b: Baker, w: Wearer) -> Bodies {
+    let near = b.dress(NEAR_LEVEL, w.shape, w.look)
+    let far = b.dress(FAR_LEVEL, w.shape, w.look)
+    // The joints in use, in the order they are first met, so that the mesh and the matrices agree.
+    let remap: Vec<u64> = Vec.filled(b.sk.skins, 0xffffffff)
+    let used: Vec<u64> = []
+    for made in [near.clone(), far.clone()] {
+        for bit in made.bits {
+            for k in 0..4u64 {
+                if bit.weights[k] <= 0.0 { continue }
+                if remap[bit.joints[k]] == 0xffffffff { remap[bit.joints[k]] = used.len(); used.push(bit.joints[k]) }
+            }
+        }
+    }
+    let n_near = be.render.ThrongMesh.new()
+    let n_far = be.render.ThrongMesh.new()
+    push_bits(mut n_near, near, remap)
+    push_bits(mut n_far, far, remap)
+    Bodies { near: n_near, far: n_far, joints: used }
+}
+
+/// The matrices of every frame of every cycle of `sources`, for the joints `used`: cycle after cycle, frame after frame, joint after joint.
+pub fn Baker.cycles(b: Baker, mut w: Wearer, used: [u64], sources: [CycleSource]) -> Vec<f32> {
+    let all: Vec<f32> = Vec.with_capacity(sources.len() * be.render.THRONG_FRAMES * used.len() * 12)
+    for s in sources {
+        let frames = b.cycle(mut w, s)
+        for f in frames {
+            for j in used { for x in 0..12u64 { all.push(f[j * 12 + x]) } }
+        }
+    }
+    all
+}
+
+/// Which of the bodies fit someone: by age (a child, under 40, under 60, older) and whether they are feminine. Two bodies for each.
+pub fn bucket_of(age: u32, feminine: bool) -> u32 {
+    let a: u32 = if age < 18 { 0 } else if age < 40 { 1 } else if age < 60 { 2 } else { 3 }
+    a * 2 + (if feminine { 1 } else { 0 })
+}
+
+/// Seeds of `THRONG_BODIES` people who stand for the street: two for each age and sex, in different clothes where there are any, none
+/// in a skirt (which the throng has no cloth for), and each fully dressed.
+pub fn pick_bodies(m: be.human.Model) -> Vec<i64> {
+    let found: Vec<Vec<i64>> = []
+    let keys: Vec<Vec<u64>> = []
+    for _ in 0..8u64 { found.push([]); keys.push([]) }
+    let seed: i64 = 3000
+    while seed < 7000 {
+        let look = street(m, seed)
+        seed += 1
+        if look.skirt || look.cutting.bottom == .Brief { continue }
+        let k = bucket_of(look.person.age, look.person.feminine).to_u64()
+        if found[k].len() >= 2 { continue }
+        let key = look.cutting.key()
+        // The second of a kind wears something other than the first, if it can be found in a while.
+        if found[k].len() == 1 && keys[k][0] == key && seed < 3000 + 600 { continue }
+        found[k].push(seed - 1)
+        keys[k].push(key)
+    }
+    let out: Vec<i64> = []
+    for k in 0..8u64 { for s in found[k] { out.push(s) } }
+    out
+}
+
+/// A linear colour as the 0xRRGGBB the card's shader takes (it reads it as sRGB of gamma 2.2).
+priv fn byte_of(x: f32) -> u32 { (be.core.clamp(be.core.pow(be.core.clamp(x, 0.0, 1.0), 1.0 / 2.2), 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+priv fn hex_of(c: be.core.Vec3) -> u32 {
+    byte_of(c.x) << 16 | byte_of(c.y) << 8 | byte_of(c.z)
+}
+
+priv fn grey_over(hair: u32, grey: f32) -> u32 {
+    let k = be.core.clamp(grey * 0.85, 0.0, 1.0)
+    let out: u32 = 0
+    for sh in [16u32, 8, 0] {
+        let a = ((hair >> sh) & 255).to_f32()
+        out = out | ((a + (200.0 - a) * k + 0.5).to_u32() & 255) << sh
+    }
+    out
+}
+
+/// Who there can be in the throng: `THRONG_WARDROBE` people of the street, by their age and sex, with their own skin, hair, clothes and print.
+pub fn wardrobe_of(m: be.human.Model) -> Vec<Wardrobe> {
+    let out: Vec<Wardrobe> = []
+    for i in 0..THRONG_WARDROBE {
+        let look = street(m, 9000 + i.to_i64())
+        let design: u32 = match look.print { .Plain => 0, .Bands => 1, .Hoops => 2, .Dot => 3, .Leaves => 4, .Club => 5 }
+        out.push(Wardrobe {
+            bucket: bucket_of(look.person.age, look.person.feminine), tone: look.person.tone, skin: hex_of(skin_colour(look.person.tone, 0.12)),
+            hair: grey_over(look.hair, look.person.grey), top: look.colours[SHIRT], bottom: look.colours[TROUSERS], shoes: look.colours[SHOES], edge: look.edge, design
+        })
+    }
+    out
+}
