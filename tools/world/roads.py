@@ -7,7 +7,7 @@ input gives the same bytes.
 
 Lines (plan metres `x,y` as in the other ground lines, y being the world's z; numbers to two decimals):
 
-    road KIND [lanes=N] [width=M] [one=1] [walkm=W] [walkp=W] [granite=1] [mosaic=1] [seed=N] [name=text] x,y x,y ...
+    road KIND [lanes=N] [width=M] [one=1] [walkm=W] [walkp=W] [mosaic=1] [seed=N] [name=text] x,y x,y ...
         One road from junction to junction, a centre line in the direction of travel (the way's direction; reversed for oneway=-1).
         lanes counts both directions; width is kerb to kerb; walkm / walkp are the pavements on the negative / positive side, and
         positive is the RIGHT of travel (unit vector (-sin h, cos h) for heading h = atan2(dy, dx)). seed is the way id modulo 10^6
@@ -38,7 +38,7 @@ Urban Street Design Guide gives 3.0 to 3.4 m for city streets and 3.0 to 3.7 m f
 A one-way road with one lane is never narrower than 4.5 m. A `width` tag in metres overrides the table. Sidewalk tags are obeyed
 (sidewalk=left/right/both/no/none/separate; left is the negative side). Hill roads (the hospital hill approach, see below) are kind hill,
 walk 0, width 7.0 (Livingston Street) or 5.5 (service ways). footway, steps and path ways are not roads: footway=crossing ones become
-`crossing` lines. Windsor's streets get granite=1 (Rio's kerbs are granite).
+`crossing` lines.
 
 The hospital hill approach is what tools/world/grade.py's `approach` keeps: from the plan point (56.3, -200) towards (267, -296), south
 of the campus plan area. The way that runs along it (the tertiary road Livingston Street) is kind hill throughout; service ways within
@@ -47,11 +47,9 @@ of the campus plan area. The way that runs along it (the tertiary road Livingsto
 Splicing:
 
     python3 tools/world/roads.py splice assets/world/grounds.txt mission.json
-    python3 tools/world/roads.py splice assets/world/windsor_grounds.txt windsor_osm.json
 
 removes every old `road `, `footprint `, `crossing `, `drive `, `hump `, `bay ` and `end ` line (and the old `# roads:` comment) and appends
-the new ones, the last a one-line `# roads:` comment. Run twice, the file is the same bytes. mission.json is Overpass's answer used by grounds.py;
-windsor_osm.json that of windsor_grounds.py (its docstring has the query). Windsor needs its map: with `none` the splice stops.
+the new ones, the last a one-line `# roads:` comment. Run twice, the file is the same bytes. mission.json is Overpass's answer used by grounds.py.
 """
 import json, math, sys, unicodedata
 
@@ -66,15 +64,6 @@ CAMPUS_AREA = (-262, -190, 300, 230)
 NORTH_TOWER, FRONT, BAY = (0, 0, 114, 78), (10, 78, 104, 96), (-22, 0, 0, 32)
 HILL_FOOT, HILL_AXIS, HILL_REACH = (56.317, -200.0), (221.46948, -100.7536), 25.0   # grade.py `approach`; service ways this near
 
-# --- Windsor (the same plan as windsor_grounds.py) ---
-LAT0, LON0 = -23.0116, -43.3219
-WKX, WKY = 111320 * math.cos(math.radians(LAT0)), 110950.0
-WT = math.radians(12.7)
-EAST0, NORTH0 = 2.75, 48.58
-WINDSOR_AREA = (-170, -125, 175, 205)
-HOTEL = (-0.6, -0.6, 40.6, 65.4)
-
-
 def campus_plan(els):
     """The plan function of grounds.py's `load`: a point {'lat','lon'} to the hospital's plan (x, y)."""
     g = next(e for e in els if e['id'] == MAIN)['geometry']
@@ -86,12 +75,6 @@ def campus_plan(els):
         u, v = x * math.cos(LEAN) + y * math.sin(LEAN), -x * math.sin(LEAN) + y * math.cos(LEAN)
         return -73 - v, u + 60
     return plan
-
-
-def windsor_plan(p):
-    """The plan function of windsor_grounds.py's `plan`, for a point {'lat','lon'}."""
-    de, dn = (p['lon'] - LON0) * WKX - EAST0, (p['lat'] - LAT0) * WKY - NORTH0
-    return de * math.cos(WT) - dn * math.sin(WT), -de * math.sin(WT) - dn * math.cos(WT)
 
 
 def num(v):
@@ -194,7 +177,7 @@ def first_num(v, default=None):
 
 
 # --- the table ---
-def spec(t, hill=False, windsor=False):
+def spec(t, hill=False):
     """(kind, lanes, width, walk) for a highway tag set, or None when it is no road. walk is the pavement each side."""
     h = t.get('highway')
     base = h[:-5] if h and h.endswith('_link') else h
@@ -241,7 +224,7 @@ def key(p):
     return txt(p)
 
 
-def lines_for(ways, area, plan_hill=None, windsor=False, lots=(), garages=(), crossings=()):
+def lines_for(ways, area, plan_hill=None, lots=(), garages=(), crossings=()):
     """The road, crossing, drive and end lines. ways: [(id, tags, plan points)]. plan_hill(id, tags, pts) -> 'all' / 'outside' / None."""
     pieces = []
     for wid, t, ps in ways:
@@ -281,7 +264,6 @@ def lines_for(ways, area, plan_hill=None, windsor=False, lots=(), garages=(), cr
         if one: a.append('one=1')
         if r['kind'] in ('street', 'avenue', 'promenade') and (m or q):
             a += [f'walkm={num(m)}', f'walkp={num(q)}']
-        if windsor and r['kind'] in ('street', 'avenue'): a.append('granite=1')
         if r['kind'] == 'promenade': a.append('mosaic=1')
         a.append(f'seed={(r["id"] % 1000000 + 7 * r["k"]) % 1000000}')
         if t.get('name'): a.append('name=' + ascii_name(t['name']))
@@ -420,15 +402,6 @@ def campus_lines(els, plan_fn, area, existing=()):
     return finish(ring_lines(foot) + rs, 'the campus streets, parking aisles and buildings')
 
 
-def windsor_lines(els, plan_fn, area, existing=()):
-    """The new lines for the ground round Windsor Tower; arguments as campus_lines (existing is unused)."""
-    area = tuple(getattr(area, 'bounds', area))
-    items = plan_items(els, plan_fn)
-    lots, garages = lots_garages(items, area)
-    crossings = [p for i, t, p in items if t.get('footway') == 'crossing' and all(inside(area, q) for q in p)]
-    return finish(ring_lines([box_ring(HOTEL)]) + lines_for(items, area, None, True, lots, garages, crossings), 'the streets, the orla and the hotel')
-
-
 def report(lines):
     """Prints counts per kind, road length per kind and the road ends that touch nothing; returns the numbers."""
     count, total, ends = {}, {}, []
@@ -460,13 +433,8 @@ def main():
         sys.exit('usage: roads.py splice FILE OSM.json|none')
     path, osm = sys.argv[2], sys.argv[3]
     old = [l for l in open(path, encoding='utf-8').read().split('\n') if not l.startswith(OWN)]
-    if 'windsor' in path.replace('\\', '/').split('/')[-1]:
-        if osm == 'none': sys.exit('windsor_grounds.txt needs the map: give the Overpass answer of windsor_grounds.py')
-        els = json.load(open(osm))['elements']
-        lines = windsor_lines(els, windsor_plan, WINDSOR_AREA)
-    else:
-        els = json.load(open(osm))['elements']
-        lines = campus_lines(els, campus_plan(els), CAMPUS_AREA, old)
+    els = json.load(open(osm))['elements']
+    lines = campus_lines(els, campus_plan(els), CAMPUS_AREA, old)
     splice(path, lines)
     report(lines)
 

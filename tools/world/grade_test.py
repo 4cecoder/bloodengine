@@ -10,7 +10,7 @@ import grade
 
 class Sites(unittest.TestCase):
     def test_patches(self):
-        for name, text in [("hospital", "grounds.txt"), ("windsor", "windsor_grounds.txt")]:
+        for name, text in [("hospital", "grounds.txt"), ("windsor", "windsor_graded.txt")]:
             with self.subTest(site=name):
                 data = (grade.ROOT / (name + ".grade")).read_bytes()
                 magic, w, h, x, z, ox, oz, ax, az, c, s = struct.unpack_from("<4sHHhhiiiiii", data)
@@ -72,14 +72,14 @@ class Sites(unittest.TestCase):
                     )
 
     def test_rejects_buried_floor_and_illegal_grade(self):
-        s = grade.Site("windsor", (-32, -16, 56, 80), (2.75, -48.58), 12.7, 5)
+        s = grade.Site("windsor", *grade.HOTEL)
         s.h = np.zeros_like(s.x, dtype=float)
-        s.h[4, 5] = 0.4
+        s.h[2, 2] = 0.4
         with self.assertRaisesRegex(ValueError, "windsor pad 0"):
             s.validate()
         s.h[:] = 0
-        s.road(sh.LineString([(-32, -16), (-24, -16)]), "path", 2)
-        s.h[0, 0] = 0.6
+        s.road(sh.LineString([(-9, 44), (-1, 44)]), "path", 2)
+        s.h[-1, 0] = 0.6
         with self.assertRaisesRegex(ValueError, "windsor path"):
             s.validate()
 

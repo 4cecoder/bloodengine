@@ -13,14 +13,14 @@ column by column. Metal uses the triangle mesh. Neither view includes buildings.
 
 ## Coordinates and grading
 
-Metres east +x, south +z, up +y. Sea level is zero. Windsor Tower remains at 23.0116° S, 43.3219° W,
-(x,z) = (0,0), on a 70 m square pad at y = 5. Projection uses 110770 m per degree latitude and
+Metres east +x, south +z, up +y. Sea level is zero. The origin (0,0) is 23.0116° S, 43.3219° W,
+the hotel in front of Windsor Tower. Projection uses 110770 m per degree latitude and
 111320 cos(23.0116°) per degree longitude. Samples span ±5998.5 m on each axis.
 
 The base map keeps the old 80 m shelf for compatibility. Attach both one-metre patches before sampling
 the finished world. The hospital's north tower centre (57,39) maps to (2681,76.487,−2329).
-Rotate plan offsets −75° in x,z. Windsor Tower's floor stays at 5 m. Its plan origin is (2.75,−48.58)
-with a 12.7° turn. The two sites use separate grounds files.
+Rotate plan offsets −75° in x,z. Windsor Tower's floor stays at 5 m. Its plan origin is (12.16,−140.75)
+with an 11.1° turn. The two sites use separate grounds files.
 
 ## Engineered sites
 
@@ -46,7 +46,7 @@ Methods draw on [convex vertical alignment](https://doi.org/10.1111/mice.12879),
 [directional costs](https://perso.liris.cnrs.fr/egalin/Articles/2010-roads.pdf),
 [road hierarchy](https://perso.liris.cnrs.fr/eric.guerin/download/pg2011.pdf) and
 [slope-aware settlement](https://perso.liris.cnrs.fr/egalin/Articles/2012-villages.pdf).
-The hotel street and the campus access links are modeled. The current solver levels long footprints,
+The campus access links are modeled; the hotel's plot meets the town's own streets. The current solver levels long footprints,
 including the garages. Older wings share pads where they touch. Only exposed facades get entrances.
 
 Town reads `grounds.txt` or `windsor_graded.txt`. A grade header gives x,z, spacing, columns, rows
