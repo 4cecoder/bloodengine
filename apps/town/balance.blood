@@ -1,0 +1,88 @@
+namespace town
+
+// Roll is positive into a left turn. Pitch is positive with the front up.
+// This reduces the Whipple roll/steer system to a driven steer angle and
+// an inverted pendulum. See Meijaard et al., Proc. R. Soc. A 463 (2007),
+// and Sharp, Stability, Control and Steering Responses of Motorcycles (2001).
+@derive(Copy)
+struct Balance {
+    lean: f32 = 0.0
+    rate: f32 = 0.0
+    pitch: f32 = 0.0
+    pitch_rate: f32 = 0.0
+    foot: f32 = 1.0
+    shift: f32 = 0.0
+    phase: f32 = 0.0
+    front: f32 = 0.5
+    wobble: f32 = 0.0
+}
+
+fn Ride.balance_input(mut v: Ride,u: be.drive.Input,weight: f32) -> be.drive.Input {
+    let out = u
+    let s = be.drive.spec(v.car.kind)
+    let speed = be.core.abs(v.car.speed)
+    let motor = v.shell==.Motorcycle
+    let moving = be.core.saturate((speed-1.2)/2.0)
+    let limit: f32 = if motor { 0.76 } else { 0.59 }
+    let b = v.balance
+    b.shift = be.core.movetowards(b.shift,weight,TICK*3.0)
+    b.foot = be.core.movetowards(b.foot,be.core.saturate((1.3-speed)*1.7),TICK*5.0)
+    b.phase = be.core.wrapangle(b.phase+TICK*(6.7+speed*0.63))
+    b.wobble = (1.0-b.foot)*(1.0-moving)*0.048*be.core.sin(b.phase)
+    let target = be.core.clamp(be.core.atan(speed*speed*u.steer*0.55/(9.81*s.base)),-limit,limit)
+    // A negative initial lateral acceleration starts the lean. As the
+    // rider falls, steer under the contact line and then hold the bend.
+    let acceleration = 9.81*be.core.sin(b.lean)/be.core.max(0.5,be.core.cos(b.lean))
+        +s.cg*(17.0*(b.lean-target)+6.6*b.rate)
+    let steer = be.core.atan(acceleration*s.base/be.core.max(speed*speed,3.0))
+    out.steer = be.core.clamp(u.steer*(1.0-moving)+moving*steer/0.55+b.wobble,-1.0,1.0)
+    if b.pitch>0.02 {
+        out.steer *= be.core.saturate(1.0-b.pitch*15.0)
+        out.gas *= be.core.saturate(1.18-b.pitch*1.4)
+    }
+    if b.pitch< -0.04 { out.brake *= be.core.saturate(1.1+b.pitch*1.8) }
+    v.balance = b
+    out
+}
+
+fn Ride.balance_step(mut v: Ride) {
+    let s = be.drive.spec(v.car.kind)
+    let speed = be.core.abs(v.car.speed)
+    let b = v.balance
+    let support = be.core.saturate((3.2-speed)*0.55)
+    let roll = (9.81*be.core.sin(b.lean)-v.car.ax*be.core.cos(b.lean))/s.cg
+    b.rate += TICK*(roll-support*(32.0*b.lean+7.0*b.rate)-0.75*b.rate)
+    b.lean += TICK*b.rate
+    if b.foot>0.8 {
+        b.lean = be.core.movetowards(b.lean,0.0,0.035)
+        b.rate *= 0.75
+    }
+    // Moments about each contact patch. A negative normal reaction
+    // starts free rotation about the other axle until weight returns.
+    let total = 9.81*s.mass
+    let static_front = 0.46-(if b.shift>0.0 { 0.34 } else { 0.17 })*b.shift
+    let fraction = static_front-v.car.az*s.cg/(9.81*s.base)
+    b.front = be.core.saturate(fraction)
+    let front_up = b.pitch>0.0 || fraction<0.0
+    let rear_up = b.pitch<0.0 || fraction>1.0
+    if (front_up || rear_up) && speed>0.8 {
+        let force = if front_up { -fraction } else { 1.0-fraction }
+        b.pitch_rate += TICK*(force*9.81*s.base/(s.cg*s.cg+0.26*s.base*s.base)-2.8*b.pitch_rate)
+        b.pitch += TICK*b.pitch_rate
+        if front_up && b.pitch<0.0 || rear_up && b.pitch>0.0 { b.pitch = 0.0; b.pitch_rate = 0.0 }
+    } else { b.pitch = 0.0; b.pitch_rate = 0.0 }
+    if b.pitch>0.001 { b.front = 0.0 }
+    if b.pitch< -0.001 { b.front = 1.0 }
+    v.car.fl.load = b.front*total*0.5
+    v.car.fr.load = v.car.fl.load
+    v.car.rl.load = total*0.5-v.car.fl.load
+    v.car.rr.load = v.car.rl.load
+    v.car.roll = -b.lean
+    v.car.pitch = b.pitch
+    v.balance = b
+    let limit: f32 = if v.shell==.Motorcycle { 0.94 } else { 0.78 }
+    if be.core.abs(b.lean)>limit || be.core.abs(b.pitch)>0.77 || v.car.tipped {
+        v.fallen = true
+        v.running = false
+    }
+}

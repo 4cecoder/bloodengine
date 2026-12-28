@@ -126,7 +126,7 @@ priv fn pieces(seed: u64) -> Vec<Piece> {
         Slice { x: a, half: w * 0.735, low: roof - 0.13, high: roof - 0.03, lean: 0.10 }, Slice { x: a + 0.25, half: w * 0.75, low: roof - 0.08, high: roof + 0.012, lean: 0.10 }
         Slice { x: -0.1, half: w * 0.75, low: roof - 0.08, high: roof + 0.012, lean: 0.10 }, Slice { x: 0.26, half: w * 0.73, low: roof - 0.14, high: roof - 0.035, lean: 0.10 }
     ]
-    for (slices, stuff) in [(body.to_vec(), paint), (cabin.to_vec(), .Screen), (cap.to_vec(), paint)] {
+    for (slices, stuff) in [(body.to_vec(), paint), (cabin.to_vec(), .Pane), (cap.to_vec(), paint)] {
         let (points, normals, index) = loft(slices)
         out.push(Piece { stuff, points, normals, index })
     }
@@ -209,4 +209,327 @@ test "every car's skin faces outwards, and it stands on its wheels" {
         }
         assert wrong == 0
     }
+}
+
+// Local +X is the nose, -Z the driver's side. Arrays stay independent of
+// simulation ownership and of Metal. Wheel order is front right, left, then rear.
+@derive(Copy, Eq)
+pub enum Shell { Car, Van, Ambulance, Bus, Motorcycle, Bicycle, Boat }
+
+@derive(Copy)
+pub struct WheelPose { pub angle: f32 = 0.0, pub travel: f32 = 0.0 }
+
+pub struct Vehicle {
+    pub shell: Shell = .Car
+    pub paint: Stuff = .PaintSilver
+    pub wheels: [WheelPose;4] = [WheelPose {}, WheelPose {}, WheelPose {}, WheelPose {}]
+    pub steer: f32 = 0.0
+    pub doors: [f32;4] = [0.0,0.0,0.0,0.0]
+    pub lamps: [bool;4] = [false,false,false,false]
+    pub broken: u64 = 0
+    pub glass: bool = true
+    pub dent: be.core.Vec3 = be.core.Vec3.ZERO
+    pub speed: f32 = 0.0
+    pub fuel: f32 = 1.0
+    pub siren: bool = false
+    pub rider: bool = false
+    pub foot: f32 = 1.0
+    pub fallen: bool = false
+}
+
+pub struct Panels {
+    pub body: Vec<Block> = []
+    pub doors: Vec<Block> = []
+    pub lamps: Vec<Block> = []
+    pub cabin: Vec<Block> = []
+}
+
+pub fn dimensions(k: Shell) -> be.core.Vec3 {
+    match k {
+        .Car => be.core.Vec3.new(4.4,1.51,1.8),
+        .Bus => be.core.Vec3.new(11.9,3.1,2.5),
+        .Van | .Ambulance => be.core.Vec3.new(5.9,2.6,2.1),
+        .Motorcycle | .Bicycle => be.core.Vec3.new(1.98,1.18,0.63),
+        .Boat => be.core.Vec3.new(5.5,1.35,2.1)
+    }
+}
+
+pub fn vehicle_seat(k: Shell, seat: u64) -> be.core.Vec3 {
+    let d = dimensions(k)
+    let side: f32 = if seat%2==0 { -1.0 } else { 1.0 }
+    if k==.Motorcycle || k==.Bicycle { return be.core.Vec3.new(-0.12-0.35*seat.to_f32(),1.55,0.0) }
+    let front: f32 = match k { .Bus => 4.95, .Van | .Ambulance => 1.65, _ => 0.12 }
+    let row = if k==.Bus { seat/4 } else { seat/2 }
+    let z = if k==.Bus && seat%4>=2 { 0.32 } else { d.z*0.239 }
+    be.core.Vec3.new(front-row.to_f32()*0.92,if k==.Bus { 1.97 } else if k==.Van || k==.Ambulance { 1.72 } else { 1.19 },side*z)
+}
+
+pub fn Vehicle.panels(v: Vehicle) -> Panels {
+    let out = Panels {}
+    let d = dimensions(v.shell)
+    let h = d.x*0.5
+    let w = d.z*0.5
+    let eye = vehicle_seat(v.shell,0)
+    let bike = v.shell==.Bicycle || v.shell==.Motorcycle
+    let boat = v.shell==.Boat
+    let bus = v.shell==.Bus
+    let van = v.shell==.Van || v.shell==.Ambulance
+    if bike {
+        let motor = v.shell==.Motorcycle
+        out.body.push(block(-0.18,0.69,0.0,0.06,0.14,0.05,0.0,.Metal))
+        out.cabin.push(block(-0.18,0.8,0.0,if motor { 0.65 } else { 0.26 },0.08,0.21,0.0,.Rubber))
+        out.cabin.push(block(0.39,0.88,0.0,0.06,0.2,0.06,0.0,.Metal))
+        out.cabin.push(block(0.39,1.07,0.0,0.04,0.04,0.62,-v.steer,.Rubber))
+        if motor {
+            out.body.push(block(0.1,0.33,0.0,0.52,0.32,0.31,0.0,.Metal))
+            out.body.push(block(0.22,0.71,0.0,0.39,0.19,0.35,0.0,v.paint))
+        }
+        out.lamps.push(block(0.48,0.83,0.0,0.12,0.14,0.15,0.0,if v.lamps[0] { .Glow } else { .Pane }))
+        return out
+    }
+    let belt = eye.y-0.33
+    out.body.push(block(0.0,if boat { -0.24 } else { 0.21 },0.0,d.x-0.14,if boat { 0.46 } else { 0.16 },d.z-0.11,0.0,v.paint))
+    let nose = eye.x+0.83
+    if !boat {
+        out.body.push(block((nose-h)*0.5,d.y-0.085,0.0,nose+h,0.085,d.z-0.08,0.0,v.paint))
+        if v.glass {
+            out.body.push(block(nose,belt,0.0,0.025,d.y-belt-0.08,d.z-0.1,0.0,.Pane))
+            out.body.push(block(-h+0.06,belt,0.0,0.03,d.y-belt-0.08,d.z-0.08,0.0,.Pane))
+        }
+    }
+    for i in 0..2u64 {
+        let side: f32 = if i==0 { -1.0 } else { 1.0 }
+        let z = side*(w-0.04)
+        let crush = if v.dent.z*side>=0.0 { v.dent.y } else { 0.0 }
+        let front = h-(if v.dent.x>=0.0 { crush } else { 0.0 })
+        let tail = -h+(if v.dent.x<0.0 { crush } else { 0.0 })
+        if boat {
+            out.body.push(block(-0.42,0.12,z,d.x-1.0,0.51,0.11,0.0,v.paint))
+            out.body.push(block(h-0.54,0.12,z*0.5,1.43,0.51,0.12,-side*0.79,v.paint))
+        } else {
+            if v.shell!=.Car { out.body.push(block((front+nose)*0.5,0.37,side*w*0.5,be.core.max(0.04,front-nose),belt-0.37,w,0.0,v.paint)) }
+            let end = eye.x-1.38
+            out.body.push(block((tail+end)*0.5,0.37,z,end-tail,belt-0.37,0.08,0.0,v.paint))
+            for x in [tail,eye.x-0.43,nose] { out.body.push(block(x,0.37,z,0.065,d.y-0.38,0.07,0.0,v.paint)) }
+            out.body.push(block((tail+end)*0.5,belt,z,end-tail,d.y-belt-0.08,0.05,0.0,if van { v.paint } else if v.glass { .Pane } else { .Trim }))
+            for row in 0..2u64 {
+                let hinge = eye.x+0.58-row.to_f32()*0.98
+                let a = -side*v.doors[row*2+i]
+                let door = block(-0.49,0.37,0.0,0.96,belt-0.37,0.065,0.0,v.paint)
+                out.doors.push(door.moved(hinge,0.0,z,a))
+                if v.glass { out.doors.push(block(-0.49,belt,0.0,0.94,d.y-belt-0.1,0.02,0.0,.Pane).moved(hinge,0.0,z,a)) }
+                out.doors.push(block(-0.82,belt-0.11,side*0.05,0.15,0.035,0.035,0.0,.Metal).moved(hinge,0.0,z,a))
+                if row==0 { out.doors.push(block(-0.06,belt+0.06,side*0.15,0.08,0.12,0.23,side*0.32,.Mirror).moved(hinge,0.0,z,a)) }
+            }
+        }
+        for row in 0..2u64 {
+            let k = row*2+i
+            let light: Stuff = if v.broken & (1u64<<k)!=0 { .Rubber } else if v.lamps[k] { .Glow } else if row==0 { .Sheet } else { .Red }
+            if boat && row==0 { continue }
+            out.lamps.push(block(if row==0 { front+0.004 } else { tail },belt-0.22,z*0.76,0.06,0.13,0.3,0.0,light))
+        }
+    }
+    out.body.push(block(-h+0.07,0.2,0.0,0.1,belt-0.2,d.z-0.13,0.0,v.paint))
+    if v.shell==.Ambulance {
+        out.lamps.push(block(nose-0.32,d.y,0.0,0.19,0.14,1.3,0.0,if v.siren { .Glow } else { .PaintBlue }))
+        for z in [-w,w] {
+            out.body.push(block(-0.95,1.34,z,0.9,0.24,0.025,0.0,.Red))
+            out.body.push(block(-0.95,1.01,z,0.24,0.9,0.024,0.0,.Red))
+        }
+    }
+    if bus {
+        for j in 0..9u64 {
+            for side in [-1.0f32,1.0] { out.body.push(block(-5.6+j.to_f32()*1.1,belt,side*(w-0.04),0.065,1.39,0.082,0.0,.Rubber)) }
+        }
+    }
+    if !boat {
+        out.body.push(block(h-0.015,0.38,0.0,0.085,0.125,0.84,0.0,.Rubber))
+        out.body.push(block(-h,0.37,0.0,0.075,0.12,1.5,0.0,.Rubber))
+    }
+    let count: u64 = if bus { 36 } else { 4 }
+    for i in 0..count {
+        let p = vehicle_seat(v.shell,i)
+        out.cabin.push(block(p.x,p.y-0.72,p.z,0.51,0.12,0.44,0.0,.Cloth))
+        out.cabin.push(block(p.x-0.24,p.y-0.64,p.z,0.1,0.61,0.44,0.0,.Cloth))
+    }
+    out.cabin.push(block(eye.x+0.62,belt-0.29,0.0,0.36,0.32,d.z-0.21,0.0,.Rubber))
+    out.cabin.push(block(eye.x+0.53,eye.y-0.35,eye.z+0.06,0.06,0.262,0.38,0.0,.Rubber))
+    out
+}
+
+pub fn Vehicle.mesh(v: Vehicle) -> Solid {
+    let parts = v.panels()
+    for b in parts.doors { parts.body.push(b) }
+    for b in parts.cabin { parts.body.push(b) }
+    for b in parts.lamps { parts.body.push(b) }
+    let s = solid(parts.body)
+    let d = dimensions(v.shell)
+    let bike = v.shell==.Motorcycle || v.shell==.Bicycle
+    if v.shell==.Car {
+        let (ps,ns,idx) = loft([
+            Slice { x:0.88,half:0.89,low:0.22,high:0.89,lean:0.035 },
+            Slice { x:1.36,half:0.91,low:0.22,high:0.86,lean:0.05 },
+            Slice { x:1.94,half:0.87,low:0.24,high:0.78,lean:0.055 },
+            Slice { x:2.2,half:0.79,low:0.32,high:0.7,lean:0.07 }])
+        let start = s.points.len().to_u32()
+        let first = s.indices.len().to_u32()
+        for p in ps {
+            let q = p
+            if v.dent.x>0.0 && p.z*v.dent.z>=0.0 { q.x -= v.dent.y*be.core.saturate(p.x-1.2) }
+            s.points.push(q)
+        }
+        for n in ns { s.normals.push(n) }
+        for j in idx { s.indices.push(start+j) }
+        s.runs.push((v.paint,first,idx.len().to_u32()))
+    }
+    if bike { frame_tubes(mut s,v) } else { instruments(mut s,v) }
+    if v.shell!=.Boat && v.shell!=.Bicycle {
+        for i in 0..4u64 {
+            if bike && i%2==1 { continue }
+            let sign: f32 = if i%2==0 { 1.0 } else { -1.0 }
+            let radius: f32 = if v.shell==.Bus { 0.5 } else { 0.33 }
+            let angle = if i<2 { -v.steer } else { 0.0 }
+            let x = d.x*(if i<2 { 0.31 } else { -0.31 })
+            let z = if bike { 0.0 } else { sign*(d.z*0.5-0.075) }
+            for rim in [false,true] {
+                let half: f32 = if bike { 0.04 } else { 0.115 }
+                let (ps,ns,idx) = wheel(0.0,0.0,0.0,if rim { radius*0.61 } else { radius },if rim { half+0.004 } else { half })
+                let start = s.points.len().to_u32()
+                let first = s.indices.len().to_u32()
+                let spin = be.core.Quat.axis_angle(be.core.Vec3.new(0.0,0.0,1.0),-v.wheels[i].angle)
+                let yaw = be.core.Quat.axis_angle(be.core.Vec3.new(0.0,1.0,0.0),-angle)
+                for p in ps { s.points.push(yaw.rotate(spin.rotate(p)).add(be.core.Vec3.new(x,radius+v.wheels[i].travel,z))) }
+                for n in ns { s.normals.push(yaw.rotate(spin.rotate(n))) }
+                for j in idx { s.indices.push(start+j) }
+                s.runs.push((if rim { Stuff.Metal } else { Stuff.Rubber },first,idx.len().to_u32()))
+            }
+        }
+    }
+    if v.fallen {
+        for p in mut s.points { let y = p.y; p.y = p.z+0.34; p.z = -y }
+        for n in mut s.normals { let y = n.y; n.y = n.z; n.z = -y }
+    }
+    s
+}
+
+// Round sections between arbitrary points for spokes, frame tubes and rims.
+priv fn rod(mut s: Solid,a: be.core.Vec3,b: be.core.Vec3,r: f32,stuff: Stuff) {
+    let axis = b.sub(a).normalize()
+    let up = if be.core.abs(axis.y)>0.94 { be.core.Vec3.new(1.0,0.0,0.0) } else { be.core.Vec3.new(0.0,1.0,0.0) }
+    let u = axis.cross(up).normalize()
+    let v = axis.cross(u)
+    let start = s.points.len().to_u32()
+    let first = s.indices.len().to_u32()
+    for j in 0..8u32 {
+        let t = j.to_f32()*be.core.TAU/8.0
+        let n = u.scale(be.core.cos(t)).add(v.scale(be.core.sin(t)))
+        for p in [a,b] { s.points.push(p.add(n.scale(r))); s.normals.push(n) }
+        let k = start+2*j
+        let l = start+2*((j+1)%8)
+        for index in [k,l,k+1,k+1,l,l+1] { s.indices.push(index) }
+    }
+    let count = s.indices.len().to_u32()-first
+    if !s.runs.is_empty() && s.runs[s.runs.len()-1].0==stuff {
+        let i = s.runs.len()-1
+        s.runs[i].2 += count
+    } else { s.runs.push((stuff,first,count)) }
+}
+
+priv fn radial(a: f32,length: f32) -> be.core.Vec3 { be.core.Vec3.new(0.0,length*be.core.cos(a),length*be.core.sin(a)) }
+
+priv fn instruments(mut s: Solid,v: Vehicle) {
+    let p = vehicle_seat(v.shell,0)
+    let hub = p.add(be.core.Vec3.new(0.34,-0.325,0.0))
+    for i in 0..32u64 {
+        let a = i.to_f32()*be.core.TAU/32.0
+        rod(mut s,hub.add(radial(a,0.158)),hub.add(radial(a+be.core.TAU/32.0,0.158)),0.013,.Rubber)
+    }
+    for base in [-1.48f32,1.48,3.14] {
+        rod(mut s,hub,hub.add(radial(base-v.steer*8.0,0.16)),0.016,.Metal)
+    }
+    rod(mut s,hub.sub(be.core.Vec3.new(0.02,0.0,0.0)),hub.add(be.core.Vec3.new(0.12,0.0,0.0)),0.039,.Rubber)
+    for i in 0..2u64 {
+        let centre = p.add(be.core.Vec3.new(0.485,-0.19,if i==0 { 0.0 } else { 0.157 }))
+        let r: f32 = if i==0 { 0.082 } else { 0.052 }
+        for j in 0..20u64 {
+            let angle = j.to_f32()*be.core.TAU/20.0
+            rod(mut s,centre.add(radial(angle,r)),centre.add(radial(angle+be.core.TAU/20.0,r)),0.003,.Metal)
+        }
+        for j in 0..9u64 {
+            let angle = j.to_f32()*0.5-2.0
+            rod(mut s,centre.add(radial(angle,r*0.79)),centre.add(radial(angle,r*0.96)),0.003,if i==1 && j<2 { .Yellow } else { .Sheet })
+        }
+        let angle = if i==0 { be.core.clamp(v.speed/15.0-2.0,-2.0,2.0) } else { v.fuel*4.0-2.0 }
+        rod(mut s,centre,centre.add(radial(angle,r*0.87)),0.004,.Red)
+    }
+}
+
+priv fn frame_tubes(mut s: Solid,v: Vehicle) {
+    let fork = be.core.Vec3.new(0.39,0.93,0.0)
+    let crank = be.core.Vec3.new(-0.04,0.31,0.0)
+    let saddle = be.core.Vec3.new(-0.18,0.8,0.0)
+    let rear = be.core.Vec3.new(-0.614,0.33,0.0)
+    let motor = v.shell==.Motorcycle
+    for (a,b) in [(fork,crank),(crank,saddle),(saddle,rear),(rear,crank),(saddle,fork)] {
+        rod(mut s,a,b,if motor { 0.039 } else { 0.021 },v.paint)
+    }
+    let front = be.core.Vec3.new(0.614,0.33,0.0)
+    for side in [-1.0f32,1.0] {
+        let off = be.core.Vec3.new(0.0,0.0,side*0.067)
+        rod(mut s,front.add(off),fork.add(off),0.019,.Metal)
+        let end = crank.add(be.core.Vec3.new(0.13*side,0.0,0.12*side))
+        rod(mut s,crank,end,0.013,.Metal)
+        rod(mut s,end,end.add(off),0.025,.Rubber)
+    }
+    if v.rider {
+        let hips = be.core.Vec3.new(-0.18,0.91,0.0)
+        let shoulder = be.core.Vec3.new(0.01,1.31,0.0)
+        rod(mut s,hips,shoulder,0.145,.Cloth)
+        for side in [-1.0f32,1.0] {
+            let knee = be.core.Vec3.new(0.13,0.56,0.18*side)
+            let drop = if side<0.0 { v.foot } else { 0.0 }
+            let foot = be.core.Vec3.new(-0.04,0.31-0.255*drop,side*(0.16+0.2*drop))
+            rod(mut s,hips,knee,0.072,.PaintBlack)
+            rod(mut s,knee,foot,0.054,.PaintBlack)
+            rod(mut s,foot,foot.add(be.core.Vec3.new(0.17,0.0,0.0)),0.052,.Rubber)
+            let elbow = be.core.Vec3.new(0.16,1.05,side*0.27)
+            rod(mut s,shoulder,elbow,0.049,.Cloth)
+            rod(mut s,elbow,be.core.Vec3.new(0.39,1.08,side*0.26),0.042,.Cloth)
+        }
+    }
+    if !motor {
+        for i in 0..2u64 {
+            let origin = if i==0 { front } else { rear }
+            let angle = v.wheels[i*2].angle
+            let yaw = be.core.Quat.axis_angle(be.core.Vec3.new(0.0,1.0,0.0),if i==0 { v.steer } else { 0.0 })
+            for j in 0..32u64 {
+                let a = angle+j.to_f32()*be.core.TAU/32.0
+                let b = a+be.core.TAU/32.0
+                let start = origin.add(yaw.rotate(be.core.Vec3.new(0.31*be.core.sin(a),0.31*be.core.cos(a),0.0)))
+                let end = origin.add(yaw.rotate(be.core.Vec3.new(0.31*be.core.sin(b),0.31*be.core.cos(b),0.0)))
+                rod(mut s,start,end,0.022,.Rubber)
+            }
+            for j in 0..16u64 {
+                let a = angle+j.to_f32()*be.core.TAU/16.0
+                rod(mut s,origin,origin.add(yaw.rotate(be.core.Vec3.new(0.3*be.core.sin(a),0.3*be.core.cos(a),0.0))),0.004,.Metal)
+            }
+        }
+    }
+}
+
+test "ride geometry has valid panels, clear glazing and a hinged door" {
+    for shell in [Shell.Car,Shell.Ambulance,Shell.Bus,Shell.Van,Shell.Motorcycle,Shell.Bicycle,Shell.Boat] {
+        let v = Vehicle { shell }
+        let s = v.mesh()
+        assert s.points.len()==s.normals.len() && s.indices.len()>0
+        for i in s.indices { assert i.to_u64()<s.points.len() }
+        for p in s.points { assert be.core.is_finite(p.length()) }
+    }
+    let v = Vehicle {}
+    let panels = v.panels()
+    assert panels.doors[1].stuff==.Pane && panels.cabin.len()>6
+    v.doors[0] = 1.1
+    assert v.panels().doors[0].at.z<panels.doors[0].at.z-0.3
+    v.broken = 1
+    assert v.panels().lamps[0].stuff==.Rubber
 }

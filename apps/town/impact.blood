@@ -1,0 +1,140 @@
+namespace town
+
+// Each block is inserted in every cell reachable by the centre of a bus.
+struct Barriers { cells: Vec<Vec<be.place.Block>> = [] }
+
+priv fn cell(x: f32) -> u64 { be.core.clamp(be.core.floor(x/12.0)+40.0,0.0,79.0).to_u64() }
+
+fn barriers(blocks: [be.place.Block]) -> Barriers {
+    let out = Barriers {}
+    for _ in 0..6400 { out.cells.push([]) }
+    for b in blocks {
+        if b.size.y<0.09 || b.size.y<0.24 && b.size.z>0.25 { continue }
+        let a = b.axes()
+        let x = 7.0+0.5*(be.core.abs(a[0].x)*b.size.x+be.core.abs(a[2].x)*b.size.z)
+        let z = 7.0+0.5*(be.core.abs(a[0].z)*b.size.x+be.core.abs(a[2].z)*b.size.z)
+        for j in cell(b.at.z-z)..=cell(b.at.z+z) {
+            for i in cell(b.at.x-x)..=cell(b.at.x+x) { out.cells[80*j+i].push(b) }
+        }
+    }
+    out
+}
+
+@derive(Copy)
+struct Hit { normal: be.core.Vec3, point: be.core.Vec3, depth: f32 }
+
+priv fn radius(b: be.place.Block, axis: be.core.Vec3) -> f32 {
+    let a = b.axes()
+    0.5*(b.size.x*be.core.abs(a[0].dot(axis))+b.size.z*be.core.abs(a[2].dot(axis)))
+}
+
+// Separating axes in plan, with the contact at the centre of the shared interval.
+fn contact(a: be.place.Block,b: be.place.Block) -> Option<Hit> {
+    let top = b.top(a.at)
+    if top<a.at.y+0.055 || top-b.size.y>a.at.y+a.size.y { return .None }
+    let d = a.at.sub(b.at)
+    let ax = a.axes()
+    let bx = b.axes()
+    let depth: f32 = 1.0e6
+    let normal = ax[0]
+    for n in [ax[0],ax[2],bx[0],bx[2]] {
+        let along = d.dot(n)
+        let overlap = radius(a,n)+radius(b,n)-be.core.abs(along)
+        if overlap<=0.0 { return .None }
+        if overlap<depth { depth = overlap; normal = if along<0.0 { n.scale(-1.0) } else { n } }
+    }
+    let side = be.core.Vec3.new(normal.z,0.0,-normal.x)
+    let reach = radius(a,side)
+    let span = radius(b,side)
+    let offset = -d.dot(side)
+    let lever = 0.5*(be.core.max(-reach,offset-span)+be.core.min(reach,offset+span))
+    .Some(Hit { normal,depth,point:a.at.add(side.scale(lever)).sub(normal.scale(radius(a,normal)-0.5*depth)) })
+}
+
+@derive(Copy)
+struct Response { inverse: f32, inertia: f32, arm: f32, speed: f32 }
+
+priv fn response(v: Ride, h: Hit) -> Response {
+    let b = v.body()
+    let a = b.axes()
+    let inverse = 1.0/be.drive.spec(v.car.kind).mass
+    let inertia = inverse*12.0/(b.size.x*b.size.x+b.size.z*b.size.z)
+    let arm = h.point.sub(b.at).cross(h.normal).y
+    let speed = h.normal.dot(a[0].scale(v.car.speed).sub(a[2].scale(v.car.side)))+arm*v.car.spin
+    Response { inverse,inertia,arm,speed }
+}
+
+// IIHS/Thatcham, Corner protection in low-speed crashes (SAE 2007-01-1760).
+// 5 km/h at 15% overlap damages exposed corners. Further thresholds and
+// residual crush are gameplay estimates, not injury predictions.
+fn Ride.damage(mut v: Ride, point: be.core.Vec3, delta: f32) {
+    let a = v.body().axes()
+    let d = point.sub(v.at())
+    let x = d.dot(a[0])
+    let z = d.dot(a[2])
+    if delta<1.389 { return }
+    let crush = be.core.min(0.32,delta*0.026)
+    if crush>v.dent.y { v.dent = be.core.Vec3.new(x,crush,z) }
+    let corner: u64 = (if x<0.0 { 2u64 } else { 0 })+(if z>0.0 { 1u64 } else { 0 })
+    if be.core.abs(z)>0.35 || delta>3.0 { v.broken |= 1u64<<corner }
+    if delta>3.1 { v.pull = be.core.copysign(be.core.min(0.12,0.009*delta),z) }
+    if delta>4.5 && x>0.0 { v.leak = be.core.max(v.leak,delta*0.003) }
+    if delta>6.0 { v.glass = false }
+    if v.bike() && delta>2.2 { v.fallen = true; v.running = false }
+    v.car.cabin.impact(delta)
+}
+
+priv fn apply(mut v: Ride,h: Hit,r: Response, impulse: f32, shift: f32) {
+    let a = v.body().axes()
+    let delta = impulse*r.inverse
+    v.car.x += h.normal.x*shift
+    v.car.z += h.normal.z*shift
+    v.car.speed += h.normal.dot(a[0])*delta
+    v.car.side -= h.normal.dot(a[2])*delta
+    v.car.spin += r.arm*impulse*r.inertia
+    v.damage(h.point,be.core.abs(delta))
+}
+
+fn wall(mut v: Ride,b: be.place.Block) {
+    let h = contact(v.body(),b) ?? return
+    let r = response(v,h)
+    let kerb = b.size.y<0.16 && b.size.z<=0.2
+    if kerb && !v.bike() && be.core.abs(r.speed)>1.25 {
+        v.car.speed *= 0.97
+        v.car.spin += r.arm*0.018
+        return
+    }
+    let impulse = -1.12*be.core.min(0.0,r.speed)/(r.inverse+r.arm*r.arm*r.inertia)
+    apply(mut v,h,r,impulse,h.depth+0.001)
+}
+
+fn MotorPool.pair(mut m: MotorPool,i: u64,j: u64) {
+    let a = m.rides[i].body()
+    let b = m.rides[j].body()
+    let h = contact(a,b) ?? return
+    let u = response(m.rides[i],h)
+    let v = response(m.rides[j],h)
+    let sum = u.inverse+v.inverse
+    let impulse = 1.12*be.core.max(0.0,v.speed-u.speed)/(sum+u.arm*u.arm*u.inertia+v.arm*v.arm*v.inertia)
+    apply(mut m.rides[i],h,u,impulse,h.depth*u.inverse/sum)
+    apply(mut m.rides[j],h,v,-impulse,-h.depth*v.inverse/sum)
+    if impulse>0.0 {
+        if !m.rides[i].running { m.rides[i].drift = 120 }
+        if !m.rides[j].running { m.rides[j].drift = 120 }
+    }
+    if impulse>1000.0 { m.sound(i,.Impact,be.core.saturate(impulse/9000.0),1.0) }
+}
+
+fn MotorPool.collide(mut m: MotorPool, i: u64, more: [be.place.Block]) {
+    let p = m.rides[i].at()
+    let before = m.rides[i].car.speed
+    if be.core.abs(p.x)<470.0 && be.core.abs(p.z)<470.0 && !m.obstacles.cells.is_empty() {
+        for b in m.obstacles.cells[cell(p.z)*80+cell(p.x)] { wall(mut m.rides[i],b) }
+    }
+    for b in more { wall(mut m.rides[i],b) }
+    if be.core.abs(before-m.rides[i].car.speed)>1.0 { m.sound(i,.Impact,0.9,0.9) }
+    for j in 0..m.rides.len() {
+        if i==j || m.rides[j].hidden || m.rides[j].at().sub(p).length()>12.5 { continue }
+        m.pair(i,j)
+    }
+}

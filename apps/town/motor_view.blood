@@ -1,0 +1,153 @@
+namespace town
+
+@derive(Copy)
+struct Slot { object: u64 = NONE, stamp: u64 = NONE, layout: u64 = NONE }
+
+struct MotorView {
+    slots: Vec<Slot> = []
+    terrain: u64 = NONE
+    trees: u64 = NONE
+    crossing: u64 = NONE
+    pose_tick: u64 = NONE
+    centre: be.core.Vec3 = be.core.Vec3.new(0.0,10000.0,0.0)
+}
+
+priv fn Shown.replace_mesh(mut s: Shown,index: u64,shape: be.place.Solid,casts: bool) -> u64 needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let obj = upload_shape(shape,casts,s.kit,true)?
+    if index==NONE {
+        let i = s.scene.objects.len()
+        s.scene.objects.push(obj)
+        return i
+    }
+    s.scene.objects[index].mesh.free()
+    s.scene.objects[index] = obj
+    index
+}
+
+priv fn Ride.stamp(v: Ride,tick: u64) -> u64 {
+    let c = v.car
+    let cab = c.cabin
+    let h = be.core.hash_word(be.core.HASH_START,v.broken)
+    for x in [v.balance.foot,v.door,c.speed,c.steer,c.fuel,v.dent.y,c.fl.angle,c.fr.angle,c.rl.angle,c.rr.angle,c.fl.travel,c.fr.travel,c.rl.travel,c.rr.travel] {
+        h = be.core.hash_word(h,x.to_bits().to_u64())
+    }
+    for b in [cab.occupied!=0,cab.lights,cab.brake_lights,cab.reverse_lights,cab.blink(tick,1),cab.blink(tick,-1),v.fallen,v.glass,v.urgent && tick%24<12] {
+        h = be.core.hash_word(h,if b { 1 } else { 0 })
+    }
+    be.core.hash_word(h,v.door_id)
+}
+
+fn Shown.vehicles(mut s: Shown,m: MotorPool,at: be.core.Vec3) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    while s.motors.slots.len()<m.rides.len() { s.motors.slots.push(Slot {}) }
+    for i in 0..m.rides.len() {
+        let v = m.rides[i]
+        let slot = s.motors.slots[i]
+        let seen = !v.hidden && v.at().sub(at).length()<135.0
+        if slot.object!=NONE { s.scene.objects[slot.object].visible = seen }
+        if !seen { continue }
+        let stamp = v.stamp(m.tick)
+        if slot.object==NONE || slot.stamp!=stamp {
+            let frame = v.frame(m.tick)
+            let shape = frame.mesh()
+            let layout = v.broken
+            for bit in [frame.rider,frame.glass,frame.siren,frame.lamps[0],frame.lamps[1],frame.lamps[2],frame.lamps[3]] {
+                layout = 2*layout+(if bit { 1u64 } else { 0 })
+            }
+            // A broken pane or a different lamp material changes the runs.
+            // All other poses share indices, so upload vertices only.
+            if slot.object!=NONE && layout==slot.layout {
+                s.scene.objects[slot.object].mesh.update(shape.points,shape.normals)?
+            } else {
+                slot.object = s.replace_mesh(slot.object,shape,true)?
+                slot.layout = layout
+            }
+            slot.stamp = stamp
+            s.motors.slots[i] = slot
+        }
+        let origin = v.at()
+        let turn = v.turn()
+        if v.osm && i!=m.seated {
+            let alpha = (m.tick%12).to_f32()/12.0
+            origin = v.previous.add(origin.sub(v.previous).scale(alpha))
+            turn = v.previous_turn+be.core.deltaangle(v.previous_turn,turn)*alpha
+        }
+        let model = placed(origin,turn)
+        let slope = be.core.atan(v.tilt.x)+v.balance.pitch
+        let lean = -be.core.atan(v.tilt.y)+(if v.bike() { v.balance.lean } else { -v.car.roll })
+        let roll = be.core.Quat.axis_angle(be.core.Vec3.new(1.0,0.0,0.0),-lean)
+        let pitch = be.core.Quat.axis_angle(be.core.Vec3.new(0.0,0.0,1.0),slope)
+        let lift = be.core.Vec3.new(0.0,0.614*be.core.abs(be.core.sin(v.balance.pitch)),0.0)
+        model = model.mul(be.core.Float4x4.trs_quat(lift,pitch.mul(roll),be.core.Vec3.new(1.0,1.0,1.0)))
+        s.scene.objects[slot.object].model = model
+    }
+    if !m.campus { return }
+    if s.motors.pose_tick!=m.tick/5 && !m.people.is_empty() {
+        let blocks = figures(m.people)
+        let old = s.motors.crossing
+        s.motors.crossing = s.replace_mesh(old,be.place.solid(blocks),true)?
+        s.motors.pose_tick = m.tick/5
+    }
+    if m.city.is_empty() || s.motors.centre.sub(at).length()<32.0 { return }
+    let d = m.city[0]
+    s.motors.centre = at
+    if s.motors.trees!=NONE { s.scene.objects[s.motors.trees].visible = false }
+    if !d.trees.is_empty() {
+        let trunks = d.trees.clone()
+        for b in d.trees { trunks.push(be.place.block(b.at.x,b.at.y+3.5,b.at.z,3.0,4.0,3.0,0.0,.Leaf)) }
+        let trees = s.motors.trees
+        s.motors.trees = s.replace_mesh(trees,be.place.solid(trunks),true)?
+    }
+    let land = d.skirt(at)
+    let index = s.motors.terrain
+    if index!=NONE { s.scene.objects[index].visible = false }
+    if !land.indices.is_empty() { s.motors.terrain = s.replace_mesh(index,land,false)? }
+}
+
+fn District.skirt(d: District,at: be.core.Vec3) -> be.place.Solid {
+    let g = be.place.Grounds { flats:[],blocks:[],cars:[],covers:[] }
+    for i in 0..80u64 {
+        let x = be.core.floor(at.x/4.0)*4.0-160.0+i.to_f32()*4.0
+        for j in 0..80u64 {
+            let z = be.core.floor(at.z/4.0)*4.0-160.0+j.to_f32()*4.0
+            if !outside(x+2.0,z+2.0) { continue }
+            let w = city_point(x,z)
+            let h = d.height(x,z)
+            let stuff: be.place.Stuff = if h< -DATUM { .PaintBlue }
+                else if d.land.ground(w.x,w.z)==.Road || z< -200.0 && z> -296.0 && be.core.abs(z+200.0+0.455*(x-56.317))<4.5 { .Road } else { .Grass }
+            let a = be.core.Vec3.new(x,be.core.max(h,-DATUM),z)
+            let b = be.core.Vec3.new(x,be.core.max(d.height(x,z+4.0),-DATUM),z+4.0)
+            let c = be.core.Vec3.new(x+4.0,be.core.max(d.height(x+4.0,z+4.0),-DATUM),z+4.0)
+            let e = be.core.Vec3.new(x+4.0,be.core.max(d.height(x+4.0,z),-DATUM),z)
+            g.flats.push((stuff,a,b,c))
+            g.flats.push((stuff,a,c,e))
+        }
+    }
+    g.floor()
+}
+
+fn figures(people: [Walker]) -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    for i in 0..people.len() {
+        let w = people[i]
+        let p = w.at
+        let facing = if w.target!=NONE { people[w.target].at.sub(p) } else { w.to.sub(w.from_) }
+        let turn = be.core.atan2(facing.z,facing.x)
+        let shirt: be.place.Stuff = match i%3 { 0 => .Cloth, 1 => .PaintBlue, _ => .Sheet }
+        if w.intent==.Hurt {
+            out.push(be.place.block(p.x,p.y,p.z,1.45,0.24,0.4,turn,shirt))
+            out.push(be.place.block(0.84,0.0,0.0,0.21,0.2,0.2,0.0,.Wood).moved(p.x,p.y,p.z,turn))
+            continue
+        }
+        let kneel: f32 = if w.intent==.Help && w.velocity.length()<0.05 { 0.41 } else { 0.0 }
+        let stride = be.core.sin(w.stride*4.8)*be.core.min(1.0,w.velocity.length())
+        for side in [-1.0f32,1.0] {
+            out.push(be.place.block(side*stride*0.12,0.0,side*0.106,0.17,0.85-kneel,0.15,0.0,.PaintBlack).moved(p.x,p.y,p.z,turn))
+            let phone = w.intent==.Call && side>0.0
+            out.push(be.place.block(-side*stride*0.13,if phone { 1.28 } else { 0.81-kneel },side*0.242,0.12,if phone { 0.38 } else { 0.58 },0.104,0.0,shirt).moved(p.x,p.y,p.z,turn))
+        }
+        out.push(be.place.block(p.x,p.y+0.82-kneel,p.z,0.24,0.62,0.39,turn,shirt))
+        out.push(be.place.block(p.x,p.y+1.44-kneel,p.z,0.205,0.25,0.18,turn+w.gaze,.Wood))
+        out.push(be.place.block(0.105,1.55-kneel,0.0,0.04,0.047,0.054,0.0,.Wood).moved(p.x,p.y,p.z,turn+w.gaze))
+    }
+    out
+}

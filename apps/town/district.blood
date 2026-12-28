@@ -1,0 +1,155 @@
+namespace town
+
+// The hospital anchor and the -75 degree plan rotation from docs/LAND.md.
+// Keep town positions in campus metres throughout, including out on the avenue.
+const DATUM: f32 = 76.487
+const ROT: f32 = 1.30899694
+
+fn city_point(x: f32,z: f32) -> be.traffic.Point {
+    be.traffic.Point { x:2681.0+0.258819*(x-57.0)+0.965926*(z-39.0),
+        z: -2329.0-0.965926*(x-57.0)+0.258819*(z-39.0) }
+}
+
+fn campus_point(x: f32,y: f32,z: f32) -> be.core.Vec3 {
+    be.core.Vec3.new(57.0+0.258819*(x-2681.0)-0.965926*(z+2329.0),y-DATUM,
+        39.0+0.965926*(x-2681.0)+0.258819*(z+2329.0))
+}
+
+fn outside(x: f32,z: f32) -> bool { x< -272.0 || x>392.0 || z< -200.0 || z>240.0 }
+
+struct District {
+    land: be.land.Terrain
+    network: be.traffic.Network
+    fleet: be.traffic.Fleet
+    index: be.traffic.Index
+    first: u64
+    trees: Vec<be.place.Block> = []
+    centre: be.core.Vec3 = be.core.Vec3.new(0.0,10000.0,0.0)
+}
+
+fn MotorPool.load_city(mut m: MotorPool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !m.campus { return }
+    let land = be.land.load(std.sys.Fs.read("assets/world/land.bin")?) ?? return
+    let patch = std.sys.Fs.read("assets/world/hospital.grade")?
+    land.attach(move patch) ?? return
+    let network = be.traffic.load(std.sys.Fs.read("assets/world/traffic.bin")?) ?? return
+    let fleet = be.traffic.commuters(network,8,2400)
+    // Start a few jobs already under way on the avenue.
+    let taken = Vec.filled(network.edges.len(),false)
+    let count: u64 = 0
+    for path in network.trips {
+        if count>=90 { break }
+        let r = path
+        while r!=0 {
+            let e = network.paths[r].edge
+            if network.edges[e].avenue && !taken[e] && network.edges[e].length>30.0 {
+                let id = fleet.add(network,r,.Saloon,be.traffic.Driver {})
+                fleet.trips[id].speed = 8.0
+                taken[e] = true
+                count += 1
+                break
+            }
+            r = network.paths[r].tail
+        }
+    }
+    let index = be.traffic.index(network,fleet.trips.len())
+    // Moor just inside the water on the southern margin of the lagoon.
+    for i in 0..1100u64 {
+        let z = -1700.0-i.to_f32()*0.5
+        if land.height(-1350.0,z)< -0.36 {
+            m.rides.push(Ride.make(.Fishing,campus_point(-1350.0,0.0,z),ROT,m.rides.len()+1))
+            break
+        }
+    }
+    m.city.push(District { land,network,fleet,index,first:m.rides.len() })
+}
+
+fn District.height(d: District,x: f32,z: f32) -> f32 {
+    let w = city_point(x,z)
+    d.land.height(w.x,w.z)-DATUM
+}
+
+fn District.grove(mut d: District,p: be.core.Vec3) {
+    if d.centre.sub(p).length()<32.0 { return }
+    d.centre = p
+    d.trees.clear()
+    let centre = city_point(p.x,p.z)
+    for i in 0..43u64 {
+        for j in 0..43u64 {
+            let s = d.land.stand(centre.x+(i.to_f32()-21.0)*4.5,centre.z+(j.to_f32()-21.0)*4.5) ?? continue
+            if s.kind!=.Tree { continue }
+            let q = campus_point(s.at.x,s.at.y,s.at.z)
+            d.trees.push(be.place.block(q.x,q.y,q.z,0.42,5.0,0.42,0.0,.Wood))
+        }
+    }
+}
+
+fn Ride.outer(mut v: Ride, d: District, u: be.drive.Input) {
+    let x = v.car.x
+    let z = v.car.z
+    let w = city_point(x,z)
+    let a = v.body().axes()
+    let slope = be.core.Vec3.new((d.height(x+1.0,z)-d.height(x-1.0,z))*0.5,0.0,(d.height(x,z+1.0)-d.height(x,z-1.0))*0.5)
+    v.tilt = be.core.Float2.new(slope.dot(a[0]),slope.dot(a[2]))
+    let g = be.drive.surface(d.land.ground(w.x,w.z),0.0,0.0,v.car.speed)
+    if z< -200.0 && z> -296.0 && be.core.abs(z+200.0+0.455*(x-56.317))<4.5 { g = be.drive.Surface {} }
+    g.grade = v.tilt.x; g.bank = -v.tilt.y
+    v.car.step(u,g)
+    v.car.y = d.height(v.car.x,v.car.z)+0.02
+    if v.car.y< -DATUM-0.4 { v.car.cabin.engine_out = true }
+}
+
+// Use the fleet's stable id for the same car through successive changes of focus.
+fn MotorPool.city_step(mut m: MotorPool,p: be.core.Vec3) {
+    if m.city.is_empty() { return }
+    m.city[0].grove(p)
+    if m.tick%12!=0 { return }
+    let focus = city_point(p.x,p.z)
+    let district = m.city.pop() ?? return
+    let first = district.first
+    let manual = if m.seated!=NONE && m.rides[m.seated].osm { m.rides[m.seated].owner } else { NONE }
+    district.fleet.focus(district.network,focus,96.0)
+    for j in 0..district.fleet.bodies.len() {
+        let id = district.fleet.bodies[j].id
+        for i in first..m.rides.len() {
+            if !m.rides[i].osm || m.rides[i].owner!=id { continue }
+            let v = m.rides[i]
+            let w = city_point(v.car.x,v.car.z)
+            district.fleet.bodies[j].car.x = w.x
+            district.fleet.bodies[j].car.z = w.z
+            district.fleet.bodies[j].car.yaw = v.car.yaw+ROT
+            district.fleet.bodies[j].car.speed = v.car.speed
+            district.fleet.bodies[j].car.cabin = v.car.cabin
+            break
+        }
+    }
+    if manual!=NONE { district.fleet.sync(district.network,mut district.index,0.0,manual) }
+    else { district.fleet.step(district.network,mut district.index,0.0,0,[]) }
+    for i in first..m.rides.len() { if m.rides[i].osm && i!=m.seated { m.rides[i].hidden = true } }
+    for j in 0..district.fleet.bodies.len() {
+        let b = district.fleet.bodies[j]
+        if b.id==manual { continue }
+        let q = campus_point(b.car.x,district.land.height(b.car.x,b.car.z),b.car.z)
+        if !outside(q.x,q.z) { continue }
+        let i = m.rides.len()
+        for k in first..m.rides.len() { if m.rides[k].osm && m.rides[k].owner==b.id { i = k; break } }
+        if i==m.rides.len() { m.rides.push(Ride.make(b.car.kind,q,0.0,b.id)) }
+        let previous = m.rides[i].at()
+        let close = previous.sub(q).length()<10.0 && m.rides[i].osm
+        let turn = m.rides[i].turn()
+        m.rides[i].previous = if close { previous } else { q }
+        m.rides[i].previous_turn = if close { turn } else { be.core.PI*0.5-b.car.yaw+ROT }
+        m.rides[i].osm = true
+        m.rides[i].hidden = false
+        m.rides[i].car.x = q.x
+        m.rides[i].car.z = q.z
+        m.rides[i].car.y = q.y+0.02
+        m.rides[i].car.yaw = b.car.yaw-ROT
+        m.rides[i].car.speed = b.car.speed
+        m.rides[i].car.cabin = b.car.cabin
+        m.rides[i].car.steer = b.car.steer
+        m.rides[i].car.fl = b.car.fl; m.rides[i].car.fr = b.car.fr
+        m.rides[i].car.rl = b.car.rl; m.rides[i].car.rr = b.car.rr
+    }
+    m.city.push(move district)
+}

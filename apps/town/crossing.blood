@@ -1,0 +1,198 @@
+namespace town
+
+@derive(Copy, Eq)
+enum Intent { Look, Walk, Hurry, Retreat, Rest, Hurt, Help, Call }
+
+struct Walker {
+    at: be.core.Vec3
+    from_: be.core.Vec3
+    to: be.core.Vec3
+    velocity: be.core.Vec3 = be.core.Vec3.ZERO
+    group: u64 = NONE
+    caution: f32 = 0.5
+    impatience: f32 = 0.3
+    intent: Intent = .Look
+    gaze: f32 = 0.0
+    wait: u64 = 0
+    stride: f32 = 0.0
+    target: u64 = NONE
+    jaywalk: bool = false
+}
+
+fn walker(a: be.core.Vec3,b: be.core.Vec3,group: u64,caution: f32,impatience: f32) -> Walker {
+    Walker { at:a,from_:a,to:b,group,caution,impatience,jaywalk:impatience>0.77 && caution<0.4 }
+}
+
+fn MotorPool.pavements(mut m: MotorPool,g: be.place.Grade) {
+    // Pairs at the marked crossing. Less patient people take the shorter
+    // diagonal from their own stop instead of joining the queue there.
+    for i in 0..6u64 {
+        let rush = i==4 || i==5
+        let x = if rush { 213.0+3.0*i.to_f32() } else { 164.0+(i%2).to_f32()*0.93 }
+        let z = if rush { 86.0 } else { 91.5 }
+        let end = if rush { 103.0 } else { 110.0 }
+        let a = be.core.Vec3.new(x,g.height(x,z),z)
+        let b = be.core.Vec3.new(if rush { x-6.0 } else { x },g.height(x,end),end)
+        let w = walker(if i%4<2 { a } else { b },if i%4<2 { b } else { a },
+            if rush { NONE } else { i/2 },if rush { 0.17 } else { 0.68 },if rush { 0.94 } else { 0.32 })
+        m.people.push(w)
+    }
+}
+
+@derive(Copy)
+struct Gap { time: f32 = 1000.0, near: f32 = 1000.0, struck: bool = false }
+
+// Compare time to the crossing with the walker's time to clear that lane.
+fn gap(w: Walker, rides: [Ride]) -> Gap {
+    let result = Gap {}
+    let direction = w.to.sub(w.from_).normalize()
+    for v in rides {
+        if v.hidden || be.core.abs(v.car.speed)<0.25 || be.core.abs(v.car.y-w.at.y)>2.5 { continue }
+        let diff = w.at.sub(v.at())
+        if diff.length()>110.0 { continue }
+        let b = v.body()
+        let a = b.axes()
+        let along = diff.dot(a[0])*be.core.sign(v.car.speed)
+        let side = diff.dot(a[2])
+        let length = b.size.x*0.5
+        let half = b.size.z*0.5+0.24
+        let speed = be.core.abs(v.car.speed)
+        if be.core.abs(along)<length+0.13 && be.core.abs(side)<half && speed>2.1 { result.struck = true }
+        if along< -length { continue }
+        let arrival = be.core.max(0.0,along-length)/speed
+        if be.core.abs(side)<half+1.1 { result.near = be.core.min(result.near,arrival) }
+        let across = direction.dot(a[2])
+        if be.core.abs(across)<0.1 { continue }
+        let distance = -side/across
+        if distance< -half || distance>w.to.sub(w.at).length()+half { continue }
+        let reach = distance/(1.25+0.6*w.impatience)
+        if arrival+(2.0*length+1.0)/speed<reach-1.1 { continue }
+        result.time = be.core.min(result.time,arrival-reach)
+    }
+    result
+}
+
+fn Walker.accepts(w: Walker, traffic: Gap) -> bool {
+    let threshold = 1.6+w.caution*2.5-0.9*w.impatience
+    let delay: u64 = if w.jaywalk { 32 } else { 80 }
+    w.wait>=delay && traffic.time>threshold && traffic.near>1.0
+}
+
+priv fn Walker.decide(mut w: Walker, g: Gap, together: bool) {
+    w.wait += 1
+    if w.intent==.Hurt || w.intent==.Help || w.intent==.Call { return }
+    if g.struck { w.intent = .Hurt; w.velocity = be.core.Vec3.ZERO; w.wait = 0; return }
+    if w.intent==.Rest {
+        if w.wait>540 {
+            let last = w.from_
+            w.from_ = w.to; w.to = last; w.intent = .Look; w.wait = 0
+        }
+        return
+    }
+    if w.intent==.Look {
+        w.gaze = if w.wait%72<36 { -1.18 } else { 1.18 }
+        if !together || !w.accepts(g) { return }
+        w.intent = .Walk; w.wait = 0
+    }
+    w.gaze *= 0.89
+    if w.intent==.Retreat {
+        if w.at.sub(w.from_).length()<0.34 || w.wait>=75 { w.intent = .Look; w.wait = 0 }
+        return
+    }
+    if g.near<1.15 && w.at.sub(w.from_).length()<5.0 {
+        w.intent = .Retreat
+        w.wait = 0
+        w.velocity = w.from_.sub(w.to).normalize().scale(3.2)
+        return
+    }
+    if w.to.sub(w.at).length()<0.38 { w.intent = .Rest; w.wait = 0; return }
+    w.intent = if g.near<2.0 || g.time<1.45 || w.jaywalk { .Hurry } else { .Walk }
+}
+
+// Helbing & Molnar (1995), social force model. Integrate the desired
+// velocity and short-range exponential repulsion from the same old poses.
+priv fn motion(w: Walker,people: [Walker]) -> be.core.Vec3 {
+    let speed: f32 = match w.intent {
+        .Walk => 1.25+0.6*w.impatience, .Hurry => 2.75, .Retreat => 3.3, .Help | .Call => 2.6, _ => 0.0
+    }
+    if speed==0.0 { return be.core.Vec3.ZERO }
+    let goal = if w.target!=NONE { people[w.target].at } else if w.intent==.Retreat { w.from_ } else { w.to }
+    let diff = goal.sub(w.at)
+    if w.target!=NONE && diff.length()<1.1 { return be.core.Vec3.ZERO }
+    let desire = be.core.Vec3.new(diff.x,0.0,diff.z).normalize().scale(speed)
+    let force = desire.sub(w.velocity).scale(4.0)
+    for other in people {
+        let d = w.at.sub(other.at)
+        let r = d.length()
+        if r<0.01 || r>1.8 { continue }
+        force = force.add(d.scale(3.4*be.core.exp((0.6-r)/0.18)/r))
+    }
+    let velocity = w.velocity.add(force.scale(TICK))
+    if velocity.length()>3.5 { velocity.normalize().scale(3.5) } else { velocity }
+}
+
+fn MotorPool.aid(mut m: MotorPool,id: u64) {
+    for role in [Intent.Call,Intent.Help] {
+        let nearest = NONE
+        let near: f32 = 85.0
+        for i in 0..m.people.len() {
+            let w = m.people[i]
+            if w.intent==.Hurt || w.target!=NONE { continue }
+            let dist = w.at.sub(m.people[id].at).length()
+            if dist<near { nearest = i; near = dist }
+        }
+        if nearest==NONE { continue }
+        m.people[nearest].target = id
+        m.people[nearest].intent = role
+        m.people[nearest].wait = 0
+    }
+}
+
+fn MotorPool.walkers(mut m: MotorPool,g: be.place.Grade) {
+    if m.people.is_empty() { return }
+    let gaps: Vec<Gap> = []
+    for w in m.people { gaps.push(gap(w,m.rides)) }
+    let hurt: Vec<u64> = []
+    for i in 0..m.people.len() {
+        let together = true
+        let group = m.people[i].group
+        if group!=NONE {
+            for j in 0..m.people.len() {
+                if j!=i && m.people[j].group==group && m.people[j].intent==.Look && !m.people[j].accepts(gaps[j]) { together = false }
+            }
+        }
+        let was = m.people[i].intent
+        m.people[i].decide(gaps[i],together)
+        if was!=.Hurt && m.people[i].intent==.Hurt { hurt.push(i) }
+        if m.people[i].intent==.Call && m.people[i].wait==90 {
+            let target = m.people[m.people[i].target].at
+            m.calls.push(target)
+            let id = spawn(mut m,g,.Ambulance,target.x+66.0,target.z,be.core.PI)
+            m.rides[id].assign([(target.x+9.0,target.z)],(8+m.tick/216000)%24)
+            m.people[i].intent = .Help
+        }
+    }
+    for i in hurt { m.aid(i) }
+    let velocities: Vec<be.core.Vec3> = []
+    for w in m.people { velocities.push(motion(w,m.people)) }
+    for i in 0..m.people.len() {
+        let p = m.people[i].at.add(velocities[i].scale(TICK))
+        p.y = g.height(p.x,p.z)
+        m.people[i].at = p
+        m.people[i].velocity = velocities[i]
+        m.people[i].stride += TICK*velocities[i].length()
+    }
+}
+
+fn MotorPool.yield_to_people(m: MotorPool,v: Ride) -> bool {
+    let a = v.body().axes()
+    let stop = v.body().size.x*0.5+2.0+v.car.speed*v.car.speed*0.15
+    for w in m.people {
+        let d = w.at.sub(v.at())
+        if d.dot(a[0])<0.0 || d.dot(a[0])>stop || be.core.abs(d.y)>3.0 { continue }
+        let lateral = d.dot(a[2])
+        let future = lateral+w.velocity.dot(a[2])*1.1
+        if be.core.abs(lateral)<2.1 || be.core.abs(future)<2.1 || future*lateral<0.0 { return true }
+    }
+    false
+}

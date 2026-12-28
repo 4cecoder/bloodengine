@@ -1,0 +1,556 @@
+/// E boards and belts, Shift-E chooses a passenger seat, T hails a taxi.
+/// E at rest pays and leaves. Up/down select forward or reverse at rest.
+/// W drives, S brakes, A/D steer, Space sets the handbrake, H sounds the horn,
+/// L toggles lights, Q/R signal. On two wheels Shift leans back and C leans forward.
+namespace town
+
+const TICK: f32 = 1.0/60.0
+const NONE: u64 = std.u64.MAX
+
+@derive(Copy, Eq)
+enum Noise { Engine, Tyre, Door, Horn, Siren, Impact }
+
+@derive(Copy)
+struct Sound { id: u64, at: be.core.Vec3, kind: Noise, level: f32, pitch: f32 }
+
+struct Ride {
+    car: be.drive.Car
+    boat: be.drive.Boat = be.drive.Boat {}
+    shell: be.place.Shell
+    paint: be.place.Stuff
+    owner: u64
+    hour: u64 = 24
+    drift: u64 = 0
+    previous: be.core.Vec3 = be.core.Vec3.ZERO
+    previous_turn: f32 = 0.0
+    osm: bool = false
+    hidden: bool = false
+    running: bool = false
+    door: f32 = 0.0
+    door_id: u64 = 0
+    dent: be.core.Vec3 = be.core.Vec3.ZERO
+    broken: u64 = 0
+    glass: bool = true
+    pull: f32 = 0.0
+    coolant: f32 = 1.0
+    leak: f32 = 0.0
+    balance: Balance = Balance {}
+    fallen: bool = false
+    urgent: bool = false
+    path: Vec<be.core.Float2> = []
+    next: u64 = 0
+    dwell: u64 = 0
+    tilt: be.core.Float2 = be.core.Float2 {}
+}
+
+fn Ride.at(v: Ride) -> be.core.Vec3 { be.core.Vec3.new(v.car.x,v.car.y,v.car.z) }
+fn Ride.turn(v: Ride) -> f32 { be.core.PI*0.5-v.car.yaw }
+
+fn Ride.body(v: Ride) -> be.place.Block {
+    let d = be.place.dimensions(v.shell)
+    be.place.block(v.car.x,v.car.y,v.car.z,d.x,if v.fallen { 0.4 } else { d.y },d.z,v.turn(),.Metal)
+}
+
+fn Ride.local(v: Ride, q: be.core.Vec3) -> be.core.Vec3 {
+    let a = v.body().axes()
+    v.at().add(a[0].scale(q.x)).add(a[2].scale(q.z)).add(be.core.Vec3.new(0.0,q.y+q.x*v.tilt.x+q.z*v.tilt.y,0.0))
+}
+
+fn Ride.bike(v: Ride) -> bool { v.shell==.Motorcycle || v.shell==.Bicycle }
+
+fn Ride.make(k: be.drive.Kind, at: be.core.Vec3, turn: f32, owner: u64) -> Ride {
+    let shell: be.place.Shell = match k {
+        .Van => .Van, .Bus => .Bus, .Ambulance => .Ambulance, .Moto => .Motorcycle,
+        .Bike => .Bicycle, .Fishing => .Boat, _ => .Car
+    }
+    let paint: be.place.Stuff = if k==.Taxi { .Yellow } else if k==.Ambulance { .PaintWhite } else {
+        match owner%5 { 0 => .PaintRed, 1 => .PaintBlack, 2 => .PaintWhite, 3 => .PaintBlue, _ => .PaintSilver }
+    }
+    let car = be.drive.Car { kind:k,x:at.x,y:at.y,z:at.z,yaw:be.core.PI*0.5-turn }
+    Ride { car, shell, paint, owner }
+}
+
+fn Ride.frame(v: Ride, tick: u64) -> be.place.Vehicle {
+    let c = v.car
+    let cab = c.cabin
+    let picture = be.place.Vehicle { shell:v.shell,paint:v.paint,steer:c.steer,broken:v.broken,glass:v.glass,
+        speed:be.core.abs(c.speed),fuel:be.core.saturate(c.fuel/40.0),dent:v.dent,fallen:v.fallen,siren:v.urgent && tick%24<12 }
+    picture.foot = v.balance.foot
+    picture.rider = cab.occupied!=0
+    picture.doors[v.door_id] = v.door
+    let wheels = [c.fl,c.fr,c.rl,c.rr]
+    for i in 0..4u64 {
+        picture.wheels[i] = be.place.WheelPose { angle:wheels[i].angle,travel:wheels[i].travel }
+        let blink = cab.blink(tick,if i%2==0 { 1 } else { -1 })
+        picture.lamps[i] = blink || (if i<2 { cab.lights } else { cab.brake_lights || cab.reverse_lights })
+    }
+    picture
+}
+
+struct MotorPool {
+    rides: Vec<Ride> = []
+    seated: u64 = NONE
+    seat: u64 = 0
+    age: u64 = 0
+    tick: u64 = 0
+    elapsed: f32 = 0.0
+    sounds: Vec<Sound> = []
+    obstacles: Barriers
+    city: Vec<District> = []
+    fare: u64 = 0
+    wallet: u64 = 10000
+    taxi: u64 = NONE
+    people: Vec<Walker> = []
+    calls: Vec<be.core.Vec3> = []
+    campus: bool = false
+}
+
+fn MotorPool.sound(mut m: MotorPool, id: u64, kind: Noise, level: f32, pitch: f32) {
+    let at = m.rides[id].at()
+    m.sounds.push(Sound { id,at,kind,level,pitch })
+}
+
+fn MotorPool.nearest(m: MotorPool, p: be.core.Vec3, seat: u64) -> u64 {
+    let best = NONE
+    let near: f32 = 1.65
+    for i in 0..m.rides.len() {
+        let v = m.rides[i]
+        if v.hidden || be.core.abs(v.car.speed)>0.25 || seat>=be.drive.spec(v.car.kind).seats || v.fallen { continue }
+        if v.car.cabin.occupied & (1u64<<seat)!=0 { continue }
+        let b = v.body()
+        let diff = p.sub(b.at)
+        if be.core.abs(diff.y)>1.1 || diff.length()>9.0 { continue }
+        let a = b.axes()
+        let x = be.core.max(0.0,be.core.abs(diff.dot(a[0]))-b.size.x*0.5)
+        let z = be.core.max(0.0,be.core.abs(diff.dot(a[2]))-b.size.z*0.5)
+        let dist = be.core.Vec3.new(x,diff.y,z).length()
+        if dist<near { best = i; near = dist }
+    }
+    best
+}
+
+fn MotorPool.enter(mut m: MotorPool, mut p: Player, seat: u64) -> bool {
+    if m.seated!=NONE || p.fly { return false }
+    let id = m.nearest(p.body.at,seat)
+    if id==NONE { return false }
+    if id==m.taxi && m.fare==0 && !m.hail(p.body.at) { return false }
+    let v = m.rides[id]
+    let kind = v.car.kind
+    let speed = v.car.speed
+    m.rides[id].car.cabin.open = true
+    if !m.rides[id].car.cabin.seat(kind,speed,seat,true) { return false }
+    if seat==0 {
+        m.rides[id].path.clear()
+        m.rides[id].hour = 24
+        m.rides[id].next = 0
+    }
+    m.seated = id
+    m.seat = seat
+    m.age = 0
+    m.rides[id].door_id = if kind==.Bus && seat>0 { 1 } else { seat%4 }
+    p.speed = be.core.Vec3.ZERO
+    p.body.falling = 0.0
+    m.sound(id,.Door,0.7,1.0)
+    true
+}
+
+fn MotorPool.blocks(m: MotorPool, at: be.core.Vec3, skip: u64, mut more: Vec<be.place.Block>) {
+    for i in 0..m.rides.len() {
+        if !m.rides[i].hidden && i!=skip && m.rides[i].at().sub(at).length()<12.0 { more.push(m.rides[i].body()) }
+    }
+}
+
+fn MotorPool.leave(mut m: MotorPool, mut p: Player, ground: be.place.Ground, more: [be.place.Block]) -> bool {
+    let id = m.seated
+    if id==NONE { return false }
+    let v = m.rides[id]
+    if (be.core.abs(v.car.speed)>0.3 || be.core.abs(v.car.side)>0.3) && !v.fallen { return false }
+    let blocks = more.to_vec()
+    m.blocks(v.at(),id,mut blocks)
+    let seat = be.place.vehicle_seat(v.shell,m.seat)
+    let width = v.body().size.z*0.5+0.67
+    let exit: Option<be.core.Vec3> = .None
+    let door = m.seat%4
+    for side in [1.0f32,-1.0] {
+        let q = v.local(be.core.Vec3.new(seat.x,0.0,side*be.core.sign(seat.z-0.001)*width))
+        if !m.city.is_empty() && outside(q.x,q.z) {
+            let y = m.city[0].height(q.x,q.z)
+            if y< -DATUM-0.3 || be.core.abs(y-q.y)>0.75 { continue }
+            let free = true
+            for b in blocks { if b.holds(q.add(be.core.Vec3.new(0.0,0.35,0.0))) { free = false } }
+            if !free { continue }
+            if side<0.0 { door ^= 1 }
+            exit = .Some(be.core.Vec3.new(q.x,y,q.z))
+            break
+        }
+        let body = ground.walk(be.place.Body { at:q,falling:0.0 },be.core.Vec3.ZERO,blocks,TICK)
+        if body.at.sub(q).length()>0.14 || body.falling>0.0 && q.y-ground.grade.height(q.x,q.z)>0.48 { continue }
+        if side<0.0 { door ^= 1 }
+        exit = .Some(body.at)
+        break
+    }
+    let at = exit ?? return false
+    let kind = v.car.kind
+    m.rides[id].car.cabin.belts &= ~(1u64<<m.seat)
+    m.rides[id].car.cabin.open = true
+    let _ = m.rides[id].car.cabin.seat(kind,0.0,m.seat,false)
+    m.rides[id].car.cabin.open = false
+    m.rides[id].door_id = door
+    m.rides[id].door = 1.0
+    if m.seat==0 {
+        m.rides[id].car.cabin.brake_lights = false
+        m.rides[id].running = false
+        m.rides[id].car.cabin.horn = false
+        m.rides[id].car.speed = 0.0
+        m.rides[id].car.side = 0.0
+        m.rides[id].car.spin = 0.0
+    }
+    p.body = be.place.Body { at,falling:0.0 }
+    p.ground = at.y
+    p.eyes = if m.rides[id].fallen { 0.34 } else { 1.21 }
+    p.speed = be.core.Vec3.ZERO
+    m.seated = NONE
+    m.sound(id,.Door,0.8,0.85)
+    true
+}
+
+fn MotorPool.sit(mut m: MotorPool, mut p: Player) {
+    let i = m.seated
+    m.age += 1
+    if m.age==34 {
+        m.rides[i].car.cabin.open = false
+        if !m.rides[i].bike() && m.rides[i].shell!=.Boat { m.rides[i].car.cabin.belts |= 1u64<<m.seat }
+        m.sound(i,.Door,0.9,0.7)
+    }
+    if m.age==48 {
+        if m.seat==0 { m.rides[i].running = true }
+        if m.entered_taxi() && m.fare>0 && m.rides[i].path.is_empty() {
+            m.rides[i].assign([(12.0,102.0),(10.0,110.0),(10.0,118.0),(-22.0,122.0)],24)
+            m.rides[i].running = true
+            m.rides[i].car.cabin.indicator = 0
+        }
+    }
+    let v = m.rides[i]
+    let eye = v.local(be.place.vehicle_seat(v.shell,m.seat))
+    if v.bike() {
+        let axes = v.body().axes()
+        eye = eye.sub(axes[2].scale(1.3*be.core.sin(v.balance.lean)))
+        eye.y += 1.3*(be.core.cos(v.balance.lean)-1.0)+0.62*be.core.abs(be.core.sin(v.balance.pitch))
+    }
+    let mix = be.core.clamp((m.age.to_f32()-6.0)/28.0,0.0,1.0)
+    let at = be.core.Vec3.new(eye.x,v.car.y,eye.z)
+    p.body.at = p.body.at.add(at.sub(p.body.at).scale(mix))
+    p.ground = p.body.at.y
+    p.eyes += (eye.y-p.ground-0.24*be.core.sin(mix*be.core.PI)-p.eyes)*mix
+    if m.age<=34 {
+        p.yaw += be.core.deltaangle(p.yaw,v.car.yaw+be.core.PI)*mix
+        p.pitch += (0.12-p.pitch)*mix
+    }
+    p.speed = be.core.Vec3.ZERO
+}
+
+fn MotorPool.speed(m: MotorPool) -> f32 { if m.seated==NONE { 0.0 } else { be.core.abs(m.rides[m.seated].car.speed) } }
+
+fn spawn(mut m: MotorPool,g: be.place.Grade,k: be.drive.Kind,x: f32,z: f32,turn: f32) -> u64 {
+    let i = m.rides.len()
+    m.rides.push(Ride.make(k,be.core.Vec3.new(x,g.height(x,z)+0.02,z),turn,i+1))
+    i
+}
+
+fn MotorPool.new(g: be.place.Grounds, solids: [be.place.Block]) -> MotorPool {
+    let m = MotorPool { obstacles:barriers(solids),campus:g.grade.nx==84 && g.grade.x== -272.0 }
+    for c in g.cars {
+        let r = Ride.make(.Saloon,c.at,c.turn,m.rides.len()+1)
+        r.tilt = c.tilt
+        r.paint = match c.seed%4 { 0 => .PaintBlue, 1 => .PaintWhite, 2 => .PaintSilver, _ => .PaintBlack }
+        // These two surveyed bays face the same exit aisle. Other owners
+        // keep their cars here until their own trips are scheduled.
+        if m.campus && be.core.abs(c.at.x-221.23)<0.1 && be.core.abs(c.at.z+1.66)<0.1 {
+            r.assign([(227.0,-2.0),(227.0,-24.0),(224.0,-48.0)],8)
+        }
+        if m.campus && be.core.abs(c.at.x-222.04)<0.1 && be.core.abs(c.at.z-11.34)<0.1 {
+            r.assign([(228.0,11.0),(227.0,-24.0),(224.0,-48.0)],10)
+        }
+        m.rides.push(r)
+    }
+    if m.campus { m.campus_routes(g.grade); m.pavements(g.grade) }
+    m
+}
+
+fn Ride.assign(mut v: Ride, points: [(f32,f32)], hour: u64) {
+    v.hour = hour
+    v.next = 0
+    v.path.clear()
+    for p in points { v.path.push(be.core.Float2.new(p.0,p.1)) }
+}
+
+fn MotorPool.campus_routes(mut m: MotorPool,g: be.place.Grade) {
+    let _ = spawn(mut m,g,.Hatch,52.0,102.0,0.0)
+    let _ = spawn(mut m,g,.Bike,44.0,101.2,0.0)
+    let _ = spawn(mut m,g,.Moto,39.0,101.2,0.0)
+    let van = spawn(mut m,g,.Van,69.0,94.0,0.0)
+    m.rides[van].assign([(90.0,94.0),(107.0,91.0),(118.0,78.0),(123.0,18.0)],10)
+    let ambulance = spawn(mut m,g,.Ambulance,-3.0,-86.0,1.57)
+    m.rides[ambulance].assign([(-4.0,-46.0),(-8.0,-25.0),(-11.0,-14.0),(-11.0,17.0)],8)
+    let bus = spawn(mut m,g,.Bus,256.0,96.0,3.14)
+    m.rides[bus].assign([(185.0,96.0),(151.0,104.0),(98.0,123.0),(32.0,145.0),(-44.0,179.0),(-160.0,187.0)],8)
+    let taxi = spawn(mut m,g,.Taxi,27.0,102.0,3.14)
+    m.taxi = taxi
+    m.rides[taxi].car.cabin.occupied = 1
+    let commuter = spawn(mut m,g,.Saloon,-186.0,-108.0,0.09)
+    m.rides[commuter].assign([(-100.0,-103.0),(-32.0,-103.0),(52.0,-102.0),(143.0,-103.0)],8)
+    let later = spawn(mut m,g,.Hatch,110.0,-108.0,3.14)
+    m.rides[later].assign([(25.0,-108.0),(-34.0,-108.0),(-170.0,-112.0)],9)
+}
+
+fn MotorPool.hail(mut m: MotorPool, p: be.core.Vec3) -> bool {
+    if m.taxi==NONE || m.seated!=NONE || m.fare!=0 { return false }
+    let v = m.rides[m.taxi]
+    if v.at().sub(p).length()>35.0 || v.running { return false }
+    m.fare = 600
+    m.rides[m.taxi].car.cabin.indicator = -1
+    if p.x<21.0 && p.x>10.0 && be.core.abs(p.z-102.0)<4.0 {
+        m.rides[m.taxi].assign([(p.x,102.0)],24)
+        m.rides[m.taxi].running = true
+    } else { m.rides[m.taxi].car.cabin.open = true }
+    true
+}
+
+fn MotorPool.pay(mut m: MotorPool) -> bool {
+    if m.fare==0 || m.rides[m.taxi].running || m.wallet<m.fare || m.seated!=m.taxi || m.speed()>0.3 { return false }
+    m.wallet -= m.fare
+    m.fare = 0
+    true
+}
+
+// Pure pursuit (Coulter, 1992). Aim ahead along the polyline so that
+// the wheel starts turning before the centre reaches a sharp corner.
+fn Ride.follow(mut v: Ride, limit: f32) -> be.drive.Input {
+    let p = be.core.Float2.new(v.car.x,v.car.z)
+    if limit<=0.0 { return be.drive.Input { brake:1.0 } }
+    if v.dwell>0 { v.dwell -= 1; return be.drive.Input { brake:1.0 } }
+    let speed = be.core.abs(v.car.speed)
+    while v.next<v.path.len() {
+        let gap = v.path[v.next].sub(p).length()
+        let stop = v.next+1==v.path.len() || (v.shell==.Bus && v.next==1)
+        if gap>(if stop { 1.5 } else { 4.6 }) { break }
+        if stop && speed>0.25 { return be.drive.Input { brake:1.0 } }
+        v.next += 1
+        if stop && v.next<v.path.len() { v.dwell = 360; return be.drive.Input { brake:1.0 } }
+    }
+    if v.next>=v.path.len() { return be.drive.Input { brake:1.0 } }
+    let q = v.path[v.next].sub(p)
+    let range = be.core.max(q.length(),1.0)
+    let side = q.x*be.core.cos(v.car.yaw)-q.y*be.core.sin(v.car.yaw)
+    let angle = be.core.atan(2.0*be.drive.spec(v.car.kind).base*side/(range*range))
+    let end = v.next+1==v.path.len() || (v.shell==.Bus && v.next==1)
+    let target = be.core.min(limit,if end { be.core.min(6.0,range*0.73) } else { 6.4 })
+    be.drive.Input { steer:angle/0.55,gas:be.core.saturate(0.06+(target-speed)*0.59),
+        brake:be.core.saturate((speed-target)*0.48) }
+}
+
+fn Ride.drive(mut v: Ride, g: be.place.Grade, u: be.drive.Input, tick: u64) {
+    if v.shell==.Boat {
+        v.boat.kind = .Fishing
+        v.boat.x = v.car.x; v.boat.z = v.car.z; v.boat.yaw = v.car.yaw
+        v.boat.speed = v.car.speed
+        v.boat.fuel = v.car.fuel
+        v.boat.cabin = v.car.cabin
+        let time = tick.to_f32()*TICK
+        v.boat.step(u) { x,z => be.drive.waves(x,z,time,3.0,1.5) }
+        v.car.x = v.boat.x; v.car.z = v.boat.z; v.car.yaw = v.boat.yaw
+        v.car.speed = v.boat.speed; v.car.fuel = v.boat.fuel
+        v.car.y = v.boat.y-g.datum
+        v.tilt = be.core.Float2.new(v.boat.pitch,-v.boat.roll)
+        return
+    }
+    let input = u
+    input.steer += v.pull
+    v.coolant = be.core.max(0.0,v.coolant-v.leak*TICK)
+    if v.coolant==0.0 { v.car.cabin.engine_out = true }
+    let a = v.body().axes()
+    let x = v.car.x
+    let z = v.car.z
+    let dx = (g.height(x+1.0,z)-g.height(x-1.0,z))*0.5
+    let dz = (g.height(x,z+1.0)-g.height(x,z-1.0))*0.5
+    let slope = be.core.Vec3.new(dx,0.0,dz)
+    let deck = v.car.y-g.height(x,z)>0.5
+    v.tilt = if deck { be.core.Float2 {} } else { be.core.Float2.new(slope.dot(a[0]),slope.dot(a[2])) }
+    v.car.step(input,be.drive.Surface { grade:v.tilt.x,bank: -v.tilt.y })
+    if !deck { v.car.y = g.height(v.car.x,v.car.z)+0.02 }
+
+}
+
+priv fn MotorPool.advance(mut m: MotorPool,mut p: Player,c: Controls,g: be.place.Ground,more: [be.place.Block]) {
+    m.tick += 1
+    let hour = (8+m.tick/216000)%24
+    m.walkers(g.grade)
+    if m.seated!=NONE && m.rides[m.seated].fallen { let _ = m.leave(mut p,g,more) }
+    if m.seated!=NONE { m.sit(mut p) }
+    for i in 0..m.rides.len() {
+        let driver = i==m.seated && m.seat==0
+        if !m.rides[i].running && !driver && m.rides[i].hour==hour && m.rides[i].next<m.rides[i].path.len() {
+            m.rides[i].running = true
+            m.rides[i].urgent = m.rides[i].shell==.Ambulance
+            m.rides[i].hour = 24
+            m.rides[i].car.cabin.occupied |= 1
+        }
+        if m.rides[i].car.cabin.open || m.rides[i].door>0.0 {
+            m.rides[i].door = be.core.movetowards(m.rides[i].door,if m.rides[i].car.cabin.open { 1.05 } else { 0.0 },0.07)
+        }
+        if m.rides[i].drift>0 && !m.rides[i].running && !m.rides[i].osm {
+            m.rides[i].drift -= 1
+            m.rides[i].drive(g.grade,be.drive.Input { brake:0.55 },m.tick)
+            m.collide(i,more)
+            if m.rides[i].drift==0 {
+                m.rides[i].car.speed = 0.0
+                m.rides[i].car.side = 0.0
+                m.rides[i].car.spin = 0.0
+            }
+        }
+        if !m.rides[i].running || m.rides[i].fallen { continue }
+        let v = m.rides[i]
+        let yaw = v.car.yaw
+        let at = v.at()
+        let u = be.drive.Input {}
+        if driver && v.path.is_empty() {
+            u = m.rides[i].car.keys(-c.side,c.ahead)
+            if c.jump { u.gas = 0.0 }
+            u.handbrake = c.jump
+            m.rides[i].car.cabin.horn = c.horn
+        } else {
+            let ahead = v.body().axes()[0]
+            let pedestrian = if m.seated==NONE { p.body.at } else { be.core.Vec3.new(1.0e6,0.0,0.0) }
+            let d = pedestrian.sub(at)
+            let stop = m.yield_to_people(v) || (d.dot(ahead)>0.0 && d.dot(ahead)<13.0 && be.core.abs(d.cross(ahead).y)<2.4 && be.core.abs(d.y)<3.0)
+            u = m.rides[i].follow(if stop { 0.0 } else { 6.4 })
+            if m.rides[i].dwell>0 { m.rides[i].door_id = 1; m.rides[i].car.cabin.open = true }
+            else if !driver { m.rides[i].car.cabin.open = false }
+            if m.rides[i].next>=m.rides[i].path.len() && be.core.abs(m.rides[i].car.speed)<0.1 {
+                m.rides[i].urgent = false
+                m.rides[i].car.speed = 0.0
+                m.rides[i].path.clear()
+                m.rides[i].next = 0
+                if !driver { m.rides[i].running = false }
+                continue
+            }
+        }
+        if m.rides[i].bike() {
+            let weight: f32 = if driver && c.run { 1.0 } else if driver && c.crouch { -1.0 } else { 0.0 }
+            u = m.rides[i].balance_input(u,weight)
+        }
+        if !m.city.is_empty() && outside(at.x,at.z) && m.rides[i].shell!=.Boat {
+            m.rides[i].outer(m.city[0],u)
+        } else {
+            m.rides[i].drive(g.grade,u,m.tick)
+        }
+        if !m.city.is_empty() {
+            if m.rides[i].shell==.Boat && m.city[0].height(m.rides[i].car.x,m.rides[i].car.z)> -DATUM-0.14 {
+                m.rides[i].car.x = at.x
+                m.rides[i].car.z = at.z
+                m.rides[i].car.speed = 0.0
+            }
+            for b in m.city[0].trees { if b.at.sub(at).length()<9.0 { wall(mut m.rides[i],b) } }
+        }
+        if m.rides[i].bike() { m.rides[i].balance_step() }
+        m.collide(i,more)
+        if i==m.seated {
+            p.yaw += m.rides[i].car.yaw-yaw
+            let moved = m.rides[i].at().sub(at)
+            p.body.at = p.body.at.add(moved)
+            p.ground += moved.y
+            if i==m.taxi && m.fare>0 && m.tick%60==0 { m.fare += (m.speed()*0.32).to_u64() }
+            if m.rides[i].fallen { let _ = m.leave(mut p,g,more) }
+        }
+        if at.sub(p.body.at).length()<90.0 {
+            let rpm = m.rides[i].car.rpm
+            let slip = be.core.abs(m.rides[i].car.fl.lateral)+be.core.abs(m.rides[i].car.fr.slip)
+            if m.rides[i].shell!=.Bicycle { m.sound(i,.Engine,0.2+u.gas*0.8,rpm/2000.0) }
+            if slip>0.13 { m.sound(i,.Tyre,be.core.saturate(slip),1.0) }
+            if m.rides[i].car.cabin.horn { m.sound(i,.Horn,1.0,1.0) }
+            if m.rides[i].urgent { m.sound(i,.Siren,1.0,if m.tick%60<30 { 1.0 } else { 1.3 }) }
+        }
+    }
+    m.city_step(p.body.at)
+}
+
+fn MotorPool.step(mut m: MotorPool,mut p: Player,c: Controls,dt: f32,g: be.place.Ground,mut more: Vec<be.place.Block>) -> bool {
+    m.sounds.clear()
+    let was = m.seated!=NONE
+    if c.hail { let _ = m.hail(p.body.at) }
+    if c.use_ {
+        if was {
+            if m.seated==m.taxi && m.fare>0 { let _ = m.pay() }
+            if m.entered_taxi() && m.fare>0 { return true }
+            let _ = m.leave(mut p,g,more)
+        } else if !p.fly {
+            let passenger = m.nearest(p.body.at,1)
+            let seat = if c.run || m.nearest(p.body.at,0)==NONE || m.fare>0 && passenger==m.taxi { 1u64 } else { 0u64 }
+            let _ = m.enter(mut p,seat)
+        }
+    }
+    if m.seated!=NONE && m.seat==0 {
+        let id = m.seated
+        if m.speed()<0.2 {
+            if c.down { m.rides[id].car.gear = -1 }
+            if c.up { m.rides[id].car.gear = 1 }
+        }
+        let cab = m.rides[id].car.cabin
+        if c.light { cab.lights = !cab.lights }
+        if c.signal!=0 { cab.indicator = if cab.indicator==c.signal { 0 } else { c.signal } }
+        m.rides[id].car.cabin = cab
+    }
+    m.elapsed += dt
+    while m.elapsed>=TICK { m.elapsed -= TICK; m.advance(mut p,c,g,more) }
+    if was || m.seated!=NONE { return true }
+    if !m.city.is_empty() {
+        for b in m.city[0].trees { if b.at.sub(p.body.at).length()<3.0 { more.push(b) } }
+    }
+    m.blocks(p.body.at,NONE,mut more)
+    false
+}
+
+fn MotorPool.entered_taxi(m: MotorPool) -> bool { m.seated!=NONE && m.seated==m.taxi }
+
+fn Script.ride(mut s: Script, ws: [str]) -> Result<str,str> {
+    let id = s.town.pool.seated
+    match ws[0] {
+        "enter" => {
+            let seat = if ws.len()>1 { std.num.parse_u64(ws[1]) ?? return .Err("seat index required") } else { 0u64 }
+            if !s.town.pool.enter(mut s.player,seat) { return .Err("no free seat in reach") }
+            s.steps(Controls {},1.0)
+        }
+        "leave" => {
+            if s.town.pool.entered_taxi() && s.town.pool.fare>0 { return .Err("pay first") }
+            if !s.town.pool.leave(mut s.player,s.town.ground,[]) { return .Err("moving or no free exit") }
+        }
+        "hail" => { if !s.town.pool.hail(s.player.body.at) { return .Err("no taxi in reach") } }
+        "pay" => { if !s.town.pool.pay() { return .Err("no payable fare") } }
+        "drive" => {
+            if id==NONE || s.town.pool.seat!=0 || ws.len()!=4 { return .Err("drive AHEAD STEER SECONDS from the driver seat") }
+            let gas = number(ws,1,2.0)
+            let turn = number(ws,2,2.0)
+            let seconds = number(ws,3,0.0)
+            if !(seconds>0.0 && seconds<=600.0 && be.core.abs(gas)<=1.0 && be.core.abs(turn)<=1.0) { return .Err("invalid drive input") }
+            s.steps(Controls { ahead:gas,side:turn },seconds)
+        }
+        "route" => {
+            if id==NONE || s.town.pool.seat!=0 || ws.len()<3 || ws.len()%2!=1 { return .Err("route X Z ... from a seat") }
+            let path: Vec<(f32,f32)> = []
+            for j in 0..ws.len()/2 { path.push((number(ws,2*j+1,0.0),number(ws,2*j+2,0.0))) }
+            s.town.pool.rides[id].assign(path,24)
+            s.town.pool.rides[id].running = true
+            for _ in 0..9000 {
+                s.steps(Controls {},TICK)
+                if s.town.pool.rides[id].path.is_empty() { return .Ok(s.state()) }
+            }
+            return .Err("blocked at waypoint ${s.town.pool.rides[id].next} ${s.state()}")
+        }
+        _ => return .Err("unknown ride command")
+    }
+    .Ok("")
+}
+
+fn Ride.report(v: Ride) -> str {
+    " rpm ${round(v.car.rpm)} dent ${round(v.dent.y)} coolant ${round(v.coolant)} disabled ${v.car.cabin.engine_out} tipped ${v.car.tipped}"
+}
