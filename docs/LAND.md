@@ -219,6 +219,7 @@ Use Python with osmium, NumPy and Shapely 2.1 or newer.
 
 ```
 python3 tools/world/city.py out/rio.pbf assets/world/city.bin
+python3 tools/world/front.py out/rio.pbf    # the sea front, and nothing built on the beach
 python3 tools/world/city_test.py out/rio.pbf
 ```
 
