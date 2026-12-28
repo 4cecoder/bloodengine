@@ -21,6 +21,10 @@ priv const SETBACK: f32 = 4.0
 /// How far past a survey chord's end a ramp is allowed to run to find the ground again.
 priv const REACH: f32 = 240.0
 priv const NOTHING: f32 = -1000.0
+/// The most fill a road stands on before a viaduct takes it.
+priv const EMBANK: f32 = 5.0
+/// The headroom a road needs under a deck, and a hair more.
+pub const CLEAR: f32 = 4.6
 priv const MARGIN: f32 = 0.25
 /// Fill shoulders beyond the parapet.
 priv const SHOULDER: f32 = 0.6
@@ -137,6 +141,75 @@ priv struct Chain {
     mouth_b: bool = false
     /// The width added by a second carriageway running beside it.
     twin: f32 = 0.0
+    /// For a way of the street survey: the road's own height at each of its points, its half width (0 where unknown) and an id.
+    ys: Vec<f32> = []
+    half: f32 = 0.0
+    way: u64 = 0
+}
+
+/// A way of the street survey (`street-spans.csv`): a deck or a bore, its width and its points with the road's height at each.
+pub struct Way {
+    pub id: u64
+    pub bore: bool
+    pub width: f32
+    pub pts: Vec<(f32, f32)> = []
+    pub ys: Vec<f32> = []
+}
+
+/// Reads `street-spans.csv`: way, kind, layer, width, x, y, z; rows of one way follow one another.
+pub fn read_ways(text: str) -> Vec<Way> {
+    let out: Vec<Way> = []
+    let first = true
+    for line in text.lines() {
+        if first { first = false; continue }
+        if line.trim().is_empty() { continue }
+        let f: Vec<str> = []
+        for c in line.split(",") { f.push(c.clone()) }
+        if f.len() < 7 { continue }
+        let id = std.num.parse_u64(f[0]) ?? continue
+        let x = (std.num.parse_f64(f[4]) ?? continue).to_f32()
+        let y = (std.num.parse_f64(f[5]) ?? continue).to_f32()
+        let z = (std.num.parse_f64(f[6]) ?? continue).to_f32()
+        if out.is_empty() || out[out.len() - 1].id != id {
+            out.push(Way { id, bore: f[1] == "bore", width: (std.num.parse_f64(f[3]) ?? 3.0).to_f32() })
+        }
+        let n = out.len() - 1
+        out[n].pts.push((x, z))
+        out[n].ys.push(y)
+    }
+    out
+}
+
+/// The way's road height nearest a point, within a few metres of its line, or `NOTHING`.
+priv fn way_y(pts: [(f32, f32)], ys: [f32], x: f32, z: f32) -> f32 {
+    let best = NOTHING
+    let near: f32 = 6.0
+    for i in 0..pts.len() - 1 {
+        let dx = pts[i + 1].0 - pts[i].0
+        let dz = pts[i + 1].1 - pts[i].1
+        let len2 = be.core.max(dx * dx + dz * dz, 1.0e-4)
+        let u = be.core.clamp(((x - pts[i].0) * dx + (z - pts[i].1) * dz) / len2, 0.0, 1.0)
+        let d = hypot(pts[i].0 + dx * u - x, pts[i].1 + dz * u - z)
+        if d < near { near = d; best = be.core.lerp(ys[i], ys[i + 1], u) }
+    }
+    best
+}
+
+/// The decks of the street survey as chains, each its own road, with the mouths where a deck meets the end of a bore.
+priv fn Terrain.way_chains(t: Terrain, ways: [Way]) -> Vec<Chain> {
+    let ends: Vec<(f32, f32)> = []
+    for w in ways { if w.bore && w.pts.len() > 1 { ends.push(w.pts[0]); ends.push(w.pts[w.pts.len() - 1]) } }
+    let out: Vec<Chain> = []
+    for w in ways {
+        if w.bore || w.pts.len() < 2 { continue }
+        let c = Chain { pts: w.pts.clone(), ys: w.ys.clone(), half: w.width * 0.5 + 1.7, way: w.id }
+        for e in ends {
+            if hypot(e.0 - w.pts[0].0, e.1 - w.pts[0].1) < 15.0 { c.mouth_a = true }
+            if hypot(e.0 - w.pts[w.pts.len() - 1].0, e.1 - w.pts[w.pts.len() - 1].1) < 15.0 { c.mouth_b = true }
+        }
+        out.push(c)
+    }
+    out
 }
 
 priv fn Terrain.chains(t: Terrain) -> Vec<Chain> {
@@ -429,6 +502,11 @@ priv struct Run {
 priv struct Lines {
     line: Vec<Vec<(f32, f32)>> = []
     seen: Vec<Vec<Sample>> = []
+    /// Stations where the survey lifts the road well over the ground: over other roads, rail or a lane, with no water or hollow.
+    raised: Vec<Vec<bool>> = []
+    /// The survey's road height at each station of a way (`NOTHING` where it has none), and whether the line is a whole way.
+    target: Vec<Vec<f32>> = []
+    whole: Vec<bool> = []
     half: Vec<f32> = []
     path: Vec<bool> = []
     mouth_a: Vec<bool> = []
@@ -436,9 +514,38 @@ priv struct Lines {
     runs: Vec<Run> = []
 }
 
-priv fn Terrain.lines(t: Terrain) -> Lines {
+/// Every chord of the survey that is not a tunnel: both ends and the road's height on it.
+priv struct Chords { ax: Vec<f32> = [], az: Vec<f32> = [], bx: Vec<f32> = [], bz: Vec<f32> = [], deck: Vec<f32> = [] }
+
+priv fn Terrain.chords(t: Terrain) -> Chords {
+    let c = Chords {}
+    for i in 0..t.spans {
+        let s = t.span(i)
+        if s.tunnel { continue }
+        c.ax.push(s.a.x); c.az.push(s.a.z); c.bx.push(s.b.x); c.bz.push(s.b.z); c.deck.push(s.deck)
+    }
+    c
+}
+
+/// The survey's road height on the chord nearest a point, within a few metres of it, or `NOTHING`.
+priv fn Chords.at(c: Chords, x: f32, z: f32) -> f32 {
+    let best = NOTHING
+    let near: f32 = 4.0
+    for i in 0..c.ax.len() {
+        if x < be.core.min(c.ax[i], c.bx[i]) - near || x > be.core.max(c.ax[i], c.bx[i]) + near || z < be.core.min(c.az[i], c.bz[i]) - near || z > be.core.max(c.az[i], c.bz[i]) + near { continue }
+        let dx = c.bx[i] - c.ax[i]
+        let dz = c.bz[i] - c.az[i]
+        let len2 = be.core.max(dx * dx + dz * dz, 1.0e-4)
+        let u = be.core.clamp(((x - c.ax[i]) * dx + (z - c.az[i]) * dz) / len2, 0.0, 1.0)
+        let d = hypot(c.ax[i] + dx * u - x, c.az[i] + dz * u - z)
+        if d < near { near = d; best = c.deck[i] }
+    }
+    best
+}
+
+priv fn Terrain.lines(t: Terrain, chains: Vec<Chain>) -> Lines {
     let all = Lines {}
-    let chains = t.twins(t.chains())
+    let chords = t.chords()
     for chain in chains {
         let core = chain.pts.clone()
         let length: f32 = 0.0
@@ -468,11 +575,15 @@ priv fn Terrain.lines(t: Terrain) -> Lines {
         let c1 = std.num.min(c0 + (length / STATION).to_u64() + 1, n)
         for k in c0..c1 { if road_near(t, line[k].0, line[k].1) { road_cells += 1 } }
         let road_share = road_cells.to_f32() / (c1 - c0).to_f32()
-        let path = length < 70.0 && road_share < 0.35 && chain.twin == 0.0
-        let half = if path { 1.4 } else { 5.4 + 0.5 * chain.twin }
+        let by_way = chain.half > 0.0
+        let path = if by_way { chain.half < 3.0 } else { length < 70.0 && road_share < 0.35 && chain.twin == 0.0 }
+        let half = if by_way { chain.half } else if path { 1.4 } else { 7.2 + 0.5 * chain.twin }
+        let target: Vec<f32> = []
+        for k in 0..n { target.push(if by_way { way_y(chain.pts.view_of(), chain.ys.view_of(), line[k].0, line[k].1) } else { NOTHING }) }
         let seen = t.look(line.view_of(), half)
         // Where something is crossed: water, or a hollow deeper than three metres between higher ground within 80 m each way.
         let low: Vec<bool> = []
+        let up: Vec<bool> = []
         let window: u64 = 40
         // Only along the survey's own chords: the road beyond them is there for the ramps.
         let first = std.num.min((lead.len().to_f32() * 1.5).to_u64(), n - 1)
@@ -485,7 +596,15 @@ priv fn Terrain.lines(t: Terrain) -> Lines {
                 if i + j < n { right = be.core.max(right, seen[i + j].smooth) }
             }
             let hollow = be.core.min(left, right) - seen[i].smooth > 4.0
-            low.push(seen[i].water > NOTHING || hollow)
+            let lifted = false
+            if i >= first && i <= last {
+                let d = if by_way { target[i] } else { chords.at(line[i].0, line[i].1) }
+                lifted = d > NOTHING && d > seen[i].ground + 3.0
+                // A deck of the street survey is a structure the whole way along, not only where it is over something.
+                if by_way && !path { lifted = true }
+            }
+            up.push(lifted)
+            low.push(seen[i].water > NOTHING || hollow || lifted)
         }
         // Runs of those, with gaps under thirty metres closed; the road has to be one, or the crossing long.
         let index = all.line.len()
@@ -511,6 +630,9 @@ priv fn Terrain.lines(t: Terrain) -> Lines {
         }
         all.line.push(line)
         all.seen.push(seen)
+        all.raised.push(up)
+        all.target.push(target)
+        all.whole.push(by_way)
         all.half.push(half)
         all.path.push(path)
         all.mouth_a.push(chain.mouth_a)
@@ -578,9 +700,15 @@ priv fn Terrain.design(t: Terrain, all: Lines, run: Run, landmark: bool) -> Opti
         } else if i >= run.lo && i <= run.hi {
             r = be.core.max(r, s.high + 1.0 + depth)
         }
+        // The survey's own height for the road, where it has one: the profile follows it unless something under asks for more.
+        let tg = all.target[run.line][i]
+        if tg > NOTHING { r = be.core.max(r, tg) }
+        // Lifted by the survey over what is not in the ground's way: 4.5 m clear of whatever runs below, and the structure's depth.
+        if all.raised[run.line][i] { r = be.core.max(r, s.ground + CLEAR + depth) }
         // The road runs on between its two ends at their own heights, as it does on a viaduct across a valley.
         let u = (i - from).to_f32() / be.core.max((to - from).to_f32(), 1.0)
-        r = be.core.max(r, be.core.lerp(seen[from].ground, seen[to].ground, u) + 0.5 * depth + 0.1)
+        // (Not toward a tunnel's mouth, which is on a hill: the road climbs to it by its grade, not along a chord.)
+        if !all.mouth_a[run.line] && !all.mouth_b[run.line] { r = be.core.max(r, be.core.lerp(seen[from].ground, seen[to].ground, u) + 0.5 * depth + 0.1) }
         need[i] = r
     }
     // A cable-stayed bridge opens a wider way for boats between its towers.
@@ -590,14 +718,29 @@ priv fn Terrain.design(t: Terrain, all: Lines, run: Run, landmark: bool) -> Opti
             need[i] += 4.5 * be.core.smoothstep(0.24, 0.34, u) * be.core.smoothstep(0.76, 0.66, u)
         }
     }
-    // The least profile that clears all of it and never climbs steeper than the grade, then rounded off at the crests.
-    let high: Vec<f32> = need.clone()
-    for i in 0..n { if need[i] > NOTHING { high[i] = need[i] + MARGIN } }
-    let step = GRADE * STATION
-    for i in 1..n { high[i] = be.core.max(high[i], high[i - 1] - step) }
-    for k in 1..n { let i = n - 1 - k; high[i] = be.core.max(high[i], high[i + 1] - step) }
-    let top = smooth(high.view_of(), 3, 2)
-    for i in from..=to { top[i] = be.core.max(top[i], need[i]) }
+    // The least profile that clears all of it and never climbs steeper than the grade, then rounded off at the crests. If that leaves
+    // an end of the line in the air, with the road still above the ground where the line stops, the grade goes up a step (as a
+    // road to a hill tunnel's mouth does): 6, then 8 and 10 percent.
+    let top: Vec<f32> = []
+    for g in [GRADE, 0.08, 0.10] {
+        let high: Vec<f32> = need.clone()
+        for i in 0..n { if need[i] > NOTHING { high[i] = need[i] + MARGIN } }
+        let step = g * STATION
+        for i in 1..n { high[i] = be.core.max(high[i], high[i - 1] - step) }
+        for k in 1..n { let i = n - 1 - k; high[i] = be.core.max(high[i], high[i + 1] - step) }
+        top = smooth(high.view_of(), 3, 2)
+        for i in from..=to { top[i] = be.core.max(top[i], need[i]) }
+        let loose_a = !all.mouth_a[run.line] && from == 0 && top[0] > seen[0].ground + 1.0
+        let loose_b = !all.mouth_b[run.line] && to == n - 1 && top[n - 1] > seen[n - 1].ground + 1.0
+        if !loose_a && !loose_b { break }
+    }
+    // A road on fill is an embankment only so high: above that the structure carries it, and the fill stops under its ends.
+    let from = from
+    let to = to
+    while from > 0 && top[from] - seen[from].ground > EMBANK { from -= 1 }
+    while to + 1 < n && top[to] - seen[to].ground > EMBANK { to += 1 }
+    length = (to - from).to_f32() * STATION
+    if length > 40.0 { spans = be.core.ceil(length / reach_of(kind, length)).to_u64() }
     // Where the road meets the ground on each side: there the structure ends, and the road is the land's own.
     let e0 = from
     while e0 > 0 && top[e0] > seen[e0].ground + 0.03 { e0 -= 1 }
@@ -648,8 +791,19 @@ priv fn Terrain.design(t: Terrain, all: Lines, run: Run, landmark: bool) -> Opti
 }
 
 /// All the crossings the survey's chords come to, designed.
-pub fn Terrain.solve(t: Terrain) -> Vec<Bridge> {
-    let all = t.lines()
+pub fn Terrain.solve(t: Terrain) -> Vec<Bridge> { t.solve_chains(t.twins(t.chains())) }
+
+/// The bridges for the decks of the street survey, each way designed on its own line at its own surveyed height.
+pub fn Terrain.solve_ways(t: Terrain, ways: [Way]) -> Vec<Bridge> { t.solve_chains(t.way_chains(ways)) }
+
+/// Replaces the bridges with those for these ways, and the land's reach to them.
+pub fn Terrain.use_ways(mut t: Terrain, ways: [Way]) {
+    t.bridges = t.solve_ways(ways)
+    t.index_bridges()
+}
+
+priv fn Terrain.solve_chains(t: Terrain, chains: Vec<Chain>) -> Vec<Bridge> {
+    let all = t.lines(chains)
     // One landmark: the longest crossing of open water.
     let mark = all.runs.len()
     let longest: f32 = 350.0
@@ -727,6 +881,24 @@ priv fn Terrain.fixes(t: Terrain, x: f32, z: f32) -> Vec<Fix> {
         if best < 1.0e8 { out.push(fix) }
     }
     out
+}
+
+/// A road a designed bridge carries, at a point: its surface there, how far along its line (a bridge number too) and to its right, and
+/// whether the point is under the structure itself rather than on an approach.
+@derive(Copy)
+pub struct RoadOn { pub top: f32, pub bridge: u64, pub s: f32, pub d: f32, pub structure: bool }
+
+/// The road of a designed bridge or its approach at x, z, if any is within its width: what a car or a walker is to stand on.
+pub fn Terrain.road_on(t: Terrain, x: f32, z: f32) -> Option<RoadOn> {
+    let best: Option<RoadOn> = .None
+    let near = 1.0e9
+    for f in t.fixes(x, z) {
+        let b = t.bridges[f.bridge]
+        if f.s < 0.0 || f.s > b.length() || be.core.abs(f.d) > b.half || be.core.abs(f.d) >= near { continue }
+        near = be.core.abs(f.d)
+        best = .Some(RoadOn { top: b.top(f.s), bridge: f.bridge, s: f.s, d: f.d, structure: f.s >= b.from.to_f32() * STATION && f.s <= b.to.to_f32() * STATION })
+    }
+    best
 }
 
 /// The height of the fill the road stands on at s along the line and d to its right, or `NOTHING` where there is none.
