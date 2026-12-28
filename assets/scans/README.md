@@ -30,6 +30,16 @@ No palm: Poly Haven has no CC0 palm model (only a palm bark texture), so palms s
 
 ## Wall material atlases
 
-`walls_atlas.pic` (4096 x 2048: eight tiles of 1024, colour, height in alpha) and `walls_atlas_n.pic` (2048 x 1024: eight tiles of 512, normal x and y, roughness, dirt mask), baked by `tools/material/bake.py` from Poly Haven scans, all CC0:
-Painted Plaster Wall (Amal Kumar), Damaged Plaster (Amal Kumar), Brick Wall 001 (Rob Tuytel, Dimitrios Savva), Concrete Block Wall 03 (Charlotte Baglioni),
-Floor Tiles 08 (Rob Tuytel, glaze mottling only), Concrete Wall 007 (Dario Barresi, Charlotte Baglioni, Rico Cilliers), Clay Roof Tiles 02 (Amal Kumar). See tools/material/README.md.
+`walls_atlas.pic` (1536 x 1536: nine tiles of 512 in 3 x 3, colour, height in alpha) and `walls_atlas_n.pic` (768 x 768: nine tiles of 256, normal x and y, roughness, cavity), baked by `tools/material/bake.py` (our own nodes, see tools/material/README.md). About 11 MiB on disk, 15 MiB on the card. One row per scan, all Poly Haven, CC0 (Diffuse, nor_gl, rough, displacement, 1k):
+
+| Scan | Authors | Used for |
+|---|---|---|
+| Poly Haven, "Grey Plaster 03" | Rob Tuytel | stucco, tile 0 (slow blotches taken out, grain kept) |
+| Poly Haven, "Painted Plaster Wall" | Amal Kumar | painted plaster, tile 1 |
+| Poly Haven, "Long White Tiles" | Jenelle van Heerden, Sergej Majboroda | small ceramic tile, tile 2 (glossy, roughness about 0.22) |
+| Poly Haven, "Brick Wall 001" | Rob Tuytel, Dimitrios Savva | exposed brick, tile 3 |
+| Poly Haven, "Concrete Wall 007" | Dario Barresi, Charlotte Baglioni, Rico Cilliers | concrete, tile 4 |
+| Poly Haven, "Granite Tile 04" | Amal Kumar | stone plinth, tile 5 |
+| Poly Haven, "Clay Roof Tiles 02" | Amal Kumar | clay roof, tile 6, graded to the measured colour |
+| Poly Haven, "Painted Metal Shutter" | Dario Barresi, Rico Cilliers, Charlotte Baglioni | metal shutters, frames, tile 7 |
+| Poly Haven, "Brown Planks 03" | Rob Tuytel | wood doors, tile 8 |

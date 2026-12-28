@@ -32,8 +32,7 @@ Roof colour was measured from Casa na Rua Almirante Joao Candido Brasil (Commons
 0.27 to 0.31, 0.26 to 0.30, +-0.05; sunlit roofs are paler than that shaded eave, so the target sits a little above it.
 
 ## Size
-Colour atlas 4096 x 2048 (tiles of 1024, height in alpha): 32 MiB on disk, about 43 MiB on the card with its smaller sizes. Normal, roughness and dirt
-atlas 2048 x 1024 (tiles of 512): 8 MiB, about 11 MiB. 54 MiB of card memory in all, two texture slots (33, 34).
+Colour atlas 1536 x 1536 (nine tiles of 512 in 3 x 3, height in alpha): 9 MiB on disk, about 12 MiB on the card with its smaller sizes. Normal, roughness and cavity atlas 768 x 768 (tiles of 256): 2.3 MiB, about 3 MiB. 15 MiB of card memory in all, two texture slots (33, 34).
 
 ## Use
 `engine/render/facade.blood`: a tile is repeated by hand (`atl_at`, `atl_c`) with the size taken from the unwrapped coordinates and held to
