@@ -85,10 +85,17 @@ priv struct Shared {
     /// Triangles over each level's vertices; level 0's is the full body's.
     indices: Vec<Vec<u32>>
     parts: Vec<Vec<Range>>
-    /// The skin that clothes leave bare but for the head, then the head's, then what's covered: ranges of the same triangles.
+    /// The skin that clothes leave bare, then the head's, then what's covered, by which garments cover it (`groups`): ranges of
+    /// the same triangles. A person draws the covered lots that none of their clothes are over.
     skins: Vec<Vec<Range>>
-    patterns: Vec<Pattern>
-    cloth: Vec<be.render.Rig>
+    groups: Vec<Vec<u16>>
+    covers: Vec<Cover>
+    /// Every cut of clothes that anyone wears, made once: the pattern and the rig of each level.
+    styles: Vec<Style>
+    average: be.human.Shape
+    /// Each level's joints, weights and skin points, to make clothes' rigs from.
+    influence: Vec<(Vec<u32>, Vec<f32>)>
+    level_points: Vec<Vec<be.render.SkinPoint>>
     points: Vec<be.render.SkinPoint>
     palette: be.render.Palette
     face: FaceRegion
@@ -99,8 +106,24 @@ priv struct Shared {
     nothing: be.render.Mesh
 }
 
+/// A cut of clothes made for every level: how to sew it, and the card's weights for it.
+priv struct Style {
+    key: u64
+    patterns: Vec<Pattern>
+    rigs: Vec<be.render.Rig>
+}
+
+/// What can come off: the underwear never does, nor the inner clothes of a child.
+@derive(Copy, Eq)
+pub enum Layer { Under, Inner, Outer }
+
 priv struct Person {
     drapes: Vec<Drape> = []
+    cutting: Cutting
+    style: u64
+    inner: bool
+    outer: bool
+    adult: bool
     look: Street
     hair: Vec<be.render.Mesh>
     neutral: be.human.Shape
@@ -165,15 +188,22 @@ priv fn part_ranges(l: Level) -> Vec<Range> {
     out
 }
 
-/// Puts the skin's triangles in order, bare then head then covered, and says where each lot is.
-priv fn sort_skin(mut indices: Vec<u32>, all: Range, p: Pattern) -> Vec<Range> {
-    let lots: Vec<Vec<u32>> = [[], [], []]
+/// Puts the skin's triangles in order, bare then head then covered, and says where each lot is. Covered triangles are in a lot
+/// for each combination of garments that covers all three of their corners, and that combination is the second answer.
+priv fn sort_skin(mut indices: Vec<u32>, all: Range, cover: Cover) -> (Vec<Range>, Vec<u16>) {
+    let masks: Vec<u16> = []
+    let lots: Vec<Vec<u32>> = [[], []]
     let first = all.first.to_u64()
     for t in 0..all.count.to_u64() / 3 {
         let a = indices[first + t * 3]
         let b = indices[first + t * 3 + 1]
         let c = indices[first + t * 3 + 2]
-        let lot: u64 = if p.under[a.to_u64()] && p.under[b.to_u64()] && p.under[c.to_u64()] { 2 } else if p.head[a.to_u64()] || p.head[b.to_u64()] || p.head[c.to_u64()] { 1 } else { 0 }
+        let m = cover.mask[a.to_u64()] & cover.mask[b.to_u64()] & cover.mask[c.to_u64()]
+        let lot: u64 = if m != 0 {
+            let found: Option<u64> = .None
+            for k in 0..masks.len() { if masks[k] == m { found = .Some(k) } }
+            if found is .Some(k) { k + 2 } else { masks.push(m); lots.push([]); masks.len() + 1 }
+        } else if cover.head[a.to_u64()] || cover.head[b.to_u64()] || cover.head[c.to_u64()] { 1 } else { 0 }
         for i in [a, b, c] { lots[lot].push(i) }
     }
     let out: Vec<Range> = []
@@ -182,7 +212,7 @@ priv fn sort_skin(mut indices: Vec<u32>, all: Range, p: Pattern) -> Vec<Range> {
         out.push(Range { first: at.to_u32(), count: lot.len().to_u32() })
         for i in lot { indices[at] = i; at += 1 }
     }
-    out
+    (out, masks)
 }
 
 /// The clothes' triangles, following the joints that the skin under them does.
@@ -241,20 +271,26 @@ pub fn Crowd.new(body: [u8], levels: [u8], move kit: be.life.Kit, capacity: u32)
     }
     let rigs: Vec<be.render.Rig> = []
     let (joints, weights) = sk.influences([])
-    let patterns: Vec<Pattern> = [cut(m, sk, average, [], idx)]
-    let skins: Vec<Vec<Range>> = [sort_skin(mut idx, full_parts[0], patterns[0])]
+    let covers: Vec<Cover> = [cover(m, sk, average, [])]
+    let (first_skin, first_groups) = sort_skin(mut idx, full_parts[0], covers[0])
+    let skins: Vec<Vec<Range>> = [first_skin]
+    let groups: Vec<Vec<u16>> = [first_groups]
     rigs.push(be.render.Rig.new(idx, joints, weights, points)?)
     let indices: Vec<Vec<u32>> = [idx]
     let parts: Vec<Vec<Range>> = [full_parts]
-    let cloth: Vec<be.render.Rig> = [cloth_rig(patterns[0], joints, weights, points)?]
+    let influence: Vec<(Vec<u32>, Vec<f32>)> = [(joints.clone(), weights.clone())]
+    let level_points: Vec<Vec<be.render.SkinPoint>> = [points.clone()]
     for i in 0..simpler.len() {
-        patterns.push(cut(m, sk, average, simpler[i].keep, simpler[i].indices))
-        skins.push(sort_skin(mut simpler[i].indices, part_ranges(simpler[i])[0], patterns[i + 1]))
+        covers.push(cover(m, sk, average, simpler[i].keep))
+        let (lot, masks) = sort_skin(mut simpler[i].indices, part_ranges(simpler[i])[0], covers[i + 1])
+        skins.push(lot)
+        groups.push(masks)
         let l = simpler[i]
         let own: Vec<be.render.SkinPoint> = []
         for k in l.keep { own.push(points[k.to_u64()]) }
         rigs.push(be.render.Rig.new(l.indices, l.joints, l.weights, own)?)
-        cloth.push(cloth_rig(patterns[i + 1], l.joints, l.weights, own)?)
+        influence.push((l.joints.clone(), l.weights.clone()))
+        level_points.push(own)
         indices.push(l.indices.clone())
         parts.push(part_ranges(l))
     }
@@ -270,7 +306,7 @@ pub fn Crowd.new(body: [u8], levels: [u8], move kit: be.life.Kit, capacity: u32)
     let head_skin = sk.skin_of(m.joint("head") ?? 0) ?? fail CrowdError { why: "missing head joint" }
     let shared = Shared {
         head_skin,
-        m, sk, kit, limits, levels: simpler, rigs, indices, parts, skins, patterns, cloth, points
+        m, sk, kit, limits, levels: simpler, rigs, indices, parts, skins, groups, covers, styles: [], average, influence, level_points, points
         palette: be.render.Palette.new(capacity)?, face, eye_rigs, eye_skin, nothing
     }
     Crowd {
@@ -283,11 +319,12 @@ pub fn Crowd.new(body: [u8], levels: [u8], move kit: be.life.Kit, capacity: u32)
 pub fn Crowd.len(c: Crowd) -> u64 { c.people.len() }
 
 /// Adds someone made from `seed`: the same shape, face, skin and eyes each time, from any machine. Returns their number.
-pub fn Crowd.add(mut c: Crowd, seed: i64, intent: Intent) -> u64 fails { CrowdError } {
+pub fn Crowd.add(mut c: Crowd, seed: i64, intent: Intent) -> u64 needs { be.gfx.Gpu } fails { CrowdError } {
     if c.people.len() >= c.shared.palette.people.to_u64() { fail CrowdError { why: "the crowd is full" } }
+    let look = street(c.shared.m, seed)
+    let style = c.style_for(look.cutting) catch { be.gfx.GpuError { why } => fail CrowdError { why } }
     let s = c.shared
     let random = be.core.Random.seeded(seed)
-    let look = street(s.m, seed)
     let shape = look.person.shape(s.m)
     let wears: Vec<be.render.Material> = []
     for col in look.colours { wears.push(dyed(col, 0.85)) }
@@ -302,6 +339,7 @@ pub fn Crowd.add(mut c: Crowd, seed: i64, intent: Intent) -> u64 fails { CrowdEr
     let people = c.people.len()
     let interval: u64 = 1
     c.people.push(Person {
+        cutting: look.cutting, style, inner: true, outer: look.cutting.coat, adult: look.person.age >= 18
         neutral: shape, normals, now: be.human.Shape { vertices: [], joints: [] }, now_normals: [], has_now: false, writing: 0
         legs: s.kit.lib.leg_ratio(s.m, shape), body, life, gaze: be.ik.LookState.new(), soles: under, eye, skin
         plain: be.render.Material.new(colour, 0.5, 0.0)
@@ -311,6 +349,23 @@ pub fn Crowd.add(mut c: Crowd, seed: i64, intent: Intent) -> u64 fails { CrowdEr
         from: [], to: [], shown: []
     })
     people
+}
+
+/// The clothes of this cut, made for all levels the first time anyone wears them.
+pub fn Crowd.style_for(mut c: Crowd, cutting: Cutting) -> u64 needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let key = cutting.key()
+    for i in 0..c.shared.styles.len() { if c.shared.styles[i].key == key { return i } }
+    let s = c.shared
+    let patterns: Vec<Pattern> = []
+    let rigs: Vec<be.render.Rig> = []
+    for level in 0..LEVELS {
+        let keep: Vec<u32> = if level == 0 { [] } else { s.levels[level - 1].keep.clone() }
+        let pattern = cut(s.m, s.sk, s.average, keep, s.indices[level], cutting)
+        rigs.push(cloth_rig(pattern, s.influence[level].0, s.influence[level].1, s.level_points[level])?)
+        patterns.push(pattern)
+    }
+    c.shared.styles.push(Style { key, patterns, rigs })
+    c.shared.styles.len() - 1
 }
 
 /// Says what someone is doing now.
