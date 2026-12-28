@@ -65,5 +65,6 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | NASA HEASARC BSC5P | 300 brightest stars | [Public-domain catalogue facts](licenses/BSC5P.txt) |
 | OpenStreetMap | The outline of the hospital and what stands round it, in `assets/world` | [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/), © OpenStreetMap contributors |
 | OpenStreetMap | Barra's coast, water and roads in `assets/world/land.*` | © OpenStreetMap contributors, [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
+| OpenStreetMap | Directed roads and commuter routes in `assets/world/traffic.bin` | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
 | Copernicus WorldDEM-30 | Rio's heights, adapted, in `assets/world/land.bin` | [GLO-30 licence](licenses/Copernicus-GLO-30.pdf) and [required notices](docs/LAND.md#sources) |
 | Khronos PBR Neutral | The tone curve in `engine/light` | [Apache 2.0](licenses/Khronos-ToneMapping-Apache-2.0.txt) |

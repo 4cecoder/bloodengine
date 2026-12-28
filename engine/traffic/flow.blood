@@ -1,0 +1,475 @@
+namespace be.traffic
+
+pub const HZ: u64 = 5
+priv const DT: f32 = 0.2
+
+@derive(Copy, std.Json)
+pub struct Driver {
+    pub patience: f32 = 0.5
+    pub caution: f32 = 0.5
+}
+
+@derive(Copy, std.Json)
+pub struct Trip {
+    pub route: u64
+    pub lane: u64 = 0
+    pub along: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub lateral: f32 = 0.0
+    pub driver: Driver = Driver {}
+    pub kind: be.drive.Kind = .Hatch
+    pub parked: bool = false
+    pub broken: bool = false
+    pub urgent: bool = false
+    pub served: bool = false
+}
+
+@derive(Copy, std.Json)
+pub struct Service {
+    pub wait: u64 = 0
+    pub cooldown: u64 = 0
+    pub destination: u64 = 0
+    pub fare: u64 = 0
+    pub shoulder: u64 = 0
+    pub fuel: f32 = 40.0
+    pub metres: f32 = 0.0
+}
+
+@derive(std.Json)
+pub struct Fleet {
+    pub tick: u64 = 0
+    pub trips: Vec<Trip> = []
+    pub jobs: Vec<Service> = []
+    pub cabins: Vec<be.drive.Cabin> = []
+    pub bodies: Vec<Local> = []
+}
+
+@derive(std.Json)
+pub struct Local {
+    pub id: u64
+    pub car: be.drive.Car
+}
+
+pub fn Fleet.save(f: Fleet) -> str { std.json.encode(f) }
+
+pub fn restore(n: Network, data: str) -> Fleet fails { std.json.Bad, BadMap } {
+    let f = std.json.decode<Fleet>(data)?
+    if f.cabins.len()!=f.trips.len() || f.jobs.len()!=f.trips.len() { fail BadMap {} }
+    for t in f.trips {
+        if t.route==0 || t.route>=n.paths.len() || t.lane>=n.edge(t.route).lanes { fail BadMap {} }
+    }
+    let seen = Vec.filled(f.trips.len(),false)
+    for body in f.bodies {
+        if body.id>=f.trips.len() || seen[body.id] || body.car.kind!=f.trips[body.id].kind { fail BadMap {} }
+        seen[body.id] = true
+    }
+    f
+}
+
+pub fn demand(hour: u64) -> u64 {
+    match hour%24 {
+        7 | 8 | 17 | 18 => 100,
+        6 | 9 | 16 | 19 => 72,
+        0 | 1 | 2 | 3 | 4 => 12,
+        _ => 45
+    }
+}
+
+pub fn Fleet.add(mut f: Fleet, n: Network, route: u64, kind: be.drive.Kind, driver: Driver) -> u64 {
+    let id = f.trips.len()
+    f.trips.push(Trip { route, kind, driver, lateral: offset(n.edge(route),0) })
+    f.jobs.push(Service {})
+    f.cabins.push(be.drive.Cabin { occupied: 1 })
+    id
+}
+
+pub fn commuters(n: Network, hour: u64, peak: u64) -> Fleet {
+    let f = Fleet {}
+    let used = Vec.filled(n.points.len(),false)
+    for r in n.trips {
+        if f.trips.len()>=peak*demand(hour)/100 { break }
+        let a = n.edge(r).a
+        if used[a] { continue }
+        used[a] = true
+        let id = f.trips.len()
+        let kind: be.drive.Kind = match id%60 {
+            0 => .Bus, 1 | 2 | 3 => .Taxi, 4 => .Van, 5 => .Pickup,
+            6 => .Ambulance, 7 | 8 => .Moto, _ => if id%2==0 { .Saloon } else { .Hatch }
+        }
+        let h = be.core.hash_end(be.core.hash_word(be.core.HASH_START,id))
+        let driver = Driver { patience: (h%101).to_f32()*0.01, caution: ((h>>10)%101).to_f32()*0.01 }
+        let _ = f.add(n,r,kind,driver)
+        f.trips[id].urgent = kind == .Ambulance && id%300==6
+    }
+    f
+}
+
+// A hailed taxi can take any baked suffix beginning on its current road.
+pub fn Fleet.hail(mut f: Fleet, n: Network, id: u64, destination: u64) -> bool {
+    if id>=f.trips.len() || destination==0 || destination>=n.paths.len() { return false }
+    let t = f.trips[id]
+    if t.kind!=.Taxi || t.speed>0.3 || f.jobs[id].fare!=0 || n.paths[destination].edge!=n.paths[t.route].edge { return false }
+    f.jobs[id].destination = destination
+    f.jobs[id].fare = 600
+    f.jobs[id].wait = 15
+    f.trips[id].route = destination
+    f.trips[id].parked = false
+    true
+}
+
+pub fn Fleet.pay(mut f: Fleet, id: u64, mut cents: u64) -> bool {
+    if id>=f.trips.len() || !f.trips[id].parked { return false }
+    let fare = f.jobs[id].fare
+    if fare==0 || cents<fare { return false }
+    cents -= fare
+    f.jobs[id].destination = 0
+    f.jobs[id].fare = 0
+    f.jobs[id].metres = 0.0
+    true
+}
+
+// Treiber, Hennecke & Helbing (2000), Intelligent Driver Model.
+pub fn idm(driver: Driver, v: f32, limit: f32, gap: f32, leader: f32) -> f32 {
+    let a = 2.35-0.9*driver.patience
+    let headway = 0.95+driver.caution*1.1
+    let desired = 1.8+be.core.max(0.0,v*headway+v*(v-leader)*0.5*be.core.rsqrt(a*2.2))
+    let q = desired/be.core.max(0.1,gap)
+    let r = v/limit
+    be.core.max(-8.0,a*(1.0-r*r*r*r-q*q))
+}
+
+// Kesting, Treiber & Helbing (2007), simplified MOBIL (no credit
+// for acceleration of the follower left behind).
+pub fn mobil(driver: Driver, gain: f32, before: f32, after: f32, right: bool) -> bool {
+    let bias: f32 = if right { 0.32 } else { -0.15 }
+    after > -3.5 && gain+bias+driver.patience*(after-before)>0.24
+}
+
+// Derived signal schedule. Last twelve seconds are for walkers.
+pub fn crossing(node: u64, tick: u64) -> f32 {
+    let phase = (tick+node*17)%360
+    if phase<300 { -1.0 } else { (phase-300).to_f32()/60.0 }
+}
+
+pub fn red(e: Edge, tick: u64) -> bool {
+    let phase = (tick+e.b*17)%360
+    if be.core.abs(e.dx)>be.core.abs(e.dz) { phase>=145 } else { phase<150 || phase>=295 }
+}
+
+pub struct Index {
+    head: Vec<u64>
+    next: Vec<u64>
+    local: Vec<u64>
+    owner: Vec<u64>
+}
+
+pub fn index(n: Network, count: u64) -> Index {
+    Index { head: Vec.filled(n.edges.len(),count), next: Vec.filled(count,count),
+        local: Vec.filled(count,count), owner: Vec.filled(n.points.len(),count) }
+}
+
+priv fn Index.insert(mut ix: Index, n: Network, t: Trip, id: u64) {
+    let edge = n.paths[t.route].edge
+    ix.next[id] = ix.head[edge]
+    ix.head[edge] = id
+}
+
+priv fn length(k: be.drive.Kind) -> f32 {
+    match k { .Bus => 12.0, .Van | .Ambulance => 6.0, .Moto => 2.0, _ => 4.5 }
+}
+
+@derive(Copy)
+priv struct Lead { gap: f32 = 150.0, speed: f32 = 40.0 }
+
+priv fn lead(f: Fleet, ix: Index, n: Network, id: u64, lane: u64) -> Lead {
+    let t = f.trips[id]
+    let r = t.route
+    let dist = -t.along
+    let best = Lead {}
+    let l = lane
+    while r!=0 && dist<best.gap+10.0 {
+        let path = n.paths[r]
+        let e = n.edges[path.edge]
+        l = std.num.min(l,e.lanes-1)
+        let j = ix.head[path.edge]
+        while j<f.trips.len() {
+            let other = f.trips[j]
+            let d = dist+other.along
+            if j!=id && (d>0.0 || (d==0.0 && j<id)) && (other.lane==l || be.core.abs(other.lateral-offset(e,l))<2.0) {
+                let gap = d-0.5*(length(t.kind)+length(other.kind))
+                if gap<best.gap && !(t.urgent && f.jobs[j].shoulder>0 && other.lateral<offset(e,0)-2.2) { best = Lead { gap, speed: other.speed } }
+            }
+            j = ix.next[j]
+        }
+        dist += e.length
+        let stop = dist-0.5*length(t.kind)
+        if e.junction && stop>0.0 && stop<best.gap && (red(e,f.tick) || ix.owner[e.b]<f.trips.len()) {
+            best = Lead { gap: stop, speed: 0.0 }
+        }
+        r = path.tail
+    }
+    best
+}
+
+priv fn change(f: Fleet, ix: Index, n: Network, id: u64, limit: f32, accel: f32) -> u64 {
+    let t = f.trips[id]
+    let e = n.edge(t.route)
+    if e.lanes<2 || f.jobs[id].cooldown>0 || t.along<12.0 || e.length-t.along<12.0 { return t.lane }
+    for lane in 0..e.lanes {
+        if lane+1!=t.lane && t.lane+1!=lane { continue }
+        let ahead = lead(f,ix,n,id,lane)
+        if ahead.gap<3.0 { continue }
+        let gain = idm(t.driver,t.speed,limit,ahead.gap,ahead.speed)-accel
+        let before: f32 = 0.0
+        let after: f32 = 0.0
+        let rear: f32 = 100.0
+        let siren = false
+        let j = ix.head[n.paths[t.route].edge]
+        while j<f.trips.len() {
+            let b = f.trips[j]
+            let d = t.along-b.along
+            if d>=0.0 && j!=id {
+                if b.urgent && d<60.0 { siren = true }
+                if b.lane==lane && d<rear {
+                    rear = d
+                    let gap = d-0.5*(length(b.kind)+length(t.kind))
+                    before = idm(b.driver,b.speed,limit,gap+ahead.gap+length(t.kind),ahead.speed)
+                    after = idm(b.driver,b.speed,limit,gap,t.speed)
+                }
+            }
+            j = ix.next[j]
+        }
+        if siren {
+            if lane<t.lane && after > -3.5 { return lane }
+        } else if mobil(t.driver,gain,before,after,lane<t.lane) { return lane }
+    }
+    t.lane
+}
+
+priv fn target(n: Network, t: Trip, look: f32) -> Point {
+    let r = t.route
+    let d = t.along+look
+    while d>n.edge(r).length && n.paths[r].tail!=0 {
+        d -= n.edge(r).length
+        r = n.paths[r].tail
+    }
+    let e = n.edge(r)
+    n.at(r,d,offset(e,std.num.min(t.lane,e.lanes-1)))
+}
+
+pub fn position(n: Network, t: Trip) -> Point { n.at(t.route,t.along,t.lateral) }
+
+pub fn Fleet.promote(mut f: Fleet, n: Network, id: u64) {
+    for b in f.bodies { if b.id==id { return } }
+    let t = f.trips[id]
+    let e = n.edge(t.route)
+    let p = position(n,t)
+    let cabin = f.cabins[id]
+    if t.urgent { cabin.lights = true; cabin.horn = true }
+    cabin.engine_out = t.broken || cabin.engine_out
+    let car = be.drive.Car { kind: t.kind, fuel:f.jobs[id].fuel, x:p.x, z:p.z, speed:t.speed, yaw:be.core.atan2(e.dx,e.dz),
+        gear: if t.speed>16.0 { 3 } else if t.speed>9.0 { 2 } else { 1 },
+        cabin }
+    f.bodies.push(Local { id, car })
+}
+
+// Caller supplies a shared simulation focus (never the render camera).
+pub fn Fleet.focus(mut f: Fleet, n: Network, p: Point, radius: f32) {
+    let kept: Vec<Local> = []
+    while f.bodies.len()>0 {
+        let b = f.bodies.pop() ?? break
+        let d = be.core.Vec3.new(b.car.x-p.x,0.0,b.car.z-p.z).length()
+        let q = position(n,f.trips[b.id])
+        let err = be.core.abs(q.x-b.car.x)+be.core.abs(q.z-b.car.z)
+        if d<radius+30.0 || err>0.5 || b.car.tipped || b.car.cabin.rack_out || b.car.cabin.occupied!=1 {
+            kept.push(move b)
+        } else {
+            f.cabins[b.id] = b.car.cabin
+            f.jobs[b.id].fuel = b.car.fuel
+            f.trips[b.id].broken = b.car.cabin.engine_out
+        }
+    }
+    while kept.len()>0 { f.bodies.push(kept.pop() ?? break) }
+    for i in 0..f.trips.len() {
+        let q = position(n,f.trips[i])
+        if (q.x-p.x)*(q.x-p.x)+(q.z-p.z)*(q.z-p.z)<radius*radius { f.promote(n,i) }
+    }
+}
+
+priv fn local_step(mut car: be.drive.Car, n: Network, t: Trip, acc: f32, rain: f32, shoulder: u64, controls: [be.drive.Input]) -> f32 {
+    let aim = target(n,t,6.0+0.7*t.speed)
+    let e = n.edge(t.route)
+    if shoulder>0 { aim.x -= 2.7*e.dz; aim.z += 2.7*e.dx }
+    let start_x = car.x
+    let start_z = car.z
+    for k in 0..12u64 {
+        let dx = aim.x-car.x
+        let dz = aim.z-car.z
+        let side = dx*be.core.cos(car.yaw)-dz*be.core.sin(car.yaw)
+        let angle = be.core.atan(2.0*be.drive.spec(t.kind).base*side/be.core.max(1.0,dx*dx+dz*dz))
+        let ai = be.drive.Input { gas: be.core.saturate((acc+0.16)/4.0), brake: be.core.saturate(-acc/10.0), steer: angle/0.55 }
+        car.step(if k<controls.len() { controls[k] } else { ai },be.drive.Surface { mu: 1.04-0.24*rain })
+    }
+    (car.x-start_x)*e.dx+(car.z-start_z)*e.dz
+}
+
+priv fn bus_stop(t: Trip, e: Edge) -> bool {
+    t.kind==.Bus && !t.served && e.avenue && e.length>40.0 && e.b%3==0
+}
+
+priv fn progress(mut t: Trip, n: Network, distance: f32) {
+    t.along = be.core.max(0.0,t.along+distance)
+    while t.along>=n.edge(t.route).length {
+        let next = n.paths[t.route].tail
+        if next==0 {
+            t.parked = true
+            t.speed = 0.0
+            t.along = n.edge(t.route).length
+            t.lateral = offset(n.edge(t.route),0)-3.0
+            return
+        }
+        t.along -= n.edge(t.route).length
+        t.route = next
+        t.lane = std.num.min(t.lane,n.edge(next).lanes-1)
+        t.served = false
+    }
+}
+
+// Five decisions per second. Manual control replaces the policy for one
+// promoted id only. Pass an empty slice for an all-AI step.
+pub fn Fleet.step(mut f: Fleet, n: Network, mut ix: Index, wet: f32, manual: u64, controls: [be.drive.Input]) {
+    f.update(n,mut ix,wet,if controls.is_empty() { f.trips.len() } else { manual },controls)
+}
+
+// For a seat driven at 60 Hz by the host. Read its completed twelve steps
+// back into the lane index without applying a second set of inputs.
+pub fn Fleet.sync(mut f: Fleet, n: Network, mut ix: Index, wet: f32, driven: u64) {
+    f.update(n,mut ix,wet,driven,[])
+}
+
+priv fn Fleet.update(mut f: Fleet, n: Network, mut ix: Index, wet: f32, manual: u64, controls: [be.drive.Input]) {
+    let count = f.trips.len()
+    if manual<count {
+        f.promote(n,manual)
+        f.trips[manual].parked = false
+    }
+    if ix.next.len()!=count { ix = index(n,count) }
+    for h in mut ix.head { h = count }
+    for h in mut ix.owner { h = count }
+    for h in mut ix.local { h = count }
+    for i in 0..f.bodies.len() { ix.local[f.bodies[i].id] = i }
+    for i in 0..count { if !f.trips[i].parked { ix.insert(n,f.trips[i],i) } }
+    let rain = be.core.saturate(wet)
+    for i in 0..count {
+        let t = f.trips[i]
+        if t.parked { continue }
+        let job = f.jobs[i]
+        let e = n.edge(t.route)
+        let limit = e.limit*(1.0-0.26*rain)*(if t.urgent { 1.2 } else { 1.0-0.13*t.driver.caution })
+        let ahead = lead(f,ix,n,i,t.lane)
+        let a = idm(t.driver,t.speed,limit,ahead.gap,ahead.speed)
+        if job.cooldown>0 {
+            job.cooldown -= 1
+            if job.cooldown==10 && i!=manual {
+                f.cabins[i].indicator = 0
+                if ix.local[i]<count { f.bodies[ix.local[i]].car.cabin.indicator = 0 }
+            }
+        }
+        if f.tick%5==i%5 && i!=manual {
+            let lane = change(f,ix,n,i,limit,a)
+            if lane!=t.lane {
+                let signal: i32 = if lane<t.lane { -1 } else { 1 }
+                f.cabins[i].indicator = signal
+                if ix.local[i]<count { f.bodies[ix.local[i]].car.cabin.indicator = signal }
+                t.lane = lane
+                job.cooldown = 25
+                ahead = lead(f,ix,n,i,lane)
+                a = idm(t.driver,t.speed,limit,ahead.gap,ahead.speed)
+            }
+        }
+        // On a single carriageway pull onto the verge until the siren passes.
+        if !t.urgent && e.lanes==1 {
+            let j = ix.head[n.paths[t.route].edge]
+            if job.shoulder>0 { job.shoulder -= 1 }
+            while j<count {
+                let other = f.trips[j]
+                if other.urgent && other.along<t.along && t.along-other.along<65.0 { job.shoulder = 15 }
+                j = ix.next[j]
+            }
+            if job.shoulder>0 { a = -3.0 }
+        }
+        let remaining = e.length-t.along
+        if bus_stop(t,e) {
+            let gap = remaining-8.0
+            a = be.core.min(a,idm(t.driver,t.speed,limit,gap,0.0))
+            if gap<2.5 && t.speed<0.4 { job.wait = 60; t.served = true }
+        }
+        if job.wait>0 || t.broken {
+            a = -7.0
+            if job.wait>0 { job.wait -= 1 }
+        }
+        let speed = be.core.max(0.0,t.speed+a*DT)
+        let distance = be.core.max(0.0,be.core.min(ahead.gap,0.5*DT*(speed+t.speed)))
+        let k = ix.local[i]
+        if k<count {
+            if i!=manual && (t.kind==.Bus || t.kind==.Taxi) { f.bodies[k].car.cabin.open = job.wait>0 && t.speed<0.3 }
+            if i==manual && controls.is_empty() {
+                let p = position(n,t)
+                distance = (f.bodies[k].car.x-p.x)*e.dx+(f.bodies[k].car.z-p.z)*e.dz
+            } else {
+                distance = local_step(mut f.bodies[k].car,n,t,a,rain,job.shoulder,if i==manual { controls } else { controls[0..0] })
+            }
+            speed = be.core.max(0.0,f.bodies[k].car.speed)
+        }
+        t.speed = speed
+        let desired = offset(e,t.lane)-(if job.shoulder>0 { 2.7 } else { 0.0 })
+        t.lateral += be.core.clamp(desired-t.lateral,-0.26,0.26)
+        if distance>=remaining && e.junction { ix.owner[e.b] = i }
+        progress(mut t,n,distance)
+        if i==manual { t.parked = false; t.speed = speed }
+        if k<count && t.parked {
+            let parked = position(n,t)
+            f.bodies[k].car.speed = 0.0
+            f.bodies[k].car.x = parked.x
+            f.bodies[k].car.z = parked.z
+        }
+        if k<count && !t.parked {
+            let edge = n.edge(t.route)
+            let base = n.points[edge.a]
+            let car_x = f.bodies[k].car.x-base.x
+            let car_z = f.bodies[k].car.z-base.z
+            t.along = be.core.clamp(car_x*edge.dx+car_z*edge.dz,0.0,edge.length)
+            let p = n.at(t.route,t.along,0.0)
+            t.lateral = (f.bodies[k].car.x-p.x)*edge.dz-(f.bodies[k].car.z-p.z)*edge.dx
+        }
+        if job.fare>0 {
+            job.metres += be.core.max(distance,0.0)
+            job.fare = 600+(job.metres*0.32).to_u64()
+        }
+        if t.route!=f.trips[i].route || t.parked {
+            let edge = n.paths[f.trips[i].route].edge
+            if ix.head[edge]==i { ix.head[edge] = ix.next[i] }
+            else {
+                let j = ix.head[edge]
+                while ix.next[j]!=i { j = ix.next[j] }
+                ix.next[j] = ix.next[i]
+            }
+            if !t.parked { ix.insert(n,t,i) }
+        }
+        f.jobs[i] = job
+        f.trips[i] = t
+    }
+    f.tick += 1
+}
+
+// One walker per crossing phase. Position is derived from the saved tick.
+pub fn pedestrian(n: Network, edge: u64, tick: u64) -> Option<Point> {
+    let e = n.edges[edge]
+    let phase = crossing(e.b,tick)
+    if !e.junction || phase<0.0 { return .None }
+    let width = 3.3*e.lanes.to_f32()
+    let start = offset(e,0)-2.65
+    let lateral = start+phase*(width+2.0)
+    let p = n.points[e.b]
+    .Some(Point { x:p.x-e.dx+e.dz*lateral, z:p.z-e.dz-e.dx*lateral })
+}

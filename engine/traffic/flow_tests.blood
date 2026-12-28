@@ -1,0 +1,137 @@
+namespace be.traffic
+
+test "Rio commute drives both representations and restores the next decision" {
+    provide { std.sys.Host } {
+        let n = load(std.sys.Fs.read("assets/world/traffic.bin")?)?
+        assert n.points.len()==16442 && n.trips.len()==64053
+        let f = commuters(n,8,2500)
+        assert f.trips.len()==2500
+        let ix = index(n,2500)
+        f.promote(n,2)
+        for _ in 0..35 { f.step(n,mut ix,0.2,0,[]) }
+        assert f.bodies[0].car.speed>0.0
+        let saved = f.save()
+        let g = restore(n,saved)?
+        assert saved==g.save()
+        f.step(n,mut ix,0.5,0,[])
+        g.step(n,mut ix,0.5,0,[])
+        assert f.save()==g.save()
+    }
+}
+
+test "following, merging and right lane bias" {
+    let d = Driver {}
+    assert idm(d,12.0,18.0,6.0,2.0)< -5.0
+    assert idm(d,12.0,18.0,90.0,13.0)>0.0
+    assert !mobil(d,6.0,0.0,-4.0,true)
+    assert mobil(d,0.0,0.0,0.0,true)
+    assert !mobil(d,0.0,0.0,0.0,false)
+}
+
+priv fn straight() -> Network {
+    let e = Edge { a:0,b:1,lanes:1,limit:16.0,length:180.0,dx:0.0,dz:1.0,one:false,avenue:true,junction:false }
+    Network { points:[Point { x:0.0,z:0.0 },Point { x:0.0,z:180.0 }],
+        edges:[e],paths:[Path { edge:0,tail:0 },Path { edge:0,tail:0 }],trips:[1] }
+}
+
+test "a hail, boarding delay, parking and a single fare in cents" {
+    let n = straight()
+    let f = Fleet {}
+    let id = f.add(n,1,.Taxi,Driver {})
+    assert f.hail(n,id,1) && !f.hail(n,id,1)
+    let ix = index(n,1)
+    for _ in 0..14 { f.step(n,mut ix,0.0,0,[]) }
+    assert f.trips[id].along==0.0
+    for _ in 0..180 { f.step(n,mut ix,0.0,0,[]) }
+    assert f.trips[id].parked && f.jobs[id].fare>=657
+    let cents: u64 = 500
+    assert !f.pay(id,mut cents) && cents==500
+    cents = 1000
+    assert f.pay(id,mut cents) && !f.pay(id,mut cents) && cents<=343
+}
+
+test "rain and a stalled car slow the queue, emergency traffic gets past" {
+    let n = straight()
+    let f = Fleet {}
+    let i = f.add(n,1,.Van,Driver {})
+    let j = f.add(n,1,.Ambulance,Driver {})
+    f.trips[i].along = 26.0
+    f.trips[j].urgent = true
+    let ix = index(n,2)
+    for _ in 0..50 { f.step(n,mut ix,0.0,0,[]) }
+    assert f.trips[j].along>f.trips[i].along
+    let dry = Fleet {}
+    let wet = Fleet {}
+    let _ = dry.add(n,1,.Hatch,Driver {})
+    let _ = wet.add(n,1,.Hatch,Driver {})
+    for _ in 0..55 {
+        dry.step(n,mut ix,0.0,0,[])
+        wet.step(n,mut ix,1.0,0,[])
+    }
+    assert wet.trips[0].speed<dry.trips[0].speed
+    dry.trips[0].broken = true
+    for _ in 0..20 { dry.step(n,mut ix,0.0,0,[]) }
+    assert dry.trips[0].speed==0.0
+    assert demand(8)>demand(2)
+}
+
+test "pedestrian occupies the crossing only on red, bus dwells by the curb" {
+    let n = straight()
+    n.edges[0].junction = true
+    let p = pedestrian(n,0,290)
+    assert p.is_some() && red(n.edges[0],290) && pedestrian(n,0,200).is_none()
+    n.edges[0].junction = false
+    n.edges[0].b = 0
+    let f = Fleet {}
+    let i = f.add(n,1,.Bus,Driver {})
+    let ix = index(n,1)
+    for _ in 0..250 {
+        f.step(n,mut ix,0.0,0,[])
+        if f.jobs[i].wait>0 { break }
+    }
+    assert f.jobs[i].wait>50 && f.trips[i].along>165.0
+    for _ in 0..120 { f.step(n,mut ix,0.0,0,[]) }
+    assert f.trips[i].parked
+}
+
+test "a manual input uses the same body, promotion retains position and fuel" {
+    let n = straight()
+    let f = Fleet {}
+    let i = f.add(n,1,.Hatch,Driver {})
+    let ix = index(n,1)
+    f.focus(n,n.points[0],10.0)
+    let u = Vec.filled(12,be.drive.Input { gas:1.0 })
+    for _ in 0..10 { f.step(n,mut ix,0.0,i,u) }
+    let z = f.bodies[0].car.z
+    let fuel = f.bodies[0].car.fuel
+    assert z>4.0 && f.bodies[0].car.x<0.0 && fuel<40.0
+    f.focus(n,n.points[1],10.0)
+    assert f.bodies.len()==0
+    f.promote(n,i)
+    assert f.bodies[0].car.z==z && f.bodies[0].car.fuel==fuel
+}
+
+test "the host can step a seated driver on terrain without doubling travel" {
+    let n = straight()
+    let f = Fleet {}
+    let i = f.add(n,1,.Hatch,Driver {})
+    f.promote(n,i)
+    let ix = index(n,1)
+    for _ in 0..12 { f.bodies[0].car.step(be.drive.Input { gas:1.0 },be.drive.Surface {}) }
+    let z = f.bodies[0].car.z
+    f.sync(n,mut ix,0.0,i)
+    assert z>0.0 && f.trips[i].along==z && f.bodies[0].car.z==z
+}
+
+test "a red phase holds traffic and an opening releases it" {
+    let n = straight()
+    n.edges[0].junction = true
+    let f = Fleet {}
+    let i = f.add(n,1,.Hatch,Driver {})
+    f.trips[i].along = 170.0
+    let ix = index(n,1)
+    for _ in 0..105 { f.step(n,mut ix,0.0,0,[]) }
+    assert !f.trips[i].parked && f.trips[i].speed<0.1
+    for _ in 0..60 { f.step(n,mut ix,0.0,0,[]) }
+    assert f.trips[i].parked
+}

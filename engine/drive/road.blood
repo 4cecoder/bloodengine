@@ -1,0 +1,224 @@
+namespace be.drive
+
+pub const DT: f32 = 1.0 / 60.0
+
+@derive(Copy)
+pub struct Input {
+    pub gas: f32 = 0.0
+    pub brake: f32 = 0.0
+    pub steer: f32 = 0.0
+    pub clutch: f32 = 1.0
+    pub manual: bool = false
+    pub handbrake: bool = false
+    pub abs_on: bool = true
+}
+
+@derive(Copy)
+pub struct Surface {
+    pub mu: f32 = 1.04
+    pub grade: f32 = 0.0
+    pub bank: f32 = 0.0
+    pub rolling: f32 = 0.012
+}
+
+@derive(Copy, std.Json)
+pub struct Wheel {
+    pub angle: f32 = 0.0
+    pub travel: f32 = 0.0
+    pub load: f32 = 0.0
+    pub slip: f32 = 0.0
+    pub lateral: f32 = 0.0
+    pub pressure: f32 = 0.0
+}
+
+@derive(std.Json)
+pub struct Car {
+    pub kind: Kind = .Hatch
+    pub cabin: Cabin = Cabin {}
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub yaw: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub side: f32 = 0.0
+    pub spin: f32 = 0.0
+    pub steer: f32 = 0.0
+    pub pedal: f32 = 0.0
+    pub gear: i32 = 1
+    pub rpm: f32 = 850.0
+    pub shift: f32 = 0.0
+    pub fuel: f32 = 40.0
+    pub roll: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub sway: f32 = 0.0
+    pub nod: f32 = 0.0
+    pub ax: f32 = 0.0
+    pub az: f32 = 0.0
+    pub tipped: bool = false
+    pub fl: Wheel = Wheel {}
+    pub fr: Wheel = Wheel {}
+    pub rl: Wheel = Wheel {}
+    pub rr: Wheel = Wheel {}
+}
+
+fn approach(a: f32, target: f32, limit: f32) -> f32 {
+    a + be.core.clamp(target - a,-limit,limit)
+}
+
+pub fn Car.keys(mut c: Car, turn: f32, pedal: f32) -> Input {
+    let v = be.core.abs(c.speed)
+    let angle = be.core.atan(spec(c.kind).base * 7.5 / (v*v + 1.0))
+    c.pedal = approach(c.pedal, if pedal < 0.0 { 1.0 } else { 0.0 }, 0.08)
+    Input { steer: turn * be.core.min(1.0,angle/0.55), gas: be.core.saturate(pedal), brake: c.pedal }
+}
+
+priv fn gearing(g: i32) -> f32 {
+    match g {
+        -1 => -42.0, 0 => 0.0, 1 => 46.0, 2 => 26.0, 3 => 17.0, 4 => 12.6, _ => 10.0
+    }
+}
+
+priv fn thrust(mut c: Car, s: Spec, u: Input) -> f32 {
+    if c.cabin.engine_out || c.fuel <= 0.0 { return 0.0 }
+    let v = be.core.abs(c.speed)
+    if c.kind == .Bike || c.kind == .Board { return u.gas * be.core.min(s.torque*4.0,s.kw*1000.0/be.core.max(v,1.0)) }
+    // Overall ratio per metre of rolling radius. Scale for diesel and bike redlines.
+    let scale = s.kw/s.torque/0.4
+    let ratio = gearing(c.gear)*scale
+    let locked = be.core.abs(ratio)*v*9.5493
+    let gas = be.core.saturate(u.gas)
+    c.rpm = be.core.max((850.0 + 1150.0*gas)*scale,locked)
+    c.shift = be.core.max(0.0,c.shift-DT)
+    if !u.manual && c.gear > 0 && c.shift == 0.0 {
+        if locked > (3700.0+1800.0*gas)*scale && c.gear < 5 { c.gear += 1; c.shift = 0.22 }
+        else if locked < 1650.0*scale && c.gear > 1 { c.gear -= 1; c.shift = 0.18 }
+    }
+    if c.shift > 0.0 || c.rpm > 6350.0*scale { return 0.0 }
+    let torque = be.core.min(s.torque*be.core.min(1.0,0.45+c.rpm/(3400.0*scale)),9549.3*s.kw/c.rpm)
+    let clutch = be.core.saturate(u.clutch)*be.core.min(1.0,0.64+v*0.075)
+    let force = torque*gas*ratio*0.9*clutch
+    c.fuel = be.core.max(0.0,c.fuel-DT*(0.00024+be.core.abs(force)*v/8500000.0))
+    force
+}
+
+// Fiala brush (1954), radial combined slip. The quasi-static wheel
+// inverts the adhering branch for a requested longitudinal force.
+priv fn patch(mut w: Wheel, load: f32, drive: f32, brake: f32, v: f32, side: f32, mu: f32, abs_on: bool) -> (f32,f32) {
+    w.load = load
+    let cap = load*mu
+    if cap < 0.01 { w.slip = 0.0; w.lateral = 0.0; return (0.0,0.0) }
+    let speed = be.core.abs(v)
+    let release = abs_on && speed > 1.5 && be.core.abs(w.slip) > 0.161
+    w.pressure = approach(w.pressure,if release { 0.0 } else { brake },if release { 0.07 } else { 0.15 })
+    let demand = (drive - be.core.sign(v)*w.pressure*load*1.32)/cap
+    let target = be.core.min(1.0,be.core.abs(demand))
+    let q = target*0.33333334
+    for _ in 0..4 {
+        let a = 1.0-q
+        q += (target-1.0+a*a*a)/(3.0*a*a+0.001)
+    }
+    let relax = be.core.min(1.0,DT*be.core.max(speed,5.0)/0.28)
+    let lock = if abs_on && speed>1.5 && brake>0.0 && target>=0.99 { 0.17 } else if be.core.abs(demand)>1.05 { 0.65 } else { q*0.2 }
+    w.slip += (be.core.sign(demand)*lock-w.slip)*relax
+    w.lateral += (side/be.core.max(speed,3.0)-w.lateral)*relax
+    let x = w.slip*5.0
+    let y = -w.lateral*4.0
+    let r = be.core.Vec3.new(x,y,0.0).length()
+    let factor = if r < 1.0 { 3.0-3.0*r+r*r } else { 1.0/r }
+    let sliding = 1.0-0.23*be.core.saturate((r-1.0)*0.55)
+    (x*factor*cap*sliding,y*factor*cap*sliding)
+}
+
+pub fn Car.step(mut c: Car, u: Input, ground: Surface) {
+    let s = spec(c.kind)
+    if c.tipped { c.speed = approach(c.speed,0.0,DT*6.0); c.side = 0.0; c.spin = 0.0; c.advance(); return }
+    let v = be.core.abs(c.speed)
+    let two = s.track < 0.3
+    let track = be.core.max(1.0,s.track)
+    let drive = thrust(mut c,s,u)
+    c.cabin.brake_lights = u.brake>0.03
+    c.cabin.reverse_lights = c.gear<0
+    let brake = if c.cabin.brakes_out { 0.0 } else { be.core.saturate(u.brake) }
+    if !c.cabin.rack_out {
+        let align = be.core.clamp(c.ax*0.0015,-0.02,0.02)
+        c.steer = approach(c.steer,0.55*be.core.clamp(u.steer,-1.0,1.0)-align,DT*1.6)
+    }
+    // Angular spring and damper rates per unit inertia. Bar twists with roll alone.
+    let bar: f32 = 38.0
+    let roll = (81.0+bar)*c.roll+13.0*c.sway
+    let pitch = 95.0*c.pitch+12.0*c.nod
+    c.sway += DT*(c.ax*s.cg/(track*track*0.22)-roll)
+    c.nod += DT*(c.az*s.cg/(s.base*s.base*0.15)-pitch)
+    c.roll += DT*c.sway
+    c.pitch += DT*c.nod
+    if two { c.roll = -be.core.atan(c.ax/9.81); c.sway = 0.0; c.pitch = 0.0; c.nod = 0.0 }
+    let transfer = if two { 0.0 } else { roll*track*0.11 }
+    if be.core.abs(transfer)>2.4525 && be.core.abs(c.roll)>0.085 {
+        c.tipped = true
+        c.roll = be.core.sign(c.roll)*1.5707963
+        return
+    }
+    let fx: f32 = 0.0
+    let fz: f32 = 0.0
+    let moment: f32 = 0.0
+    let wheels = [c.fl,c.fr,c.rl,c.rr]
+    for i in 0..4u64 {
+        let front = i < 2
+        let side: f32 = if i%2 == 0 { -1.0 } else { 1.0 }
+        let end: f32 = if front { 1.0 } else { -1.0 }
+        let z = s.base*end*0.5
+        let x = if two { 0.0 } else { side*track*0.5 }
+        let axle = 2.4525-end*pitch*s.base*0.075
+        let load = s.mass*be.core.max(0.0,axle-side*transfer)
+        // Open differential delivers equal torque limited by the lighter wheel.
+        let share = if front { s.front } else { 1.0-s.front }
+        let flat = c.cabin.flats & (1u64 << i) != 0
+        let axle_flat = c.cabin.flats & (if front { 3u64 } else { 12u64 }) != 0
+        let grip = ground.mu*(if flat { 0.31 } else { 1.0 })
+        let limit = ground.mu*(if axle_flat { 0.31 } else { 1.0 })*s.mass*be.core.max(0.0,axle-be.core.abs(transfer))
+        let force = be.core.clamp(drive*share*0.5,-limit,limit)
+        let angle = if front { c.steer } else { 0.0 }
+        let sn = be.core.sin(angle)
+        let cs = be.core.cos(angle)
+        let along = c.speed-x*c.spin
+        let across = c.side+z*c.spin
+        let parking = u.handbrake && !front
+        let longitudinal = along*cs+across*sn
+        let drag = if flat { 0.115*load*be.core.sign(longitudinal) } else { 0.0 }
+        let (a,b) = patch(mut wheels[i],load,force-drag,if parking { 1.0 } else { brake },
+            longitudinal,across*cs-along*sn,grip,u.abs_on && !parking)
+        let radius = be.core.clamp(s.base*0.119,0.05,0.51)*(if flat { 0.72 } else { 1.0 })
+        let omega = (longitudinal+be.core.abs(longitudinal)*wheels[i].slip)/radius
+        wheels[i].angle += DT*omega
+        wheels[i].angle -= be.core.TAU*be.core.floor(wheels[i].angle/be.core.TAU)
+        wheels[i].travel = if two { 0.0 } else { be.core.clamp(-x*c.roll-z*c.pitch,-0.14,0.14) }
+        let lateral = b*cs+a*sn
+        let forward = a*cs-b*sn
+        fx += lateral
+        fz += forward
+        moment += z*lateral-x*forward
+    }
+    c.ax = fx/s.mass - 9.81*ground.bank
+    c.az = (fz-0.612*s.drag*v*c.speed)/s.mass - 9.81*ground.grade
+    c.spin += DT*moment/(s.mass*(s.base*s.base+track*track)*0.21)
+    c.side += DT*(c.ax-c.spin*c.speed)
+    c.speed = approach(c.speed+DT*(c.az+c.spin*c.side),0.0,DT*9.81*ground.rolling)
+    if v < 0.24 && drive == 0.0 && be.core.abs(ground.grade)+be.core.abs(ground.bank) < ground.mu*be.core.max(brake,if u.handbrake { 0.45 } else { 0.0 })+ground.rolling {
+        c.speed = 0.0
+        c.side = 0.0
+        c.spin = 0.0
+        c.ax = 0.0
+        c.az = 0.0
+        for w in mut wheels { w.slip = 0.0; w.lateral = 0.0 }
+    }
+    c.fl = wheels[0]; c.fr = wheels[1]; c.rl = wheels[2]; c.rr = wheels[3]
+    c.advance()
+}
+
+priv fn Car.advance(mut c: Car) {
+    c.yaw += c.spin*DT
+    let sn = be.core.sin(c.yaw)
+    let cs = be.core.cos(c.yaw)
+    c.x += DT*(sn*c.speed+cs*c.side)
+    c.z += DT*(cs*c.speed-sn*c.side)
+}

@@ -1,0 +1,79 @@
+namespace be.drive
+
+pub fn surface(kind: be.land.Ground, wet: f32, depth: f32, speed: f32) -> Surface {
+    let road = kind == .Road
+    let grip: f32 = match kind {
+        .Road => 1.04, .Sand => 0.46, .Wet => 0.3, .Grass | .Forest => 0.58, _ => 0.72
+    }
+    let lift = be.core.saturate((be.core.abs(speed)-19.0)/10.0)*be.core.saturate(depth/0.006)
+    let loss: f32 = if road { 0.24 } else { 0.42 }
+    Surface { mu: grip*(1.0-loss*be.core.saturate(wet))*(1.0-0.9*lift),
+        rolling: if road { 0.012 } else if kind == .Sand { 0.13 } else { 0.045 } }
+}
+
+// Cache on the weather grid. Time is in local days.
+pub fn conditions(t: be.land.Terrain, c: Car, seed: u64, day: f64) -> Surface {
+    let air = be.weather.sample(seed,day,c.x.to_f64(),c.z.to_f64())
+    let wet = be.weather.wetness(seed,day,c.x.to_f64(),c.z.to_f64())
+    surface(t.ground(c.x,c.z),wet.to_f32(),t.flood(c.x,c.z,air.rain.to_f32()),c.speed)
+}
+
+pub fn Car.on_land(mut c: Car, t: be.land.Terrain, u: Input, surface_: Surface) {
+    let g = surface_
+    let n = t.normal(c.x,c.z)
+    let sn = be.core.sin(c.yaw)
+    let cs = be.core.cos(c.yaw)
+    g.grade = -n.x*sn-n.z*cs
+    g.bank = -n.x*cs+n.z*sn
+    let before = pose(c)
+    c.step(u,g)
+    c.y = t.height(c.x,c.z)
+    let rise = c.y-t.height(before.x,before.z)
+    if rise > 0.24+0.45*be.core.abs(before.speed)*DT { c.crash(before) }
+}
+
+priv fn Car.crash(mut c: Car, old: Pose) {
+    c.x = old.x; c.y = old.y; c.z = old.z; c.yaw = old.yaw
+    c.cabin.impact(be.core.abs(old.speed)+be.core.abs(old.side))
+    c.speed = 0.0; c.side = 0.0; c.spin = 0.0
+}
+
+// Ground keeps its grid private. Sweep a perimeter of overlapping walking
+// probes through that same grid so ramps, shut doors and steps agree.
+pub fn Car.in_place(mut c: Car, g: be.place.Ground, more: [be.place.Block], u: Input, surface_: Surface) {
+    let s = spec(c.kind)
+    let old = pose(c)
+    let half = s.base*0.76
+    let wide = be.core.max(0.0,s.track*0.58-0.24)
+    let nx = (wide*5.0).to_u64()+1
+    let nz = (half*5.0).to_u64()+1
+    let sn = be.core.sin(c.yaw)
+    let cs = be.core.cos(c.yaw)
+    let gr = surface_
+    let origin = be.core.Vec3.new(c.x,c.y,c.z)
+    let front = be.core.Vec3.new(sn,0.0,cs)
+    let back = g.walk(be.place.Body { at: origin.sub(front.scale(0.5)), falling: 0.0 },be.core.Vec3.ZERO,more,0.1)
+    let nose = g.walk(be.place.Body { at: origin.add(front.scale(0.5)), falling: 0.0 },be.core.Vec3.ZERO,more,0.1)
+    gr.grade = nose.at.y-back.at.y
+    c.step(u,gr)
+    let height = g.walk(be.place.Body { at: origin, falling: 0.0 },be.core.Vec3.new(c.x-old.x,0.0,c.z-old.z),more,DT)
+    c.y = height.at.y
+    for i in 0..=nx {
+        for j in 0..=nz {
+            if i>0 && i<nx && j>0 && j<nz { continue }
+            let x = wide*(2.0*i.to_f32()/nx.to_f32()-1.0)
+            let z = half*(2.0*j.to_f32()/nz.to_f32()-1.0)
+            let start = origin.add(be.core.Vec3.new(cs*x+sn*z,gr.grade*z,cs*z-sn*x))
+            let target = be.core.Vec3.new(c.x+be.core.cos(c.yaw)*x+be.core.sin(c.yaw)*z,start.y,c.z+be.core.cos(c.yaw)*z-be.core.sin(c.yaw)*x)
+            let hit = g.walk(be.place.Body { at: start, falling: 0.0, tall: s.cg*2.5 },target.sub(start),more,DT)
+            if be.core.abs(hit.at.x-target.x)+be.core.abs(hit.at.z-target.z)>0.003 { c.crash(old); return }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Pose { x: f32, y: f32, z: f32, yaw: f32, speed: f32, side: f32 }
+
+priv fn pose(c: Car) -> Pose {
+    Pose { x: c.x, y: c.y, z: c.z, yaw: c.yaw, speed: c.speed, side: c.side }
+}

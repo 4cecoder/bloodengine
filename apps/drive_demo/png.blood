@@ -1,0 +1,79 @@
+/// A PNG writer with no compression (stored deflate blocks): small code, big files, enough for pictures to look at.
+namespace drive_demo
+
+priv fn crc_table() -> Vec<u32> {
+    let t: Vec<u32> = []
+    for n in 0..256 {
+        let c = n.to_u32()
+        for _ in 0..8 { c = if (c & 1) != 0 { 0xedb88320 ^ (c >> 1) } else { c >> 1 } }
+        t.push(c)
+    }
+    t
+}
+
+pub fn crc32(table: Vec<u32>, bytes: [u8]) -> u32 {
+    let c: u32 = 0xffffffff
+    for b in bytes { c = table[((c ^ b.to_u32()) & 0xff).to_u64()] ^ (c >> 8) }
+    c ^ 0xffffffff
+}
+
+pub fn adler32(bytes: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for x in bytes {
+        a = (a + x.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+priv fn be32(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+}
+
+priv fn chunk(mut out: Vec<u8>, table: Vec<u32>, kind: [u8], data: [u8]) {
+    be32(mut out, data.len().to_u32())
+    let body: Vec<u8> = []
+    for k in kind { body.push(k) }
+    for d in data { body.push(d) }
+    for b in body { out.push(b) }
+    be32(mut out, crc32(table, body))
+}
+
+/// `rgba` is width * height * 4 bytes, top row first.
+pub fn encode(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    let table = crc_table()
+    let raw: Vec<u8> = []
+    let stride = width.to_u64() * 4
+    for y in 0..height.to_u64() {
+        raw.push(0)
+        for i in 0..stride { raw.push(rgba[y * stride + i]) }
+    }
+    let z: Vec<u8> = [0x78, 0x01]
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n {
+        let len = if n - at > 65535 { 65535 } else { n - at }
+        z.push(if at + len == n { 1 } else { 0 })
+        z.push((len & 0xff).to_u8())
+        z.push(((len >> 8) & 0xff).to_u8())
+        z.push((~len & 0xff).to_u8())
+        z.push(((~len >> 8) & 0xff).to_u8())
+        for i in 0..len { z.push(raw[at + i]) }
+        at += len
+    }
+    be32(mut z, adler32(raw))
+    let out: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    let head: Vec<u8> = []
+    be32(mut head, width)
+    be32(mut head, height)
+    let tail: [u8; 5] = [8, 6, 0, 0, 0]
+    for b in tail { head.push(b) }
+    chunk(mut out, table, b"IHDR", head)
+    chunk(mut out, table, b"IDAT", z)
+    chunk(mut out, table, b"IEND", [])
+    out
+}
