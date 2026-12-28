@@ -1,0 +1,251 @@
+namespace be.props
+
+pub const NONE: u64 = 0xffffffff
+pub const DT: f32 = 1.0/60.0
+const UP: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+
+pub struct Item {
+    pub name: str
+    pub kind: Kind
+    pub spec: Spec
+    pub at: be.core.Vec3
+    pub q: be.core.Quat
+    pub v: be.core.Vec3 = be.core.Vec3.ZERO
+    pub spin: be.core.Vec3 = be.core.Vec3.ZERO
+    pub broken: bool = false
+    pub awake: bool = false
+    anchor: be.core.Vec3 = be.core.Vec3.ZERO
+    slot: u64 = NONE
+    sent: bool = false
+    next: u64 = NONE
+}
+
+pub struct Room {
+    pub items: Vec<Item> = []
+    pub held: u64 = NONE
+    pub tick: u64 = 0
+    pub events: Vec<Event> = []
+    solver: be.physics.World
+    live: Vec<u64> = []
+    loaded: Vec<u64> = []
+    heads: Vec<u64>
+    changed: Vec<u64> = []
+    received: bool = false
+    dirty: bool = false
+}
+
+pub fn Room.new() -> Room {
+    Room { solver: be.physics.World.new(be.physics.WorldDef {}), heads: Vec.filled(8192,NONE) }
+}
+
+priv fn bucket(x: f32,z: f32) -> u64 {
+    let a = (be.core.floor(x/4.0)+65536.0).to_u64()
+    let b = (be.core.floor(z/4.0)+65536.0).to_u64()
+    be.core.hash_end(be.core.hash_word(a,b))%8192
+}
+
+fn Room.insert(mut r: Room, id: u64) {
+    let at = r.items[id].at
+    let key = bucket(at.x,at.z)
+    r.items[id].next = r.heads[key]
+    r.heads[key] = id
+}
+
+fn Room.unlink(mut r: Room, id: u64) {
+    let p = r.items[id].at
+    let key = bucket(p.x,p.z)
+    let i = r.heads[key]
+    let prev = NONE
+    while i != NONE {
+        if i == id {
+            if prev == NONE { r.heads[key] = r.items[i].next } else { r.items[prev].next = r.items[i].next }
+            r.items[i].next = NONE
+            return
+        }
+        prev = i
+        i = r.items[i].next
+    }
+}
+
+pub fn Room.near(r: Room, p: be.core.Vec3, reach: f32) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let span = (reach/4.0).ceil().to_u64()
+    for x in 0..2*span+1 {
+        for z in 0..2*span+1 {
+            let key = bucket(p.x+4.0*(x.to_f32()-span.to_f32()),p.z+4.0*(z.to_f32()-span.to_f32()))
+            let i = r.heads[key]
+            while i != NONE {
+                if r.items[i].at.sub(p).lengthsq() <= reach*reach {
+                    let seen = for j in ids { if j == i { break true } } else { false }
+                    if !seen { ids.push(i) }
+                }
+                i = r.items[i].next
+            }
+        }
+    }
+    ids
+}
+
+pub fn Room.add(mut r: Room, name: str, k: Kind, foot: be.core.Vec3, turn: f32) -> u64 {
+    let s = shape(k)
+    let id = r.items.len()
+    r.items.push(Item { name: name.clone(), kind:k, spec:s, at:foot.add(UP.scale(s.size.y*0.5)), q:be.core.Quat.axis_angle(UP,-turn) })
+    r.insert(id)
+    r.dirty = true
+    id
+}
+
+fn Room.mark(mut r: Room,id: u64) {
+    if !r.items[id].sent { r.items[id].sent = true; r.changed.push(id) }
+}
+
+fn Room.wake(mut r: Room,id: u64) {
+    r.mark(id)
+    if !r.items[id].awake { r.items[id].awake = true; r.live.push(id) }
+    r.dirty = true
+}
+
+pub fn Room.push(mut r: Room,id: u64, impulse: be.core.Vec3) {
+    if id >= r.items.len() || r.items[id].broken || r.held == id { return }
+    let dv = impulse.scale(1.0/r.items[id].spec.mass())
+    r.items[id].v = r.items[id].v.add(dv.scale(be.core.min(1.0,15.0/be.core.max(0.001,dv.length()))))
+    r.wake(id)
+}
+
+pub fn Room.lift(mut r: Room,id: u64) -> bool {
+    if r.held != NONE || id >= r.items.len() || r.items[id].broken || r.items[id].spec.mass() > 18.0 || r.items[id].spec.wheels { return false }
+    r.mark(id)
+    r.held = id
+    r.unlink(id)
+    r.items[id].awake = false
+    r.items[id].v = be.core.Vec3.ZERO
+    r.items[id].spin = be.core.Vec3.ZERO
+    let left: Vec<u64> = []
+    for i in r.live { if i != id { left.push(i) } }
+    r.live = left
+    r.dirty = true
+    // A stack supported by the lifted body must wake even when the hand is the only moving thing.
+    let p = r.items[id].at
+    for i in r.near(p,1.5) {
+        let d = r.items[i].at.sub(p)
+        let extent = r.items[i].spec.size.add(r.items[id].spec.size).scale(0.5)
+        if d.y > 0.0 && d.y < extent.y+0.05 && be.core.abs(d.x)<extent.x && be.core.abs(d.z)<extent.z { r.wake(i) }
+    }
+    true
+}
+
+pub fn Room.carry(mut r: Room, at: be.core.Vec3) {
+    if r.held != NONE { r.items[r.held].at = at }
+}
+
+pub fn Room.drop(mut r: Room, velocity: be.core.Vec3) {
+    let id = r.held
+    if id == NONE { return }
+    r.held = NONE
+    r.items[id].v = velocity
+    r.insert(id)
+    r.wake(id)
+}
+
+fn material(s: be.place.Stuff) -> u64 {
+    for i in 0..be.place.STUFFS.len() { if be.place.STUFFS[i] == s { return i } }
+    0
+}
+
+priv fn configure(mut w: be.physics.World) {
+    w.materials = be.place.STUFFS.len()+1
+    for i in 0..w.materials { for j in 0..w.materials {
+        let a = be.place.STUFFS[i%be.place.STUFFS.len()]
+        let b = be.place.STUFFS[j%be.place.STUFFS.len()]
+        let pair = be.place.contact(a,b)
+        // A free caster rolls along the force, with much lower resistance than a skid.
+        w.pairs.push(if i == w.materials-1 || j == w.materials-1 { (0.022,0.03) } else { (pair.friction,pair.bounce) })
+    } }
+}
+
+priv fn Room.load(mut r: Room, id: u64) {
+    if r.items[id].slot != NONE { return }
+    let k = r.items[id].kind
+    let s = r.items[id].spec
+    let at = r.items[id].at
+    let body = r.solver.create_body(be.physics.BodyDef { kind: be.physics.BODY_DYNAMIC, position:at, rotation:r.items[id].q, linear_velocity:r.items[id].v, angular_velocity:r.items[id].spin, angular_damping:0.8, linear_damping:0.06, lock_flags:if s.wheels { be.physics.LOCK_ANGULAR_X | be.physics.LOCK_ANGULAR_Z } else { 0 } })
+    let h = s.size.scale(0.5)
+    let density = be.place.properties(s.stuff).density*s.fill
+    if k == .Ball {
+        let _ = r.solver.add_sphere(body,be.physics.ShapeDef { density:density*6.0/be.core.PI,rolling_resistance:0.025 },be.physics.Sphere { radius:h.x })
+    } else {
+        let _ = r.solver.add_hull(body,be.physics.ShapeDef { density },be.physics.Hull.box(h.x,h.y,h.z))
+    }
+    r.solver.surface.push(if s.wheels { be.place.STUFFS.len() } else { material(s.stuff) })
+    r.items[id].slot = body
+    r.items[id].anchor = at
+    r.loaded.push(id)
+    if !r.items[id].awake { r.solver.set_awake(body,false) }
+}
+
+priv fn Room.rebuild(mut r: Room, g: be.place.Ground) {
+    for i in r.loaded { r.items[i].slot = NONE }
+    r.loaded = []
+    r.solver = be.physics.World.new(be.physics.WorldDef { gravity:UP.scale(-9.81) })
+    configure(mut r.solver)
+    let blocks: Vec<be.place.Block> = []
+    for n in 0..r.live.len() {
+        let id = r.live[n]
+        let p = r.items[id].at
+        r.load(id)
+        for i in r.near(p,4.0) { r.load(i) }
+        let floor_here = false
+        for b in g.nearby(p,4.0) {
+            if b.at.y > p.y+3.0 || b.top(p) < p.y-4.0 || b.size.x < 0.005 || b.size.y < 0.005 || b.size.z < 0.005 { continue }
+            if b.top(p) <= p.y+0.02 && b.holds(be.core.Vec3.new(p.x,b.at.y+b.size.y*0.5,p.z)) { floor_here = true }
+            let seen = for prev in blocks { if prev.at == b.at && prev.size == b.size && prev.turn == b.turn { break true } } else { false }
+            if !seen { blocks.push(b) }
+        }
+        if !floor_here {
+            let y = g.grade.height(p.x,p.z)
+            if y <= p.y && p.y-y < 4.0 { blocks.push(be.place.block(p.x,y-0.2,p.z,8.0,0.2,8.0,0.0,.Grass)) }
+        }
+    }
+    for b in blocks {
+        let h = b.size.scale(0.5)
+        let body = r.solver.create_body(be.physics.BodyDef { position:b.at.add(UP.scale(h.y)),rotation:be.core.Quat.axis_angle(UP,-b.turn) })
+        let _ = r.solver.add_hull(body,be.physics.ShapeDef {},be.physics.Hull.box(h.x,h.y,h.z))
+        r.solver.surface.push(material(b.stuff))
+    }
+    r.dirty = false
+}
+
+pub fn Room.step(mut r: Room,g: be.place.Ground) {
+    r.tick += 1
+    if !r.events.is_empty() { r.events = [] }
+    if r.live.is_empty() { return }
+    if r.dirty { r.rebuild(g) }
+    r.solver.step(DT,4)
+    let impacts = r.hits()
+    let next: Vec<u64> = []
+    for n in 0..r.loaded.len() {
+        let id = r.loaded[n]
+        let awake = r.solver.is_awake(n)
+        if !awake && !r.items[id].awake { continue }
+        r.mark(id)
+        let at = r.solver.body_position(n)
+        r.unlink(id)
+        r.items[id].at = at
+        r.insert(id)
+        r.items[id].q = r.solver.body_rotation(n)
+        r.items[id].v = r.solver.body_velocity(n)
+        r.items[id].spin = r.solver.body_angular_velocity(n)
+        r.items[id].awake = awake
+        if awake {
+            next.push(id)
+            if at.sub(r.items[id].anchor).lengthsq() > 2.25 { r.dirty = true }
+        }
+    }
+    r.live = next
+    for hit in impacts {
+        let before = r.items.len()
+        r.fracture(hit)
+        let broke = r.items.len() > before
+        r.report(hit,broke)
+    }
+}

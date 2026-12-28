@@ -18,6 +18,15 @@ pub struct Renderer {
     pub samples: u32
     /// Draws into a texture (`pixels`, `save_png`) rather than the window.
     pub offscreen: bool
+    /// What the card draws at, as a share of the size asked for (`Renderer.scale`); under 1 the picture is drawn smaller and
+    /// enlarged at the end. `shown_w` and `shown_h` are the size asked for, which `width` and `height` are only at 1.
+    pub inner: f32
+    priv shown_w: u32
+    priv shown_h: u32
+    /// The enlarged picture of an offscreen renderer that draws smaller, and the two enlarging pipelines (into it, into the window).
+    priv out: be.gfx.Texture
+    priv up_out: be.gfx.Pipeline
+    priv up_win: be.gfx.Pipeline
     priv shadow_map: be.gfx.Texture
     priv colour: be.gfx.Texture
     priv depth: be.gfx.Texture
@@ -56,6 +65,7 @@ pub struct Renderer {
     priv grass: be.gfx.Pipeline
     priv glass: be.gfx.Pipeline
     priv river: be.gfx.Pipeline
+    priv sea: be.gfx.Pipeline
     priv eye: be.gfx.Pipeline
     priv skin: be.gfx.Pipeline
     /// The same four, for meshes that the card poses (`Mesh.posed`).
@@ -68,8 +78,16 @@ pub struct Renderer {
     priv heaven: Heaven
 }
 
-/// Makes the textures that are the picture's size, in place of any it has.
-priv fn Renderer.fit(mut r: Renderer, width: u32, height: u32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+/// Makes the textures that are the picture's size (`width` by `height` as shown; the card draws `inner` times that), in place of
+/// any it has.
+priv fn Renderer.fit(mut r: Renderer, shown_w: u32, shown_h: u32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let width = std.num.max((shown_w.to_f32() * r.inner + 0.5).to_u32(), 1)
+    let height = std.num.max((shown_h.to_f32() * r.inner + 0.5).to_u32(), 1)
+    let out = if r.offscreen && r.inner != 1.0 { be.gfx.Gpu.texture(shown_w, shown_h, .Rgba8Srgb, true, true, 1)? } else { be.gfx.NONE_TEXTURE }
+    if r.out.id != be.gfx.NONE_TEXTURE.id { be.gfx.Gpu.free_texture(r.out) }
+    r.out = out
+    r.shown_w = shown_w
+    r.shown_h = shown_h
     let colour = be.gfx.Gpu.texture(width, height, .Rgba8Srgb, false, true, r.samples)?
     let depth = be.gfx.Gpu.texture(width, height, .Depth32f, false, true, r.samples)?
     let hist_a = be.gfx.Gpu.texture(width, height, .Rgba8Srgb, true, true, 1)?
@@ -138,6 +156,13 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
         be.gfx.Attribute { kind: .Float4, offset: 0, buffer: 1 }
         be.gfx.Attribute { kind: .Float4, offset: 0, buffer: 2 }
     ]
+    let sea = be.gfx.PipelineDesc.new("$MSL$SEA_MSL", "vs_sea", "fs_sea")
+    sea.color = lit.color
+    sea.depth_format = lit.depth_format
+    sea.samples = samples
+    sea.depth = .Less
+    sea.cull = .None
+    sea.blend = true
     let eye = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_eye")
     eye.color = lit.color
     eye.depth_format = lit.depth_format
@@ -203,6 +228,11 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
     // Puts the finished picture in the window.
     let present = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_present")
     present.color = .Some(.Bgra8Srgb)
+    // The same when the card has drawn smaller: enlarged with a cubic filter, into the window or into a picture.
+    let up_win = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_enlarge")
+    up_win.color = .Some(.Bgra8Srgb)
+    let up_out = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_enlarge")
+    up_out.color = .Some(.Rgba8Srgb)
     let shade_pass = be.gfx.PipelineDesc.new("$MSL$SHADE_MSL", "vs_sky", "fs_shade")
     shade_pass.color = .Some(.Rgba16f)
     let smooth_pass = be.gfx.PipelineDesc.new("$MSL$SHADE_MSL", "vs_sky", "fs_shade_smooth")
@@ -282,7 +312,8 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
         be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 1 }
     ]
     let r = Renderer {
-        width, height, samples, offscreen
+        width, height, samples, offscreen, inner: 1.0, shown_w: width, shown_h: height, out: be.gfx.NONE_TEXTURE
+        up_win: be.gfx.Gpu.pipeline(up_win)?, up_out: be.gfx.Gpu.pipeline(up_out)?
         shadow_map: be.gfx.Gpu.texture(SHADOW_SIZE, SHADOW_SIZE, .Depth32f, true, true, 1)?
         colour: be.gfx.NONE_TEXTURE, depth: be.gfx.NONE_TEXTURE, hist_a: be.gfx.NONE_TEXTURE, hist_b: be.gfx.NONE_TEXTURE, small: be.gfx.NONE_TEXTURE, down: be.gfx.Gpu.pipeline(down)?, cur: 0, frames: 0
         last_vp: be.core.Float4x4.IDENTITY, last_at: be.core.Vec3.ZERO, last_dir: be.core.Vec3.ZERO, face: 0
@@ -292,7 +323,7 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
         shade_pass: be.gfx.Gpu.pipeline(shade_pass)?, smooth_pass: be.gfx.Gpu.pipeline(smooth_pass)?
         sky: be.gfx.Gpu.pipeline(sky)?, shadow: be.gfx.Gpu.pipeline(shadow)?
         foliage: be.gfx.Gpu.pipeline(foliage)?
-        lit: be.gfx.Gpu.pipeline(lit)?, floor: be.gfx.Gpu.pipeline(floor)?, grass: be.gfx.Gpu.pipeline(grass)?, glass: be.gfx.Gpu.pipeline(glass)?, river: be.gfx.Gpu.pipeline(river)?, eye: be.gfx.Gpu.pipeline(eye)?, skin: be.gfx.Gpu.pipeline(skin)?, grain
+        lit: be.gfx.Gpu.pipeline(lit)?, floor: be.gfx.Gpu.pipeline(floor)?, grass: be.gfx.Gpu.pipeline(grass)?, glass: be.gfx.Gpu.pipeline(glass)?, river: be.gfx.Gpu.pipeline(river)?, sea: be.gfx.Gpu.pipeline(sea)?, eye: be.gfx.Gpu.pipeline(eye)?, skin: be.gfx.Gpu.pipeline(skin)?, grain
         shadow_posed: be.gfx.Gpu.pipeline(shadow_posed)?, lit_posed: be.gfx.Gpu.pipeline(lit_posed)?
         eye_posed: be.gfx.Gpu.pipeline(eye_posed)?, skin_posed: be.gfx.Gpu.pipeline(skin_posed)?
         heaven: heaven()?
@@ -303,8 +334,17 @@ pub fn Renderer.new(width: u32, height: u32, offscreen: bool) -> Renderer needs 
 
 /// Changes the picture's size (when the window does).
 pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    if width == r.width && height == r.height || width == 0 || height == 0 { return }
+    if width == r.shown_w && height == r.shown_h || width == 0 || height == 0 { return }
     r.fit(width, height)?
+}
+
+/// Draws at `inner` (0.5 to 1) times the size and enlarges the picture to the size asked for: the card's work goes with the area, so
+/// 0.75 costs little over half. 1 draws at full size.
+pub fn Renderer.scale(mut r: Renderer, inner: f32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let k = be.core.clamp(inner, 0.5, 1.0)
+    if k == r.inner { return }
+    r.inner = k
+    r.fit(r.shown_w, r.shown_h)?
 }
 
 /// The sun's view of the scene: a box `shadow_radius` each way around the focus, looking down the light.
@@ -647,6 +687,13 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
         be.gfx.Gpu.fragment_constants(0, consts)
         lawn.draw(scene.time, scene.treads, eye)
     }
+    if scene.sea is .Some(sea) {
+        be.gfx.Gpu.set_pipeline(r.sea)
+        be.gfx.Gpu.vertex_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        be.gfx.Gpu.set_texture(3, r.heaven.map)
+        sea.draw(eye, scene.time)
+    }
     if !scene.rivers.is_empty() {
         be.gfx.Gpu.set_pipeline(r.river)
         be.gfx.Gpu.vertex_constants(0, consts)
@@ -684,11 +731,23 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
     r.last_vp = camera.projection(aspect).mul(camera.view())
     r.cur = 1 - r.cur
     if !last { return }
+    if r.offscreen && r.inner != 1.0 {
+        let up = be.gfx.Pass.new()
+        up.color = r.out
+        be.gfx.Gpu.label("enlarge")
+        be.gfx.Gpu.begin_pass(up)?
+        be.gfx.Gpu.set_pipeline(r.up_out)
+        be.gfx.Gpu.set_texture(0, writing)
+        be.gfx.Gpu.fragment_constants(0, [r.shown_w.to_f32(), r.shown_h.to_f32()])
+        be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+        be.gfx.Gpu.end_pass()
+    }
     if r.offscreen { be.gfx.Gpu.finish() } else {
         let show = be.gfx.Pass.new()
         show.window = true
         be.gfx.Gpu.begin_pass(show)?
-        be.gfx.Gpu.set_pipeline(r.present)
+        be.gfx.Gpu.set_pipeline(if r.inner != 1.0 { r.up_win } else { r.present })
+        be.gfx.Gpu.fragment_constants(0, [r.shown_w.to_f32(), r.shown_h.to_f32()])
         be.gfx.Gpu.set_texture(0, writing)
         be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
         be.gfx.Gpu.end_pass()
@@ -699,11 +758,11 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
 /// The finished picture, offscreen: RGBA bytes, top row first, sRGB encoded.
 pub fn Renderer.pixels(r: Renderer) -> Vec<u8> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     if !r.offscreen { fail be.gfx.GpuError { why: "only an offscreen renderer can be read back" } }
-    let out: Vec<u8> = Vec.filled(r.width.to_u64() * r.height.to_u64() * 4, 0)
-    be.gfx.Gpu.read_texture(if r.cur == 0 { r.hist_b } else { r.hist_a }, mut out)?
+    let out: Vec<u8> = Vec.filled(r.shown_w.to_u64() * r.shown_h.to_u64() * 4, 0)
+    be.gfx.Gpu.read_texture(if r.inner != 1.0 { r.out } else if r.cur == 0 { r.hist_b } else { r.hist_a }, mut out)?
     out
 }
 
 pub fn Renderer.save_png(r: Renderer, path: str) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    be.gfx.Gpu.save_png(path, r.pixels()?, r.width, r.height)?
+    be.gfx.Gpu.save_png(path, r.pixels()?, r.shown_w, r.shown_h)?
 }

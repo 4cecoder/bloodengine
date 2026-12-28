@@ -1,0 +1,150 @@
+namespace town
+
+fn Player.front(p: Player) -> be.core.Vec3 { be.core.Vec3.new(-be.core.sin(p.yaw),0.0,-be.core.cos(p.yaw)) }
+
+fn Town.reach(t: Town, p: Player, name: str) -> u64 {
+    let best = be.props.NONE
+    let least: f32 = 3.0
+    let eye = p.eye()
+    let front = p.front()
+    for id in t.props.near(p.body.at,2.1) {
+        let item = t.props.items[id]
+        if !name.is_empty() && item.name != name { continue }
+        let d = item.at.sub(eye)
+        d.y += be.core.max(0.15,item.spec.size.y*0.3)
+        let along = d.dot(front)
+        if along < 0.05 || along > 1.85 { continue }
+        let score = d.length()-0.5*along
+        if score < least && t.ground.clear_to(eye,d.normalize(),d.length()-0.2) >= d.length()-0.2 { best = id; least = score }
+    }
+    best
+}
+
+fn Town.loose(mut t: Town,p: Player,c: Controls,dt: f32) {
+    let v = p.front()
+    if !p.fly && t.pool.seated == NONE && !t.flight.seated() {
+        if t.props.held != be.props.NONE {
+            let eye = p.eye()
+            let far = t.ground.clear_to(eye,v,0.92)
+            let hand = eye.add(v.scale(be.core.clamp(far-0.2,0.1,0.72)))
+            hand.y -= 0.36
+            t.props.carry(hand)
+            if c.grab || c.toss {
+                let kick = if c.toss { v.scale(6.0).add(be.core.Vec3.new(0.0,1.4,0.0)) } else { be.core.Vec3.ZERO }
+                t.props.drop(p.speed.add(kick))
+            }
+        } else if c.grab || c.shove {
+            let id = t.reach(p,"")
+            if id != be.props.NONE {
+                if c.grab {
+                    if t.props.lift(id) { t.props.carry(p.eye().add(v.scale(0.7)).sub(be.core.Vec3.new(0.0,0.36,0.0))) }
+                } else { t.props.push(id,v.scale(9.0)) }
+            }
+        }
+    } else if t.props.held != be.props.NONE { t.props.drop(be.core.Vec3.ZERO) }
+    t.prop_time += dt
+    while t.prop_time >= be.props.DT {
+        t.props.step(t.ground)
+        t.prop_time -= be.props.DT
+        for event in t.props.events {
+            if t.impacts.len() == 128 { t.impacts = t.impacts[64..].to_vec() }
+            t.impacts.push(event)
+        }
+    }
+}
+
+/// Approximate the walker by its existing radius and transfer momentum on approach.
+fn Town.bump(mut t: Town,p: Player,stride: be.core.Vec3,mut more: Vec<be.place.Block>) {
+    for id in t.props.near(p.body.at,2.5) {
+        let at = t.props.items[id].at
+        let size = t.props.items[id].spec.size
+        let q = t.props.items[id].q
+        let point = p.body.at.add(stride)
+        if at.y+size.y*0.5 < point.y || at.y-size.y*0.5 > point.y+p.body.tall { continue }
+        let d = q.conjugate().rotate(be.core.Vec3.new(point.x-at.x,0.0,point.z-at.z))
+        let gap = be.core.Vec3.new(d.x-be.core.clamp(d.x,-size.x*0.5,size.x*0.5),0.0,d.z-be.core.clamp(d.z,-size.z*0.5,size.z*0.5))
+        if gap.length() < be.place.GIRTH+0.035 && p.speed.length() > 0.12 {
+            let n = if gap.length() > 0.001 { q.rotate(gap.normalize()).scale(-1.0) } else { p.speed.normalize() }
+            let toward = p.speed.sub(t.props.items[id].v).dot(n)
+            if toward > 0.1 { t.props.push(id,n.scale(be.core.min(3.8,t.props.items[id].spec.mass()*toward*0.65))) }
+        }
+        if size.y > be.place.STEP {
+            more.push(be.place.block(at.x,at.y-size.y*0.5,at.z,size.x,size.y,size.z,be.core.atan2(q.right().z,q.right().x),t.props.items[id].spec.stuff))
+        }
+    }
+}
+
+fn Shown.loose_objects(mut s: Shown,r: be.props.Room,at: be.core.Vec3) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    for k in s.last_props { s.scene.objects[k].visible = false; s.scene.objects[k].casts_shadow = false }
+    s.last_props = []
+    while s.props.len() < r.items.len() { s.props.push(be.props.NONE) }
+    let near = r.near(at,32.0)
+    if r.held != be.props.NONE { near.push(r.held) }
+    for id in near {
+        let item = r.items[id]
+        if be.core.abs(item.at.y-at.y)>6.0 || item.broken { continue }
+        if s.props[id] == be.props.NONE {
+            s.props[id] = s.scene.objects.len()
+            s.scene.objects.push(object(be.props.model(item.kind,item.spec),true,s.kit)?)
+        }
+        let k = s.props[id]
+        s.scene.objects[k].model = be.core.Float4x4.trs_quat(item.at,item.q,be.core.Vec3.splat(1.0))
+        s.scene.objects[k].visible = true
+        s.scene.objects[k].casts_shadow = true
+        s.last_props.push(k)
+    }
+}
+
+/// In the first store room, between the two runs of shelving.
+fn stock(mut r: be.props.Room) {
+    for (name,k,x,z,y) in [("supply",be.props.Kind.Box,93.0f32,45.0f32,0.0f32),("mug",.Cup,93.0,45.0,0.30),("waterglass",.Glass,93.12,45.0,0.30),("meal",.Tray,94.0,45.0,0.0),("waste",.Bin,95.0,45.0,0.0),("exercise",.Ball,96.0,45.0,0.0),("spare",.Wheelchair,98.0,45.0,0.0),("sample",.Plaster,97.0,45.0,0.0)] {
+        let _ = r.add(name,k,be.core.Vec3.new(x,y,z),0.0)
+    }
+}
+
+fn Script.handle_prop(mut s: Script, ws: [str]) -> Result<str,str> {
+    let cmd = ws[0]
+    if cmd == "impacts" {
+        let text = "impacts"
+        for e in s.town.impacts {
+            let a = be.place.STUFF_NAMES[number_of(e.a)]
+            let b = be.place.STUFF_NAMES[number_of(e.b)]
+            let sound = match e.voice { .Tap => "tap", .Knock => "knock", .Thud => "thud", .Muffled => "muffled", .Clink => "clink", .Ring => "ring", .Bounce => "bounce", .Smash => "smash", .Crack => "crack", .Crunch => "crunch" }
+            text = "$text $a/$b $sound ${round(e.force)}N"
+        }
+        s.town.impacts = []
+        return .Ok(text)
+    }
+    if cmd == "drop" || cmd == "throw" {
+        if s.town.props.held == be.props.NONE { return .Err("empty hands") }
+        let speed = if cmd == "throw" { be.core.clamp(number(ws,1,6.0),0.0,15.0) } else { 0.0 }
+        let v = s.player.front().scale(speed)
+        v.y = speed*0.22
+        s.town.props.drop(s.player.speed.add(v))
+        return .Ok("")
+    }
+    let name = if ws.len() > 1 { ws[1].clone() } else { "" }
+    if cmd == "push" && (try std.num.parse_f64(name)) is .Ok(_) {
+        s.player.balance.hit(be.core.Vec3.new(number(ws,1,0.0),0.0,number(ws,2,0.0)),false)
+        return .Ok("")
+    }
+    if cmd == "prop" {
+        for id in 0..s.town.props.items.len() {
+            let item = s.town.props.items[id]
+            if item.name != name { continue }
+            let state = if item.broken { "broken" } else if s.town.props.held == id { "held" } else if item.awake { "awake" } else { "asleep" }
+            if ws.len()>2 && state != ws[2] { return .Err("$name is $state") }
+            return .Ok("$name $state ${round(item.at.x)} ${round(item.at.y)} ${round(item.at.z)}")
+        }
+        return .Err("unknown object $name")
+    }
+    let id = s.town.reach(s.player,name)
+    if id == be.props.NONE { return .Err("object out of reach") }
+    if cmd == "push" {
+        s.town.props.push(id,s.player.front().scale(be.core.clamp(number(ws,2,9.0),0.0,100.0)))
+    } else {
+        if !s.town.props.lift(id) { return .Err("cannot lift") }
+        s.town.loose(s.player,Controls {},0.0)
+    }
+    .Ok("")
+}

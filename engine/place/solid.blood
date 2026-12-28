@@ -71,6 +71,8 @@ pub fn plainer(blocks: [Block], least: f32, thin: f32) -> Vec<Block> {
         let long = be.core.max(b.size.x, be.core.max(b.size.y, b.size.z))
         let small = be.core.min(b.size.x, be.core.min(b.size.y, b.size.z))
         if long < least || b.size.x + b.size.y + b.size.z - long - small < thin { continue }
+        if b.form is .Ring { out.push(b.as(.FarRing)); continue }
+        if b.form is .Seat { out.push(b); continue }
         let keep = match b.form { .Box | .Soft(_) | .Rod | .Bent(_) => false, _ => long > 8.0 * least }
         out.push(if keep { b } else { b.as(.Box) })
     }
@@ -82,6 +84,93 @@ test "from afar a cup is gone, a cushion is a box, and a dome is still round" {
     let some = plainer(all, 0.16, 0.0)
     assert some.len() == 3 && some[0].form is .Box && some[1].form is .Dome
     assert plainer(all, 0.6, 0.07).len() == 1
+}
+
+/// A plainer version of triangles for seeing from far off: points that lie in one square of `cell` metres, and face the same way
+/// (the way their normal is mostly), are joined into one, and the triangles that fall to a line or a point or repeat another go.
+/// Flat walls stay flat and corners stay sharp, since sides that face differently don't join.
+pub fn coarsen(s: Solid, cell: f32) -> Solid {
+    let out = Solid { points: [], normals: [], indices: [], runs: [] }
+    let sums: Vec<be.core.Vec3> = []
+    let heads: Vec<be.core.Vec3> = []
+    let counts: Vec<f32> = []
+    let at: Map<u64, u32> = Map.new()
+    let seen: Set<u64> = Set.new()
+    let kept: Vec<u32> = []
+    for (stuff, first, count) in s.runs {
+        for t in 0..(count / 3).to_u64() {
+            let ids: [u32; 3] = [0, 0, 0]
+            for k in 0..3u64 {
+                let v = s.indices[first.to_u64() + t * 3 + k].to_u64()
+                let p = s.points[v]
+                let n = s.normals[v]
+                let side: u64 = if be.core.abs(n.x) >= be.core.abs(n.y) && be.core.abs(n.x) >= be.core.abs(n.z) { if n.x > 0.0 { 0 } else { 1 } } else if be.core.abs(n.y) >= be.core.abs(n.z) { if n.y > 0.0 { 2 } else { 3 } } else if n.z > 0.0 { 4 } else { 5 }
+                let ix = ((p.x / cell).floor() + 32768.0).to_u64()
+                let iy = ((p.y / cell).floor() + 32768.0).to_u64()
+                let iz = ((p.z / cell).floor() + 32768.0).to_u64()
+                let key = (((ix * 65536 + iy) * 65536 + iz) * 8 + side) * 64 + (stuff_number(stuff) % 64)
+                let id = match at.lookup(key) {
+                    .Some(i) => i
+                    .None => {
+                        let i = sums.len().to_u32()
+                        sums.push(be.core.Vec3.ZERO)
+                        heads.push(be.core.Vec3.ZERO)
+                        counts.push(0.0)
+                        at.insert(key, i)
+                        i
+                    }
+                }
+                sums[id.to_u64()] = sums[id.to_u64()].add(p)
+                heads[id.to_u64()] = heads[id.to_u64()].add(n)
+                counts[id.to_u64()] += 1.0
+                ids[k] = id
+            }
+            if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] { continue }
+            // The same three joined points, however they're listed, make one triangle.
+            let lo = std.num.min(ids[0], std.num.min(ids[1], ids[2])).to_u64()
+            let hi = std.num.max(ids[0], std.num.max(ids[1], ids[2])).to_u64()
+            let mid = (ids[0] + ids[1] + ids[2]).to_u64() - lo - hi
+            if !seen.insert(((lo * 2097152 + mid) * 2097152 + hi)) { continue }
+            for k in 0..3u64 { kept.push(ids[k]) }
+        }
+        if kept.len() > 0 {
+            let first_out = out.indices.len().to_u32()
+            for i in kept { out.indices.push(i) }
+            out.runs.push((stuff, first_out, kept.len().to_u32()))
+            kept.clear()
+        }
+    }
+    for i in 0..sums.len() {
+        out.points.push(sums[i].scale(1.0 / counts[i]))
+        out.normals.push(heads[i].scale(1.0 / be.core.max(heads[i].length(), 1.0e-6)))
+    }
+    out
+}
+
+priv fn stuff_number(s: Stuff) -> u64 {
+    for i in 0..STUFFS.len() { if STUFFS[i] == s { return i } }
+    0
+}
+
+test "from afar a finely cut wall has far fewer triangles and still faces the same way" {
+    // A wall of 40 by 40 squares, each of two triangles.
+    let points: Vec<be.core.Vec3> = []
+    let normals: Vec<be.core.Vec3> = []
+    let indices: Vec<u32> = []
+    for j in 0..41u64 { for i in 0..41u64 {
+        points.push(be.core.Vec3.new(i.to_f32() * 0.1, j.to_f32() * 0.1, 0.0))
+        normals.push(be.core.Vec3.new(0.0, 0.0, 1.0))
+    } }
+    for j in 0..40u64 { for i in 0..40u64 {
+        let a = (j * 41 + i).to_u32()
+        for o in [0u32, 1, 42, 0, 42, 41] { indices.push(a + o) }
+    } }
+    let whole = Solid { points, normals, indices, runs: [(.Brick, 0, 9600)] }
+    let some = coarsen(whole, 1.0)
+    assert some.indices.len() < 600 && some.indices.len() >= 6
+    assert some.runs.len() == 1 && some.runs[0].2.to_u64() == some.indices.len()
+    for n in some.normals { assert n.z > 0.999 }
+    for p in some.points { assert be.core.abs(p.z) < 0.0001 }
 }
 
 /// The boxes as triangles, without the faces that lie on the ground.

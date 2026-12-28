@@ -20,6 +20,8 @@ everything held and 1 if not.
 | `walk S [AHEAD] [SIDE]`, `jog S`, `run S`, `sprint S`, `creep S`, `crawl S` | Holds the keys for S seconds; ahead and side are from -1 to 1 |
 | `climb S [AHEAD] [SIDE]` | Seek a ledge, hold forward to pull up or side to traverse |
 | `push X Z`, `trip` | Apply a world velocity change or trip forward, then advance with `wait S` |
+| `push NAME [IMPULSE]`, `lift [NAME]`, `drop`, `throw [SPEED]` | Move a reachable object. Push defaults to 9 N·s and throw to 6 m/s. Advance with `wait S`. |
+| `prop NAME [STATE]`, `impacts` | Print position and optionally require held, broken, awake or asleep. The second command prints and clears recent contact sounds. See [Loose objects](PROPS.md). |
 | `jump [AHEAD]`, `wait S` | |
 | `use` | E: the lift button looked at, or else the nearest door; a lift's door calls it |
 | `press NAME` | In a lift: the button of that floor. On a landing: `up` or `down` |
@@ -34,6 +36,7 @@ everything held and 1 if not.
 | `street FILE` | CPU eye-height PPM of the architecture. See [SHAPES](SHAPES.md). |
 | `shot FILE` | A picture through the player's eyes, as PNG. Needs a graphics card, and no window |
 | `reflect 0` or `reflect 1` | Turns reflections off or on for the pictures that follow (on to begin with) |
+| `scale S` | Draws the pictures that follow at S (0.5 to 1) times their size and enlarges them with a cubic filter; 1 to begin with |
 | `shot FILE face D` | A picture of the player from D metres ahead, looking back at them |
 | `time N` | The graphics card's time for a frame here, over N frames |
 
@@ -50,3 +53,29 @@ so that a new build picks up where the old one was.
 Split by how often things change: what changes hourly (places, materials) is files that are read again; what changes daily (play:
 `apps/town/play.blood`) knows nothing of windows or the card; what hardly changes (the window, the card) is `engine/gfx`. Code itself
 can't be swapped in a running window yet: that needs play as a library of its own, with its state kept outside of it.
+
+## Watch a hospital case
+
+Build the default hospital through at least level 7. Try `--script assets/scripts/rounds.txt`
+for two arrivals or `--script assets/scripts/operation.txt` for the lift journey and discharge.
+Insert `shot` at the camera stops on a Mac. `care` prints the current rooms or destinations,
+positions, priorities and totals. `expect discharged 1` checks one completed exit.
+
+`scene courier 60` starts a case and runs service timers at 60 times normal speed.
+The optional integer is 1 to 120 and applies to all active cases. Doors, walking and
+cars keep their normal speed. Starting a scripted case silences automatic scene selection.
+A full entrance refuses the command. The window accelerates care while N is down.
+
+Edit `assets/world/rounds.txt` with one row per scene. The columns are
+`scene NAME WHO ENTRANCE CARE COMPLICATION`. WHO labels the chart. Use `walk` or
+`ambulance`, then `routine`, `urgent` or `surgery`. The last word can be `none`,
+`together` for two arrivals, `retake` for a second film or `worse` for a priority change.
+The supplied cases are runner, twins, courier, keeper and visitor.
+
+Run `--script assets/scripts/clinical_day.txt` on a fresh town for the [clinical day](PEOPLE.md).
+## Outdoor survey
+
+`assets/scripts/walk.txt` makes 40 PNGs in the working directory. `eyes 1.6` sets standing eye height after a stop.
+`site windsor` and `site hospital` load the named plan and its own surroundings, resetting that simulation.
+`alleycost` measures 100 instance selections at the eye and prints their mean in microseconds. It excludes uploads.
+For CPU-only runs, replace the shot lines with `alleycost`. See [Alleys](ALLEYS.md).

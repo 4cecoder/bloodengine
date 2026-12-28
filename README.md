@@ -68,7 +68,7 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | [Bloodshot](https://github.com/anomalyco/bloodshot) | Cloth contact, hair and speech animation | [MIT](licenses/Bloodshot-MIT.txt) |
 | NeDO | Cloth, and the weights of its network | [Apache 2.0](licenses/NeDO-Apache-2.0.txt) |
 | Warp | Two routines in the cloth | [Apache 2.0](licenses/Warp-Apache-2.0.txt) |
-| [Bloodshot](https://github.com/anomalyco/bloodshot) | Movement mechanics, contact scoring, swept collision | [MIT](licenses/Bloodshot-MIT.txt) |
+| [Bloodshot](https://github.com/anomalyco/bloodshot) | Movement mechanics, contact scoring, swept collision and prop fracture | [MIT](licenses/Bloodshot-MIT.txt) |
 | Box3D | Physics | [MIT](licenses/Box3D-MIT.txt) |
 | [Bloodshot](https://github.com/anomalyco/bloodshot) | Parts of simulation, materials and shapes, as each file says | [MIT](licenses/Bloodshot-MIT.txt) |
 | NASA HEASARC BSC5P | 300 brightest stars | [Public-domain catalogue facts](licenses/BSC5P.txt) |
@@ -76,6 +76,6 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | OpenStreetMap | Barra's coast, water and roads in `assets/world/land.*` | © OpenStreetMap contributors, [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
 | [Bloodshot](https://github.com/anomalyco/bloodshot) | Building profile offsets, extrusion and tree wind | [MIT](licenses/Bloodshot-MIT.txt) |
 | OpenStreetMap | Directed roads and commuter routes in `assets/world/traffic.bin` | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
-| OpenStreetMap | Building footprints, infill and street surfaces in `assets/world/city.bin`, `assets/world/streets.bin` and `assets/world/clearance.bin` (adapted database) | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
+| OpenStreetMap | Building footprints, infill and street surfaces in `assets/world/city.bin`, `assets/world/streets.bin`, `assets/world/clearance.bin` and `assets/world/yards.bin` (adapted database) | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
 | Copernicus WorldDEM-30 | Rio's heights, adapted, in `assets/world/land.bin` | [GLO-30 licence](licenses/Copernicus-GLO-30.pdf) and [required notices](docs/LAND.md#sources) |
 | Khronos PBR Neutral | The tone curve in `engine/light` | [Apache 2.0](licenses/Khronos-ToneMapping-Apache-2.0.txt) |

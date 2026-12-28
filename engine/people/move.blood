@@ -4,6 +4,8 @@ pub const DT: f32 = 0.1
 priv const SIZE: u64 = 4096
 
 pub struct Body {
+    pub pace_scale: f32 = 1.0
+    pub hold: bool = false
     pub trip: Trip
     pub pose: Sample
     pub time: f32 = 0.0
@@ -16,6 +18,8 @@ pub struct Body {
 }
 
 pub struct People {
+    /// Bodies stepped by another controller, in the same coordinates.
+    pub guests: Vec<be.core.Vec3> = []
     pub bodies: Vec<Body> = []
     pub feet: Vec<be.core.Vec3> = []
     pub old: Vec<be.core.Vec3> = []
@@ -90,6 +94,7 @@ priv fn clear(m: Mesh, b: Bank, level: u64, a: be.core.Vec3, delta: be.core.Vec3
         if m.gate[k] != NONE {
             let g = m.gate[k].to_u64()
             for i in b.first[g]..b.first[g+1] {
+                if b.fixed_bolts && b.doors[i].leaf.bolted { continue }
                 let swing = b.doors[i].now
                 if swing.goal == 0.0 || be.core.abs(swing.open) < be.core.abs(swing.goal)*0.9 { return false }
             }
@@ -156,10 +161,31 @@ priv fn touches(a: Trip,from: Sample,to: Sample,b: Trip,old: Sample,now: Sample)
 }
 
 priv fn People.move_one(mut s: People, i: u64, m: Mesh, mut b: Bank, mut near: Vec<u64>) {
+    if s.bodies[i].hold { s.bodies[i].pose.speed=0.0; return }
     let p = s.old[i]
-    let goal = s.bodies[i].trip.at(s.bodies[i].time+DT)
+    let progress_dt=DT*s.bodies[i].pace_scale
+    let goal = s.bodies[i].trip.at(s.bodies[i].time+progress_dt)
     if goal.activity == DOOR && goal.at.sub(s.bodies[i].trip.stops[goal.leg].at).length() > 1.6 { goal.activity = WALK }
     let current = s.bodies[i].trip.at(s.bodies[i].time)
+    // The town car accelerates and dwells. Its real position replaces the
+    // constant-speed sample for the whole ride, including intermediate stops.
+    if b.external && (current.activity==RIDE || goal.activity==RIDE) {
+        let leg=if current.activity==RIDE { current.leg } else { goal.leg }
+        let stop=s.bodies[i].trip.stops[leg]
+        let car=stop.id.to_u64()
+        if b.lines[car].join(i.to_u32())!=0 { return }
+        b.cars[car].goal=b.floors[stop.level]
+        s.bodies[i].car=stop.id
+        s.feet[i].y=b.cars[car].y+0.03
+        s.bodies[i].pose.at=s.feet[i]
+        s.bodies[i].pose.speed=0.0
+        s.bodies[i].pose.activity=RIDE
+        if b.cars[car].y==b.cars[car].goal {
+            s.bodies[i].pose.level=stop.level
+            s.bodies[i].time=s.bodies[i].trip.ends[leg]
+        }
+        return
+    }
     if current.activity == RIDE && current.leg != goal.leg {
         let stop = s.bodies[i].trip.stops[current.leg]
         s.feet[i].y = b.cars[stop.id.to_u64()].y+0.03
@@ -210,6 +236,18 @@ priv fn People.move_one(mut s: People, i: u64, m: Mesh, mut b: Bank, mut near: V
             }
         }
     }
+    if !special && a.time<a.trip.duration {
+        for guest in s.guests {
+            let q=guest.sub(p)
+            if q.lengthsq()>4.0 || q.y.abs()>0.65 { continue }
+            if q.dot(forward)>0.0 && q.dot(side).abs()<0.65 {
+                let sign:f32=if q.dot(side)>0.0 { -1.0 } else { 1.0 }
+                v=v.add(side.scale(0.6*sign-v.dot(side)))
+                passing=true
+            }
+            v=avoid(v,be.core.Vec3.ZERO,q,r+be.place.GIRTH+0.08,1.0)
+        }
+    }
     let max = be.core.min(2.55,be.core.max(goal.speed,a.pose.speed)+0.32)
     if v.length() > max && !special { v = v.normalize().scale(max) }
     // A following queue may constrain a walk to a crawl. Keep the
@@ -245,6 +283,11 @@ priv fn People.move_one(mut s: People, i: u64, m: Mesh, mut b: Bank, mut near: V
             break
         }
     }
+    for guest in s.guests {
+        let from_=p.sub(guest)
+        if from_.lengthsq()>4.0 || from_.dot(delta)>=0.0 { continue }
+        if conflict(from_,delta,r+be.place.GIRTH+0.03) { delta=be.core.Vec3.ZERO; break }
+    }
     let q = p.add(delta)
     let pose = if delta.lengthsq() == 0.0 && desired.lengthsq() > 0.0 { a.pose } else { goal }
     pose.at = q
@@ -254,7 +297,7 @@ priv fn People.move_one(mut s: People, i: u64, m: Mesh, mut b: Bank, mut near: V
     let aligned = passing && be.core.abs(progress.dot(forward)) < 0.14
     let waiting = delta.length() < 0.001 && a.time < a.trip.duration
     if ahead || aligned || progress.length() < 0.055 || delta.dot(desired) > 0.0 && progress.length() < 0.18 {
-        s.bodies[i].time += DT
+        s.bodies[i].time += progress_dt
     }
     if waiting { s.bodies[i].stalled += DT } else { s.bodies[i].stalled = 0.0 }
     s.bodies[i].pose = pose
@@ -262,7 +305,7 @@ priv fn People.move_one(mut s: People, i: u64, m: Mesh, mut b: Bank, mut near: V
 }
 
 pub fn People.step(mut s: People, m: Mesh, mut b: Bank) {
-    b.step(s.feet,DT)
+    if !b.external { b.step(s.feet,DT) }
     if s.heads.len() == 0 { s.heads = Vec.filled<u32>(SIZE,NONE) }
     for i in 0..SIZE { s.heads[i] = NONE }
     for i in 0..s.feet.len() {

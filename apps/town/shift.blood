@@ -1,0 +1,120 @@
+namespace town
+
+@derive(Copy,Eq)
+enum Specialty { Triage, Doctor, Radiographer, Nurse, Surgeon, Anaesthesia, Scrub, Ward, Clerk }
+
+@derive(Copy,Eq)
+enum Work { Ready, Wash, Care, Handover, Break }
+
+@derive(Copy)
+struct Post {
+    role: Specialty
+    mode: Work = .Ready
+    chart: u64 = 0
+    worker: u64 = NONE
+    until: u64 = 0
+    pause: u64
+    sociable: [f32;2]
+    thorough: [f32;2]
+    washes: u64 = 0
+}
+
+fn post(n:u64, slot:u64, id:u64) -> Post {
+    let role: Specialty = match n {
+        4 => Specialty.Triage
+        9 => .Doctor
+        10 => .Radiographer
+        11 => if slot==0 { .Doctor } else { .Nurse }
+        12 => if slot==0 { .Surgeon } else if slot==1 { .Anaesthesia } else { .Scrub }
+        13 => .Ward
+        _ => .Clerk
+    }
+    let a=be.mind.make_person(17,id.to_u32(),9)
+    let b=be.mind.make_person(17,id.to_u32()+10,9)
+    Post {role,pause:11*36000+(id%8)*4500,
+        sociable:[a.traits[be.mind.EXTRA],b.traits[be.mind.EXTRA]],
+        thorough:[a.traits[be.mind.CONSC],b.traits[be.mind.CONSC]]}
+}
+
+// A shift change transfers the existing chart. A break can wait for a
+// procedure to finish. After an interruption, clean hands before resuming.
+fn Post.update(mut s: Post, clock:u64, now:u64, chart:u64) {
+    let day=be.mind.in_hours(clock.to_f32()/36000.0,7.0,19.0)
+    let worker:u64=if day { 0 } else { 1 }
+    if s.worker!=NONE && s.worker!=worker {
+        s.mode=.Handover
+        s.until=now+300
+    }
+    s.worker=worker
+    if s.mode==.Handover && now<s.until { return }
+    if s.chart!=chart || s.mode==.Handover || s.mode==.Break && chart!=0 {
+        s.chart=chart
+        s.mode=.Wash
+        s.washes+=1
+        s.until=now+200+(s.thorough[worker]*80.0).to_u64()
+    }
+    if s.mode==.Wash && now<s.until { return }
+    let offset=(clock+864000-s.pause)%432000
+    s.mode=if chart!=0 { .Care } else if offset<18000 { .Break } else { .Ready }
+}
+
+fn Care.duty(mut h: Care, ticks:u64) {
+    for n in 4..15u64 {
+        let i=h.owner[n]
+        let here=i!=NONE && h.cases[i].station==n && h.cases[i].target==NONE
+        let ticket=if here { h.cases[i].ticket } else { 0 }
+        let working=true
+        for id in h.team[n] {
+            h.posts[id-4].update(h.clock,h.now,ticket)
+            if h.posts[id-4].mode!=.Care { working=false }
+        }
+        if here && !working { h.cases[i].due+=ticks }
+    }
+}
+
+@derive(Copy)
+struct ClinicalClips { rest:u32, wash:u32, consult:u32, wait:u32, chart:u32 }
+
+fn Care.animate(h: Care, id:u64, clips:ClinicalClips, mut it: be.crowd.Intent) {
+    if id<4 {
+        let v=h.cases[id]
+        if !v.active || v.target!=NONE { return }
+        let n=v.station
+        let (anchor,turn)=h.fixtures[n]
+        if n>=5 && n<=8 {
+            it.at=anchor.add(be.shape.axis(turn).scale(0.08))
+            it.heading=be.core.PI*0.5-turn
+        }
+        if n>=9 && n<=13 && clips.rest!=be.crowd.NO_CLIP {
+            // The held clip lies along local +Z with its head at -Z.
+            // Furniture runs along +X. Leave the approach cell reserved.
+            let height:f32=if n==12 { 0.91 } else if n==10 { 0.85 } else { 0.65 }
+            let along:f32=if n==10 { 0.4 } else { -0.08 }
+            it.at=anchor.add(be.shape.axis(turn).scale(along)).add(be.shape.up(height))
+            it.heading=be.core.PI*0.5-turn
+            it.clip=clips.rest
+            it.looking=false
+            it.speech=0
+        }
+        return
+    }
+    let p=h.posts[id-4]
+    let time=h.now%100
+    let extra=p.sociable[p.worker%2]
+    match p.mode {
+        .Wash => {
+            it.clip=clips.wash
+            it.speech=0
+            it.looking=true
+            it.look=it.at.add(be.people.point(0.0,1.0,0.4))
+        }
+        .Handover => { it.clip=clips.consult; it.speech=1+(time%30).to_u32() }
+        .Break => { it.clip=clips.wait }
+        .Care => {
+            if time<25 { it.clip=clips.chart; it.speech=0 }
+            else if time<40+(extra*50.0).to_u64() { it.clip=clips.consult }
+            else { it.speech=0 }
+        }
+        .Ready => { if extra<0.4 { it.clip=clips.wait } }
+    }
+}

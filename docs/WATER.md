@@ -20,5 +20,33 @@ One water at every scale. This file says what exists and what doesn't; it grows 
   green below, Fresnel sky mirror and a sun glitter. Far off the strip is drawn nearer along the line of sight (a depth
   bias, same screen place), since the coarse far ground cannot show a three-metre bed.
 
-Doesn't work yet: the river doesn't flow into the sea or a lagoon smoothly (the old flat sea is still opaque); the coarse
+Rivers that reach the sea thin out over their last nine metres and the sea sheet (below) carries on in the same colours.
+
+Doesn't work yet: the coarse
 far ground can still hide stretches of the smallest streams; no falls or rapids geometry (turbulence only); reeds are not placed.
+
+## Shores, sea and lagoons (`engine/render/sea.blood`)
+
+One sheet at sea level replaces the old opaque disc. The town samples `Terrain.height` (rivers cut in) on a 4 m grid over the whole
+survey into a depth map (R32f), and the sheet is drawn in ten rings of 96 x 96 squares that double in size away from the eye
+(geometry clipmaps), shaded per pixel from the map. Where the depth is nothing the pixel is discarded, so a shore is the
+smooth contour of a bilinear map, not the ground's own triangles: no pale flecks where the seabed pokes through, no steps along a
+channel or lagoon. The bed shows through the shallows (alpha from Beer-Lambert), colour goes green to blue with depth, a line of
+froth marks the thinnest water, Fresnel and the sky map (`water_mirror`, the one place a shared mirror function goes) and a sun
+glitter. Waves are ten directions of slope-limited ripples so far.
+
+## Ocean waves and surf (`be.water`, `engine/render/sea.blood`, `apps/town/ocean.blood`)
+
+- Wind sea: `be.water.bank` draws 20 big and 26 small waves from a JONSWAP spectrum (peak from wind and fetch by Hasselmann's fit,
+  Donelan-Banner spreading, capillary-gravity dispersion). Each wave has its own wave vector, so the sum is evaluated directly on the
+  card and on the CPU with the same formula (`Bank.lift`, `Bank.height`): no tile repeats, no FFT. The big waves move the mesh (with
+  Gerstner carry for choppy crests); the Jacobian of the carry, read at four earlier times, gives foam that lingers. The small waves
+  only tilt the normal, each faded out where a pixel is wider than it.
+- Swell and shore: one swell per day (`swell_of`). The arrival time of its crests over the sea's depth map is found once with the
+  eikonal equation (fast sweeping) and Hunt's dispersion; the card reads it, so crests bend and slow to the beach by themselves.
+  Height follows Green's law, a crest breaks at 0.4 of the depth (sawtooth front, bore foam trail), and the run-up climbs the sand and
+  drains back. Sand above the waterline stays dark and glossy for a while. `Swell.at` and `swell_at` in the shader are the same sums.
+- From Bloodshot (MIT, `reference/bloodshot`): the Donelan-Banner beta and the Kitaigorodskii finite-depth factor
+  (`src/sim/waves/ocean_fft.blood`) are adapted in `engine/water/waves.blood`. The FFT, lagrangian foam and iWave ripples are not used
+  yet: an FFT of that size each frame costs more on the CPU than the card time this is allowed.
+- The vertex stage now reads textures too (one line in `engine/gfx/native/shim.m`).

@@ -1,0 +1,157 @@
+namespace be.place
+
+test "the hospital cafe has seated dining groups and a staffed counter" {
+    provide { std.sys.Host } {
+        let levels = storeys(std.sys.Fs.read_text("assets/world/hospital.txt")?)?
+        let floor = levels[0].place
+        let tables: u64 = 0
+        let service: u64 = 0
+        for item in floor.items {
+            if item.room==be.mind.NO_ROOM || floor.rooms[item.room.to_u64()].name!="1.cafe" { continue }
+            if item.kind=="dining" || item.kind=="breakfast" { tables += 1 }
+            if item.kind=="servery" { service += 1 }
+        }
+        assert tables>=12 && service>=2
+    }
+}
+
+priv fn footprint(item: be.mind.Item) -> Box2 {
+    let rect = Box2 { x0:item.x, x1:item.x, y0:item.y, y1:item.y }
+    let parts = furniture(item.kind)
+    assert parts.len()>1
+    for b in parts {
+        let q = b.moved(item.x,0.0,item.y,be.core.radians(item.heading))
+        let axes = q.axes()
+        let x = 0.5*(be.core.abs(axes[0].x)*q.size.x+be.core.abs(axes[2].x)*q.size.z)
+        let z = 0.5*(be.core.abs(axes[0].z)*q.size.x+be.core.abs(axes[2].z)*q.size.z)
+        rect.x0 = be.core.min(rect.x0,q.at.x-x)
+        rect.x1 = be.core.max(rect.x1,q.at.x+x)
+        rect.y0 = be.core.min(rect.y0,q.at.z-z)
+        rect.y1 = be.core.max(rect.y1,q.at.z+z)
+    }
+    rect
+}
+
+priv fn intersecting(a: Box2,b: Box2) -> bool {
+    a.x0<b.x1-0.001 && a.x1>b.x0+0.001 && a.y0<b.y1-0.001 && a.y1>b.y0+0.001
+}
+
+test "every occupied hospital room is on a route and its actual assemblies clear walls and one another" {
+    provide { std.sys.Host } {
+        let p = be.mind.Place.parse(std.sys.Fs.read_text("assets/world/hospital.txt")?)?
+        let routes = p.routes()
+        let street = be.mind.NO_ROOM
+        for i in 0..p.rooms.len() { if p.rooms[i].name=="1.forecourt" { street = i.to_u32() } }
+        assert street!=be.mind.NO_ROOM
+        let boxes: Vec<Box2> = []
+        for t in p.items {
+            // The surgical light hangs above the table. A toilet fits inside its stall.
+            if t.kind=="surgical_light" || t.kind=="canopy" || t.kind=="ambulance" {
+                boxes.push(Box2 { x0:0.0,x1:0.0,y0:0.0,y1:0.0 })
+            } else { boxes.push(footprint(t)) }
+        }
+        let count: u64 = 0
+        for i in 0..p.rooms.len() {
+            let r = p.rooms[i]
+            if r.kind=="void" || r.kind=="shaft" { continue }
+            if i!=street.to_u64() { assert routes.step(street,i.to_u32()) is .Some(_) }
+            if in_the_open(r.kind) || r.kind=="lift" || r.kind=="stairs" { continue }
+            let b = bounds(r)
+            let found: Vec<u64> = []
+            for j in 0..p.items.len() {
+                let t = p.items[j]
+                if t.level!=r.level || t.kind=="surgical_light" || !r.contains(t.x,t.y) { continue }
+                let q = boxes[j]
+                assert q.x0>b.x0+0.068 && q.x1<b.x1-0.068 && q.y0>b.y0+0.068 && q.y1<b.y1-0.068
+                for k in found {
+                    let other = p.items[k]
+                    if t.kind=="toilet" && other.kind=="stall" && t.x==other.x && t.y==other.y { continue }
+                    assert !intersecting(q,boxes[k])
+                }
+                found.push(j)
+            }
+            assert !found.is_empty()
+            count += 1
+        }
+        assert count==1094
+    }
+}
+
+test "hospital lamps cover all six fittings with physical output and separate circuits" {
+    provide { std.sys.Host } {
+        let levels = storeys(std.sys.Fs.read_text("assets/world/hospital.txt")?)?
+        let seen: Vec<bool> = [false,false,false,false,false,false]
+        for i in [0u64,2,6] {
+            let b = build_storey(levels,i)
+            for l in b.lamps {
+                assert l.room.to_u64()<levels[i].place.rooms.len()
+                assert l.kelvin>=2700.0 && l.kelvin<=6000.0 && l.lumens>0.0
+                assert l.at.y>levels[i].floor && l.at.y<levels[i].floor+levels[i].height
+                let k: u64 = match l.kind {
+                    .Panel => 0, .Downlight => 1, .BedHead => 2, .Theatre => 3, .Desk => 4, .Exit => 5,
+                }
+                assert l.group%8==k
+                seen[k] = true
+            }
+        }
+        for found in seen { assert found }
+    }
+}
+
+// Same three eight-point rings and caps as Bloodshot's mesh_loft fixture.
+test "lofted seat has closed ends and the scanner stays open in the distance" {
+    let seat = block(0.0,0.4,0.0,0.45,0.06,0.46,0.0,.Felt).as(.Seat)
+    let mesh = solid([seat])
+    assert mesh.indices.len()==48*3
+    for j in mesh.indices { assert j.to_u64()<mesh.points.len() }
+    let scanner = block(0.0,0.0,0.0,0.46,1.9,1.9,0.0,.Plastic).as(.Ring)
+    let far = solid(plainer([seat,scanner],0.3,0.04))
+    assert far.indices.len()<solid([scanner]).indices.len()/2
+    for p in far.points {
+        if p.x>0.229 { assert (p.y-0.95)*(p.y-0.95)+p.z*p.z>0.25 }
+    }
+    // A closed box also has all its vertices outside the bore.
+    let bore = solid(plainer([scanner],0.3,0.04))
+    for i in 0..bore.indices.len()/3 {
+        let a = bore.points[bore.indices[i*3].to_u64()]
+        let b = bore.points[bore.indices[i*3+1].to_u64()]
+        let c = bore.points[bore.indices[i*3+2].to_u64()]
+        let p = a.add(b).add(c).scale(1.0/3.0)
+        assert (p.y-0.95)*(p.y-0.95)+p.z*p.z>0.25
+    }
+}
+
+test "every hospital lift landing lines up with its moving cabin" {
+    provide { std.sys.Host } {
+        let levels = storeys(std.sys.Fs.read_text("assets/world/hospital.txt")?)?
+        let count: u64 = 0
+        for l in lifts(levels) {
+            for stop in l.stops {
+                assert be.core.abs(stop.at.x-l.sill().x)<0.01
+                assert be.core.abs(stop.at.z-l.sill().z)<0.01
+                count += 1
+            }
+        }
+        for s in levels {
+            for room in s.place.rooms {
+                if room.kind=="lift" { assert count>0; count-=1 }
+            }
+        }
+        assert count==0
+    }
+}
+
+test "a hospital landing has a floor marker and rails following both flights" {
+    provide { std.sys.Host } {
+        let levels = storeys(std.sys.Fs.read_text("assets/world/hospital.txt")?)?
+        let b = build_storey(levels,0)
+        let marker = false
+        let rails: u64 = 0
+        for part in b.blocks {
+            if part.at.x<4.0 || part.at.x>10.0 || part.at.z<43.2 || part.at.z>50.8 { continue }
+            if part.stuff==.PaintBlue && part.at.y>1.1 && part.size.y>0.4 { marker=true }
+            if part.stuff==.Wood && be.core.abs(part.rise)>2.0 { rails+=1 }
+        }
+        assert marker && rails==2
+    }
+}

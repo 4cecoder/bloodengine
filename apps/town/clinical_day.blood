@@ -1,0 +1,131 @@
+namespace town
+
+struct DayResult {
+    rounds:u64 = 0
+    staff:u64 = 0
+    seen:u64 = 0
+    stuck:u64 = 0
+    mean:u64 = 0
+    maximum:u64 = 0
+    over:u64 = 0
+    ns:u64 = 0
+    worst:u64 = 0
+}
+
+// Ten posts change hands at seven and nineteen. 130 distinct visitors
+// reach the two entrances throughout the day, four on the surgical path.
+// A waiting visitor keeps their original arrival time even off the map.
+fn Care.audit(mut h: Care) -> DayResult {
+    let result=DayResult {}
+    let first=h.people.feet.len()
+    h.departments()
+    assert h.people.feet.len()==150
+    let arrivals:Vec<u64> = []
+    let symptoms:Vec<f32> = []
+    let workers=Vec.filled<bool>(20,false)
+    for i in 0..130u64 {
+        let person=be.mind.make_person(17,100+i.to_u32(),9)
+        arrivals.push(i*6100+(person.traits[be.mind.EXTRA]*800.0).to_u64())
+        symptoms.push(if i%33==2 { 0.95 } else { 0.15+0.55*person.traits[be.mind.CONSC] })
+    }
+    let queues:Vec<Vec<u64>> = [[],[]]
+    for i in 0..130u64 {
+        let entrance:u64=if i%33==2 || i%3==1 { 1 } else { 0 }
+        queues[entrance].push(i)
+    }
+    let next:[u64;2]=[0,0]
+    let admitted:Vec<u64> = []
+    let total=0u64
+    let seen=Vec.filled<bool>(130,false)
+    for tick in 0..864000u64 {
+        let start=std.perf.now_ns()
+        for entrance in 0..2u64 {
+            if next[entrance]>=queues[entrance].len() { continue }
+            let id=queues[entrance][next[entrance]]
+            if tick<arrivals[id] { continue }
+            for j in 0..2u64 {
+                let i=2*entrance+j
+                if h.admit(i,symptoms[id],id%33==2) {
+                    next[entrance]+=1
+                    admitted.push(id)
+                    break
+                }
+            }
+        }
+        let phase=tick%36000
+        if phase==0 {
+            h.rounding=true
+            for j in first..150u64 { h.people.bodies[j].hold=false; h.people.bodies[j].time=0.0 }
+        }
+        if phase==300 {
+            h.rounding=false
+            for j in first..150u64 {
+                let a=h.people.bodies[j]
+                if a.time>=a.trip.duration && h.people.feet[j].sub(a.trip.stops[0].at).length()<0.1 { result.rounds+=1 }
+                h.people.bodies[j].hold=true
+            }
+        }
+        h.step(1)
+        let ns=std.perf.now_ns()-start
+        result.ns+=ns
+        result.worst=std.num.max(result.worst,ns)
+        if ns>2000000 { result.over+=1 }
+        for k in 0..h.posts.len() { workers[h.posts[k].worker*10+k]=true }
+        for i in 0..4u64 {
+            let v=h.cases[i]
+            if !v.active { continue }
+            if v.station==4 && !seen[v.ticket-1] {
+                let wait=h.now-arrivals[admitted[v.ticket-1]]
+                result.maximum=std.num.max(result.maximum,wait)
+                result.seen+=1
+                total+=wait
+                seen[v.ticket-1]=true
+            }
+            let a=h.people.bodies[i]
+            if a.car==be.people.NONE {
+                let k=h.mesh.tiles[a.pose.level].cell(h.people.feet[i])
+                assert h.mesh.fit[k]>=be.people.FOOT
+                if h.mesh.gate[k]!=be.people.NONE { assert a.stalled<5.0 }
+            }
+            for j in i+1..h.people.feet.len() { assert h.people.feet[i].sub(h.people.feet[j]).length()>0.47 }
+        }
+    }
+    for active in workers { if active { result.staff+=1 } }
+    result.mean=total/std.num.max(1u64,result.seen)
+    result.stuck=130-h.completed+136*24-result.rounds
+    result
+}
+
+fn Care.benchmark(h: Care) -> str {
+    let copy=h.clone()
+    copy.bank.external=false
+    let r=copy.audit()
+    "150 bodies ${r.rounds} rounds ${r.staff} staff ${r.seen} triaged ${r.stuck} stuck, triage seconds mean ${r.mean/10} max ${r.maximum/10}, ${r.ns/864000} ns/tick worst ${r.worst} ns over 2 ms ${r.over}. ${copy.report()}"
+}
+
+// Keep 150 physical bodies registered at once. Other departments make
+// hourly local rounds on the remaining floors. Every 12.5 cm cell of a
+// run must be clear and neither endpoint may be in a doorway.
+priv fn Care.departments(mut h: Care) {
+    for level in [1u64,3,4,5] {
+        let t=h.mesh.tiles[level]
+        let count=0u64
+        for row in 1..t.rows/16 {
+            for col in 1..t.width/56 {
+                if count==34 { break }
+                let k=t.base+row*16*t.width+col*56
+                let clear=for j in 0..33u64 {
+                    if h.mesh.fit[k+j]==0 || h.mesh.gate[k+j]!=be.people.NONE || h.mesh.height[k+j]!=h.mesh.height[k] { break false }
+                } else { true }
+                if !clear { continue }
+                let a=be.people.Stop {at:h.mesh.position(k),level}
+                let b=be.people.Stop {at:h.mesh.position(k+32),level}
+                if !h.mesh.parking(level,a.at,be.people.FOOT) || !h.mesh.parking(level,b.at,be.people.FOOT) { continue }
+                let id=h.people.add(be.people.trip([a,b,a],be.people.FOOT,be.people.pace(21+count,0.0,0.0,0.0),be.people.IDLE))
+                h.people.bodies[id].hold=true
+                count+=1
+            }
+        }
+        assert count==34
+    }
+}

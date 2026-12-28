@@ -1,6 +1,10 @@
 namespace town
 
 struct Landscape {
+    // Separate street meshes can sink into coarser terrain. For the release
+    // only colour the land triangles themselves, leaving campus paving alone.
+    overlay:bool = false
+    alleys:Alleys = Alleys {}
     clearance:Vec<u8> = []
     paving: StreetPlan = StreetPlan {}
     city: City = City {}
@@ -34,9 +38,12 @@ fn Town.connect(mut t: Town) needs { std.sys.Fs } fails { std.sys.IoError, be.la
         if b.stuff==.Rubber && b.size.x==0.62 { land.drains.push(b.at) }
     }
     land.city=land.parcels(std.sys.Fs.read("assets/world/city.bin")?)?
+    land.alleys=land.dress(std.sys.Fs.read("assets/world/alleys.bin")?)?
+    land.alleys.mains=supply_lines(std.sys.Fs.read("assets/world/mains.bin")?)?
     land.paving=street_plan(std.sys.Fs.read("assets/world/streets.bin")?)?
     land.clearance=std.sys.Fs.read("assets/world/clearance.bin")?
     if land.clearance.len()!=4500000 { fail be.land.BadMap {} }
+    land.city.yards=land.furniture(std.sys.Fs.read("assets/world/yards.bin")?)?
     t.land.push(land)
     // What was parked by the campus's own heights goes down to the airfield.
     if t.flight.fleet.len()>1 { t.flight=hangar(t.all,t.built.len(),g,t.land) }
@@ -150,6 +157,7 @@ priv fn Sheet.face(mut s: Sheet,l: Landscape,a: be.core.Vec3,b: be.core.Vec3,c: 
     if l.inside(center.x,center.z) || b.sub(a).cross(c.sub(a)).y<=0.0 { return }
     let p = l.world(center.x,center.z)
     let id = soil_id(l.map.ground(p.x,p.z))
+    if id==4 && (l.overlay || a.sub(b).lengthsq()>81.0) { id=3 }
     for q in [a,b,c] {
         s.groups[id].push(s.mesh.positions.len().to_u32())
         s.mesh.positions.push(q)
@@ -233,7 +241,7 @@ priv fn Sheet.object(mut s: Sheet) -> be.render.Object needs { be.gfx.Gpu } fail
     let parts: Vec<be.render.Part> = []
     for i in 0..s.groups.len() {
         if s.groups[i].is_empty() { continue }
-        parts.push(be.render.Part { first: s.mesh.indices.len().to_u32(),count: s.groups[i].len().to_u32(),material: surface(if i==4 { 3 } else { i }) })
+        parts.push(be.render.Part { first: s.mesh.indices.len().to_u32(),count: s.groups[i].len().to_u32(),material: surface(i) })
         for k in s.groups[i] { s.mesh.indices.push(k) }
     }
     terrain_object(s.mesh,parts,false)?
@@ -251,22 +259,30 @@ priv fn Landscape.feature(l: Landscape,mut m: be.land.Mesh,id: u64,mut scene: be
 /// Flat across the survey so the lagoon shares the shoreline datum. Beyond
 /// the survey the sea falls away by the small-angle spherical sagitta.
 fn Landscape.features(l: Landscape,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    let sea = be.land.Mesh {}
-    for j in 0..24 {
-        let radius = if j==0 { 0.0 } else { 8000.0+(j-1).to_f32()*1000.0 }
-        let drop = be.core.max(0.0,radius-8600.0)
-        for i in 0..96 {
-            let a = be.core.TAU*i.to_f32()/96.0
-            sea.positions.push(be.core.Vec3.new(radius*be.core.sin(a),-drop*drop/12742000.0,radius*be.core.cos(a)))
-            sea.normals.push(be.core.Vec3.new(0.0,1.0,0.0))
-            if j==0 { continue }
-            let b = (j*96+i).to_u32()
-            let c = (j*96+(i+1)%96).to_u32()
-            sea.triangle(b-96,b,c)
-            if j>1 { sea.triangle(b-96,c,c-96) }
-        }
-    }
-    l.feature(mut sea,7,mut scene)?
+    // The sea and the lagoons: one sheet at sea level, shaded from a map of the water's depth, so the shore is smooth.
+    let side: u64 = 3001
+    let depth: Vec<f32> = Vec.with_capacity(side*side)
+    for j in 0..side { for i in 0..side {
+        depth.push(-l.map.height(-6000.0+i.to_f32()*4.0,-6000.0+j.to_f32()*4.0))
+    } }
+    let sea = be.render.Sea.new(-6000.0,-6000.0,4.0,side.to_u32(),side.to_u32(),depth.view_of())?
+    let o = l.local(be.core.Vec3.new(0.0,0.0,0.0))
+    let e = l.local(be.core.Vec3.new(1.0,0.0,0.0))
+    let n = l.local(be.core.Vec3.new(0.0,0.0,1.0))
+    sea.ax=e.x-o.x
+    sea.az=e.z-o.z
+    sea.bx=n.x-o.x
+    sea.bz=n.z-o.z
+    sea.tx=o.x
+    sea.tz=o.z
+    sea.dy=o.y
+    // When the swell's crests reach each point: found once, on a coarser grid.
+    let swell = be.water.swell_of(7,0)
+    let fine = be.water.Field { x0: -6000.0, z0: -6000.0, step: 4.0, nx: side, nz: side, data: depth }
+    let coarse = fine.coarse(3)
+    let arrival = be.water.arrival(coarse,swell.omega)
+    sea.set_arrival(coarse.x0,coarse.z0,coarse.step,coarse.nx.to_u32(),coarse.nz.to_u32(),arrival.data)?
+    scene.sea=.Some(sea)
     // One ribbon of running water from every source to the sea, lying in the bed the land has cut for it.
     let ribbon = l.map.ribbons()
     if !ribbon.indices.is_empty() {
@@ -309,6 +325,7 @@ fn Landscape.features(l: Landscape,mut scene: be.render.Scene) needs { be.gfx.Gp
 struct Tile { x: f32,z: f32,slot: u64,side: u64 }
 
 struct Outside {
+    fittings:Fittings = Fittings {}
     canopy:Canopy = Canopy {}
     surfaces: StreetView = StreetView {}
     tiles: Vec<Tile> = []
@@ -373,7 +390,7 @@ fn Outside.follow(mut o: Outside,l: Landscape,p: be.core.Vec3,mut scene: be.rend
         scene.relief = .Some(l.relief()?)
         o.streets.push(l.runoff())
     }
-    let _=o.surfaces.follow(l,p,mut scene)?
+    if l.overlay { let _=o.surfaces.follow(l,p,mut scene)? }
     let hour = (scene.time/3600.0).to_u64()
     if o.hour<=hour {
         l.rain(mut o.streets[0],19,o.hour)
@@ -407,5 +424,6 @@ fn Outside.follow(mut o: Outside,l: Landscape,p: be.core.Vec3,mut scene: be.rend
     }
     blades_near(mut o.lawns,l,p,if first { 0 } else { start })
     grow_near(mut o.grove,l,p,std.perf.now_ns())
-    o.canopy.follow(o.grove,p,mut scene)?
+    o.canopy.follow(l,o.grove,p,mut scene)?
+    o.fittings.follow(l.alleys,p,mut scene)?
 }

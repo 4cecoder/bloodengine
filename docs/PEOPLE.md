@@ -123,3 +123,43 @@ notes (read only, no code copied). A fall or aid requires sight through the stre
 static barrier grid. A horn or crash carries through walls. The two closest eligible
 witnesses within 28 metres call and help. The sight test approximates solids by boxes,
 ignores moving cars and treats panes and sheers as transparent.
+
+## Clinical day
+
+[Script controls](HARNESS.md) drive the same Care as the window. Two forecourt
+and two ambulance positions feed triage. The existing [IITT subset](MIND.md)
+orders ready cases, then ticket age breaks ties. Red skips the seats. Roles cover
+triage, examination, radiography, treatment, surgery with anaesthesia and scrub,
+ward and discharge. Durations are fictional. Care checks room fixtures at load.
+It reserves the destination and conflicting routes before moving. Other departments
+continue during treatment. There is one theatre and one ward bed in this scenario.
+
+The town supplies live lift positions and physical door openings. Its extra cubicle
+doors are skipped when matching bank indices. Routes include open hinged leaves,
+closed bolted panels and clearance for other stations. The player and separately
+stepped pedestrians supply the same guest positions to collision and gaze checks.
+A blocked passage can still delay work indefinitely. Crowd pace uses the easing
+polynomial from [Bloodshot](https://github.com/anomalyco/bloodshot/blob/bb6c29a/src/character/rig/style.blood)
+(MIT). Isolated original samples at 0.25 and 0.75 agreed with the port.
+
+The 24-hour test runs 864,000 steps at 10 Hz with 150 registered bodies. Four
+patient slots are reused for 130 arrivals. Ten fixed posts have two shifts.
+Another 136 bodies on other floors each walk one clear return route every hour.
+The audit counts unfinished discharges and missed returns, checking patient
+separation and walkability. Time to triage starts at scheduled arrival, including
+any wait outside. Timing includes scheduling, care and pedestrian updates. It
+excludes setup, validation, rendering and the rest of town. The audit uses the
+pedestrian door bank. A separate integration test uses town's lifts and leaves.
+
+The ambulance scene begins at a parked vehicle. A bystander's call schedules an
+arrival without transferring the actual street body. Patients walk, including
+surgical cases. Furniture poses use an occupied approach cell and a separate
+display position. Getting onto a bed is a pose change. Staff use generic gestures,
+share a visible body between shifts and take interruptible breaks at their posts.
+There is no instrument manipulation, uniform assignment or audio dialogue.
+
+On this Linux machine the release run finished 130 discharges, four operations
+and 3,264 local rounds with zero stuck. Mean time to triage was 88 simulated
+seconds and the maximum was 317. Mean clinical step time was 11.5 microseconds.
+The slowest was 0.882 ms, with zero over 2 ms in this run. Machine load can
+change wall times. This does not measure the complete rendered frame.

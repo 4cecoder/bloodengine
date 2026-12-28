@@ -35,3 +35,8 @@ pose = be.ik.reach(ik, limits, pose, .Right, be.ik.Goal { at: handle }, 1.0)
 - Clips are fitted to the average body. Someone lying down can sink a few centimetres into the floor.
 - No ragdolls or eight-way walks yet.
 - On stairs, toes can cut up to 2 cm into the edge of a step. Hips go up and down with the feet, but don't tilt.
+
+`Library.hold_first` adds a single-frame clip sharing the original rotation tracks.
+Town holds the opening of LayToIdle for the scanner, beds and theatre. The fixture's
+head and foot heights differ by about four centimetres. Individual bodies can sit
+above or intersect the mattress, and entry and exit have no transfer animation.

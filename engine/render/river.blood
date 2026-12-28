@@ -75,7 +75,8 @@ float2 ripple_slope(float2 q, float turb) {
 }
 
 fragment float4 fs_river(ROut in [[stage_in]], constant Frame& f [[buffer(0)]], constant float4& tm [[buffer(1)]],
-                         depth2d<float> map [[texture(0)]], texture2d<float> heaven [[texture(3)]]) {
+                         depth2d<float> map [[texture(0)]], texture2d<float> heaven [[texture(3)]],
+                         texture2d<float> past [[texture(4)]], depth2d<float> hdepth [[texture(5)]], texture2d<float> cube [[texture(6)]]) {
     float depth = in.a.w;
     float edge = smoothstep(0.0, 0.07, depth);
     if (edge <= 0.0) discard_fragment();
@@ -107,6 +108,11 @@ fragment float4 fs_river(ROut in [[stage_in]], constant Frame& f [[buffer(0)]], 
     float3 r = reflect(-v, n);
     float3 up_r = normalize(float3(r.x, max(r.y, 0.02), r.z));
     float3 mirrored = f.screen.w > 0.0 ? sky_at(up_r, heaven).rgb : sky_glow(up_r, f);
+    // Near, the shared mirror (the banks, trees and bridges show in the water); far, the sky alone.
+    if (away < 200.0) {
+        Maps mp = { past, hdepth, cube, heaven };
+        mirrored = mix(mirror(in.world, n, v, 0.2 + 0.15 * turb, 1.0, in.clip.xy, f, mp), mirrored, smoothstep(100.0, 200.0, away));
+    }
     float3 h = normalize(l + v);
     float ndh = saturate(dot(n, h));
     float rough = 0.22 + 0.12 * turb;
@@ -115,11 +121,13 @@ fragment float4 fs_river(ROut in [[stage_in]], constant Frame& f [[buffer(0)]], 
     float3 glitter = f.sun_color.rgb * min(dd * 0.25, 12.0) * saturate(l.y * 4.0);
 
     // What it is made of: green in the open, tea in the hills, and more of either the deeper it is.
-    float3 clear = float3(0.025, 0.17, 0.12), brown = float3(0.12, 0.055, 0.015);
+    float3 clear = float3(0.035, 0.30, 0.26), brown = float3(0.12, 0.055, 0.015);
     float3 body = mix(clear, brown, tea);
     float3 lit = ambient_light(float3(0, 1, 0), f) * 0.9 + f.sun_color.rgb * 0.12 * saturate(l.y);
     float kappa = mix(3.6, 5.5, tea);
-    float a_body = (1.0 - exp(-depth * kappa)) * edge;
+    // Where it runs into the sea, it thins out and the sea carries on.
+    float mouth = 1.0 - smoothstep(0.0, 1.0, in.b.w);
+    float a_body = (1.0 - exp(-depth * kappa)) * edge * mouth;
 
     // White water: turbulence, shallows over stones, and the wake behind each stone.
     float foam = 0.0;
@@ -141,18 +149,27 @@ fragment float4 fs_river(ROut in [[stage_in]], constant Frame& f [[buffer(0)]], 
         float wake = step(0.0, along) * exp(-along * 0.55 / (0.4 + speed * 0.3)) * exp(-across * across / (0.03 + 0.012 * along)) * shallow;
         foam = max(foam, wake * 0.9);
     }
-    float streak = noise2(float2(dot(in.world.xz, dir) - t * speed * 0.8, dot(in.world.xz, perp) * 3.0) * 2.0);
-    foam = max(foam, turb * smoothstep(0.35, 0.8, streak + 0.25 * turb) );
     float fine = noise2(in.world.xz * 4.0 + t * 0.4);
+    // Steep reaches are a cascade, not dashes: steps that stay put (a riffle every few metres, its lip white and its pool dark),
+    // and over them streaks of falling water that run with the flow. Together they cover the whole bed in aerated water.
+    float al = dot(in.world.xz, dir), ac = dot(in.world.xz, perp);
+    float step_ = noise2(float2(al * 0.55, ac * 0.8)) * 0.65 + noise2(float2(al * 1.7 + 3.0, ac * 2.1)) * 0.35;
+    float lip = smoothstep(0.42, 0.62, step_);
+    float runs = noise2(float2(al * 0.35 - t * speed * 0.9, ac * 7.0)) * 0.6 + noise2(float2(al * 0.9 - t * speed * 1.4, ac * 17.0)) * 0.4;
+    float aer = turb * saturate(0.25 + 0.65 * lip + 0.45 * (runs - 0.4));
+    // Gentler reaches keep the old foam, sparser: lines of it along the flow.
+    float streak = noise2(float2(al - t * speed * 0.8, ac * 3.0) * 2.0);
+    foam = max(foam, (1.0 - turb) * turb * 4.0 * smoothstep(0.35, 0.8, streak));
     foam *= smoothstep(0.2, 0.6, fine + foam * 0.5);
+    foam = max(foam, aer);
     // A line of froth where it laps the bank.
     foam = max(foam, (1.0 - smoothstep(0.03, 0.14, depth)) * 0.25 * smoothstep(0.35, 0.65, fine));
-    foam = saturate(foam) * edge;
+    foam = saturate(foam) * edge * mouth;
 
     float3 skyl = ambient_light(float3(0, 1, 0), f);
     float3 foam_c = float3(0.9, 0.93, 0.95) * (skyl * 0.9 + f.sun_color.rgb * 0.25 * saturate(l.y)) * 1.1;
-    float a1 = 1.0 - (1.0 - a_body) * (1.0 - fres * edge);
-    float3 p1 = fres * edge * mirrored + (1.0 - fres * edge) * a_body * body * lit + glitter * edge * fres * 4.0;
+    float a1 = 1.0 - (1.0 - a_body) * (1.0 - fres * edge * mouth);
+    float3 p1 = fres * edge * mouth * mirrored + (1.0 - fres * edge * mouth) * a_body * body * lit + glitter * edge * fres * 4.0;
     // The foam is over all of that, and a stone over the foam.
     float af = foam;
     float3 p2 = foam_c * af + p1 * (1.0 - af);

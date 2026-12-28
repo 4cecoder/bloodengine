@@ -203,14 +203,12 @@ scene in 1.47 s. Exterior triangles including water and bridges numbered
 at each site, exterior CPU time peaked at 1.50 and 1.01 ms respectively.
 These samples exclude Metal. M1 startup, visibility and transitions need a Mac check.
 
-## Distant buildings
+## Walking through Rio
 
-Town loads `assets/world/city.bin` at connection and builds one static mesh per occupied
-256 m tile. The bake kept 2,122 mapped footprints and inferred 13,294 more along streets.
-Heights without tags are estimates. The CPU views from the hill and above the coast show
-the band of towers and lower hillside houses. The 631 tiles submit about 231,000 triangles after skipping collapsed roof faces.
-The generated buildings have no collision. Check window filtering,
-colour and frame time on Metal.
+Town checks the 15,416 candidates in `city.bin` against the carved river network and
+the final slope. 14,716 remain on the hospital map. Walls stream with the walker,
+independently of rendering. The hospital, Windsor Tower and BarraShopping retain
+their own sites. Generated buildings have solid exteriors and no playable interiors.
 
 The adapted database is © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
 under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
@@ -228,16 +226,18 @@ The second command checks whole footprints against streets, commuter routes, ter
 masks and the hospital, Windsor Tower and mall reserves. Without the extract it skips
 the separate OSM street check.
 
-At 600 m from a tile centre, Town replaces its mesh with recessed walls, eaves,
-tower podiums and cantilevered slabs. It changes one tile per frame, retiring at
-690 m. Narrow or concave lots keep the surveyed outline when an inset could cross
-a wall. The offsets and ring strips use Bloodshot's MIT geometry routines
-(`mesh3d_bevel.blood` and `mesh3d_extrude.blood`) with Y up and no UV stream.
+Eight families use three profiles each. The seed chooses a house, slab, tower,
+hillside stack, shop, school, warehouse or church treatment within the mapped use.
+Schools and the 1950s slab treatment are inferred. Concave footprints can retain the
+simple silhouette. Bloodshot's MIT bevel and extrusion routines supply corner offsets
+and profile strips. Near glazing uses the sash layouts in `be.place`.
 
-Town builds up to 16 near lots per frame. The same walls and slabs carry rounded
-balustrades, pilotis, entrances, AC units and rooftop tanks or pools. The extra faces
-dither out over 125–165 m. Tile silhouettes crossfade over 510–600 m. Entrances
-are visual only and face the nearest detected road where possible.
+Build `yards.bin` with `python3 tools/world/yards.py out/rio.pbf` after clearance.
+Yards, walls, roadside trees, lamps, cars, shelters, plazas and small football
+pitches are visual instances. Their locations are inferred from open ground.
+For ten pedestrian views and three aerial views, run the town script
+`assets/scripts/city_views.txt` with an `out` directory. CPU views use flat
+material colours and tree proxies. They omit shader windows and forest scatter.
 
 ## Street surfaces
 
@@ -248,16 +248,24 @@ hospital entrance. The approach uses the alignment in `grade.py`. Other streets
 stop at the reserved patches and the water mask. The bake unions carriageways
 before cutting the footways back at junctions.
 
-Town gives the triangles local heights and smooth normals as the viewer approaches.
-One 256 m tile loads per frame inside 330 m. Slots are reused beyond 420 m. Farther
-out the original terrain shows road colours. The surfaces do not change driving
-physics. Heights can diverge on steep slopes where the terrain changes resolution.
+The release fallback colours nearby terrain faces directly. Separate paving is
+disabled because it can intersect the terrain. Campus paving is unchanged.
 
-Far tiles share 112 sets of GPU buffers in groups of up to nine. Index ranges skip
-a tile while its replacement is live. A CPU sweep centred on the 631 occupied tiles,
-including all directions and the full retirement bands, estimated at most 612,337
-triangles and 196 draws for buildings and paving. This excludes other scene elements
-and does not measure GPU time.
+## City cost
+
+The skyline uses 67 shared buffers of 64 m cells and 176,530 triangles. At most
+24 cells add detail, six lots per update, with a ten-frame dither. Retirements
+keep their budget until the last frame. Dense blocks can keep simple roofs or
+wait for a nearer slot. Outdoor budgets total 248,530 triangles and 145 draws
+including 50,000 detail triangles and 22,000 for instanced yards and vegetation.
+These limits exclude terrain, other systems and the authored sites.
+
+Three 1,800-frame CPU replays along the coast at 70 m/s peaked at 0.21–0.31 ms
+for city streaming and yard placement. Peak submissions before view culling were
+205,184 triangles and 110 draws. The probe used no-op buffer writes, no forest
+generation and no Metal. Skyline and roadside mesh preparation took 20–30 ms.
+A headless town launch took 1.67–1.86 s and peaked around 192 MiB RSS for the
+whole process. Mac uploads, transition quality and GPU time remain unmeasured.
 
 ## Near vegetation
 
@@ -268,7 +276,7 @@ it for both visible plants and pedestrian trunk collision.
 
 Town grows one missing `be.plants` prototype per frame and submits indexed instances
 by species and level within 150 m. The closest placements get priority within
-360,000 triangles and 48 draws. Dense stands can lose distant plants. Wind uses
+the outdoor instance budget. The campus retains its own triangle allowance. Dense stands can lose distant plants. Wind uses
 the gust harmonics and trunk response in Bloodshot's MIT `tree_wind.blood` at
 4 m/s. The CPU pictures show placement only. Check swaying and leaf lighting on
 Metal. A still capture waits for nearby building, paving and plant batches.

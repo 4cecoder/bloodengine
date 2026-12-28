@@ -101,13 +101,13 @@ def imaging():
     l.room('imaging_desk', 'station', 94, 10.6, W, 16)
     l.room('hall_b', 'corridor', 0, 16, W, 18.6)
     for k in range(4):
-        a, b = 1 + 28 * k + 2.4, 1 + 28 * (k + 1)
+        a, b = 1 + 28 * k + 2.4, min(111.8, 1 + 28 * (k + 1))
         l.row(f'clinic{k + 1}_a', 'exam', a, b, 18.6, 23, 7)
         l.room(f'clinic{k + 1}_hall', 'corridor', a, 23, b, 25.4)
         l.room(f'clinic{k + 1}_station', 'station', a, 25.4, b, 31); l.room(f'clinic{k + 1}_hall_b', 'corridor', a, 31, b, 33.4)
         l.row(f'clinic{k + 1}_b', 'exam', a, b, 33.4, BACK, 6)
         l.room(f'clinic{k + 1}_way', 'corridor', a - 2.4 - (1 if k == 0 else 0), 18.6, a, BACK)
-    l.room('files', 'store', 113, 18.6, W, BACK)
+    l.room('files', 'store', 111.8, 18.6, W, BACK)
     support(l, [('booking', 'office', 0, 12), ('blood', 'exam', 12, 20), ('pass_west', 'corridor', 20, 24), ('toilet_a', 'toilet', 24, 30), ('gallery', 'corridor', 30, 84), ('toilet_b', 'toilet', 84, 90),
                 ('pass_east', 'corridor', 90, 94), ('meeting', 'office', 94, W)])
     l.row('office_w', 'office', 0, 24, TY1, D, 1); l.room('lobby_void', 'void', 24, TY1, 90, D); l.room('library', 'office', 90, TY1, W, D)
@@ -174,12 +174,6 @@ def ward(n, floor):
             b0, b1 = (y1 - 2.5, y1) if inner else (y0, y0 + 2.5)
             bx0, bx1 = (x, x + 2.2) if flip else (x + w - 2.2, x + w)
             l.room(r, kind, x, y0, x + w, y1); l.room(r + '_bath', 'bath', bx0, b0, bx1, b1, own=r)
-            head = x + w - .1 if flip else x + .1   # the bed's head is on the wall away from the bathroom
-            s, out = (-1 if flip else 1), (y0 if inner else y1)
-            cy, near = (y0 + 2.0 if inner else y1 - 2.0), (1 if inner else -1)
-            l.thing('bed', head + s * 1.1, cy, 0 if s > 0 else 180); l.thing('monitor', head + s * .25, cy + near * .85, 0 if s > 0 else 180)
-            l.thing('drip', head + s * .4, cy - near * .8); l.thing('chair', x + (w - .8 if s > 0 else .8), out + near * .8, 180 if s > 0 else 0)
-            l.thing('toilet', (bx0 + bx1) / 2, (b0 + .45 if inner else b1 - .45), 90 if inner else 270); l.thing('sink', bx0 + .35 if flip else bx1 - .35, (b0 + b1) / 2, 0 if flip else 180)
             x += w
     return l
 
@@ -190,113 +184,10 @@ def plant():
     l.room('air_a', 'plant', TX0, TY0, 52, BACK); l.room('air_b', 'plant', 52, TY0, TX1, BACK)
     l.room('air_c', 'plant', TX0, FRONT, 52, TY1); l.room('air_d', 'plant', 52, FRONT, TX1, TY1)
     r = Level('roof', 53.6, 3.0)
-    for n, k, a, b, c, d in (('stairs_west', 'stairs', 4, CORE0, 10, CORE1), ('helipad', 'terrace', 62, 35, 88, 59), ('roof_way', 'corridor', 57, BACK, 62, CORE0)): r.room(n, k, a, b, c, d)
+    for n, k, a, b, c, d in (('stairs_west', 'stairs', 4, CORE0, 10, CORE1), ('helipad', 'terrace', 62, 35, 88, 59), ('roof_way', 'corridor', 50, BACK, 62, CORE0)): r.room(n, k, a, b, c, d)
     for i in range(4): r.room(f'bed_lift{i + 1}', 'lift', 50 + 2.7 * i, CORE0, 52.7 + 2.7 * i, CORE0 + 3.2)
-    r.room('roof_walk', 'terrace', 4, BACK, 57, CORE0)
+    r.room('roof_walk', 'terrace', 4, BACK, 50, CORE0)
     return [l, r]
-
-
-def furnish(l):
-    """Things that a kind of room always has. Headings: 0 looks along +x, 90 along +y."""
-    for n, (k, x0, y0, x1, y1) in list(l.rooms.items()):
-        w, d, cx, cy = x1 - x0, y1 - y0, (x0 + x1) / 2, (y0 + y1) / 2
-        if k in ('treatment', 'recovery', 'prep'):
-            pass            # `settle` puts the bed in, once the doors are known
-        elif k in ('theatre', 'trauma', 'cath'):
-            l.thing('operating_table', cx, cy); l.thing('surgical_light', cx, cy); l.thing('monitor', cx - 1.6, cy - 1, 0); l.thing('trolley', cx + 1.9, cy + .9, 90); l.thing('cabinet', x0 + .5, cy, 0)
-        elif k in ('exam', 'triage', 'ultrasound'):
-            l.thing('couch', x0 + .6, cy, 90); l.thing('desk', x1 - .5, y0 + 1.2, 180); l.thing('chair', x1 - 1.3, y0 + 1.2, 0); l.thing('sink', x1 - .35, y1 - .6, 180)
-        elif k in ('ct', 'mri', 'xray'): l.thing('scanner', cx, cy, 90)
-        elif k in ('station', 'reception'):
-            for i in range(int(w // 2.4)): l.thing('desk', x0 + 1.2 + 2.4 * i, cy - .5, 90); l.thing('chair', x0 + 1.2 + 2.4 * i, cy + .4, 270)
-        elif k in ('waiting', 'lobby', 'lounge', 'cafe', 'canteen'):
-            for i in range(1, int(w // 3)):
-                for j in range(1, int(d // 3.4)):
-                    if k == 'lobby' and (j < 2 or 10 < 3 * i < 56): continue
-                    l.thing('table' if k == 'cafe' else 'seat', x0 + 3 * i, y0 + 3.4 * j, 90 if j % 2 else 270)
-            l.thing('plant', x0 + .7, y1 - .7)
-        elif k in ('office', 'staff', 'consult', 'control'):
-            for i in range(max(1, int(w // 4))): l.thing('desk', x0 + 1.4 + 4 * i, cy, 90); l.thing('chair', x0 + 1.4 + 4 * i, cy + .9, 270)
-        elif k in ('store', 'pharmacy', 'supplies', 'clean', 'medicines', 'shop', 'lab', 'laundry', 'dirty'):
-            for i in range(int(w // 1.6)): l.thing('shelf', x0 + .8 + 1.6 * i, y0 + .3 if k != 'store' or i % 2 else y1 - .3, 90)
-        elif k == 'toilet':
-            for i in range(int((w - 1) // 1.2)): [l.thing(t, x0 + 1 + 1.2 * i, y1 - .55, 270) for t in ('toilet', 'stall')]; l.thing('basins', x0 + 1 + 1.2 * i, y0 + .36, 90)
-
-
-SIZE = dict(bed=(2.1, .95), couch=(1.9, .7), monitor=(.4, .5), drip=(.3, .3), chair=(.5, .5), desk=(.7, 1.4), shelf=(.4, 1.5), seat=(.7, 1.9), table=(.8, .8), plant=(.5, .5), sink=(.45, .55),
-            trolley=(.9, .5), cabinet=(.5, 1.0), operating_table=(2.0, .7), scanner=(2.4, 2.2), toilet=(.7, .45))
-
-
-def spread(thing):
-    """The floor that a thing takes, along the axes."""
-    k, x, y, h = thing
-    a, b = SIZE.get(k, (0, 0))
-    if h % 180: a, b = b, a
-    return x - a / 2, y - b / 2, x + a / 2, y + b / 2
-
-
-def meet(a, b): return min(a[2], b[2]) - max(a[0], b[0]) > EPS and min(a[3], b[3]) - max(a[1], b[1]) > EPS
-
-
-def ways_in(l, doors):
-    """By room, the floor to keep clear inside its doors (a trolley's turn deep), and the wall each is in."""
-    out = collections.defaultdict(list)
-    for s, t, ax, q, a, w in doors:
-        for n in (s, t):
-            k, x0, y0, x1, y1 = l.rooms[n]
-            deep = min(1.2, (x1 - x0 if ax == 'x' else y1 - y0) * .4)
-            low = abs(q - (x0 if ax == 'x' else y0)) < EPS
-            u, v = (q, q + deep) if low else (q - deep, q)
-            out[n].append(((u, a - .15, v, a + w + .15) if ax == "x" else (a - .15, u, a + w + .15, v), ax + '-+'[not low]))
-    return out
-
-
-def settle(l, doors):
-    """Beds with their heads to a wall that has no door, facing the way in if they can; and nothing left standing in a doorway."""
-    ways = ways_in(l, doors)
-    for n, (k, x0, y0, x1, y1) in l.rooms.items():
-        if k not in ('treatment', 'recovery', 'prep', 'oncall'): continue
-        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-        walls = {'x-': (x0, cy, 1, 0, 0), 'x+': (x1, cy, -1, 0, 180), 'y-': (cx, y0, 0, 1, 90), 'y+': (cx, y1, 0, -1, 270)}   # a point on it, the way off it
-        doored = {side for _, side in ways[n]}
-        facing = {side[0] + ('+' if side[1] == '-' else '-') for side in doored}
-        best = None
-        for side in sorted(walls, key=lambda v: (v in doored, v not in facing, v)):
-            wx, wy, dx, dy, h = walls[side]
-            half = (y1 - y0 if dx else x1 - x0) / 2
-            for off in (0, half - .75, .75 - half):
-                put = lambda kind, out, along, turn: (kind, wx + dx * out - dy * along + dy * off * -1, wy + dy * out + dx * along + dx * off, turn % 360)
-                bed = put('bed', 1.17, 0, h)
-                rest = [put('monitor', .3, a * .82, h) for a in (1, -1)], [put('drip', .4, a * .75, 0) for a in (-1, 1)], [put('chair', 1.8, a * 1.0, h + 90 * -a) for a in (1, -1)]
-                inside = lambda t: (lambda b: b[0] > x0 + .04 and b[1] > y0 + .04 and b[2] < x1 - .04 and b[3] < y1 - .04)(spread(t))
-                free = lambda t: inside(t) and not any(meet(spread(t), w) for w, _ in ways[n])
-                if side in doored or not free(bed): continue
-                got = [bed]
-                for options in rest if k != 'oncall' else ():
-                    got += [t for t in options if free(t) and not any(meet(spread(t), spread(o)) for o in got)][:1]
-                if best is None or len(got) > len(best): best = got
-            if best and len(best) == 4: break
-        assert best, ('no place for a bed', n, x1 - x0, y1 - y0, ways[n])
-        l.things += [(k, round(x, 2), round(y, 2), h) for k, x, y, h in best]
-    def clear(t):
-        return not any(meet(spread(t), w) for n in ways for w, _ in ways[n])
-    def within(t):
-        """The rooms it stands in: a bathroom is a room in a room."""
-        return [n for n, r in l.rooms.items() if r[1] < t[1] < r[3] and r[2] < t[2] < r[4]]
-    stuck, l.things = [t for t in l.things if not clear(t)], [t for t in l.things if clear(t)]
-    lost = collections.Counter()
-    for t in stuck:
-        # Along its wall to the nearest free place, or it isn't there.
-        k, x, y, h = t
-        home = within(t)
-        for step in sorted((i * .1 for i in range(-30, 31)), key=abs):
-            u = (k, x, round(y + step, 2), h) if h % 180 == 0 else (k, round(x + step, 2), y, h)
-            b = spread(u)
-            inside = all(b[0] > l.rooms[n][1] and b[1] > l.rooms[n][2] and b[2] < l.rooms[n][3] and b[3] < l.rooms[n][4] for n in home)
-            if home and inside and within(u) == home and clear(u) and not any(meet(b, spread(o)) for o in l.things): l.things.append(u); break
-        else: lost[k] += 1
-    assert not lost.keys() & {'bed', 'operating_table', 'scanner', 'toilet', 'sink', 'couch'}, ('no place for', lost)
-    return dict(lost)
 
 
 def join(l):
@@ -338,7 +229,7 @@ def join(l):
                 else: ok = kind(other) in OPEN
                 if not ok: continue
                 # wide halls first, then the longest edge; the front lifts open to the front hall, stairs to the back
-                score = (b - a) + (100 if other.endswith(('hall_back', 'hall_front')) and k in ('stairs', 'lift') else 0)
+                score = (b - a) + (100 if other.endswith(('hall_back', 'hall_front')) and k in ('stairs', 'lift', 'patient', 'icu') else 0)
                 if me not in best or score > best[me][0]: best[me] = (score, ax, p, a, b, me, other)
             if (kind(s) in OUTSIDE) != (kind(t) in OUTSIDE) and s and t and {kind(s), kind(t)} & OPEN: extra.append((ax, p, a, b, s, t))
     made = collections.defaultdict(list)
@@ -450,12 +341,17 @@ def draw(folder, levels, joined):
         im.save(os.path.join(folder, f'level_{l.name}.png'))
 
 
-if __name__ == '__main__':
+def prepare(seed):
+    from hospital_fit import fit
     levels = [emergency(), imaging(), surgery(), heart(), garden()] + [ward(n, 23.6 + 4.2 * (n - 6)) for n in range(6, 12)] + plant()
-    for l in levels: furnish(l)
     joined = [join(l) for l in levels]
-    print('taken out of doorways:', [settle(l, j[1]) for l, j in zip(levels, joined)])
     check(levels, joined)
+    for l, plan in zip(levels, joined): fit(l, plan, seed)
+    return levels, joined
+
+
+if __name__ == '__main__':
+    levels, joined = prepare(int(sys.argv[sys.argv.index('--seed') + 1]) if '--seed' in sys.argv else 17)
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../assets/world/hospital.txt')
     write(out, levels, joined)
     count = collections.Counter(r[0] for l in levels for r in l.rooms.values())

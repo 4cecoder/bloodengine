@@ -1,0 +1,391 @@
+namespace town
+
+// First four points are admission lanes, then triage, four seats,
+// examination, radiology, treatment, theatre, ward and discharge.
+priv const ROOMS: [str;15] = ["1.forecourt","1.forecourt","1.ambulance_bay","1.ambulance_bay",
+    "1.triage1","1.waiting","1.waiting","1.waiting","1.waiting","1.pod5_b1","1.xray1",
+    "1.pod5_a1","3.theatre_a1","7.room01","1.reception"]
+priv const KIT: [str;15] = ["","","ambulance","ambulance","couch","seat","seat","seat","seat",
+    "bed","scanner","bed","operating_table","bed","desk"]
+// Story seconds, independent of walking speed. These are pacing choices.
+priv const SECONDS: [u32;15] = [0,0,0,0,120,60,60,60,60,300,240,300,1800,5400,90]
+
+struct Visit {
+    glance: Option<be.core.Vec3> = .None
+    who: str = "patient"
+    repeat: bool = false
+    worse: bool = false
+    active: bool = false
+    priority: u32 = 0
+    surgery: bool = false
+    station: u64 = 0
+    target: u64 = NONE
+    route: u64 = NONE
+    due: u64 = 0
+    ticket: u64 = 0
+    history: Vec<u64> = []
+}
+
+struct Transfer { src:u64, dst:u64, trip:be.people.Trip }
+
+struct Care {
+    scripted: bool = false
+    rate: u64 = 1
+    rounding: bool = false
+    calls: u64 = 0
+    arrival: u64 = 0
+    seed: u64 = 7
+    stories: Vec<Story> = []
+    posts: Vec<Post> = []
+    clock: u64 = 0
+    leaves: Vec<u64> = []
+    mesh: be.people.Mesh
+    bank: be.people.Bank
+    people: be.people.People = be.people.People {}
+    book: be.people.Book = be.people.Book.new()
+    cells: Vec<u64> = []
+    fixtures: Vec<(be.core.Vec3,f32)> = []
+    team: Vec<Vec<u64>> = []
+    links: Vec<Transfer> = []
+    overlap: Vec<bool> = []
+    cases: Vec<Visit> = []
+    owner: Vec<u64> = Vec.filled<u64>(15,NONE)
+    now: u64 = 0
+    serial: u64 = 0
+    completed: u64 = 0
+    operations: u64 = 0
+    scans: u64 = 0
+}
+
+fn Care.spawn(mut h: Care, k: u64) -> u64 {
+    let stop = be.people.Stop { at:h.mesh.position(k), level:h.mesh.level(k) }
+    h.people.add(be.people.trip([stop],be.people.FOOT,1.0,be.people.IDLE))
+}
+
+priv fn Care.station(mut h: Care, all: [be.place.Storey], n:u64, x:f32, z:f32) fails { be.mind.PlaceError } {
+    let level:u64 = if n==12 { 2 } else if n==13 { 6 } else { 0 }
+    let floor = all[level]
+    let room = for i in 0..floor.place.rooms.len() { if floor.place.rooms[i].name==ROOMS[n] { break i } } else { NONE }
+    if room==NONE { fail be.mind.PlaceError {line:0,why:"missing ${ROOMS[n]}"} }
+    let r = floor.place.rooms[room]
+    let centre = be.people.point(x,floor.floor,z)
+    let anchor=centre
+    let turn=0.0f32
+    let best_distance=1.0e6f32
+    let ready = KIT[n]==""
+    for item in floor.place.items {
+        // The waiting room's armchairs are called visitor in the plan.
+        let fits = item.kind==KIT[n] || KIT[n]=="seat" && item.kind=="visitor"
+        if !fits || !r.contains(item.x,item.y) { continue }
+        let at=be.people.point(item.x,floor.floor,item.y)
+        let distance=centre.sub(at).lengthsq()
+        if distance>=best_distance { continue }
+        ready=true
+        best_distance=distance
+        turn=be.core.radians(item.heading)
+        anchor=at
+    }
+    if !ready { fail be.mind.PlaceError {line:0,why:"missing ${KIT[n]} at ${ROOMS[n]}"} }
+    let t = h.mesh.tiles[level]
+    h.fixtures.push((anchor,turn))
+    let k = h.mesh.near(level,centre,be.people.FOOT,2.0) ?? fail be.mind.PlaceError {line:0,why:"blocked station $n"}
+    let p = h.mesh.position(k)
+    if !r.contains(p.x,p.z) || !h.mesh.parking(level,p,be.people.FOOT) { fail be.mind.PlaceError {line:0,why:"unsafe station $n"} }
+    h.cells.push(k)
+    h.team.push([])
+    if n<4 { h.spawn(k); h.cases.push(Visit {station:n}); return }
+    if n>=5 && n<=8 { return }
+    let count:u64 = if n==12 { 3 } else if n==11 { 2 } else { 1 }
+    for j in 0..count {
+        let score = 100.0f32
+        let best = NONE
+        for a in 0..32u64 {
+            for b in 0..32u64 {
+                let c = k+a*t.width+b-16*t.width-16
+                let q = h.mesh.position(c)
+                let d = p.sub(q).length()
+                if d<1.05 || !r.contains(q.x,q.z) || !h.mesh.parking(level,q,be.people.FOOT) { continue }
+                let free = for id in h.team[n] { if h.people.feet[id].sub(q).length()<1.0 { break false } } else { true }
+                let value = d+0.18*(q.x-p.x)
+                if free && value<score { score=value; best=c }
+            }
+        }
+        if best==NONE { fail be.mind.PlaceError {line:0,why:"no clinician space $n"} }
+        let id = h.spawn(best)
+        h.team[n].push(id)
+        h.posts.push(post(n,j,id))
+    }
+}
+
+fn Care.connect(mut h: Care, a:u64, b:u64) fails { be.mind.PlaceError } {
+    // Reserve the other queue and arrival positions even when empty.
+    let saved: Vec<(u64,u8)> = []
+    for j in [0u64,1,2,3,5,6,7,8] {
+        if j==a || j==b { continue }
+        let c=h.cells[j]
+        let w=h.mesh.tiles[0].width
+        for z in 0..15u64 {
+            for x in 0..15u64 {
+                let k=c+z*w+x-7*w-7
+                if h.mesh.position(k).sub(h.mesh.position(c)).length()>0.88 || h.mesh.fit[k]==0 { continue }
+                saved.push((k,h.mesh.fit[k]))
+                h.mesh.fit[k]=0
+            }
+        }
+    }
+    let route = h.mesh.route(h.cells[a],h.cells[b],be.people.FOOT,true)
+    for (k,fit) in saved { h.mesh.fit[k]=fit }
+    if route.is_empty() { fail be.mind.PlaceError {line:0,why:"no hospital route $a to $b"} }
+    let trip = be.people.trip(route,be.people.FOOT,1.35,if b>=5 && b<=8 { be.people.SIT } else { be.people.IDLE })
+    h.links.push(Transfer {src:a,dst:b,trip})
+}
+
+fn hospital(all: [be.place.Storey]) -> Care fails { be.mind.PlaceError } {
+    if all.len()<7 { fail be.mind.PlaceError {line:0,why:"hospital needs seven floors"} }
+    let floors = all[0..7]
+    let h = Care {mesh:be.people.building(floors),bank:be.people.bank(floors)}
+    h.bank.fixed_bolts=true
+    let lifts: Vec<be.people.Crossing> = []
+    for link in h.mesh.links { if link.car!=be.people.NONE { lifts.push(link) } }
+    h.mesh.links=lifts
+    let points = [(45.0f32,86.0f32),(49.0,86.0),(-3.0,16.0),(-3.0,24.0),(1.8,56.6),
+        (3.0,64.4),(6.0,64.4),(9.0,64.4),(12.0,64.4),(15.5,38.0),(25.3,47.0),
+        (15.5,24.0),(3.0,4.0),(6.5,36.0),(49.5,56.5)]
+    for i in 0..points.len() { h.station(floors,i,points[i].0,points[i].1)? }
+    // Plan once around the clinical staff, leaving space at each elbow.
+    let fit = h.mesh.fit.clone()
+    for d in h.bank.doors {
+        if d.leaf.action!=.Latched { continue }
+        let level = for i in 0..floors.len() { if floors[i].floor==d.leaf.hinge.y { break i } } else { 0u64 }
+        let t = h.mesh.tiles[level]
+        let s = d.leaf.at_rest()
+        if !d.leaf.bolted { s.open=d.leaf.use_from(s,d.leaf.hinge).goal }
+        h.mesh.stamp(t,d.leaf.body(s),false)
+    }
+    // Keep the approach off the hinge. A fully open leaf still occupies the jamb.
+    for k in 0..h.mesh.fit.len() {
+        let gate=h.mesh.gate[k]
+        if gate==be.people.NONE || h.mesh.fit[k]==0 { continue }
+        let g=gate.to_u64()
+        let lo=h.bank.first[g]
+        if h.bank.first[g+1]!=lo+1 && !h.bank.doors[lo+1].leaf.bolted { continue }
+        let leaf=h.bank.doors[lo].leaf
+        let along=h.mesh.position(k).sub(leaf.middle()).dot(be.shape.axis(leaf.heading))
+        if along.abs()>0.17 { h.mesh.fit[k]=0 }
+    }
+    // The two desk clerks in Rounds occupy fixed posts on day shift.
+    for x in [54.0f32,58.0] {
+        let t=h.mesh.tiles[0]
+        h.mesh.stamp(t,be.place.block(x,0.0,57.5,1.16,1.6,1.16,0.0,.Cloth),false)
+    }
+    for i in 4..h.people.feet.len() {
+        let p = h.people.feet[i]
+        let t = h.mesh.tiles[h.people.bodies[i].pose.level]
+        for x in 0..13u64 {
+            for z in 0..13u64 {
+                let k = t.cell(p)+z*t.width+x-6*t.width-6
+                if h.mesh.position(k).sub(p).length()<0.76 { h.mesh.fit[k]=0 }
+            }
+        }
+    }
+    for i in 0..4u64 {
+        h.connect(i,4)?
+        h.connect(4,5+i)?
+        h.connect(5+i,9)?
+        h.connect(14,i)?
+    }
+    for (a,b) in [(4u64,9u64),(9,10),(10,11),(11,12),(12,13),(13,14),(11,14)] { h.connect(a,b)? }
+    // Doors are not the only bottlenecks. Opposing turns in an open
+    // passage can also jam. Reserve overlapping swept paths as a unit.
+    let samples:Vec<Vec<be.core.Vec3>> = []
+    for link in h.links {
+        let row:Vec<be.core.Vec3> = []
+        let t=0.0f32
+        while t<link.trip.duration { row.push(link.trip.at(t).at); t+=0.32 }
+        samples.push(row)
+    }
+    for a in samples {
+        for b in samples {
+            let conflict=for p in a {
+                let close=for q in b { if q.sub(p).lengthsq()<1.44 { break true } } else { false }
+                if close { break true }
+            } else { false }
+            h.overlap.push(conflict)
+        }
+    }
+    h.mesh.fit = fit
+    h
+}
+
+fn Care.admit(mut h: Care, i:u64, symptoms:f32, surgery:bool) -> bool {
+    if i>=4 || h.cases[i].active { return false }
+    h.serial+=1
+    let priority = be.mind.urgency(false,1.0,80.0,symptoms).to_u32()
+    h.cases[i] = Visit {active:true,station:i,priority,surgery,ticket:h.serial,due:h.now}
+    h.owner[i]=i
+    true
+}
+
+priv fn Visit.next(v: Visit, i:u64) -> u64 {
+    match v.station {
+        0 | 1 | 2 | 3 => 4
+        4 => if v.priority==3 { 9 } else { 5+i }
+        5 | 6 | 7 | 8 => 9
+        11 => if v.surgery { 12 } else { 14 }
+        14 => i
+        _ => v.station+1
+    }
+}
+
+fn Care.next_patient(h: Care, dst:u64) -> u64 {
+    let pick = NONE
+    for i in 0..4u64 {
+        let v = h.cases[i]
+        if !v.active || v.target!=NONE || v.due>h.now || v.next(i)!=dst { continue }
+        if pick==NONE || v.priority>h.cases[pick].priority || v.priority==h.cases[pick].priority && v.ticket<h.cases[pick].ticket { pick=i }
+    }
+    pick
+}
+
+fn Care.step(mut h: Care, ticks:u64) {
+    h.now+=ticks
+    h.clock=(h.clock+ticks)%864000
+    h.duty(ticks)
+    for i in 0..4u64 {
+        let v=h.cases[i]
+        if v.worse && v.station==5+i && h.now>=v.due {
+            h.cases[i].priority=be.mind.urgency(false,1.0,155.0,0.2).to_u32()
+            h.cases[i].worse=false
+        }
+        if h.cases[i].repeat && h.cases[i].station==10 && h.now>=h.cases[i].due {
+            h.cases[i].repeat=false
+            h.cases[i].due=h.now+SECONDS[10].to_u64()*10
+            h.scans+=1
+        }
+    }
+    for dst in 0..15u64 {
+        if h.owner[dst]!=NONE { continue }
+
+        let i = h.next_patient(dst)
+
+        if i==NONE { continue }
+        for index in 0..h.links.len() {
+            let link=h.links[index]
+            if link.src!=h.cases[i].station || link.dst!=dst { continue }
+            let busy=for v in h.cases {
+                if v.route!=NONE && h.overlap[index*h.links.len()+v.route] { break true }
+            } else { false }
+            if busy { break }
+            if h.book.submit(i,dst,link.trip,h.mesh,mut h.bank,mut h.people) {
+                h.cases[i].route=index
+                h.owner[dst]=i
+                h.cases[i].target=dst
+            }
+            break
+        }
+    }
+    let moving=for v in h.cases { if v.target!=NONE { break true } } else { false }
+    if !moving && !h.rounding {
+        if !h.bank.external { h.bank.step(h.people.feet,be.people.DT) }
+        for i in 0..4u64 {
+            h.people.bodies[i].pose.speed=0.0
+            h.people.previous[i]=h.people.bodies[i].pose
+        }
+        return
+    }
+    h.book.dispatch(mut h.people)
+    // A funnel corner can be within the swing before the door leg begins.
+    for i in 0..4u64 {
+        if h.cases[i].target==NONE || h.book.waiting(i) { continue }
+        h.people.bodies[i].hold=false
+        let a=h.people.bodies[i]
+        let leg=a.trip.at(a.time).leg
+        for j in leg..a.trip.stops.len() {
+            let stop=a.trip.stops[j]
+            if stop.at.sub(a.pose.at).length()>1.65 || stop.action==be.people.RIDE { break }
+            if stop.action==be.people.DOOR { h.people.bodies[i].hold = !h.bank.request(stop.id,i.to_u32(),a.pose.at); break }
+        }
+    }
+    h.people.step(h.mesh,mut h.bank)
+    for i in 0..4u64 {
+        let dst = h.cases[i].target
+        if dst==NONE || h.book.waiting(i) { continue }
+        let a = h.people.bodies[i]
+        if a.time<a.trip.duration || h.people.feet[i].sub(h.mesh.position(h.cells[dst])).length()>0.12 { continue }
+        h.owner[h.cases[i].station]=NONE
+        h.cases[i].station=dst
+        h.cases[i].history.push(dst)
+        h.cases[i].target=NONE
+        h.cases[i].route=NONE
+        h.cases[i].due=h.now+SECONDS[dst].to_u64()*10
+        if dst==12 { h.operations+=1 }
+        if dst==10 { h.scans+=1 }
+        if dst==i {
+            h.cases[i].active=false
+            h.owner[i]=NONE
+            h.book.cancel(i,mut h.bank)
+            h.completed+=1
+        }
+    }
+}
+
+fn Rounds.count(r: Rounds) -> u64 {
+    r.plans.len() + (if r.care.is_empty() { 0 } else { r.care[0].people.feet.len() })
+}
+
+fn Care.intent(h: Care, id:u64, sit:u32, talk:u32, elapsed:f32) -> be.crowd.Intent {
+    let a=h.people.bodies[id].pose
+    let prev=h.people.previous[id].at
+    let at=prev.add(a.at.sub(prev).scale(be.core.saturate(elapsed/be.people.DT)))
+    let it=be.crowd.Intent.standing(at,a.heading)
+    it.speed=a.speed
+    if id<4 && h.now%40<14 && h.cases[id].glance is .Some(p) { it.looking=true; it.look=p.add(be.people.point(0.0,1.5,0.0)) }
+    if a.activity==be.people.SIT { it.clip=sit }
+    for n in 4..h.team.len() {
+        let patient=h.owner[n]
+        if patient==NONE || h.cases[patient].station!=n || h.cases[patient].target!=NONE { continue }
+        for j in h.team[n] {
+            if id!=j && id!=patient { continue }
+            let other=h.people.feet[if id==j { patient } else { j }]
+            if id==j && n>=9 && n<=13 {
+                other=h.fixtures[n].0.sub(be.people.point(0.0,0.5,0.0))
+            }
+            it.look=other.add(be.people.point(0.0,1.45,0.0))
+            it.looking=true
+            it.heading=be.core.atan2(other.x-at.x,other.z-at.z)
+            if (h.now/30)%2==(if id==j { 0 } else { 1 }) {
+                it.speech=1+(h.now%30).to_u32()
+                if a.activity==be.people.SIT { it.clip=talk }
+            }
+            return it
+        }
+    }
+    it
+}
+
+// The same lift carries an observer and a patient. Read back physical
+// travel before advancing route clocks, then send only outstanding calls.
+fn Care.live(mut h: Care, mut doors: Vec<Door>, mut cars: Vec<be.place.Lift>) {
+    for i in 0..h.bank.cars.len() { h.bank.cars[i].y=cars[i].y }
+    for i in 0..h.bank.doors.len() {
+        h.bank.doors[i].now=doors[h.leaves[i]].now
+        h.bank.doors[i].since=doors[h.leaves[i]].since+0.1
+        if doors[h.leaves[i]].car is .Some((k,s)) {
+            h.bank.doors[i].now.open=if cars[k].here()==.Some(s) { cars[k].gape() } else { 0.0 }
+            h.bank.doors[i].now.goal=1.0
+        }
+    }
+    h.step(h.rate)
+    for i in 0..h.bank.doors.len() {
+        let d=h.bank.doors[i]
+        if d.since==0.0 && d.car is .None {
+            doors[h.leaves[i]].now.goal=d.now.goal
+            doors[h.leaves[i]].since=0.0
+        }
+    }
+    for i in 0..h.bank.cars.len() {
+        if h.bank.lines[i].ids.is_empty() { continue }
+        let dst=cars[i].nearest(h.bank.cars[i].goal)
+        cars[i].press(.Floor(dst))
+    }
+}

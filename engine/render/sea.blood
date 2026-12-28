@@ -1,0 +1,395 @@
+/// The sea, the lagoons and the water at their mouths: one sheet of surface at sea level, drawn in rings of squares that double in
+/// size away from the viewer (Losasso and Hoppe's geometry clipmaps, 2004), shaded from a map of how deep the water is. The shore
+/// is where that depth reaches nothing, so it is smooth whatever the ground's own triangles do; the bed shows through shallows
+/// and the colour deepens from green to blue with depth (Beer-Lambert), with Fresnel mirroring and a sun glitter. Original code.
+namespace be.render
+
+/// A map of depth (metres, below the sea's level; negative on land) on a square grid, and how the survey's own frame sits in the
+/// scene: `local = (ax * x + bx * z + tx, y + dy, az * x + bz * z + tz)` for a point of the survey at (x, z).
+pub struct Sea {
+    pub x0: f32
+    pub z0: f32
+    pub step: f32
+    pub nx: u32
+    pub nz: u32
+    pub ax: f32
+    pub bx: f32
+    pub az: f32
+    pub bz: f32
+    pub tx: f32
+    pub tz: f32
+    pub dy: f32
+    priv depth: be.gfx.Texture
+    /// When the swell's crests reach each point (see be.water.arrival), at a coarser grid: x0, z0, step, nx, nz.
+    priv tau: be.gfx.Texture
+    priv tau_grid: (f32, f32, f32, f32, f32)
+    /// The wind waves, five numbers each (kx, kz, amplitude, omega, phase), the big ones first.
+    pub waves: Vec<f32> = []
+    pub big: u64 = 0
+    pub choppy: f32 = 1.0
+    /// Amplitude, omega and four phases of the swell; amplitude 0 for none.
+    pub swell: Vec<f32> = [0.0, 0.7, 0.0, 0.0, 0.0, 0.0]
+    /// What the wind was when the waves were last set, so the town can tell when to set them again.
+    pub key: u64 = 0
+    pub flags: u64 = 0
+}
+
+/// `depths` has `nx * nz` numbers, row by row from (x0, z0), `step` metres apart.
+pub fn Sea.new(x0: f32, z0: f32, step: f32, nx: u32, nz: u32, depths: [f32]) -> Sea needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if depths.len() != nx.to_u64() * nz.to_u64() { fail be.gfx.GpuError { why: "a sea's depth map needs a number for each square" } }
+    let bytes: Vec<u8> = Vec.with_capacity(depths.len() * 4)
+    for d in depths {
+        let b = d.to_bits()
+        bytes.push((b & 255).to_u8())
+        bytes.push(((b >> 8) & 255).to_u8())
+        bytes.push(((b >> 16) & 255).to_u8())
+        bytes.push((b >> 24).to_u8())
+    }
+    let t = be.gfx.Gpu.texture(nx, nz, .R32f, true, false, 1)?
+    be.gfx.Gpu.write_texture(t, bytes)?
+    let none = be.gfx.Gpu.texture(2, 2, .R32f, true, false, 1)?
+    let far: Vec<u8> = []
+    for _ in 0..4 { for b in [0x28u8, 0x6b, 0x6e, 0x4e] { far.push(b) } }
+    be.gfx.Gpu.write_texture(none, far)?
+    Sea { x0, z0, step, nx, nz, ax: 1.0, bx: 0.0, az: 0.0, bz: 1.0, tx: 0.0, tz: 0.0, dy: 0.0, depth: t, tau: none, tau_grid: (0.0, 0.0, 1.0, 2.0, 2.0) }
+}
+
+/// The wind waves and the swell for the card: see the fields.
+pub fn Sea.set_waves(mut s: Sea, waves: [f32], big: u64, choppy: f32, swell: [f32], key: u64) {
+    s.waves = waves.to_vec()
+    s.big = big
+    s.choppy = choppy
+    s.swell = swell.to_vec()
+    s.key = key
+}
+
+/// Arrival times of the swell over a grid (`be.water.arrival`): 1e9 where it never comes.
+pub fn Sea.set_arrival(mut s: Sea, x0: f32, z0: f32, step: f32, nx: u32, nz: u32, times: [f32]) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if times.len() != nx.to_u64() * nz.to_u64() { fail be.gfx.GpuError { why: "arrival times need a number for each square" } }
+    let bytes: Vec<u8> = Vec.with_capacity(times.len() * 4)
+    for d in times {
+        let b = d.to_bits()
+        bytes.push((b & 255).to_u8())
+        bytes.push(((b >> 8) & 255).to_u8())
+        bytes.push(((b >> 16) & 255).to_u8())
+        bytes.push((b >> 24).to_u8())
+    }
+    be.gfx.Gpu.free_texture(s.tau)
+    s.tau = be.gfx.Gpu.texture(nx, nz, .R32f, true, false, 1)?
+    be.gfx.Gpu.write_texture(s.tau, bytes)?
+    s.tau_grid = (x0, z0, step, nx.to_f32(), nz.to_f32())
+}
+
+pub fn Sea.free(s: Sea) needs { be.gfx.Gpu } {
+    be.gfx.Gpu.free_texture(s.depth)
+    be.gfx.Gpu.free_texture(s.tau)
+}
+
+/// Rings: the finest has squares of a metre.
+priv const SEA_RINGS: u32 = 11
+priv const SEA_SIDE: u32 = 64
+
+/// How many waves the card reads: 48 in all.
+priv const SEA_WAVES: u64 = 48
+
+fn Sea.draw(s: Sea, eye: be.core.Vec3, time: f32) needs { be.gfx.Gpu } {
+    // The eye in the survey's frame: undo the turn.
+    let det = s.ax * s.bz - s.bx * s.az
+    let ex = eye.x - s.tx
+    let ez = eye.z - s.tz
+    let wx = (s.bz * ex - s.bx * ez) / det
+    let wz = (-s.az * ex + s.ax * ez) / det
+    be.gfx.Gpu.set_texture(1, s.depth)
+    be.gfx.Gpu.set_texture(8, s.tau)
+    let bank: Vec<f32> = Vec.filled(SEA_WAVES * 5 + 20, 0.0)
+    let n = std.num.min(s.waves.len() / 5, SEA_WAVES)
+    for i in 0..n {
+        for j in 0..4 { bank[i * 4 + j] = s.waves[i * 5 + j] }
+        bank[SEA_WAVES * 4 + i] = s.waves[i * 5 + 4]
+    }
+    let at = SEA_WAVES * 5
+    bank[at] = std.num.min(s.big, n).to_f32()
+    bank[at + 1] = s.choppy
+    bank[at + 2] = s.swell[0]
+    bank[at + 3] = s.swell[1]
+    bank[at + 4] = s.swell[2]
+    bank[at + 5] = s.swell[3]
+    bank[at + 6] = s.swell[4]
+    bank[at + 7] = s.swell[5]
+    bank[at + 8] = s.tau_grid.0
+    bank[at + 9] = s.tau_grid.1
+    bank[at + 10] = s.tau_grid.2
+    bank[at + 11] = s.tau_grid.3
+    bank[at + 12] = s.tau_grid.4
+    bank[at + 13] = s.flags.to_f32()
+    be.gfx.Gpu.vertex_constants(2, bank)
+    be.gfx.Gpu.fragment_constants(2, bank)
+    for l in 0..SEA_RINGS {
+        let c = [s.x0, s.z0, s.step, s.nx.to_f32(), s.nz.to_f32(), l.to_f32(), wx, wz, s.ax, s.bx, s.az, s.bz, s.tx, s.tz, s.dy, time]
+        be.gfx.Gpu.vertex_constants(1, c)
+        be.gfx.Gpu.fragment_constants(1, c)
+        be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, SEA_SIDE * SEA_SIDE * 6)
+    }
+}
+
+pub const SEA_MSL: str = """
+struct SeaP { float4 a; float4 b; float4 c; float4 d; };   // a: x0 z0 step nx; b: nz ring eye_x eye_z; c: rotation; d: shift, time
+// 48 waves: (kx, kz, amp, omega), then their phases four to a vector, then: big count, choppy, swell amp, omega, 4 phases, tau grid.
+struct Waves { float4 w[48]; float4 ph[12]; float4 i0; float4 i1; float4 i2; float4 i3; float4 i4; };
+struct SOut { float4 clip [[position]]; float3 world; float2 wxz; float4 shape; float4 foam; float2 slope; };
+
+constant uint SIDE_Q = 64;
+constant float GRAV = 9.81;
+
+float phase_of(constant Waves& b, int i) { return b.ph[i >> 2][i & 3]; }
+
+float standing(float k, float depth) { return smoothstep(0.0, 0.25, depth) * (0.12 + 0.88 * smoothstep(0.15, 1.4, k * depth)); }
+
+float wave_number(float w, float d) {
+    d = max(d, 0.02);
+    float y = w * w * d / GRAV;
+    float kd2 = y * y + y / (1.0 + y * (0.6522 + y * (0.4622 + y * y * y * (0.0864 + 0.0675 * y))));
+    return sqrt(kd2) / d;
+}
+float phase_speed(float w, float d) { return w / wave_number(w, d); }
+float group_ratio(float w, float d) {
+    float kd = wave_number(w, d) * max(d, 0.02);
+    float e = exp(2.0 * min(kd, 40.0));
+    return 0.5 * (1.0 + 2.0 * kd / ((e - 1.0 / e) * 0.5));
+}
+
+// The big waves at a rest point: xyz displacement, and the Jacobian of the carry; slopes out.
+float4 big_lift(constant Waves& b, float2 p, float t, float depth, float size, thread float2& slope, thread float& jac) {
+    float3 d = float3(0);
+    float jxx = 0, jzz = 0, jxz = 0;
+    slope = float2(0);
+    int n = int(b.i0.x);
+    for (int i = 0; i < n; i++) {
+        float4 w = b.w[i];
+        float k = length(w.xy);
+        // `size` is how wide the mesh's squares are at this distance (the same number whichever ring a vertex is in, so the rings meet without cracks); the waves are in order of size.
+        float fade = 1.0 - smoothstep(0.8, 1.6, k * size);
+        if (fade <= 0.0) break;
+        float a = w.z * fade * standing(k, depth);
+        float th = dot(w.xy, p) - w.w * t + phase_of(b, i);
+        float s, c = cos(th); s = sin(th);
+        float2 u = w.xy / k;
+        d.y += a * c;
+        d.xz += b.i0.y * u * a * s;
+        jxx += b.i0.y * u.x * w.x * a * c;
+        jzz += b.i0.y * u.y * w.y * a * c;
+        jxz += b.i0.y * u.x * w.y * a * c;
+        slope -= w.xy * a * s;
+    }
+    jac = (1.0 + jxx) * (1.0 + jzz) - jxz * jxz;
+    return float4(d, 0);
+}
+
+// Same sums as be.water.Swell.at.
+struct SwellAt { float eta; float breaking; float foam; float swash; };
+SwellAt swell_at(constant Waves& b, float2 p, float t, float depth, float arrival) {
+    SwellAt r; r.eta = 0; r.breaking = 0; r.foam = 0; r.swash = 0;
+    float amp = b.i0.z, w = b.i0.w;
+    // Bilinear sampling mixes reachable cells with sheltered ones (1e9): the share of the latter fades the swell out smoothly.
+    float reach = 1.0 - smoothstep(0.01, 0.5, arrival * 1.0e-9);
+    if (reach <= 0.0 || amp <= 0.0) return r;
+    arrival = min(arrival, 5.0e4);
+    amp *= reach;
+    float d = max(depth, 0.02);
+    float shoal = sqrt((0.5 * phase_speed(w, 200.0)) / (group_ratio(w, d) * phase_speed(w, d)));
+    float wobble = 0.3 * (0.6 * sin(0.0061 * p.x + 0.0043 * p.y + b.i1.x) + 0.4 * sin(-0.0037 * p.x + 0.0071 * p.y + b.i1.y));
+    float cycle = (t - arrival) * w / 6.2831853 + wobble;
+    float set = 0.72 + 0.28 * sin((t - arrival) * w / 6.0 + 6.0 * (0.6 * sin(0.0021 * p.x + 0.0017 * p.y + b.i1.z) + 0.4 * sin(-0.0013 * p.x + 0.0023 * p.y + b.i1.w)));
+    float a0 = amp * set * shoal;
+    float limit = 0.4 * d;
+    float breaking = smoothstep(0.55, 1.0, a0 / max(limit, 0.02)) * smoothstep(0.0, 0.1, depth);
+    float a = min(a0, limit) * smoothstep(0.0, 0.15, depth);
+    float u = fract(cycle);
+    float front = mix(0.5, 0.12, breaking);
+    float v = u < 1.0 - front ? 1.0 - smoothstep(0.0, 1.0, u / (1.0 - front)) : smoothstep(0.0, 1.0, (u - (1.0 - front)) / front);
+    r.eta = a * (2.0 * v - 1.0);
+    r.breaking = breaking;
+    r.foam = breaking * exp(-u * 5.0);
+    float run = (0.18 + 0.5 * a0) * smoothstep(1.4, 0.25, depth);
+    float tongue = u < 0.92 ? (1.0 - u / 0.92) * (1.0 - u / 0.92) : smoothstep(0.92, 1.0, u);
+    r.swash = run * tongue;
+    return r;
+}
+
+constexpr sampler fld(filter::linear, address::clamp_to_edge);
+
+float depth_at(texture2d<float> field, constant SeaP& s, float2 p) {
+    float2 uv = ((p - s.a.xy) / s.a.z + 0.5) / float2(s.a.w, s.b.x);
+    return field.sample(fld, uv, level(0)).x;
+}
+float arrival_at(texture2d<float> tau, constant Waves& b, float2 p) {
+    float2 uv = ((p - b.i2.xy) / b.i2.z + 0.5) / float2(b.i2.w, b.i3.x);
+    return tau.sample(fld, uv, level(0)).x;
+}
+
+float swell_eta(constant Waves& b, texture2d<float> field, texture2d<float> tau, constant SeaP& s, float2 p, float t) {
+    SwellAt q = swell_at(b, p, t, depth_at(field, s, p), arrival_at(tau, b, p));
+    return q.eta + q.swash;
+}
+
+vertex SOut vs_sea(uint vid [[vertex_id]], constant Frame& f [[buffer(4)]], constant SeaP& s [[buffer(5)]], constant Waves& b [[buffer(6)]],
+                   texture2d<float> field [[texture(1)]], texture2d<float> tau [[texture(8)]]) {
+    SOut o;
+    o.world = float3(0); o.wxz = float2(0); o.shape = float4(0); o.foam = float4(0); o.slope = float2(0);
+    o.clip = float4(0, 0, -2, 1);
+    float size = exp2(s.b.y);
+    uint q = vid / 6, c = vid % 6;
+    uint qx = q % SIDE_Q, qz = q / SIDE_Q;
+    uint2 corner = c == 0 ? uint2(0, 0) : c == 1 ? uint2(1, 0) : c == 2 ? uint2(0, 1) : c == 3 ? uint2(1, 0) : c == 4 ? uint2(1, 1) : uint2(0, 1);
+    float2 eye = s.b.zw;
+    float2 origin = floor(eye / (2.0 * size)) * (2.0 * size) - float(SIDE_Q / 2) * size;
+    // The finer ring's square, which this one leaves to it.
+    if (s.b.y > 0.5) {
+        float half_ = float(SIDE_Q / 2) * size * 0.5;
+        float2 inner = floor(eye / size) * size;
+        float2 lo = origin + float2(qx, qz) * size, hi = lo + size;
+        if (all(lo >= inner - half_) && all(hi <= inner + half_)) return o;
+    }
+    if ((int(b.i3.y) & 32) != 0) return o;
+    float2 p = origin + float2(qx + corner.x, qz + corner.y) * size;
+    float t = s.d.w;
+    float depth = depth_at(field, s, p);
+    // Waves fade with distance as the mesh thins out: a ring can't show what is shorter than two squares.
+    float4 L; float2 sl; float jac = 1.0; float foam_big = 0.0;
+    int fl = int(b.i3.y);
+    float vsize = max(1.0, distance(p, s.b.zw) / 24.0);
+    L = float4(0); sl = float2(0);
+    if ((fl & 4) == 0) L = big_lift(b, p, t, depth, vsize, sl, jac);
+    // Foam where the surface is squeezed now, and still where it was 1.6 s ago in the same place.
+    foam_big = saturate((0.62 - jac) * 2.4);
+    if ((fl & 2) == 0) {
+        float2 sl2; float j2 = 1.0;
+        big_lift(b, p, t - 1.6, depth, vsize, sl2, j2);
+        foam_big = max(foam_big, saturate((0.62 - j2) * 2.4) * 0.65);
+    }
+    float arr = arrival_at(tau, b, p);
+    // Out where it's deep the swell has no shore to show itself against: one wave of it, no slopes to take.
+    SwellAt sw = swell_at(b, p, t, depth, arr);
+    bool near_shore = depth < 40.0;
+    float e = max(size, 1.0);
+    float e0 = sw.eta + sw.swash;
+    float ex = near_shore ? swell_eta(b, field, tau, s, p + float2(e, 0), t) - e0 : 0.0;
+    float ez = near_shore ? swell_eta(b, field, tau, s, p + float2(0, e), t) - e0 : 0.0;
+    float2 slope = sl + float2(ex, ez) / e;
+    float h = L.y + sw.eta + sw.swash;
+    float bed = -depth;
+    float y = max(h, bed + 0.03);
+    float3 wp = float3(p.x + L.x, y, p.y + L.z);
+    o.wxz = wp.xz;
+    o.world = float3(s.c.x * wp.x + s.c.y * wp.z + s.d.x, wp.y + s.d.z, s.c.z * wp.x + s.c.w * wp.z + s.d.y);
+    // Drawn a little nearer along the line of sight where it lies on the sand, which keeps it from fighting the ground's own triangles.
+    float away = distance(o.world, f.cam.xyz);
+    o.world += normalize(f.cam.xyz - o.world) * (0.01 * away + 0.06) * (y > h ? 1.0 : 0.3);
+    o.clip = f.view_proj * float4(o.world, 1.0);
+    o.shape = float4(h, jac, sw.breaking, sw.swash);
+    o.foam = float4(foam_big, sw.foam, depth, 0);
+    o.slope = slope;
+    return o;
+}
+
+// What the sky and the sun send back from the water: the one place a shared mirror function goes in.
+float3 water_mirror(float3 world, float3 n, float3 v, float rough, float2 frag, constant Frame& f, Maps mp, constant Waves& b) {
+    float3 r = reflect(-v, n);
+    float3 up_r = normalize(float3(r.x, max(r.y, 0.01), r.z));
+    // Near, the shared `mirror` (screen, cube, sky); far, where the pictures give nothing the sky doesn't, the sky alone.
+    float away = distance(world, f.cam.xyz);
+    float3 sky = f.screen.w > 0.0 ? sky_at(up_r, mp.sky).rgb : sky_glow(up_r, f);
+    if (away < 45.0 && (int(b.i3.y) & 1) == 0) {
+        float3 m = mirror(world, n, v, clamp(rough, 0.3, 0.45), 1.0, frag, f, mp);
+        sky = mix(m, sky, smoothstep(12.0, 45.0, away));
+    }
+    float3 h = normalize(f.sun_dir.xyz + v);
+    float ndh = saturate(dot(n, h));
+    float a2 = pow(max(rough, 0.03), 4.0);
+    float d = a2 / (PI * pow(ndh * ndh * (a2 - 1.0) + 1.0, 2.0));
+    float lit = saturate(f.sun_dir.y * 4.0);
+    return sky + f.sun_color.rgb * min(d * 0.25, 20.0) * lit;
+}
+
+// The short waves, from the waves the vertices can't carry: slope only, each faded out where a pixel is wider than it.
+float2 small_slope(constant Waves& b, float2 p, float t, float foot, thread float& lost) {
+    float2 g = float2(0);
+    lost = 0.0;
+    int first = int(b.i0.x);
+    for (int i = first; i < 48; i++) {
+        float4 w = b.w[i];
+        if (w.z <= 0.0) break;
+        float k = length(w.xy);
+        float keep = 1.0 - smoothstep(0.4, 1.0, k * foot);
+        if (keep <= 0.0) { lost += 0.5 * k * k * w.z * w.z; continue; }
+        float th = dot(w.xy, p) - w.w * t + phase_of(b, i);
+        g -= w.xy * w.z * keep * sin(th);
+        lost += 0.5 * k * k * w.z * w.z * (1.0 - keep);
+    }
+    return g;
+}
+
+fragment float4 fs_sea(SOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant SeaP& s [[buffer(1)]], constant Waves& b [[buffer(2)]],
+                       texture2d<float> heaven [[texture(3)]], texture2d<float> field [[texture(1)]], texture2d<float> tauf [[texture(8)]],
+                       texture2d<float> past [[texture(4)]], depth2d<float> hdepth [[texture(5)]], texture2d<float> cube [[texture(6)]]) {
+    if ((int(b.i3.y) & 64) != 0) return float4(0.1, 0.3, 0.3, 0.5);
+    float depth = depth_at(field, s, in.wxz);
+    float h = in.shape.x;
+    float film = h + depth;
+    float t = s.d.w;
+    float swell_hi = 0.18 + 0.5 * b.i0.z;
+    float bed = -depth;
+    // Sand the water has just left stays dark and shiny for a while above the waterline.
+    float wet = (film <= 0.0 && b.i0.z > 0.0) ? smoothstep(swell_hi, swell_hi * 0.35, bed) * smoothstep(-0.02, 0.0, film + 0.02) : 0.0;
+    wet = (film <= 0.0 && b.i0.z > 0.0) ? smoothstep(swell_hi, swell_hi * 0.35, bed) : 0.0;
+    if (film <= 0.0 && wet <= 0.01) discard_fragment();
+    float away = distance(in.world, f.cam.xyz);
+    float foot = length(fwidth(in.wxz));
+    float lost;
+    float2 sm = float2(0); lost = 0.0;
+    if ((int(b.i3.y) & 8) == 0 && away < 400.0) sm = small_slope(b, in.wxz, t, foot, lost);
+    float2 sl = in.slope + sm * (1.0 - smoothstep(80.0, 700.0, away) * 0.6);
+    float3 nw = normalize(float3(-sl.x, 1.0, -sl.y));
+    float3 n = normalize(float3(s.c.x * nw.x + s.c.y * nw.z, nw.y, s.c.z * nw.x + s.c.w * nw.z));
+    float3 v = normalize(f.cam.xyz - in.world);
+    float ndv = max(dot(n, v), 1e-3);
+    float fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+    float rough = sqrt(0.012 + lost * 2.0 + 0.0) * 0.8 + 0.08;
+    Maps mp = { past, hdepth, cube, heaven };
+    float3 mirrored = water_mirror(in.world, n, v, rough, in.clip.xy, f, mp, b);
+
+    float3 shallow = float3(0.035, 0.30, 0.26), deep = float3(0.008, 0.075, 0.15);
+    float3 body = mix(shallow, deep, smoothstep(0.5, 16.0, depth));
+    float3 amb = ambient_light(float3(0, 1, 0), f);
+    float3 lit = amb * 0.9 + f.sun_color.rgb * 0.10 * saturate(f.sun_dir.y);
+    float edge = smoothstep(0.0, 0.06, film);
+    float a_body = (1.0 - exp(-film * 0.55)) * edge;
+    // Foam: whitecaps, the surf's bore and trail, a lace of froth in the thin water at the shore.
+    // The swell's foam per pixel, so that its edges aren't the mesh's.
+    SwellAt sq; sq.eta = 0; sq.breaking = 0; sq.foam = 0; sq.swash = 0;
+    if ((int(b.i3.y) & 16) == 0 && depth < 8.0) sq = swell_at(b, in.wxz, t, depth, arrival_at(tauf, b, in.wxz));
+    float surf = max(in.foam.x, sq.foam);
+    float thin = (1.0 - smoothstep(0.02, 0.16, film)) * smoothstep(0.0, 0.3, sq.swash + sq.foam + 0.1 * in.shape.w);
+    float foam = 0.0;
+    if (surf + thin > 0.01) {
+        float lace = noise2(in.wxz * 1.3 + float2(t * 0.1, 0)) * 0.6 + noise2(in.wxz * 3.9 - float2(0, t * 0.2)) * 0.4;
+        foam = saturate(surf * smoothstep(0.25, 0.6, lace + surf * 0.55) + thin * smoothstep(0.4, 0.7, lace) * 0.6) * edge;
+    }
+    float3 foam_c = float3(0.93, 0.95, 0.96) * (amb + f.sun_color.rgb * 0.3 * saturate(f.sun_dir.y));
+    float F = fres * edge;
+    float a1 = 1.0 - (1.0 - a_body) * (1.0 - F);
+    float3 p1 = F * mirrored + (1.0 - F) * a_body * body * lit;
+    if (film <= 0.0) {
+        // Wet sand: a dark gloss over it.
+        float3 g = water_mirror(in.world, float3(0, 1, 0), v, 0.2, in.clip.xy, f, mp, b);
+        float fw = 0.02 + 0.98 * pow(1.0 - max(v.y, 0.0), 5.0);
+        a1 = 0.42 * wet + fw * wet * 0.5;
+        p1 = (0.42 * wet * float3(0.010, 0.009, 0.007) * lit + fw * wet * 0.5 * g);
+        foam = 0.0;
+    }
+    float3 p2 = foam_c * foam + p1 * (1.0 - foam);
+    float a2 = foam + a1 * (1.0 - foam);
+    float3 c = fog(p2 / max(a2, 1e-3), in.world, f, heaven);
+    return float4(finish(c, in.clip.xy, f), a2);
+}
+"""

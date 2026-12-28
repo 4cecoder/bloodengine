@@ -2,7 +2,7 @@
 /// of a second each, so the same script always ends the same way. docs/HARNESS.md lists the commands.
 namespace town
 
-struct Script { day: Day = Day.at(15.5), town: Town, player: Player, kit: Vec<be.render.Material>, width: u32, height: u32, mirrors: bool = true, probe: u32 = 0 }
+struct Script { day: Day = Day.at(15.5), town: Town, player: Player, kit: Vec<be.render.Material>, width: u32, height: u32, mirrors: bool = true, probe: u32 = 0, inner: f32 = 1.0 }
 
 priv const DT: f32 = 1.0 / 60.0
 priv const DEGREES: f32 = be.core.TAU / 360.0
@@ -61,6 +61,7 @@ fn Script.act(mut s: Script, ws: [str]) -> Result<str, str> {
     let n = number(ws, 1, 0.0)
     match ws[0] {
         "enter" | "drive" | "leave" | "route" | "hail" | "pay" => return s.ride(ws),
+        "eyes" => { s.player.eyes=n }
         "at" => { s.player = Player.at(be.core.Vec3.new(n, number(ws, 2, 0.0), number(ws, 3, 0.0)), s.player.yaw, s.player.pitch)
             // Not up to the ankles in the land; well under it is a cellar.
             let land = s.town.ground.grade.height(s.player.body.at.x, s.player.body.at.z)
@@ -95,7 +96,7 @@ fn Script.act(mut s: Script, ws: [str]) -> Result<str, str> {
         "sprint" => { s.steps(Controls { ahead: 1.0, sprint: true }, n) }
         "crawl" => { s.steps(Controls { ahead: 1.0, crawl: true }, n) }
         "climb" => { s.steps(Controls { climb: true, ahead: number(ws,2,0.0), side: number(ws,3,0.0) },n) }
-        "push" => { s.player.balance.hit(be.core.Vec3.new(n,0.0,number(ws,2,0.0)),false) }
+        "push" | "lift" | "drop" | "throw" | "prop" | "impacts" => return s.handle_prop(ws),
         "trip" => { s.player.balance.hit(be.core.Vec3.new(-be.core.sin(s.player.yaw),0.0,-be.core.cos(s.player.yaw)).scale(2.4),true) }
         "creep" => { s.steps(Controls { ahead: 1.0, crouch: true }, n) }
         "jump" => { s.steps(Controls { jump: true, ahead: n }, DT); s.steps(Controls { ahead: n }, 0.8) }
@@ -126,12 +127,29 @@ fn Script.act(mut s: Script, ws: [str]) -> Result<str, str> {
                 "room" => s.town.room(at) == ws[2],
                 "storey" => s.town.all[s.town.storey(at.y)].name == ws[2],
                 "near" => be.core.Vec3.new(number(ws, 2, 0.0) - at.x, 0.0, number(ws, 3, 0.0) - at.z).length() <= number(ws, 4, 0.5),
+                "discharged" => !s.town.rounds.is_empty() && !s.town.rounds[0].care.is_empty() && s.town.rounds[0].care[0].completed.to_f32()==number(ws,2,-1.0),
                 "height" => be.core.abs(at.y - number(ws, 2, 0.0)) <= number(ws, 3, 0.1),
-                _ => return .Err("expect speed, room, storey, near or height"),
+                _ => return .Err("expect speed, room, storey, near, height or discharged"),
             }
             if !holds_ { return .Err("not so: ${s.state()}") }
         }
         "reflect" => { s.mirrors = n > 0.5; s.probe = n.to_u32() }
+        "care-day" => {
+            if s.town.rounds.is_empty() || s.town.rounds[0].care.is_empty() || s.town.rounds[0].care[0].now!=0 || s.town.rounds[0].care[0].serial!=0 { return .Err("needs a fresh full hospital") }
+            return .Ok(s.town.rounds[0].care[0].benchmark())
+        }
+        "scene" | "care" => {
+            if s.town.rounds.is_empty() || s.town.rounds[0].care.is_empty() { return .Err("needs hospital through level 7") }
+            if ws[0]=="scene" {
+                let rate=number(ws,2,if ws.len()<3 { 1.0 } else { 0.0 })
+                if ws.len()<2 || ws.len()>3 || !(rate>=1.0 && rate<=120.0 && rate==rate.round()) { return .Err("scene NAME [rate 1..120]") }
+                if !s.town.rounds[0].care[0].start(ws[1]) { return .Err("unknown scene or full entrance") }
+                s.town.rounds[0].care[0].scripted=true
+                s.town.rounds[0].care[0].rate=rate.to_u64()
+            }
+            return .Ok(s.town.rounds[0].care[0].report())
+        }
+        "scale" => { s.inner = n }
         "clock" => { s.day.time = Day.at(n.to_f64()).time; s.town.homes.hour = s.day.hour().to_u64() }
         "sky" => { s.day.fixed = .Some((n, number(ws, 2, 0.0), number(ws, 3, 0.2))) }
         "heard" => {
@@ -164,6 +182,28 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
         if l.is_empty() || l.starts_with("#") { continue }
         let ws: Vec<str> = []
         for w in l.split(" ") { if !w.is_empty() { ws.push(w.clone()) } }
+        if ws[0]=="alleycost" && !s.town.land.is_empty() {
+            let a=s.town.land[0].alleys
+            let eye=s.player.eye()
+            let count:u64=0
+            let start=std.perf.now_ns()
+            for _ in 0..100u64 {
+                let list=a.select(eye)
+                for poses in list { count+=poses.len()/8 }
+            }
+            say("$line: ${count/100} instances, ${(std.perf.now_ns()-start)/100000} us per selection")
+            continue
+        }
+        if ws[0]=="site" && ws.len()==2 {
+            let .Some(t)=survey_site(ws[1])? else { say("$line: cannot load $l"); return 1 }
+            if !shown.is_empty() { shown[0].free() }
+            s.town=t
+            if !shown.is_empty() {
+                shown[0]=show(s.town,s.kit,false)?
+                if embody(s.player,s.town.pool.people,s.town.rounds)? is .Some(me) { shown[0].self_.push(me) }
+            }
+            continue
+        }
         if ws[0]=="plan" && ws.len()==3 {
             let found = for flat in s.town.homes.flats {
                 if flat.style!=ws[1] { continue }
@@ -171,6 +211,24 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                 break true
             } else { false }
             if !found { say("$line: FAILED $l: no plan for ${ws[1]}"); return 1 }
+            continue
+        }
+        if ws[0] == "census" {
+            for i in 0..s.town.built.len() {
+                let b = s.town.built[i]
+                let p = s.town.all[i].place
+                let walls: u64 = 0
+                let tris: u64 = 0
+                for k in b.blocks { if k.stuff == .Plaster || k.stuff == .Outside { walls += 1 } }
+                tris = be.place.solid(b.blocks).indices.len() / 3
+                let shell = be.place.solid(b.blocks.slice(0, b.walls)).indices.len() / 3
+                let slabs: Vec<be.place.Block> = []
+                for k in b.ceilings { if k.size.y > 0.1 { slabs.push(k) } }
+                let slab_tris = be.place.solid(slabs).indices.len() / 3
+                let detail_tris = be.place.solid(b.ceilings).indices.len() / 3 - slab_tris
+                say("  shell ${b.walls} blocks ${shell} triangles; ceiling slabs ${slabs.len()} ${slab_tris}; ceiling details ${detail_tris}; floors ${be.place.solid(b.floors).indices.len() / 3}")
+                say("${s.town.all[i].name}: ${p.rooms.len()} rooms, ${p.windows.len()} windows, ${p.doors.len()} doors, ${b.blocks.len()} blocks (${walls} walls, ${b.things.len()} things, ${tris} triangles), ${b.floors.len()} floors, ${b.ceilings.len()} ceilings")
+            }
             continue
         }
         if ws[0] == "without" { spared = ws.clone(); continue }
@@ -199,6 +257,7 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
         if ws[0] == "shot" || ws[0] == "time" {
             if ws.len() < 2 { say("$line: FAILED $l: needs a file, or a number of frames"); return 1 }
             if eyes.len() == 0 { eyes.push(be.render.Renderer.new(s.width, s.height, true)?); shown.push(show(s.town, s.kit, false)?); if embody(s.player, s.town.pool.people, s.town.rounds)? is .Some(me) { shown[0].self_.push(me) } }
+            eyes[0].scale(s.inner)?
             shown[0].follow(s.town, s.player.body.at, s.player.fly)?
             // Without the last one's air the whole sky is drawn at once, as a picture on its own needs.
             shown[0].scene.air = .None
@@ -220,15 +279,61 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                 let to = eye.add(ahead.scale(d * be.core.cos(0.35))).add(side.scale(d * be.core.sin(0.35)))
                 camera.target = to.sub(camera.position())
             }
+            if ws[0]=="shot" && !s.town.land.is_empty() {
+                shown[0].settle(s.town.land[0],camera.position())?
+            }
             let outside = faced || ws[0] == "shot" && ws.len() > 2 && over_shoulder(s.town, mut camera, s.player, number(ws, 2, 2.6))
             // Time for the body to come to where the player has got to, and into step.
             for _ in 0..45u64 { shown[0].embodied(s.town, s.player, camera, s.width, s.height, outside, DT)? }
             if ws[0] == "shot" { eyes[0].frame(shown[0].scene, camera)?; eyes[0].save_png(ws[1])?; say("$line: $l: ${s.state()}"); continue }
+            if ws[1] == "cpu" {
+                // The processor's time a frame by stage, walking ahead as it goes: "time cpu 120".
+                let frames = be.core.max(number(ws, 2, 60.0), 1.0).to_u64()
+                let names = ["simulation", "follow", "rooms", "crowd", "draw encoding"]
+                let ms: Vec<Vec<f64>> = [[], [], [], [], []]
+                for _ in 0..frames {
+                    let t0 = std.perf.now_ns()
+                    let _ = s.act(["walk", "0.0167"])
+                    let t1 = std.perf.now_ns()
+                    shown[0].follow(s.town, s.player.body.at, s.player.fly)?
+                    let t2 = std.perf.now_ns()
+                    camera = shown[0].see(s.player, 0.0)
+                    shown[0].rooms(camera.position())
+                    let t3 = std.perf.now_ns()
+                    shown[0].embodied(s.town, s.player, camera, s.width, s.height, false, DT)?
+                    let t4 = std.perf.now_ns()
+                    eyes[0].frame(shown[0].scene, camera)?
+                    let t5 = std.perf.now_ns()
+                    be.gfx.Gpu.finish()
+                    for (k, a, b) in [(0u64, t0, t1), (1, t1, t2), (2, t2, t3), (3, t3, t4), (4, t4, t5)] { ms[k].push((b - a).to_f64() / 1.0e6) }
+                }
+                let total: f64 = 0.0
+                for k in 0..5u64 {
+                    ms[k].sort_by_key({ c => (c * 1000.0).to_i64() })
+                    say("  ${names[k]}: ${round(ms[k][ms[k].len() / 2].to_f32())} ms in the middle, ${round(ms[k][ms[k].len() * 9 / 10].to_f32())} at the slowest tenth")
+                    total += ms[k][ms[k].len() / 2]
+                }
+                say("$line: ${round(total.to_f32())} ms of the processor a frame (middle) over $frames frames")
+                continue
+            }
             if ws[1] == "what" {
                 let all = eyes[0].weigh(shown[0].scene, camera)
                 let sum: u64 = 0
                 for w in all { sum += w.0 }
-                say("$line: $sum triangles in ${all.len()} things")
+                say("$line: $sum triangles in ${all.len()} things (of ${shown[0].scene.objects.len()}; storeys from ${shown[0].from[0]}, homes from ${shown[0].from[shown[0].from.len() - 1]}, doors ${shown[0].first_door}, cars ${shown[0].first_car})")
+                // Where the triangles are: land and sea, storeys, the grounds, homes, doors, lifts, the air, then people.
+                let kinds = ["land", "storey shells", "grounds", "home layers", "homes", "doors", "lifts", "air", "people", "rooms"]
+                let sums: Vec<u64> = Vec.filled(10, 0)
+                let counts: Vec<u64> = Vec.filled(10, 0)
+                let layered_at: Vec<bool> = Vec.filled(shown[0].scene.objects.len(), false)
+                for l in shown[0].neighbourhood.layers { layered_at[l.object] = true }
+                for w in all {
+                    let k = w.1
+                    let kind: u64 = if k < shown[0].from[0] { 0 } else if k < shown[0].from[shown[0].from.len() - 1] { 1 } else if k < shown[0].grounds_from { 9 } else if k < shown[0].first_door { if layered_at[k] { 3 } else if k < shown[0].neighbourhood_from { 2 } else { 4 } } else if k < shown[0].first_car { 5 } else if k < shown[0].air_from { 6 } else if k < shown[0].people_from { 7 } else { 8 }
+                    sums[kind] += w.0
+                    counts[kind] += 1
+                }
+                for i in 0..10u64 { say("  ${kinds[i]}: ${sums[i]} triangles in ${counts[i]} things") }
                 for k in 0..std.num.min(all.len(), 24) {
                     let o = shown[0].scene.objects[all[k].1]
                     say("  ${all[k].0} in thing ${all[k].1}, ${o.mesh.parts.len()} parts, ${round(all[k].2)} m off, ${round(if o.mesh.ball is .Some(b) { b.1 } else { 0.0 })} m round, surface ${o.mesh.parts[0].material.surface.number()}")
@@ -269,14 +374,18 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
 priv fn be.render.Scene.spare(mut s: be.render.Scene, parts: [str]) {
     s.soft_shade = true
     for o in 0..s.objects.len() { s.objects[o].visible = true }
+    let flags: u64 = 0
     for p in parts {
+        if p.starts_with("seaf") { flags += (std.num.parse_f64(p[4..p.len()]) ?? 0.0).to_u64(); continue }
         match p {
             "shade" => { s.soft_shade = false }
             "lawn" => { s.lawn = .None }
             "rivers" => { s.rivers.clear() }
+            "sea" => { s.sea = .None }
             "shadows" => { for o in 0..s.objects.len() { s.objects[o].casts_shadow = false } }
             "things" => { for o in 0..s.objects.len() { s.objects[o].visible = false } }
             _ => {}
         }
     }
+    if s.sea is .Some(q) { let w = q.clone(); w.flags = flags; s.sea = .Some(w) }
 }

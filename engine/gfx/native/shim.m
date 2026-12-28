@@ -444,7 +444,7 @@ void bg_set_uniforms(int stage, int idx, const void *data, int n) {
     if (stage == 0) [enc setVertexBytes:data length:n atIndex:idx + 4];
     else [enc setFragmentBytes:data length:n atIndex:idx];
 }
-void bg_set_texture(int idx, int ix) { BgTex *t = gettex(ix); if (enc && t) [enc setFragmentTexture:t.tex atIndex:idx]; }
+void bg_set_texture(int idx, int ix) { BgTex *t = gettex(ix); if (enc && t) { [enc setFragmentTexture:t.tex atIndex:idx]; [enc setVertexTexture:t.tex atIndex:idx]; } }
 void bg_set_bias(float constant, float slope) { if (enc) [enc setDepthBias:constant slopeScale:slope clamp:0]; }
 void bg_set_viewport(int x, int y, int w, int h) {
     if (!enc) return;
