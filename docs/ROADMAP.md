@@ -45,7 +45,13 @@ take out. Weight shows in how someone walks. NPCs carry the same way, and people
 2. **Water by kind.** River, canal, lagoon, sea, beach, pool and puddle each know what they are, and have their own flow, colour,
    bed, banks and growth: Rio's rivers run brown over boulders in the hills and grey between concrete walls in the city; its
    lagoons are green and still, with mangrove; its sea is clear green over sand and dark blue beyond.
-3. **Then the game and its physics:** glass that cracks and falls by how it was hit, things that break, bullets, vehicles and bodies
+3. **A full world.** What stands in Rio's streets and blocks and not yet in ours: walls and yards between houses, trees within
+   blocks, parked cars, bins, stalls, kiosks, rubble, signs, awnings, laundry, water tanks, satellite dishes. Scanned things (CC0)
+   before modelled ones, each drawn at several levels and counted against the picture's time.
+4. **Light that bounces, by what the computer can do.** The start-up check picks one: rays traced by the card where it has the hardware
+   for it (Apple M3 and later), a few rays a picture into light probes where it hasn't, and today's sky light on the slowest. No tier
+   may take a picture past its time: 13.3 ms, a fifth less than sixty a second allows.
+5. **Then the game and its physics:** glass that cracks and falls by how it was hit, things that break, bullets, vehicles and bodies
    at the level of Arma and of the best open worlds.
 
 ## First playable: a small map with a hospital

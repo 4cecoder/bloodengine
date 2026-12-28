@@ -30,6 +30,11 @@ struct Supply {
     placed:Map<u64,Strung> = Map.new()
     poles:Vec<Support> = []
     drops:Vec<HouseLine> = []
+    /// Lines added to the bake's own, to join what stood apart, and how many poles came down since nothing reached them.
+    joins:Vec<Strung> = []
+    down:u64 = 0
+    /// By a pole's node, a place on the middle wire that leaves it: where, how high over the ground there, and which way the wire runs.
+    perches:Map<u64,(f32,f32,f32,f32)> = Map.new()
     /// Cables left out: an end with no pole there, a house in the way, or too low.
     loose:u64 = 0
     blocked:u64 = 0
@@ -43,6 +48,9 @@ const DROP_TO:f32=3.4
 /// The least height of any cable over the ground under it, and over a road.
 const WIRE_LOW:f32=3.0
 const WIRE_ROAD:f32=4.7
+/// The longest line that may be added between two poles, and the fewest poles that make a street's supply.
+const JOIN_MOST:f32=62.0
+const LEAST_RUN:u64=5
 /// The lowest line on a pole.
 const WIRE_LAST:f32=5.8
 
@@ -151,6 +159,58 @@ fn Landscape.fouls(l:Landscape,houses:Map<u64,Vec<u64>>,a:(f32,f32),b:(f32,f32),
     0
 }
 
+/// How far a meter's middle is from the corner of its house: the walls' ends are bare for 0.45 m and more (`Parcel.field`).
+const METER_IN:f32=0.24
+
+/// Where the meter surveyed at (x, z) belongs: on the nearest wall within 4 m, at the end where the downpipe isn't. Map metres and turn.
+fn Landscape.meter_spot(l:Landscape,houses:Map<u64,Vec<u64>>,x:f32,z:f32) -> Option<(f32,f32,f32)> {
+    let p=l.local(be.core.Vec3.new(x,0.0,z))
+    let none:Vec<u64> = []
+    let best=16.0f32
+    let hit:Option<(f32,f32,f32)>=.None
+    for i in 0..9 {
+        for k in (houses.get(square_at(p.x+4.0*((i%3).to_f32()-1.0),p.z+4.0*((i/3).to_f32()-1.0))) ?? none) {
+            let lot=l.city.lots[k]
+            let core=lot.inset(lot.recess())
+            // A hillside house's lower storey fills its whole outline.
+            if core.is_empty() || lot.style==.Hillside && lot.levels>1 { core=lot.ring.clone() }
+            for e in 0..core.len() {
+                let a=level_at(core[e],0.0)
+                let d=level_at(core[(e+1)%core.len()],0.0).sub(a)
+                let long=d.length()
+                if long<1.2 { continue }
+                let along=d.scale(1.0/long)
+                let t=be.core.clamp(level_at(p,0.0).sub(a).dot(along),0.0,long)
+                let far=level_at(p,0.0).sub(a.add(along.scale(t))).lengthsq()
+                if far>=best { continue }
+                best=far
+                let away=be.shape.left(along).scale(-1.0)
+                let q=a.add(along.scale(METER_IN)).add(away.scale(0.005))
+                let w=l.world(q.x,q.z)
+                hit=.Some((w.x,w.z,be.core.atan2(-away.x,away.z)+l.turn))
+            }
+        }
+    }
+    hit
+}
+
+/// Which of the runs of poles joined by wires a pole belongs to, and joining two.
+priv fn root(mut part:Vec<u64>,k:u64) -> u64 {
+    let r=k
+    while part[r]!=r { part[r]=part[part[r]]; r=part[r] }
+    r
+}
+priv fn join(mut part:Vec<u64>,a:u64,b:u64) {
+    let (x,y)=(root(mut part,a),root(mut part,b))
+    part[y]=x
+}
+
+/// The ground's height at a place on the map.
+priv fn Landscape.level_there(l:Landscape,x:f32,z:f32) -> f32 {
+    let p=l.local(be.core.Vec3.new(x,0.0,z))
+    l.height(p.x,p.z)
+}
+
 /// Puts up the supply from the bake's `n` records at `first`.
 fn Landscape.string_up(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Supply {
     let out=Supply {}
@@ -209,6 +269,39 @@ fn Landscape.string_up(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Supply {
             out.poles[e].lines+=1
         }
     }
+    // No pole stands on its own: the shortest lines that can hang join what is apart, and a handful that still leads nowhere comes down.
+    let part:Vec<u64> = []
+    for k in 0..out.poles.len() { part.push(k) }
+    for (_,s) in spans { if s.kept { join(mut part,s.from_,s.to) } }
+    let maybe:Vec<(u64,u64,u64)> = []
+    for k in 0..out.poles.len() {
+        for i in 0..25 {
+            for j in (near.get(square_at(was[k].0+32.0*((i%5).to_f32()-2.0),was[k].1+32.0*((i/5).to_f32()-2.0))) ?? none) {
+                if j<=k || root(mut part,j)==root(mut part,k) { continue }
+                let (dx,dz)=(out.poles[j].x-out.poles[k].x,out.poles[j].z-out.poles[k].z)
+                let d=std.f32.sqrt(dx*dx+dz*dz)
+                if d>4.0 && d<JOIN_MOST { maybe.push(((d*100.0).to_u64(),k,j)) }
+            }
+        }
+    }
+    maybe.sort_by_key({ m => m.0 })
+    for (_,k,j) in maybe {
+        if root(mut part,j)==root(mut part,k) { continue }
+        let (p,q)=(out.poles[k],out.poles[j])
+        if l.fouls(houses,(p.x,p.z),(q.x,q.z),WIRE_LAST,WIRE_LAST,0.36,0.0)!=0 { continue }
+        join(mut part,k,j)
+        let s=Strung { x:p.x,z:p.z,turn:be.core.atan2(q.z-p.z,q.x-p.x),long:be.core.max(std.f32.sqrt((q.x-p.x)*(q.x-p.x)+(q.z-p.z)*(q.z-p.z)),1.02),from_:k,to:j }
+        out.joins.push(s)
+        for e in [k,j] {
+            out.poles[e].c2+=be.core.cos(2.0*s.turn)
+            out.poles[e].s2+=be.core.sin(2.0*s.turn)
+            out.poles[e].lines+=1
+        }
+    }
+    let size:Vec<u64> = Vec.filled(part.len(),0)
+    for k in 0..part.len() { size[root(mut part,k)]+=1 }
+    let stands:Vec<bool> = []
+    for k in 0..part.len() { stands.push(size[root(mut part,k)]>=LEAST_RUN); if !stands[k] { out.poles[k].lines=0; out.down+=1 } }
     // A crossarm is square to the lines it carries, turned whichever way keeps the lamp over the road.
     for k in 0..out.poles.len() {
         let p=out.poles[k]
@@ -217,10 +310,22 @@ fn Landscape.string_up(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Supply {
             p.turn=p.turn+quarter(arm-p.turn)
             out.poles[k]=p
         }
-        out.placed.insert(p.node,Strung { x:p.x,z:p.z,turn:p.turn })
+        out.placed.insert(p.node,Strung { x:p.x,z:p.z,turn:p.turn,kept:stands[k] })
+    }
+    for i in 0..out.joins.len() {
+        out.joins[i].near=quarter(out.poles[out.joins[i].from_].turn-out.joins[i].turn-1.5707964)
+        out.joins[i].far=quarter(out.poles[out.joins[i].to].turn-out.joins[i].turn-1.5707964)
+        out.joins[i].kept=stands[out.joins[i].from_]
     }
     for (node,s) in spans {
         let q=s
+        if !stands[s.from_] { q.kept=false }
+        if q.kept {
+            let t=0.25+0.05*(node%9).to_f32()
+            let at=(q.x+be.core.cos(q.turn)*q.long*t,q.z+be.core.sin(q.turn)*q.long*t)
+            let (a,b,c)=(l.level_there(q.x,q.z),l.level_there(q.x+be.core.cos(q.turn)*q.long,q.z+be.core.sin(q.turn)*q.long),l.level_there(at.0,at.1))
+            out.perches.insert(out.poles[s.from_].node,(at.0,at.1,a+10.8+hangs(t,q.long,b-a,1.0)-c,q.turn))
+        }
         q.near=quarter(out.poles[s.from_].turn-s.turn-1.5707964)
         q.far=quarter(out.poles[s.to].turn-s.turn-1.5707964)
         out.placed.insert(node,q)
@@ -231,6 +336,9 @@ fn Landscape.string_up(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Supply {
             let r=first+36*(node-1)
             if city_word(b,r)!=w.meter { continue }
             let (x,z)=(metres(b,r+4),metres(b,r+8))
+            // On the bare end of its house's wall, clear of every window; none without a house.
+            let q=l.meter_spot(houses,x,z)
+            if q is .Some(spot) { x=spot.0; z=spot.1; out.placed.insert(node,Strung { x,z,turn:spot.2 }) } else { out.placed.insert(node,Strung { x,z,kept:false }); continue }
             let found:Vec<(u64,u64)> = []
             for i in 0..9 {
                 for k in (near.get(square_at(x+32.0*((i%3).to_f32()-1.0),z+32.0*((i/3).to_f32()-1.0))) ?? none) {
