@@ -2,6 +2,11 @@ namespace town
 
 const YARD_LIMIT:u64=22000
 const YARD_DRAWS:u64=30
+/// The cars left at the kerbs: this many of different make and paint, from this key on.
+const CAR_KEY:u64=120
+const CAR_KINDS:u64=7
+/// Their seeds: hatches in white, black and red, saloons in two silvers, a white utility and a black pickup.
+const CAR_SEEDS:[u64;7]=[0,21,18,14,7,12,36]
 /// The scanned tree's key; its levels are the next numbers.
 const SCAN_KEY:u64=200
 /// Scanned models: 0 the island tree, 1 and 2 pachira, 3 and 4 shrub. A kind's levels are SCAN_STEP apart from the next kind's.
@@ -76,7 +81,8 @@ fn Landscape.furniture(l:Landscape,b:[u8]) -> Vec<Vec<Shoot>> fails { be.land.Ba
         }
         let at=l.local(level_at(w,y))
         let slot=((x/256.0).floor()+24.0).to_u64()+48*((z/256.0).floor()+24.0).to_u64()
-        groups[slot].push(Shoot { at,angle:a,key:if id==2 { SCAN_KEY } else { 100+id },size:if id==2 { 2.5 } else { 1.0 },distance:0.0,near:id==2 })
+        let key=if id==2 { SCAN_KEY } else if id==3 { CAR_KEY+(be.core.abs(x)*7.3+be.core.abs(z)*3.1).to_u64()%CAR_KINDS } else { 100+id }
+        groups[slot].push(Shoot { at,angle:a,key,size:if id==2 { 2.5 } else { 1.0 },distance:0.0,near:id==2 })
     }
     groups
 }
@@ -107,10 +113,52 @@ fn Landscape.left_standing(l:Landscape,eye:be.core.Vec3) -> Vec<be.traffic.Stran
     let z=be.core.clamp((p.z/256.0).floor()+24.0,1.0,46.0).to_u64()
     for j in z-1..=z+1 { for i in x-1..=x+1 {
         for s in l.city.yards[j*48+i] {
-            if s.key==103 && s.at.sub(eye).lengthsq()<150.0*150.0 { out.push(be.traffic.Stranger { at:city_point(s.at.x,s.at.z),long:2.2,wide:0.9 }) }
+            if s.car() && s.at.sub(eye).lengthsq()<150.0*150.0 { out.push(be.traffic.Stranger { at:city_point(s.at.x,s.at.z),long:2.2,wide:0.9 }) }
         }
     } }
     out
+}
+
+fn Shoot.car(s:Shoot) -> bool { s.key>=CAR_KEY && s.key<CAR_KEY+CAR_KINDS }
+
+/// A kerb car near enough to be drawn as the street's own cars are, with its glass, lamps and wheels.
+@derive(Copy)
+struct Kerbed { at:be.core.Vec3, object:u64=NONE, detail:u64=NONE, used:bool=false }
+/// How many of them, and how near.
+const KERBED:u64=10
+const KERBED_WITHIN:f32=48.0
+
+/// Draws the nearest kerb cars in full. One is made a frame; until it is, the far one stands there.
+fn Shown.kerbed(mut s:Shown,l:Landscape,eye:be.core.Vec3) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let near:Vec<Shoot> = []
+    for q in l.local_yards(eye) { if q.car() && q.distance<KERBED_WITHIN && near.len()<KERBED { near.push(q) } }
+    for i in 0..s.kerbs.len() {
+        s.kerbs[i].used=false
+        for q in near { if q.at==s.kerbs[i].at { s.kerbs[i].used=true } }
+    }
+    let made=false
+    for q in near {
+        let k=NONE
+        for i in 0..s.kerbs.len() { if s.kerbs[i].at==q.at { k=i } }
+        let had=if k==NONE { NONE } else { s.kerbs[k].detail }
+        let detail=std.num.min(detail_at(q.distance,had),1)
+        if had==detail || made { continue }
+        if k==NONE {
+            for i in 0..s.kerbs.len() { if !s.kerbs[i].used { k=i; break } }
+            if k==NONE { k=s.kerbs.len(); s.kerbs.push(Kerbed { at:q.at }) }
+        }
+        let seed=CAR_SEEDS[q.key-CAR_KEY]
+        let car=be.place.Vehicle { model:be.place.street_model(seed),paint:be.place.street_paint(seed),rim:be.place.street_rim(seed),detail }
+        let object=s.replace_mesh(s.kerbs[k].object,car.mesh(),true)?
+        s.scene.objects[object].model=placed(q.at,q.angle)
+        s.kerbs[k]=Kerbed { at:q.at,object,detail,used:true }
+        made=true
+    }
+    s.outside.canopy.full=[]
+    for c in s.kerbs {
+        s.scene.objects[c.object].visible=c.used
+        if c.used { s.outside.canopy.full.push(c.at) }
+    }
 }
 
 fn yard_model(id:u64) -> be.place.Solid {
@@ -128,9 +176,9 @@ fn yard_model(id:u64) -> be.place.Solid {
     } else if id==2 {
         b.push(be.place.block(0.0,-0.2,0.0,0.18,3.2,0.18,0.0,.Wood))
         b.push(be.place.block(0.0,2.55,0.0,2.2,2.1,2.2,0.0,.Leaf))
-    } else if id==3 {
-        // The same car as in the streets, in white, whose shape the light shows best.
-        return be.place.cars([be.place.Car { at:be.core.Vec3.new(0.0,-0.05,0.0),turn:0.0,seed:13 }])
+    } else if id>=20 {
+        // The same cars as drive in the streets.
+        return be.place.cars([be.place.Car { at:be.core.Vec3.ZERO,turn:0.0,seed:CAR_SEEDS[id-20] }])
     } else if id==4 {
         b.push(be.place.block(0.0,-0.6,0.0,0.13,6.1,0.13,0.0,.Metal))
         b.push(be.place.block(0.0,5.44,0.39,0.36,0.16,1.02,0.0,.PaintWhite))
@@ -170,6 +218,11 @@ fn yard_batch(id:u64) -> be.render.Foliage needs { be.gfx.Gpu } fails { be.gfx.G
             .PaintBlue => be.shape.xyz(0.05,0.21,0.39)
             .Screen | .Rubber | .Glass | .Pane | .PaintBlack => be.shape.xyz(0.03,0.05,0.07)
             .CarWhite => be.shape.xyz(0.66,0.67,0.68)
+            .CarSilver => be.shape.xyz(0.36,0.37,0.38)
+            .CarBlack => be.shape.xyz(0.025,0.026,0.028)
+            .CarBlue => be.shape.xyz(0.03,0.07,0.19)
+            .CarRed => be.shape.xyz(0.30,0.02,0.02)
+            .Chrome | .Metal => be.shape.xyz(0.40,0.40,0.41)
             .TailLens => be.shape.xyz(0.35,0.02,0.02)
             .Grass => be.shape.xyz(0.17,0.36,0.09)
             .Terracotta | .Wood => be.shape.xyz(0.55,0.21,0.09)
@@ -218,7 +271,12 @@ fn Canopy.prepare(mut v:Canopy,mut scene:be.render.Scene) needs { be.gfx.Gpu, st
             }
         }
     }
-    for i in 0..8 {
+    // The palms' bark, if its pictures are there.
+    let bark:Vec<Vec<u8>>=[]
+    for part in ["palm_bark","palm_bark_n","palm_bark_r"] { bark.push(std.sys.Fs.read("assets/scans/${part}.pic") catch { _ => [] }) }
+    if bark[0].len()>16 { v.bark=be.render.ScanTree.pictures(bark.view_of())? }
+    for i in 0..20+CAR_KINDS {
+        if i==3 || i>7 && i<20 { continue }
         v.slots.insert(100+i,scene.foliage.len())
         scene.foliage.push(yard_batch(i)?)
     }

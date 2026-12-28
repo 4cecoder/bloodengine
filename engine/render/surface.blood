@@ -339,21 +339,43 @@ Surf surface_at(int id, float2 p, float3 base, float rough, float w, float2 fq) 
     return s;
 }
 
-// Round crowns about `size` across: how high in one, its own number, and which way its side leans.
-float3 crowns(float2 p, float size, thread float& tone) {
-    float2 g = p / size, gi = floor(g), lean = 0.0;
-    float best = 0.0;
-    tone = 0.5;
-    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-        float2 c = gi + float2(x, y), at = c + 0.5 + 0.40 * (float2(hash21(c), hash21(c + 57.3)) * 2.0 - 1.0), to = g - at;
-        // Bigger ones stand above their neighbours.
-        float big = hash21(c + 11.9), r = 0.62 + 0.36 * big, h = (0.55 + 0.45 * big) * sqrt(max(0.0, 1.0 - dot(to, to) / (r * r)));
-        if (h > best) { best = h; tone = hash21(c + 31.7); lean = to / r; }
+// The trees of a slope as the eye meets them: round crowns standing on the ground through `p` (normal `n`), looked at along `v` (towards the eye).
+// `lit` gets the crown's own normal; the result is how high up a crown the eye lands (0 in the dark between them), and a number for the tree.
+float2 crowns(float3 p, float3 n, float3 v, float size, thread float3& lit, thread float3& hit) {
+    float2 fall = -n.xz / max(n.y, 0.25), g = p.xz / size;
+    // What hides this place stands between it and the eye: look around it, and once more a tree nearer.
+    float2 way = v.xz / max(length(v.xz), 0.001);
+    float best = -1e9, tone = 0.5, high = 0.25;
+    lit = n; hit = p;
+    for (int k = 0; k < 2; k++) {
+        float2 gi = floor(g + way * (float(k) * 1.7));
+        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+            float2 c = gi + float2(x, y);
+            float own = hash21(c + 31.7), big = hash21(c + 11.9);
+            float2 at = (c + 0.5 + 0.42 * (float2(hash21(c), hash21(c + 57.3)) * 2.0 - 1.0)) * size - p.xz;
+            float r = size * (0.66 + 0.30 * big * big);
+            float3 q = float3(-at.x, -(dot(at, fall) + size * (0.05 + 0.50 * big)), -at.y);
+            // A crown is flatter than a ball.
+            float3 e = float3(1.0, 1.15, 1.0), qe = q * e, ve = v * e;
+            float a = dot(ve, ve), b = dot(qe, ve), d = b * b - a * (dot(qe, qe) - r * r);
+            if (d <= 0.0) continue;
+            float t = (-b + sqrt(d)) / a;
+            if (t > best && t > -r) {
+                best = t; tone = own;
+                float3 m = (qe + ve * t) / r;
+                high = saturate(0.55 + 0.45 * m.y); lit = normalize(m * e); hit = p + v * t;
+            }
+        }
     }
-    return float3(best, lean);
+    return float2(high, tone);
 }
 
-float rock_grain(float2 q) { return cloud2(q * float2(0.05, 0.035)) * 0.6 + cloud2(q * float2(0.31, 0.16) + 3.0) * 0.4; }
+// Gneiss in sheets: broad patches, and ledges that run across the face and break off.
+float rock_grain(float2 q) {
+    float2 k = q + 9.0 * (float2(noise2(q * 0.021), noise2(q * 0.027 + 5.0)) - 0.5);
+    float ledge = noise2(k * float2(0.028, 0.21) + 23.0);
+    return cloud2(k * float2(0.035, 0.045)) * 0.42 + ledge * 0.28 + cloud2(k * float2(0.24, 0.40) + 3.0) * 0.30;
+}
 // Where water runs down a face: long, narrow and upright.
 float rock_run(float2 q) { return noise2(q * float2(0.075, 0.004)) * 0.5 + noise2(q * float2(0.31, 0.011) + 7.0) * 0.32 + noise2(q * float2(1.1, 0.05) + 19.0) * 0.18; }
 
@@ -501,7 +523,8 @@ float4 street_about(GroundMaps gm, float2 xz, float3 eye, float r) {
 float3 lawn(float3 p, float far, float w, float big, float mid, float small, GroundMaps gm, float3 eye, thread float& rough) {
     float2 xz = p.xz;
     float3 colour = float3(0.10, 0.12, 0.05);
-    const float3 green = float3(0.44, 1.0, 0.30);
+    // Measured on photographs of Rio's verges in the sun: more olive than one remembers.
+    const float3 green = float3(0.70, 0.95, 0.31);
     float3 farc = dot(gm.far.sample(ground_sampler, xz / 40.0, bias(FINER)).rgb, float3(0.3, 0.55, 0.15)) * green * 1.25;
     if (far < 48.0) {
         float lush = smoothstep(0.30, 0.70, mid);
@@ -619,28 +642,40 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
         run = kt < 0.99 ? rock_run(q0) : 0.0;
         if (kt > 0.01) { slab = mix(slab, rock_grain(q1), kt); run = mix(run, rock_run(q1), kt); }
     }
-    float3 rock = mix(float3(0.115, 0.105, 0.095), float3(0.265, 0.245, 0.22), smoothstep(0.3, 0.7, slab));
-    rock = mix(rock, float3(0.045, 0.043, 0.042), smoothstep(0.50, 0.66, run) * 0.8);
-    rock = mix(rock, float3(0.23, 0.15, 0.085), smoothstep(0.60, 0.75, 1.0 - run) * 0.30);
+    float3 rock = mix(float3(0.125, 0.108, 0.088), float3(0.270, 0.235, 0.190), smoothstep(0.30, 0.68, slab));
+    // Water stains hang from the ledges in places, not everywhere.
+    float wet = smoothstep(0.45, 0.65, cloud2(p.xz * 0.011 + 17.0));
+    rock = mix(rock, float3(0.060, 0.055, 0.050), smoothstep(0.52, 0.70, run) * 0.65 * wet);
+    rock = mix(rock, float3(0.23, 0.16, 0.10), smoothstep(0.60, 0.75, 1.0 - run) * 0.22);
     rock = mix(rock, float3(0.10, 0.11, 0.07), smoothstep(0.55, 0.75, mid) * 0.35);
     float3 earth = mix(float3(0.13, 0.070, 0.038), float3(0.19, 0.120, 0.068), small);
 
-    float tone = 0.5, tone2 = 0.5, seen = 1.0 - smoothstep(3.0, 14.0, w), seen2 = 1.0 - smoothstep(0.8, 2.5, w);
     float woods = smoothstep(0.010, 0.05, steep + 0.05 * (big - 0.35) + 0.03 * (mid - 0.5)) * smoothstep(3.0, 9.0, sea);
-    float3 top = float3(0.6, 0, 0), sub = float3(0.55, 0, 0);
+    float seen = 1.0 - smoothstep(2.0, 7.0, w), hump = 0.62, tone = 0.5;
+    float3 crown = n, on = p;
     bool treed = woods > 0.01 && far > 25.0;
-    // Leaves stick out of a crown's edge every way.
-    float2 ragged = treed ? 1.5 * (float2(noise2(p.xz * 1.1), noise2(p.xz * 1.1 + 71.0)) - 0.5) * (1.0 - smoothstep(0.3, 1.5, w)) + 2.0 * (mid - 0.5) : 0.0;
-    if (treed && seen > 0.01) top = crowns(p.xz + ragged, 9.0, tone);
-    if (treed && seen2 > 0.01) sub = crowns(p.xz + 31.0 + ragged * 0.6, 3.7, tone2);
-    float tuft = noise2(p.xz * 2.3);
-    float hump = top.x * (0.80 + 0.35 * mix(0.55, sub.x, seen2));
-    float3 leaf = mix(float3(0.020, 0.036, 0.012), float3(0.058, 0.080, 0.024), 0.55 * tone + 0.45 * mid);
+    if (treed && seen > 0.01) {
+        // Leaves stick out of a crown's edge every way.
+        float2 ragged = 1.3 * (float2(noise2(p.xz * 1.3), noise2(p.xz * 1.3 + 71.0)) - 0.5) * (1.0 - smoothstep(0.3, 1.5, w));
+        float2 top = crowns(p + float3(ragged.x, 0.0, ragged.y), n, v, 7.5, crown, on);
+        hump = top.x; tone = top.y;
+    }
+    // Clumps of leaves on a crown, light and dark.
+    float leafy = 1.0 - smoothstep(0.5, 1.6, w), tuft = 0.5;
+    if (leafy > 0.01 && treed) {
+        // Sprays of leaves: lumps on the crown's own surface, each lit on its upper side and dark beneath.
+        float2 a = float2(on.x + 0.6 * on.z, on.y * 1.2 - 0.5 * on.z), b2 = float2(on.z - 0.6 * on.x, on.y * 1.2 + 0.5 * on.x);
+        float s0 = noise2(a * 0.95) + noise2(b2 * 0.95 + 9.0), s1 = noise2(a * 0.95 + float2(0, 0.45)) + noise2(b2 * 0.95 + 9.0 + float2(0, 0.45));
+        float fine = noise2(a * 3.1) + noise2(b2 * 3.1 + 5.0);
+        tuft = mix(0.5, saturate(0.5 + 1.1 * (s0 - s1) + 0.30 * (s0 - 1.0) + 0.40 * (fine - 1.0)), leafy);
+        crown = normalize(crown + leafy * 0.55 * float3(noise2(a * 1.4) - 0.5, 0.0, noise2(b2 * 1.4) - 0.5) * 2.0);
+    }
+    float3 leaf = mix(float3(0.034, 0.045, 0.017), float3(0.078, 0.088, 0.036), 0.65 * tone + 0.35 * mid);
     // Now and then an ipe in flower, or a silver embauba.
-    if (tone > 0.997) leaf = float3(0.20, 0.15, 0.03); else if (tone > 0.985) leaf = float3(0.065, 0.085, 0.045);
+    if (tone > 0.9985) leaf = float3(0.17, 0.13, 0.035); else if (tone > 0.975) leaf = float3(0.095, 0.108, 0.070);
     // Deep between the crowns it's dark; from afar that's all one.
-    leaf *= mix(0.80, 0.30 + 0.85 * smoothstep(0.05, 0.75, hump), seen) * mix(1.0, 0.75 + 0.5 * tuft, seen2);
-    leaf *= 0.80 + 0.40 * big;
+    leaf *= mix(0.78, 0.38 + 0.72 * smoothstep(0.15, 0.95, hump), seen) * (0.35 + 1.30 * tuft);
+    leaf *= 0.82 + 0.36 * big;
     float3 grass = mix(float3(0.062, 0.088, 0.024), float3(0.145, 0.135, 0.058), smoothstep(0.38, 0.68, mid * 0.5 + big * 0.5)) * (0.75 + 0.5 * small);
 
     if (gm.grass_a.get_width() > 4 && steep < 0.2) { float gr = 0.95; grass = lawn(p, far, w, big, mid, small, gm, eye, gr); }
@@ -666,8 +701,7 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
         base = mix(base, sb, sand); rough = mix(rough, sr, sand); n = normalize(mix(n, sn, sand));
     }
     float tree = woods * (1.0 - bare) * (1.0 - 0.6 * dirt) * (1.0 - near) * (1.0 - sand);
-    float2 lean = top.yz * seen * 0.75 + sub.yz * seen2 * 0.45;
-    n = normalize(n + float3(lean.x, 0.0, lean.y) * tree);
+    n = normalize(mix(n, normalize(crown + 0.5 * n), 0.85 * seen * tree));
     // Slabs and ledges: the grain's own slope, along the face and up it.
     float e = max(w, 0.3), k = bare * (1.0 - smoothstep(3.0, 16.0, w));
     if (k > 0.01) {

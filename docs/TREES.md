@@ -90,3 +90,5 @@ The OBJ writer of the demo costs more than growing.
 4. The kinds that add growth code: birches with extra stems, alders, larches, redwoods, willows, thickets and canes.
 5. Habits that cut wood (`cut_wood.cpp`), snow and moss (`deposit`).
 6. Modelled leaves for `detail: closeup`.
+
+Scanned trees and palms (the street scene): see SCANNED_TREES.md.
