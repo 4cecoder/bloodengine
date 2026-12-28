@@ -4,12 +4,29 @@ namespace be.crowd
 /// Beyond this many metres people are drawn with the simpler body.
 pub const FAR_BODY: f32 = 50.0
 
+/// How near someone comes before they are given a body of the crowd's own (about 150 pixels tall), and how far they go before it is
+/// taken back.
+pub const HAND_IN: f32 = 13.0
+pub const HAND_OUT: f32 = 17.0
+/// Bodies of the crowd's own, for each baked body.
+priv const POOL_EACH: u64 = 2
+
+/// A body of the crowd's own for the person who is near: whose it is now (an agent's number, or `NO_AGENT`).
+@derive(Copy)
+priv struct Slot { id: u64, kind: u32, owner: u64 }
+
 pub struct Gathering {
     pub mob: Mob
     pub throng: be.render.Throng
     /// Which cycles the clips for were missing from the library, by name.
     pub missing: Vec<str>
     pub kinds: u64
+    /// The seeds of the baked bodies, and what each cycle is made of.
+    priv seeds: Vec<i64>
+    priv sources: Vec<CycleSource>
+    priv pool: Vec<Slot>
+    /// How many people were handed over to a body of the crowd's own in the last picture.
+    pub handed: u64
 }
 
 /// Bakes `THRONG_BODIES` people and puts them on the card. `body`, `levels` (body_throng.belod) and `kit` as `Baker.new` has them.
@@ -31,7 +48,7 @@ pub fn Gathering.new(seed: i64, body: [u8], levels: [u8], move kit: be.life.Kit)
     let variants: Vec<Vec<u32>> = []
     for k in 0..8u32 { variants.push([k * 2, k * 2 + 1]) }
     let mob = Mob.new(seed, wardrobe_of(baker.m), variants, legs)
-    Gathering { mob, throng: be.render.Throng.new(kinds)?, missing, kinds: seeds.len() }
+    Gathering { mob, throng: be.render.Throng.new(kinds)?, missing, kinds: seeds.len(), seeds: seeds.clone(), sources: sources.clone(), pool: [], handed: 0 }
 }
 
 pub fn Gathering.free(g: Gathering) needs { be.gfx.Gpu } {
@@ -39,27 +56,120 @@ pub fn Gathering.free(g: Gathering) needs { be.gfx.Gpu } {
     g.throng.free()
 }
 
+/// Adds the bodies of the crowd's own that near people are given: `POOL_EACH` of each baked body, out of sight until wanted.
+pub fn Gathering.recruit(mut g: Gathering, mut crowd: Crowd) needs { be.gfx.Gpu } fails { CrowdError } {
+    for k in 0..g.seeds.len() {
+        for _ in 0..POOL_EACH {
+            let id = crowd.add(g.seeds[k], Intent.standing(be.core.Vec3.new(0.0, -1000.0, 0.0), 0.0))?
+            g.pool.push(Slot { id, kind: k.to_u32(), owner: NO_AGENT })
+        }
+    }
+}
+
+priv fn print_of(design: u32) -> Print {
+    match design { 1 => .Bands, 2 => .Hoops, 3 => .Dot, 4 => .Leaves, 5 => .Club, _ => .Plain }
+}
+
+/// Gives a body of the crowd's own the skin, hair and clothes of this person, and puts them where they are in their step.
+priv fn Gathering.dress(g: Gathering, mut crowd: Crowd, slot: Slot, a: Agent, dt: f32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let id = slot.id
+    let w = a.look
+    crowd.people[id].look.print = print_of(w.design)
+    crowd.people[id].look.edge = w.edge
+    crowd.people[id].look.hair = w.hair
+    crowd.people[id].look.person.grey = 0.0
+    crowd.people[id].skin.tone = w.tone
+    crowd.people[id].plain = be.render.Material.new(skin_colour(w.tone, 0.12), 0.5, 0.0)
+    let colours = crowd.people[id].look.colours
+    colours[SHIRT] = w.top
+    colours[TROUSERS] = w.bottom
+    colours[SHOES] = w.shoes
+    crowd.change(id, crowd.people[id].cutting, colours)?
+    // In step: one move to give the body its place, then the point in the step and the speed they are at.
+    let cycle = a.cycle()
+    let it = Intent.standing(a.at, a.heading)
+    crowd.set(id, it)
+    if cycle <= CYCLE_RUN && cycle != CYCLE_STAND {
+        crowd.people[id].motion.advance(be.movement.Input { at: a.at, heading: a.heading, dt: 1.0 / 60.0, legs: crowd.people[id].legs, crouch: false, crawl: false })
+        crowd.people[id].motion.phase = a.phase
+        crowd.people[id].motion.speed = a.speed
+    } else if cycle >= CYCLE_TALK && g.sources[cycle.to_u64()].clip != NO_CLIP {
+        crowd.people[id].clock = a.phase * crowd.shared.kit.lib.duration(g.sources[cycle.to_u64()].clip.to_u64())
+    }
+}
+
 /// Moves everyone on by `dt` and sends them to the card. `shadows` is how far from `eye` people cast shadows, in metres (0 for none).
-pub fn Gathering.frame(mut g: Gathering, dt: f32, eye: be.core.Vec3, ahead: be.core.Vec3, want: u64, shadows: f32, ground: (f32, f32) -> u32, height: (f32, f32) -> f32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+/// Whoever is within `HAND_IN` is given a body of `crowd`'s own, and the small one is dithered away over a few frames; on the way out it is the other way round.
+pub fn Gathering.frame(mut g: Gathering, mut crowd: Crowd, dt: f32, eye: be.core.Vec3, ahead: be.core.Vec3, want: u64, shadows: f32, ground: (f32, f32) -> u32, height: (f32, f32) -> f32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     g.mob.step(dt, eye, ahead, want, ground, height)
     g.throng.clear()
     let flat = be.core.Vec3.new(ahead.x, 0.0, ahead.z).normalize()
-    for a in g.mob.agents {
+    let taken: u64 = 0
+    // Bodies whose person has gone, or been given up, go out of sight.
+    for k in 0..g.pool.len() {
+        let o = g.pool[k].owner
+        if o == NO_AGENT { continue }
+        if o >= g.mob.agents.len() || !g.mob.agents[o].on || g.mob.agents[o].slot != k {
+            g.pool[k].owner = NO_AGENT
+            if o < g.mob.agents.len() && g.mob.agents[o].slot == k { g.mob.agents[o].slot = NO_AGENT }
+            crowd.set(g.pool[k].id, Intent.standing(be.core.Vec3.new(0.0, -1000.0, 0.0), 0.0))
+        }
+    }
+    g.handed = 0
+    for i in 0..g.mob.agents.len() {
+        let a = g.mob.agents[i]
         if !a.on { continue }
         let off = a.at.sub(eye)
         let d = off.length()
+        if a.slot == NO_AGENT && d < HAND_IN && taken < 1 {
+            // The first free body of this person's kind.
+            for k in 0..g.pool.len() {
+                if g.pool[k].kind != a.variant || g.pool[k].owner != NO_AGENT { continue }
+                g.pool[k].owner = i
+                g.mob.agents[i].slot = k
+                a.slot = k
+                a.fade = 1.0
+                g.dress(mut crowd, g.pool[k], a, dt)?
+                taken += 1
+                break
+            }
+        }
+        if a.slot != NO_AGENT {
+            let near = d < HAND_OUT
+            a.fade = fade_step(a.fade, near, dt)
+            if !near && a.fade >= 1.0 {
+                g.pool[a.slot].owner = NO_AGENT
+                crowd.set(g.pool[a.slot].id, Intent.standing(be.core.Vec3.new(0.0, -1000.0, 0.0), 0.0))
+                a.slot = NO_AGENT
+            } else {
+                // The body of the crowd's own: where they are, and what they do.
+                let cycle = a.cycle()
+                let it = Intent.standing(a.at, a.heading)
+                it.speed = if cycle == CYCLE_STAND { 0.0 } else { a.speed }
+                if cycle >= CYCLE_TALK { it.clip = g.sources[cycle.to_u64()].clip }
+                crowd.set(g.pool[a.slot].id, it)
+                g.handed += 1
+            }
+            g.mob.agents[i].slot = a.slot
+            g.mob.agents[i].fade = a.fade
+        }
         // Behind the viewer and out of shadow range: not seen.
         let behind = off.dot(flat) < -4.0
-        let casts = d < shadows
+        let casts = d < shadows && a.slot == NO_AGENT
         if behind && !casts { continue }
         let p = be.render.ThrongPlace {
-            at: a.at, heading: a.heading, scale: a.scale, cycle: a.cycle(), phase: a.phase, fade: 1.0,
+            at: a.at, heading: a.heading, scale: a.scale, cycle: a.cycle(), phase: a.phase, fade: a.fade,
             skin: a.look.skin, hair: a.look.hair, top: a.look.top, bottom: a.look.bottom, shoes: a.look.shoes, edge: a.look.edge, design: a.look.design,
             was_at: a.was_at, was_heading: a.was_heading, was_phase: a.was_phase
         }
         let kind = a.variant.to_u64()
-        if !behind { g.throng.add(kind, if d > FAR_BODY { be.render.LIST_FAR } else { be.render.LIST_NEAR }, p) }
-        if casts { g.throng.add(kind, be.render.LIST_SHADOW, p) }
+        if a.slot == NO_AGENT {
+            if !behind { g.throng.add(kind, if d > FAR_BODY { be.render.LIST_FAR } else { be.render.LIST_NEAR }, p) }
+            if casts { g.throng.add(kind, be.render.LIST_SHADOW, p) }
+        } else if a.fade > 0.0 && !behind {
+            // On the way in or out: the small body is dithered over the one of the crowd's own.
+            g.throng.add(kind, if a.fade >= 1.0 { be.render.LIST_NEAR } else { be.render.LIST_FADE }, p)
+        }
     }
     g.throng.flush()?
 }
