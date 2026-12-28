@@ -72,12 +72,27 @@ priv fn parts_of(s: Shared, q: Quality, p: Person, level: u64) -> Vec<be.render.
     let skin: Option<be.render.SkinLook> = if level < q.skin_below { .Some(p.skin) } else { .None }
     let seen: Option<be.render.Eye> = if level < q.eyes_below { .Some(eye) } else { .None }
     [
-        be.render.Part { first: r[0].first, count: r[0].count, material: p.plain, skin }
+        be.render.Part { first: s.skins[level][0].first, count: s.skins[level][0].count, material: p.plain, skin }
         be.render.Part { first: r[1].first, count: r[1].count, material: if level < q.eyes_below { near_eye } else { far_eye }, eye: seen.clone() }
         be.render.Part { first: r[2].first, count: r[2].count, material: if level < q.eyes_below { near_eye } else { far_eye }, eye: seen.clone() }
         be.render.Part { first: r[3].first, count: r[3].count, material: teeth }
         be.render.Part { first: r[4].first, count: r[4].count, material: tongue }
+        be.render.Part { first: s.skins[level][1].first, count: s.skins[level][1].count, material: p.plain, skin }
     ]
+}
+
+/// Their clothes at a level, sewn for their shape.
+priv fn dress(s: Shared, p: Person, level: u64) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let skin: Vec<be.core.Vec3> = []
+    if level == 0 { skin = p.neutral.vertices.clone() } else { for k in s.levels[level - 1].keep { skin.push(p.neutral.vertices[k.to_u64()]) } }
+    let normals = if level == 0 { p.normals.clone() } else { vertex_normals(skin, s.levels[level - 1].indices) }
+    let w = s.patterns[level]
+    let at = w.sew(skin, normals)
+    // The simplest casts the finer ones' shadows, and must not stand out of them.
+    if level == 2 { let out = vertex_normals(at, w.indices); for v in 0..at.len() { at[v] = at[v].sub(out[v].scale(0.011)) } }
+    let parts: Vec<be.render.Part> = []
+    for g in 0..w.parts.len() { if w.parts[g].1 > 0 { parts.push(be.render.Part { first: w.parts[g].0, count: w.parts[g].1, material: p.wears[g] }) } }
+    be.render.Mesh.posed(s.cloth[level], at, vertex_normals(at, w.indices), parts, s.palette, 0, false)?
 }
 
 /// Makes the mesh of a person at a level, in their own shape.
@@ -118,7 +133,7 @@ priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Ve
         let dur = lib.duration(clip)
         let t = if dur > 0.0 { p.clock - dur * be.core.floor(p.clock / dur) } else { 0.0 }
         lib.sample(clip, t, true).stride(p.legs)
-    } else { p.life.walk(kit) }
+    } else { ease_legs(p.body, p.life.walk(kit), p.life.speed) }
     let hips = be.core.Vec3 { x: 0.0, y: base.root.y, z: 0.0 }
     let placed = p.life.layer(kit, be.anim.Pose { turns: base.turns, root: hips })
     let pose = placed
@@ -136,6 +151,7 @@ priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Ve
         turns = pose.rotations()
     }
     s.sk.matrices(s.m.parents, p.neutral.joints, turns, root, mut p.to)
+    settle(p.soles, 0.008, p.life.ground_speed() > 2.6, mut p.to)
 }
 
 /// The eye of the person in the world: where the eyeball is in their body, carried by the matrices, then turned and moved with them.
@@ -173,7 +189,8 @@ pub fn Crowd.frame(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u32, 
         let centre = at.add(be.core.Vec3 { x: 0.0, y: 0.9, z: 0.0 })
         let dist = centre.sub(cam).length()
         let px = 1.8 * focal / std.f32.max(dist, 0.2)
-        let in_view = sees(planes, centre, 1.1)
+        let mine = c.self_ == .Some(i)
+        let in_view = mine || sees(planes, centre, 1.1)
         // Their shadow lies from their feet away from the sun: a ball over the middle of it.
         let away = be.core.Vec3 { x: -sun.x, y: 0.0, z: -sun.z }.scale(1.0 / std.f32.max(std.f32.sqrt(sun.x * sun.x + sun.z * sun.z), 1.0e-6))
         let tip = at.add(away.scale(0.9 * slant))
@@ -189,17 +206,20 @@ pub fn Crowd.frame(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u32, 
         }
         let level: u64 = 2
         if in_view {
-            level = choose(q, c.people[i].level, px)
+            level = if mine { 0 } else { choose(q, c.people[i].level, px) }
             c.people[i].level = level
         } else { c.stats.shadows_only += 1 }
         if !c.people[i].have[level] {
             c.people[i].meshes[level] = make_mesh(s, q, mut c.people[i], level)?
+            c.people[i].clothes[level] = dress(s, c.people[i], level)?
             c.people[i].have[level] = true
         }
         if level == 0 { c.people[i].far_for = 0.0 } else if c.people[i].have[0] {
             c.people[i].far_for += dt
             if c.people[i].far_for > 4.0 {
                 c.people[i].meshes[0].free()
+                c.people[i].clothes[0].free()
+                c.people[i].clothes[0] = s.nothing.clone()
                 c.people[i].meshes[0] = s.nothing.clone()
                 c.people[i].have[0] = false
                 c.people[i].has_now = false
@@ -271,6 +291,7 @@ pub fn Crowd.frame(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u32, 
         if level < 2 && in_range {
             if !c.people[i].have[2] {
                 c.people[i].meshes[2] = make_mesh(s, q, mut c.people[i], 2)?
+                c.people[i].clothes[2] = dress(s, c.people[i], 2)?
                 c.people[i].have[2] = true
             }
             let simple = c.people[i].meshes[2].clone()
@@ -278,9 +299,15 @@ pub fn Crowd.frame(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u32, 
             shadow = .Some(simple)
         }
         let h = c.people[i].intent.heading
-        scene.objects.push(be.render.Object {
-            mesh, model: be.core.Float4x4.translate(at).mul(be.render.rotate_y(h)), casts_shadow: in_range, floor: false, visible: in_view, shadow
-        })
+        let model = be.core.Float4x4.translate(at).mul(be.render.rotate_y(h))
+        // From inside a head there's none to see: no eyes, teeth, tongue or face.
+        if mine { mesh.parts = [mesh.parts[0].clone()] }
+        scene.objects.push(be.render.Object { mesh, model, casts_shadow: in_range, floor: false, visible: in_view, shadow })
+        let worn = c.people[i].clothes[level].clone()
+        worn.set_slot(i.to_u32())
+        let worn_shadow: Option<be.render.Mesh> = .None
+        if level < 2 && in_range { let far = c.people[i].clothes[2].clone(); far.set_slot(i.to_u32()); worn_shadow = .Some(far) }
+        scene.objects.push(be.render.Object { mesh: worn, model, casts_shadow: in_range, floor: false, visible: in_view, shadow: worn_shadow })
         if in_view {
             c.stats.drawn[level] += 1
             c.stats.triangles += s.indices[level].len() / 3

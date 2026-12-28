@@ -1,0 +1,352 @@
+/// Clothes: a shirt, trousers and shoes cut from the body's own surface, let out, smoothed, and with straight hems. They follow the
+/// same joints as the body, so they cost no more than more body; what they cover of it isn't drawn.
+namespace be.crowd
+
+/// The garments, in the order of their parts.
+pub const SHIRT: u64 = 0
+pub const TROUSERS: u64 = 1
+pub const SHOES: u64 = 2
+pub const SOLES: u64 = 3
+/// A shoe is rings of `RING` points across the foot, at `STATIONS` places from heel to toe.
+priv const STATIONS: u64 = 18
+priv const RING: u64 = 20
+
+@derive(Copy, Eq)
+priv enum Zone { Head, Neck, Torso, Hips, Arm, Forearm, Hand, Thigh, Shin, Foot }
+
+/// Where things are on the average body at rest, in metres.
+priv struct Tape { hips: be.core.Vec3, neck: be.core.Vec3, shoulder: [be.core.Vec3; 2], elbow: [be.core.Vec3; 2], ankle: f32 }
+
+/// How to cut and sew for a body of some topology: which of its vertices each cloth vertex starts from, and how.
+pub struct Pattern {
+    /// The body's vertex, for each vertex of the clothes.
+    pub from: Vec<u32>
+    pub indices: Vec<u32>
+    /// Where each garment's triangles start among `indices`, and how many indices.
+    pub parts: Vec<(u32, u32)>
+    /// How far a vertex moves along its limb, to lie on the hem.
+    priv shift: Vec<be.core.Vec3>
+    /// How far off the skin it stays at least, and how much more it hangs.
+    priv ease: Vec<f32>
+    priv hem: Vec<bool>
+    /// A vertex's neighbours are `next` from `starts[v]` to `starts[v + 1]`.
+    priv starts: Vec<u32>
+    priv next: Vec<u32>
+    priv rounds: Vec<u64>
+    /// The skin that each ring of each shoe goes round, and where the shoes' vertices start.
+    priv round: Vec<Vec<u32>>
+    priv shoes: u64
+    /// Of the body: the head's vertices, and those under cloth.
+    pub head: Vec<bool>
+    pub under: Vec<bool>
+}
+
+priv fn zone(name: str) -> Zone {
+    if name.contains("eye") || name == "head" { .Head }
+    else if name == "neck" { .Neck }
+    else if name.contains("spine") || name.contains("shoulder") { .Torso }
+    else if name == "hips" { .Hips }
+    else if name.contains("_hand") { .Hand }
+    else if name.contains("elbow") { .Forearm }
+    else if name.contains("_arm") { .Arm }
+    else if name.contains("_leg") { .Thigh }
+    else if name.contains("knee") { .Shin }
+    else { .Foot }
+}
+
+priv fn joint_at(m: be.human.Model, s: be.human.Shape, name: str) -> be.core.Vec3 { s.joints[m.joint(name) ?? 0] }
+
+/// How far inside garment `g` a place is, in metres, and which way leads out over the hem that's nearest.
+priv fn inside(g: u64, z: Zone, p: be.core.Vec3, t: Tape) -> (f32, be.core.Vec3) {
+    let up = be.core.Vec3.new(0.0, 1.0, 0.0)
+    let never = (-1.0f32, be.core.Vec3.ZERO)
+    if g == SHIRT {
+        if z == .Hand || z == .Thigh || z == .Shin || z == .Foot || z == .Head { return if z == .Thigh { (p.y - (t.hips.y - 0.045), up.neg()) } else { never } }
+        if z == .Arm || z == .Forearm {
+            let side: u64 = if (p.x > 0.0) == (t.shoulder[0].x > 0.0) { 0 } else { 1 }
+            let along = t.elbow[side].sub(t.shoulder[side])
+            let far = p.sub(t.shoulder[side]).dot(along.normalize())
+            return (along.length() * 0.70 - far, along.normalize())
+        }
+        // The collar slopes: higher behind.
+        let slope = be.core.Vec3.new(0.0, 0.88, 0.47).normalize()
+        let collar = 0.072 - p.sub(t.neck).dot(slope)
+        let low = p.y - (t.hips.y - 0.045)
+        return if collar < low { (collar, slope) } else { (low, up.neg()) }
+    }
+    if g == TROUSERS {
+        if z == .Arm || z == .Forearm || z == .Hand || z == .Head || z == .Neck { return never }
+        let waist = t.hips.y + 0.075 - p.y
+        let hem = p.y - (t.ankle + 0.005)
+        return if waist < hem { (waist, up) } else { (hem, up.neg()) }
+    }
+    if z != .Foot && z != .Shin { return never }
+    (t.ankle + 0.030 - p.y, up)
+}
+
+/// Works out the pattern for a body whose triangles are `indices`, from its average shape at rest. `zones` has each vertex's part.
+pub fn cut(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep: [u32], indices: [u32]) -> Pattern {
+    let n = if keep.is_empty() { average.vertices.len() } else { keep.len() }
+    let points: Vec<be.core.Vec3> = Vec.with_capacity(n)
+    let zones: Vec<Zone> = Vec.with_capacity(n)
+    let names: Vec<Zone> = []
+    for s in 0..sk.skins { names.push(zone(m.joint_names[sk.follow(s)])) }
+    for v in 0..n {
+        let k = if keep.is_empty() { v } else { keep[v].to_u64() }
+        points.push(average.vertices[k])
+        let best: f32 = -1.0
+        let z: Zone = .Torso
+        for i in sk.starts[k]..sk.starts[k + 1] { if sk.weight_of[i] > best { best = sk.weight_of[i]; z = names[sk.joint_of[i].to_u64()] } }
+        zones.push(z)
+    }
+    let t = Tape {
+        hips: joint_at(m, average, "hips"), neck: joint_at(m, average, "neck")
+        shoulder: [joint_at(m, average, "right_arm"), joint_at(m, average, "left_arm")], elbow: [joint_at(m, average, "right_elbow"), joint_at(m, average, "left_elbow")]
+        ankle: joint_at(m, average, "left_foot").y
+    }
+    let out = Pattern { from: [], indices: [], parts: [], shift: [], ease: [], hem: [], starts: [], next: [], rounds: [], round: [], shoes: 0, head: [], under: Vec.filled(n, false) }
+    for v in 0..n { out.head.push(zones[v] == .Head || zones[v] == .Neck && points[v].y > t.neck.y + 0.05) }
+    for g in 0..3u64 {
+        let far: Vec<(f32, be.core.Vec3)> = []
+        for v in 0..n { far.push(inside(g, zones[v], points[v], t)) }
+        for v in 0..n { if far[v].0 > (if g == SHOES { 0.0 } else { 0.035 }) { out.under[v] = true } }
+        if g == SHOES { break }
+        let mine: Vec<u32> = Vec.filled(n, 0xffffffff)
+        let first = out.indices.len().to_u32()
+        for i in 0..indices.len() / 3 {
+            let tri: [u32; 3] = [indices[i * 3], indices[i * 3 + 1], indices[i * 3 + 2]]
+            let some = false
+            let bad = false
+            for k in tri { let f = far[k.to_u64()].0; if f > 0.0 { some = true }; if f < -0.06 { bad = true } }
+            if !some || bad { continue }
+            for k in tri {
+                let v = k.to_u64()
+                if mine[v] == 0xffffffff {
+                    mine[v] = out.from.len().to_u32()
+                    let (f, way) = far[v]
+                    out.from.push(k)
+                    out.hem.push(f <= 0.0)
+                    out.shift.push(if f < 0.0 { way.scale(f) } else { be.core.Vec3.ZERO })
+                    // Cloth hangs looser towards its lower hem, and shoes have a thickness.
+                    let p = points[v]
+                    out.ease.push(if g == SHIRT { 0.0085 + 0.010 * be.core.saturate((t.neck.y - 0.12 - p.y) / 0.45) + (if zones[v] == .Arm { 0.006 } else { 0.0 }) }
+                        else { 0.0055 + 0.016 * be.core.saturate((t.hips.y - 0.05 - p.y) / 0.5) })
+                }
+                out.indices.push(mine[v])
+            }
+        }
+        out.parts.push((first, out.indices.len().to_u32() - first))
+        // Coarser cloth spreads further each time.
+        out.rounds.push((16.0 * std.f32.sqrt(n.to_f32() / 60000.0)).to_u64() + 2)
+    }
+    out.shoes = out.from.len()
+    let uppers: Vec<u32> = []
+    let soles: Vec<u32> = []
+    for side in ["right", "left"] {
+        let heel = joint_at(m, average, "${side}_foot")
+        let ball = joint_at(m, average, "${side}_toe_base")
+        let along = be.core.Vec3.new(ball.x - heel.x, 0.0, ball.z - heel.z).normalize()
+        let mine: Vec<u32> = []
+        let low: f32 = 9.0
+        let high: f32 = -9.0
+        for v in 0..n {
+            if zones[v] != .Foot && zones[v] != .Shin || points[v].y > heel.y + 0.02 || (points[v].x > 0.0) != (heel.x > 0.0) { continue }
+            mine.push(v.to_u32())
+            let far = points[v].dot(along)
+            low = be.core.min(low, far)
+            high = be.core.max(high, far)
+        }
+        let step = (high - low) / (STATIONS - 1).to_f32()
+        for i in 0..STATIONS {
+            let here = low + step * i.to_f32()
+            // Coarser bodies have few points: look as wide as it takes.
+            let lot: Vec<u32> = []
+            let wide = 0.6 * step
+            while lot.len() < 6 && wide < 0.2 { lot = []; for v in mine { if be.core.abs(points[v.to_u64()].dot(along) - here) <= wide { lot.push(v) } }; wide *= 1.5 }
+            // The toes bend with the toes' joint, the rest goes with the foot: any skin of this ring does for that.
+            let near = lot[0]
+            let best: f32 = 9.0
+            for v in lot { let q = points[v.to_u64()]; if q.y + be.core.abs(q.dot(along) - here) < best { best = q.y + be.core.abs(q.dot(along) - here); near = v } }
+            let first = out.from.len().to_u32()
+            for _ in 0..RING { out.from.push(near); out.shift.push(along); out.ease.push(0.0); out.hem.push(false) }
+            out.round.push(lot)
+            if i + 1 == STATIONS { continue }
+            for k in 0..RING.to_u32() {
+                let a = first + k
+                let b = first + (k + 1) % RING.to_u32()
+                let r = RING.to_u32()
+                for q in [a, b + r, b, a, a + r, b + r] { if k < 10 || k == r - 1 { soles.push(q) } else { uppers.push(q) } }
+            }
+        }
+    }
+    for lot in [uppers, soles] {
+        out.parts.push((out.indices.len().to_u32(), lot.len().to_u32()))
+        for i in lot { out.indices.push(i) }
+    }
+    // Who is next to whom.
+    let c = out.from.len()
+    let counts: Vec<u32> = Vec.filled(c + 1, 0)
+    for i in 0..out.indices.len() { counts[out.indices[i].to_u64() + 1] += 2 }
+    for v in 0..c { counts[v + 1] += counts[v] }
+    out.starts = counts.clone()
+    out.next = Vec.filled(out.indices.len() * 2, 0)
+    for i in 0..out.indices.len() / 3 {
+        for k in 0..3u64 {
+            let v = out.indices[i * 3 + k].to_u64()
+            for other in [(k + 1) % 3, (k + 2) % 3] { out.next[counts[v].to_u64()] = out.indices[i * 3 + other]; counts[v] += 1 }
+        }
+    }
+    out
+}
+
+/// Where the clothes' vertices are for someone of this shape at rest, over their skin and its normals.
+pub fn Pattern.sew(p: Pattern, skin: [be.core.Vec3], normals: [be.core.Vec3]) -> Vec<be.core.Vec3> {
+    let out: Vec<be.core.Vec3> = Vec.with_capacity(p.from.len())
+    let base: Vec<be.core.Vec3> = Vec.with_capacity(p.from.len())
+    let way: Vec<be.core.Vec3> = Vec.with_capacity(p.from.len())
+    for v in 0..p.shoes {
+        base.push(skin[p.from[v].to_u64()].add(p.shift[v]))
+        way.push(normals[p.from[v].to_u64()])
+    }
+    // Which way is off the skin, without the skin's small hollows.
+    for _ in 0..8u64 {
+        let before = way.clone()
+        for v in 0..p.shoes {
+            let sum = before[v]
+            for i in p.starts[v]..p.starts[v + 1] { sum = sum.add(before[p.next[i.to_u64()].to_u64()]) }
+            way[v] = sum.normalize()
+        }
+    }
+    for v in 0..p.shoes { out.push(base[v].add(way[v].scale(p.ease[v]))) }
+    for g in 0..p.rounds.len() {
+        let (first, count) = p.parts[g]
+        if count == 0 { continue }
+        // A garment's vertices are together, as its triangles are.
+        let low: u64 = 0xffffffff
+        let high: u64 = 0
+        for i in first..first + count { let v = p.indices[i.to_u64()].to_u64(); if v < low { low = v }; if v > high { high = v } }
+        for _ in 0..p.rounds[g] {
+            let before = out.slice(low, high + 1)
+            for v in low..=high {
+                let sum = be.core.Vec3.ZERO
+                let n: f32 = 0.0
+                for i in p.starts[v]..p.starts[v + 1] {
+                    let o = p.next[i.to_u64()].to_u64()
+                    // A hem runs smoothly along itself, not up into the cloth.
+                    if p.hem[v] && !p.hem[o] { continue }
+                    sum = sum.add(before[o - low])
+                    n += 1.0
+                }
+                if n < 1.0 { continue }
+                // Only in and out: sideways the points would run into each other. Never nearer the skin than its ease.
+                let off = sum.scale(1.0 / n).add(before[v - low]).scale(0.5).sub(base[v]).dot(way[v])
+                out[v] = base[v].add(way[v].scale(be.core.clamp(off, p.ease[v], p.ease[v] + 0.05)))
+            }
+        }
+    }
+    p.cobble(skin, mut out)
+    out
+}
+
+/// The shoes: each ring as wide and high as the foot in it, with room, on a flat sole.
+priv fn Pattern.cobble(p: Pattern, skin: [be.core.Vec3], mut out: Vec<be.core.Vec3>) {
+    for side in 0..2u64 {
+        let along = p.shift[p.shoes + side * STATIONS * RING]
+        let across = be.core.Vec3.new(-along.z, 0.0, along.x)
+        let floor: f32 = 9.0
+        // Left, right, top and how far along, for each ring.
+        let size: Vec<[f32; 4]> = []
+        for i in 0..STATIONS {
+            let s: [f32; 4] = [9.0, -9.0, -9.0, 0.0]
+            let lot = p.round[side * STATIONS + i]
+            for v in lot {
+                let q = skin[v.to_u64()]
+                s[0] = be.core.min(s[0], q.dot(across))
+                s[1] = be.core.max(s[1], q.dot(across))
+                s[2] = be.core.max(s[2], q.y)
+                s[3] += q.dot(along) / lot.len().to_f32()
+                floor = be.core.min(floor, q.y)
+            }
+            size.push(s)
+        }
+        for _ in 0..2u64 {
+            let was = size.clone()
+            for i in 1..STATIONS - 1 { for k in 0..3u64 { size[i][k] = (was[i - 1][k] + 2.0 * was[i][k] + was[i + 1][k]) * 0.25 } }
+        }
+        let start = size[0][3]
+        let long = size[STATIONS - 1][3] - start
+        for i in 0..STATIONS {
+            let t = i.to_f32() / (STATIONS - 1).to_f32()
+            // Round at the heel and rounder at the toe, whose tip has a ring or two to turn in.
+            let u = if t < 0.12 { 1.0 - t / 0.12 } else if t > 0.74 { (t - 0.74) / 0.26 } else { 0.0 }
+            let close = std.f32.sqrt(be.core.max(1.0 - u * u, 0.0))
+            let k = if t < 0.12 { 1 } else if t > 0.80 { STATIONS - 4 } else { i }
+            let mid = (size[k][0] + size[k][1]) * 0.5
+            let half = ((size[k][1] - size[k][0]) * 0.5 + 0.007) * (if t < 0.12 { 0.55 + 0.45 * close } else { 0.16 + 0.84 * close })
+            let top = be.core.max(size[k][2] + 0.007, floor + 0.034)
+            if t > 0.80 { top = floor + 0.022 + (top - floor - 0.022) * (0.45 + 0.55 * close) }
+            let place = start - 0.008 + (long + 0.020) * t
+            for r in 0..RING {
+                // From the middle of the sole's one side, under it, and over the top.
+                let a = be.core.PI + be.core.TAU * r.to_f32() / RING.to_f32()
+                let c = be.core.cos(a)
+                let s = be.core.sin(a)
+                let shut: f32 = if i == 0 || i + 1 == STATIONS { 0.0 } else { 1.0 }
+                let x = be.core.pow(be.core.abs(c), if s < 0.0 { 0.45 } else { 0.85 }) * (if c < 0.0 { -1.0 } else { 1.0 }) * half * shut
+                // A sole two centimetres thick, a little wider than what stands on it, and turned up at the toe.
+                let spring = 0.010 * be.core.max(t - 0.72, 0.0) / 0.28
+                let y = if s <= 0.0001 { floor - 0.008 + spring + 0.024 * (1.0 - be.core.pow(be.core.abs(s), 0.4)) } else { floor + 0.016 + spring + (top - floor - 0.016) * be.core.pow(s, 0.8) }
+                if s <= 0.0001 { x *= 1.05 }
+                out.push(across.scale(mid + x).add(along.scale(place)).add(be.core.Vec3.new(0.0, y, 0.0)))
+            }
+        }
+    }
+}
+
+/// What someone wears, by their seed: plain clothes of ordinary colours.
+pub fn outfit(mut random: be.core.Random) -> Vec<be.render.Material> {
+    let shirts: [(f32, f32, f32); 10] = [(0.86, 0.86, 0.84), (0.16, 0.18, 0.22), (0.24, 0.34, 0.47), (0.55, 0.56, 0.57), (0.44, 0.17, 0.16), (0.33, 0.41, 0.31), (0.82, 0.75, 0.62), (0.63, 0.74, 0.83), (0.78, 0.55, 0.30), (0.10, 0.10, 0.11)]
+    let legs: [(f32, f32, f32); 6] = [(0.17, 0.22, 0.32), (0.26, 0.33, 0.44), (0.12, 0.12, 0.13), (0.58, 0.50, 0.38), (0.33, 0.33, 0.34), (0.30, 0.31, 0.24)]
+    let feet: [(f32, f32, f32); 4] = [(0.85, 0.85, 0.83), (0.09, 0.09, 0.10), (0.33, 0.22, 0.14), (0.40, 0.42, 0.45)]
+    let a = shirts[(random.next() % 10).to_u64()]
+    let b = legs[(random.next() % 6).to_u64()]
+    let c = feet[(random.next() % 4).to_u64()]
+    [be.render.Material.srgb(a.0, a.1, a.2, 0.88, 0.0), be.render.Material.srgb(b.0, b.1, b.2, 0.85, 0.0), be.render.Material.srgb(c.0, c.1, c.2, 0.55, 0.0), be.render.Material.srgb(0.88, 0.87, 0.84, 0.7, 0.0)]
+}
+
+test "clothes keep off the skin, end in straight hems, and leave the head and hands bare" {
+    provide { std.sys.Host } {
+        // The kept body is too coarse to cut a shirt from.
+        if !std.sys.Fs.exists("assets/human/body.behuman")? { return }
+        let file = std.sys.Fs.read("assets/human/body.behuman")?
+        let m = be.human.Model.load(file.clone())?
+        let sk = Skeleton.read(file)?
+        let idx: Vec<u32> = []
+        for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+        let average = m.shape([])
+        let p = cut(m, sk, average, [], idx)
+        let random = be.core.Random.seeded(3)
+        let who = m.shape(m.random_identity(mut random, 0.8))
+        let normals = vertex_normals(who.vertices, idx)
+        let at = p.sew(who.vertices, normals)
+        assert at.len() == p.from.len() && p.parts.len() == 4
+        for (_, count) in p.parts { assert count > 500 }
+        let low: f32 = 9.0
+        for v in 0..p.shoes {
+            let off = at[v].sub(who.vertices[p.from[v].to_u64()])
+            assert off.length() < 0.13
+            if p.hem[v] { low = be.core.min(low, at[v].y) }
+        }
+        let head = m.joint("head") ?? 0
+        let hand = m.joint("left_hand") ?? 0
+        for v in 0..who.vertices.len() {
+            if p.under[v] { assert average.vertices[v].sub(average.joints[head]).length() > 0.1 && average.vertices[v].sub(average.joints[hand]).length() > 0.05 }
+        }
+        // Soles are flat, and under the feet.
+        let floor: f32 = 9.0
+        for q in who.vertices { floor = be.core.min(floor, q.y) }
+        let sole: f32 = 9.0
+        for v in p.shoes..at.len() { sole = be.core.min(sole, at[v].y) }
+        assert sole < floor && sole > floor - 0.02
+    }
+}

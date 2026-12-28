@@ -14,6 +14,11 @@ Pictures seen: out/crowd20.png (early, all L1), out/c20_b.png (L0/L1/L2 mix: loo
 Step 1 picture test: out/crowd_posed_cpu.png vs out/crowd_posed_card.png (358 of 120,000 pixels differ, normals only; diff in out/diff.png).
 LOD errors (mm, vs full body): 12k largest 1.82, mean 0.20; 3k largest 6.31, mean 0.86 (tool: tools/human/lod.py --measure; asset assets/human/body_lod.belod in the project, gitignored). No code ported from meshoptimizer, method only followed.
 
+## Clothes, feet and your own body
+- `wear.blood` cuts a shirt and trousers from the body's own surface (straight hems, more ease towards the ankles) and lofts shoes round the feet. One pattern is cut per level from the average body, and sewn for each person's shape. Skin that's covered isn't drawn. Clothes follow the joints only: no cloth simulation yet.
+- `stand.blood` puts each person's own soles on the floor and straightens the legs of an idle clip. Both feet share one height, so on stairs and slopes one still hangs or sinks.
+- `Crowd.self_` is whoever the camera looks out of: always full detail, and their head isn't drawn. `apps/town/body.blood` uses it.
+
 ## Tests
 - No tests yet for: Crowd (levels, hysteresis, culling, shadow-only, intervals, face update only touching head vertices), level carry-over (keep gather equals full shape, weights equal model's), eye spot via matrices vs EyeRig.spot. FaceRegion untested.
 - Planted-bug study NOT done (required 8 bugs). Candidates: joint byte order, matrix row/col swap, twist dropped, palette slot offset, keep-index off by one, stale ring write, hysteresis removed, cull inverted, face run off by one.
@@ -30,7 +35,7 @@ docs/CROWD.md not written; tools/human/build.sh not edited (add `python tools/hu
 - Level choice by pixel height of a 1.8 m person: full 450, middle 260, 20 percent hysteresis margin. Skin and eye shaders only below `skin_below`/`eyes_below` = 1 (full body only); others use flat colour from `skin_colour`.
 - Far people move every 2 or 4 frames with matrix lerp; life is run ahead by the interval. Culled people lose their pose (`have_pose` false) and re-sample on return. L0 meshes freed after 4 s far.
 - Mesh of level 2 is made for every person who casts a shadow (shared as shadow caster).
-- Brows and lashes are not drawn for crowd people. IK look-at only at L0. No foot IK.
+- Brows and lashes are not drawn for crowd people. IK look-at only at L0. No foot IK on uneven ground.
 - Demo flags: --people --bench --shot --frames --size --dist --yaw --pitch --look --time --shoulders --novsync --no-shadows --skin N --eyes N --full-px --middle-px.
 
 ## Known bugs and doubts

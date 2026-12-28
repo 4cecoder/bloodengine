@@ -24,6 +24,7 @@ static void fail(NSString *s) { strlcpy(err, s.UTF8String, sizeof err); }
 @interface BgBuf : NSObject
 @property NSArray<id<MTLBuffer>> *slots;
 @property int dynamic;
+@property long born;
 @end
 @implementation BgBuf @end
 @interface BgTex : NSObject
@@ -167,7 +168,7 @@ int bg_buffer(int size, int dynamic) {
         if (!b) { fail(@"out of memory for buffer"); return 0; }
         [a addObject:b];
     }
-    BgBuf *o = [BgBuf new]; o.slots = a; o.dynamic = dynamic;
+    BgBuf *o = [BgBuf new]; o.slots = a; o.dynamic = dynamic; o.born = (long)frame_no;
     return add(bufs, o);
 }
 
@@ -180,6 +181,8 @@ int bg_buffer_write(int ix, int offset, const void *data, int n) {
     BgBuf *b = getbuf(ix);
     if (!b) { fail(@"write to a missing buffer"); return 0; }
     if (offset < 0 || n < 0 || (size_t)offset + n > b.slots[0].length) { fail(@"write past the end of a buffer"); return 0; }
+    // What's written in the frame a buffer is made in is there in all frames after it.
+    if (b.dynamic && b.born == (long)frame_no) { for (id<MTLBuffer> one in b.slots) memcpy((char *)one.contents + offset, data, n); return 1; }
     memcpy((char *)slot(ix).contents + offset, data, n);
     return 1;
 }
