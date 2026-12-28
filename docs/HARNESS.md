@@ -34,6 +34,7 @@ everything held and 1 if not.
 | `street FILE` | CPU eye-height PPM of the architecture. See [SHAPES](SHAPES.md). |
 | `shot FILE` | A picture through the player's eyes, as PNG. Needs a graphics card, and no window |
 | `reflect 0` or `reflect 1` | Turns reflections off or on for the pictures that follow (on to begin with) |
+| `shot FILE face D` | A picture of the player from D metres ahead, looking back at them |
 | `time N` | The graphics card's time for a frame here, over N frames |
 
 `--size WxH` sets the size of pictures. In a test, use `Script.act` and `Town.step` directly: see `apps/town/town_tests.blood`.
