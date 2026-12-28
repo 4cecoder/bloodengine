@@ -61,6 +61,7 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | Project | What came from it | Licence |
 |---|---|---|
 | PurrNet Cheetah | Netcode, game state, deterministic math | [MIT](licenses/PurrNet-Cheetah-MIT.txt) |
+| osm2streets | Sidewalk inference adapted from osm2lanes/src/algorithm.rs | [Apache 2.0](licenses/osm2streets-Apache-2.0.txt) |
 | Google GNM | The human models and their code | [Apache 2.0](licenses/Google-GNM-Apache-2.0.txt) |
 | MakeHuman | The toes, from its body mesh | [CC0](licenses/MakeHuman-assets-CC0-1.0.txt) |
 | NeuralShaders | Skin, sweat and water on it | [Apache 2.0](licenses/NeuralShaders-Apache-2.0.txt) |
@@ -77,5 +78,6 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | [Bloodshot](https://github.com/anomalyco/bloodshot) | Building profile offsets, extrusion and tree wind | [MIT](licenses/Bloodshot-MIT.txt) |
 | OpenStreetMap | Directed roads and commuter routes in `assets/world/traffic.bin` | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
 | OpenStreetMap | Building footprints, infill and street surfaces in `assets/world/city.bin`, `assets/world/streets.bin`, `assets/world/clearance.bin` and `assets/world/yards.bin` (adapted database) | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
+| OpenStreetMap | Building footprints, infill and street surfaces in `assets/world/city.bin`, `assets/world/streets.bin`, `assets/world/clearance.bin`, `streets.grade` and the [street CSVs](docs/STREETS.md) (adapted database) | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
 | Copernicus WorldDEM-30 | Rio's heights, adapted, in `assets/world/land.bin` | [GLO-30 licence](licenses/Copernicus-GLO-30.pdf) and [required notices](docs/LAND.md#sources) |
 | Khronos PBR Neutral | The tone curve in `engine/light` | [Apache 2.0](licenses/Khronos-ToneMapping-Apache-2.0.txt) |

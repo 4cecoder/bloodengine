@@ -1,0 +1,257 @@
+/// Where roads meet or end. Each pair of neighbouring arms gets a kerb return: an arc of the class's radius tangent to both
+/// kerb lines (Galin and others, and the NACTO corner radii: 4 to 9 m). A road that just stops gets a turning head: the road
+/// widens by two fillets into a circle. Everything round the edge is one swept section, so kerb, gutter and pavement share
+/// their vertices with the arms they join.
+namespace be.roads
+
+/// One road meeting a junction: which, whether its start is at the junction, and how much of it the junction has taken.
+@derive(Copy)
+pub struct Arm { pub road: u64, pub start: bool, pub d: f32 }
+
+/// A piece of a kerb path: a line or an arc, with where the section's outward direction points.
+@derive(Copy)
+pub struct Seg { pub arc: bool, pub a: P, pub b: P, pub c: P, pub r: f32, pub a0: f32, pub sweep: f32, pub inward: bool, pub oa: P, pub ob: P }
+
+pub struct Path { pub segs: Vec<Seg> }
+
+pub struct Join {
+    pub at: P
+    pub arms: Vec<Arm>
+    pub paths: Vec<Path>
+    /// The middle of the fan that fills the junction.
+    pub centre: P
+    pub head: bool
+}
+
+pub fn Arm.frame(a: Arm, roads: [Road]) -> (P, P) {
+    let r = roads[a.road]
+    let s = if a.start { a.d } else { r.len() - a.d }
+    let at = r.align.at(s)
+    (at.at, if a.start { dir(at.h) } else { dir(at.h).scale(-1.0) })
+}
+
+priv fn line(a: P, b: P, oa: P, ob: P) -> Seg { Seg { arc: false, a, b, c: a, r: 0.0, a0: 0.0, sweep: 0.0, inward: false, oa, ob } }
+
+priv fn arc_seg(c: P, r: f32, a0: f32, sweep: f32, inward: bool) -> Seg {
+    let a = c.add(dir(a0).scale(r))
+    let b = c.add(dir(a0 + sweep).scale(r))
+    Seg { arc: true, a, b, c, r, a0, sweep, inward, oa: P { x: 0.0, z: 0.0 }, ob: P { x: 0.0, z: 0.0 } }
+}
+
+priv fn to_tau(a: f32) -> f32 {
+    let t = a
+    while t < 0.0 { t += be.core.TAU }
+    while t >= be.core.TAU { t -= be.core.TAU }
+    t
+}
+
+/// The kerb path from one arm's positive edge to the next arm's negative edge.
+priv fn corner_path(c0: P, w0: P, l0: f32, c1: P, w1: P, l1: f32, re: f32) -> Path {
+    let e0 = c0.add(w0.side().scale(l0))
+    let e1 = c1.sub(w1.side().scale(l1))
+    let o0 = w0.side()
+    let o1 = w1.side().scale(-1.0)
+    let phi = to_tau(w1.heading() - w0.heading())
+    let straight = Path { segs: [line(e0, e1, o0, o1)] }
+    if phi >= be.core.PI - 0.12 || phi < 0.25 { return straight }
+    let x = match meet(e0, w0, e1, w1) { .Some(q) => q, .None => { return straight } }
+    let half = be.core.tan(phi * 0.5)
+    let t = be.core.min(re / half, 20.0)
+    let r = t * half
+    if r < 1.2 { return straight }
+    let bis = w0.add(w1).unit()
+    let c = x.add(bis.scale(r / be.core.sin(phi * 0.5)))
+    let t0 = x.add(w0.scale(t))
+    let t1 = x.add(w1.scale(t))
+    let a0 = t0.sub(c).heading()
+    let sweep = wrap(t1.sub(c).heading() - a0)
+    Path { segs: [line(e0, t0, o0, o0), arc_seg(c, r, a0, sweep, true), line(t1, e1, o1, o1)] }
+}
+
+/// How far from the junction's middle along `w`: the part of a corner's reach that the arm must give up.
+priv fn reach(c0: P, w0: P, l0: f32, c1: P, w1: P, l1: f32, re: f32) -> (f32, f32) {
+    let e0 = c0.add(w0.side().scale(l0))
+    let e1 = c1.sub(w1.side().scale(l1))
+    let phi = to_tau(w1.heading() - w0.heading())
+    if phi >= be.core.PI - 0.12 || phi < 0.25 { return (0.0, 0.0) }
+    match meet(e0, w0, e1, w1) {
+        .None => (0.0, 0.0)
+        .Some(x) => {
+            let t = be.core.min(re / be.core.tan(phi * 0.5), 20.0)
+            (x.sub(e0).dot(w0) + t + 0.3, x.sub(e1).dot(w1) + t + 0.3)
+        }
+    }
+}
+
+priv fn edge_of(r: Road) -> f32 { r.half() }
+priv fn gutter(r: Road) -> f32 { if r.spec.granite { 0.35 } else { 0.30 } }
+
+/// A junction of two or more arms. The arms are put in the order of their headings, trimmed back until each corner's arc fits,
+/// and given the kerb paths between them.
+pub fn Join.solve(roads: [Road], at: P, arms_in: [Arm]) -> Join {
+    let arms: Vec<Arm> = []
+    // Sort by the outward heading at the junction itself.
+    for a in arms_in { arms.push(a) }
+    let heads: Vec<f32> = []
+    for a in arms { let (_, w) = Arm { road: a.road, start: a.start, d: 0.0 }.frame(roads); heads.push(to_tau(w.heading())) }
+    for i in 1..arms.len() {
+        let j = i
+        while j > 0 && heads[j - 1] > heads[j] {
+            let h = heads[j]; heads[j] = heads[j - 1]; heads[j - 1] = h
+            let a = arms[j]; arms[j] = arms[j - 1]; arms[j - 1] = a
+            j -= 1
+        }
+    }
+    let n = arms.len()
+    let re: Vec<f32> = []
+    // Corner radii shrink until every arm has room for its trim: at most half of its road.
+    let scale: f32 = 1.0
+    for attempt in 0..5u64 {
+        re.clear()
+        for i in 0..n {
+            let a = roads[arms[i].road]
+            let b = roads[arms[(i + 1) % n].road]
+            re.push(scale * (be.core.max(a.spec.kind.class().corner, b.spec.kind.class().corner) + be.core.max(gutter(a), gutter(b))))
+        }
+        for i in 0..n { arms[i].d = be.core.max(roads[arms[i].road].half() + 1.0, 3.0) }
+        for _ in 0..8u64 {
+            let moved = false
+            for i in 0..n {
+                let j = (i + 1) % n
+                if n == 1 { continue }
+                let (c0, w0) = arms[i].frame(roads)
+                let (c1, w1) = arms[j].frame(roads)
+                let (g0, g1) = reach(c0, w0, edge_of(roads[arms[i].road]), c1, w1, edge_of(roads[arms[j].road]), re[i])
+                if g0 > 0.0 { arms[i].d += g0 + 0.05; moved = true }
+                if g1 > 0.0 { arms[j].d += g1 + 0.05; moved = true }
+            }
+            if !moved { break }
+        }
+        let fits = true
+        for i in 0..n { if arms[i].d > roads[arms[i].road].len() * 0.45 { fits = false } }
+        if fits { break }
+        scale = if attempt == 3 { 0.0 } else { scale * 0.6 }
+    }
+    let paths: Vec<Path> = []
+    let centre = at
+    for i in 0..n {
+        let j = (i + 1) % n
+        let (c0, w0) = arms[i].frame(roads)
+        let (c1, w1) = arms[j].frame(roads)
+        paths.push(corner_path(c0, w0, edge_of(roads[arms[i].road]), c1, w1, edge_of(roads[arms[j].road]), re[i]))
+    }
+    Join { at, arms, paths, centre, head: false }
+}
+
+/// A turning head at the end of one road: fillets of `rf` widen it into a circle of `rb` (to the carriageway's edge), the
+/// circle's far side at the end of the survey. A road too short for that is closed by a half circle.
+pub fn Join.head(roads: [Road], at: P, arm_in: Arm, rb: f32, rf: f32) -> Join {
+    let r = roads[arm_in.road]
+    let lam = edge_of(r)
+    let arm = arm_in
+    let room = r.len() * 0.45
+    let cd = std.f32.sqrt(be.core.max(0.0, (rb + rf) * (rb + rf) - (lam + rf) * (lam + rf))) + 0.3
+    let full = cd + rb <= room && rb > lam + 1.0
+    arm.d = if full { cd + rb } else { lam + 0.3 }
+    let (c, w) = arm.frame(roads)
+    let e = w.scale(-1.0)
+    let sd = w.side()
+    let ep = c.add(sd.scale(lam))
+    let em = c.sub(sd.scale(lam))
+    let segs: Vec<Seg> = []
+    let centre = c
+    if !full {
+        // The end is a half circle on the trim point, bulging along `e`.
+        centre = c
+        segs.push(line(ep, ep, sd, sd))
+        let a0 = ep.sub(c).heading()
+        let sweep = if be.core.cos(a0 + be.core.PI * 0.5 - e.heading()) > 0.0 { be.core.PI } else { -be.core.PI }
+        segs.push(arc_seg(c, lam, a0, sweep, false))
+        segs.push(line(em, em, sd.scale(-1.0), sd.scale(-1.0)))
+        return Join { at, arms: [arm], paths: [Path { segs }], centre, head: true }
+    }
+    let cc = c.add(e.scale(cd))
+    centre = cc
+    let xf = std.f32.sqrt((rb + rf) * (rb + rf) - (lam + rf) * (lam + rf))
+    let pts: [(f32, P); 2] = [(1.0, ep), (-1.0, em)]
+    let fil: Vec<(P, P, P, f32)> = []
+    for k in 0..2u64 {
+        let side = pts[k].0
+        let cf = cc.sub(e.scale(xf)).add(sd.scale(side * (lam + rf)))
+        let tline = cc.sub(e.scale(xf)).add(sd.scale(side * lam))
+        let pt = cc.add(cf.sub(cc).scale(rb / (rb + rf)))
+        fil.push((cf, tline, pt, side))
+    }
+    // Plus side: the line, its fillet, then the big arc, the minus fillet and its line.
+    let (cf0, tl0, pt0, _) = fil[0]
+    let (cf1, tl1, pt1, _) = fil[1]
+    segs.push(line(ep, tl0, sd, sd))
+    let fa0 = tl0.sub(cf0).heading()
+    segs.push(arc_seg(cf0, rf, fa0, wrap(pt0.sub(cf0).heading() - fa0), true))
+    let a_p = pt0.sub(cc).heading()
+    let sw = to_tau(pt1.sub(cc).heading() - a_p)
+    if be.core.cos(a_p + sw * 0.5 - e.heading()) < 0.0 { sw -= be.core.TAU }
+    segs.push(arc_seg(cc, rb, a_p, sw, false))
+    let fb0 = pt1.sub(cf1).heading()
+    segs.push(arc_seg(cf1, rf, fb0, wrap(tl1.sub(cf1).heading() - fb0), true))
+    segs.push(line(tl1, em, sd.scale(-1.0), sd.scale(-1.0)))
+    Join { at, arms: [arm], paths: [Path { segs }], centre, head: true }
+}
+
+/// The path as points with the section's outward direction at each, finer for the nearer levels of detail.
+/// Each point has the section's outward direction and how much room there is outward before the arc's own centre.
+pub fn Path.points(p: Path, lod: u8) -> Vec<(P, P, f32)> {
+    let out: Vec<(P, P, f32)> = []
+    let sag: f32 = if lod == 0 { FLOW_SAG } else if lod == 1 { 0.04 } else { 0.12 }
+    let step: f32 = if lod == 0 { 1.5 } else if lod == 1 { 3.0 } else { 6.0 }
+    for sg in p.segs {
+        if !sg.arc {
+            let n = be.core.max(1.0, (sg.b.dist(sg.a) / step).ceil()).to_u64()
+            let k0: u64 = if out.len() > 0 { 1 } else { 0 }
+            for i in k0..=n {
+                let f = i.to_f32() / n.to_f32()
+                out.push((sg.a.mix(sg.b, f), sg.oa.mix(sg.ob, f).unit(), 1.0e9))
+            }
+        } else {
+            let pts = arc_points(sg.c, sg.r, sg.a0, sg.sweep, sag)
+            let k0: u64 = if out.len() > 0 { 1 } else { 0 }
+            for i in k0..pts.len() {
+                let o = if sg.inward { sg.c.sub(pts[i]).unit() } else { pts[i].sub(sg.c).unit() }
+                out.push((pts[i], o, if sg.inward { sg.r } else { 1.0e9 }))
+            }
+        }
+    }
+    out
+}
+
+test "a corner's arc is tangent to both kerb lines and a turning head's circle to its fillets" {
+    // Two roads at right angles meeting at the origin, each a 7 m street.
+    let g = Ground.flat(0.0)
+    let a = lay([p(0.0, 0.0), p(80.0, 0.0)], Spec { kind: .Street, seed: 1 }, g, 0, 1, 0.5)
+    let b = lay([p(0.0, 0.0), p(0.0, 80.0)], Spec { kind: .Street, seed: 2 }, g, 0, 2, 0.5)
+    let rs: Vec<Road> = [a, b]
+    let j = Join.solve(rs, p(0.0, 0.0), [Arm { road: 0, start: true, d: 0.0 }, Arm { road: 1, start: true, d: 0.0 }])
+    assert j.arms.len() == 2 && j.paths.len() == 2
+    // One of the two paths is the quarter turn: lines, an arc, lines.
+    let arc = false
+    for pa in j.paths {
+        if pa.segs.len() == 3 {
+            arc = true
+            let s = pa.segs[1]
+            // The arc's ends are on the lines' ends and the arc turns a quarter circle.
+            assert s.a.dist(pa.segs[0].b) < 1.0e-3 && s.b.dist(pa.segs[2].a) < 1.0e-3
+            assert be.core.abs(be.core.abs(s.sweep) - be.core.PI * 0.5) < 0.02
+            assert be.core.abs(s.r - (6.0 + 0.30)) < 0.01
+        }
+    }
+    assert arc
+    let h = Join.head(rs, p(80.0, 0.0), Arm { road: 0, start: false, d: 0.0 }, 8.5, 6.0)
+    assert h.head && h.paths[0].segs.len() == 5
+    let pts = h.paths[0].points(0)
+    let ps: Vec<P> = []
+    for q in pts { ps.push(q.0) }
+    assert max_turn(ps) <= FLOW_TURN + 0.001
+    // It begins on the plus edge of the arm's trim and ends on the minus one.
+    let (c, w) = h.arms[0].frame(rs)
+    assert ps[0].dist(c.add(w.side().scale(3.0))) < 1.0e-3 && ps[ps.len() - 1].dist(c.sub(w.side().scale(3.0))) < 1.0e-3
+}

@@ -1,0 +1,145 @@
+/// What the solver is given: the roads' centre lines with what they are, building outlines to keep clear of, and the places of
+/// crossings, driveways, humps and bays. Read from the lines of a grounds file; every other line is left alone.
+namespace be.roads
+
+pub struct Raw { pub spec: Spec, pub pts: Vec<P>, pub line: u64, pub name: str }
+
+/// A garage's footprint, with its opening on the short side that faces +x of its own turn.
+@derive(Copy)
+pub struct Garage { pub at: P, pub turn: f32, pub long: f32, pub wide: f32 }
+
+pub struct Plan {
+    pub roads: Vec<Raw> = []
+    pub prints: Vec<Vec<P>> = []
+    pub garages: Vec<Garage> = []
+    pub feats: Vec<(Item, P, f32, f32, f32)> = []
+    pub hints: Vec<(P, End)> = []
+    pub bad: Vec<(u64, str)> = []
+}
+
+priv fn word_value(ws: [str], key: str) -> Option<str> {
+    for w in ws { if w.starts_with(key) && w.len() > key.len() && w.byte(key.len()) == 61 { return .Some(w[key.len() + 1..].clone()) } }
+    .None
+}
+
+priv fn num_of(s: str) -> Option<f32> {
+    let v = std.num.parse_f64(s) ?? return .None
+    .Some(v.to_f32())
+}
+
+priv fn num_or(ws: [str], key: str, or: f32) -> f32 {
+    match word_value(ws, key) { .Some(v) => num_of(v) ?? or, .None => or }
+}
+
+priv fn point_of(w: str) -> Option<P> {
+    if !w.contains(",") || w.contains("=") { return .None }
+    let parts = w.split(",")
+    if parts.len() != 2 { return .None }
+    let x = num_of(parts[0].clone()) ?? return .None
+    let z = num_of(parts[1].clone()) ?? return .None
+    .Some(p(x, z))
+}
+
+priv fn end_named(w: str) -> Option<End> {
+    if w == "join" { return .Some(.Join) }
+    if w == "edge" { return .Some(.Edge) }
+    if w == "entrance" { return .Some(.Entrance) }
+    if w == "loop" { return .Some(.Loop) }
+    if w == "park" { return .Some(.Park) }
+    if w == "turn" { return .Some(.Turn) }
+    if w == "hammer" { return .Some(.Hammer) }
+    if w == "bay" { return .Some(.Bay) }
+    .None
+}
+
+priv fn words_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}
+
+/// The lines about roads. A line that is wrong is named in `bad` and left out.
+pub fn Plan.parse(text: str) -> Plan {
+    let plan = Plan {}
+    let at: u64 = 0
+    for raw in text.lines() {
+        at += 1
+        if raw.is_empty() { continue }
+        let c = raw.byte(0)
+        // Only the first letters matter, so the 22 MB of faces are passed over quickly.
+        if c != 114 && c != 102 && c != 99 && c != 100 && c != 104 && c != 98 && c != 101 && c != 103 { continue }
+        if raw.len() < 4 { continue }
+        let c2 = raw.byte(1)
+        // face, flat, row, grade and car lines are most of a file and are not ours.
+        if (c == 102 && c2 != 111) || (c == 114 && raw.byte(2) != 97) || (c == 103 && c2 == 114) || (c == 99 && c2 == 97) { continue }
+        let ws = words_of(raw)
+        if ws.len() < 2 { continue }
+        let kind = ws[0].clone()
+        if kind == "road" {
+            let k = Kind.named(ws[1].clone())
+            let cls = match k { .Some(x) => x, .None => { plan.bad.push((at, "no kind of road called ${ws[1]}")); continue } }
+            let pts: Vec<P> = []
+            for w in ws { match point_of(w) { .Some(q) => { pts.push(q) }, .None => {} } }
+            if pts.len() < 2 { plan.bad.push((at, "a road needs two points")); continue }
+            let c = cls.class()
+            let sp = Spec { kind: cls }
+            sp.lanes = std.num.max(1, num_or(ws, "lanes", 2.0).to_u64())
+            sp.width = num_or(ws, "width", c.lane * sp.lanes.to_f32())
+            sp.one = num_or(ws, "one", 0.0) > 0.5
+            let walk = if cls == .Street || cls == .Avenue || cls == .Promenade { c.walk } else { 0.0 }
+            sp.walk_m = num_or(ws, "walkm", walk)
+            sp.walk_p = num_or(ws, "walkp", walk)
+            sp.granite = num_or(ws, "granite", 0.0) > 0.5
+            sp.mosaic = num_or(ws, "mosaic", 0.0) > 0.5 || cls == .Promenade
+            if cls == .Promenade { sp.surface = .Mosaic; sp.granite = true }
+            if cls == .Cycle { sp.surface = .Red; sp.up = 0.04 }
+            sp.seed = num_or(ws, "seed", 1.0).to_u64()
+            plan.roads.push(Raw { spec: sp, pts, line: at, name: word_value(ws, "name") ?? "" })
+        } else if kind == "footprint" || kind == "house" {
+            let ring: Vec<P> = []
+            for w in ws { match point_of(w) { .Some(q) => { ring.push(q) }, .None => {} } }
+            if ring.len() >= 3 { plan.prints.push(ring) }
+        } else if kind == "cottage" {
+            match point_of(ws[1].clone()) { .Some(q) => { plan.prints.push(rect(q, be.core.radians(num_or(ws, "turn", 0.0)), num_or(ws, "long", 12.0) + 1.0, num_or(ws, "wide", 8.0) + 1.0)) }, .None => {} }
+        } else if kind == "garage" {
+            match point_of(ws[1].clone()) {
+                .Some(q) => {
+                    let gar = Garage { at: q, turn: be.core.radians(num_or(ws, "turn", 0.0)), long: num_or(ws, "long", 60.0), wide: num_or(ws, "wide", 36.0) }
+                    plan.garages.push(gar)
+                    plan.prints.push(rect(q, gar.turn, gar.long, gar.wide))
+                }
+                .None => {}
+            }
+        } else if kind == "crossing" || kind == "drive" || kind == "hump" || kind == "bay" {
+            match point_of(ws[1].clone()) {
+                .Some(q) => {
+                    let item: Item = if kind == "crossing" { .Crossing } else if kind == "drive" { .Drive } else if kind == "hump" { .Hump } else { .Bay }
+                    plan.feats.push((item, q, num_or(ws, "long", if kind == "hump" { 3.7 } else { 3.5 }), num_or(ws, "side", 0.0), num_or(ws, "wide", 2.5)))
+                }
+                .None => { plan.bad.push((at, "a $kind needs a point")) }
+            }
+        } else if kind == "end" && ws.len() >= 3 {
+            match point_of(ws[1].clone()) {
+                .Some(q) => { match end_named(ws[2].clone()) { .Some(e) => { plan.hints.push((q, e)) }, .None => { plan.bad.push((at, "no kind of end called ${ws[2]}")) } } }
+                .None => { plan.bad.push((at, "an end needs a point")) }
+            }
+        }
+    }
+    plan
+}
+
+/// A rectangle about `at`, `long` along `turn` and `wide` across.
+pub fn rect(at: P, turn: f32, long: f32, wide: f32) -> Vec<P> {
+    let a = dir(turn).scale(long * 0.5)
+    let b = dir(turn).side().scale(wide * 0.5)
+    [at.sub(a).sub(b), at.add(a).sub(b), at.add(a).add(b), at.sub(a).add(b)]
+}
+
+test "a plan reads roads, buildings and places, and names a wrong line" {
+    let t = "face grass 0,0 1,0 0,1\nroad street lanes=2 width=7 walkm=2 walkp=2.5 seed=12 name=Rua_A 0,0 10,0 20,5\nroad hill lanes=2 -5,0 5,0\nroad boat 0,0 1,1\nhouse h=6 storeys=2 look=brick 0,0 10,0 10,10 0,10\ncottage 30,30 turn=0 long=10 wide=6 h=3\ngarage 50,50 turn=90 long=40 wide=20 levels=3\ncrossing 5,0 long=3.5 side=0\nend 20,5 turn\nend 1,1 sofa\n"
+    let p = Plan.parse(t)
+    assert p.roads.len() == 2 && p.roads[0].pts.len() == 3 && p.roads[0].spec.walk_p == 2.5 && p.roads[0].name == "Rua_A"
+    assert p.roads[1].spec.kind == .Hill && p.roads[1].spec.walk_m == 0.0
+    assert p.prints.len() == 3 && p.garages.len() == 1 && p.feats.len() == 1 && p.hints.len() == 1
+    assert p.bad.len() == 2 && p.bad[0].0 == 4
+}

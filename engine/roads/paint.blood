@@ -1,0 +1,100 @@
+/// Paint and wear. Paint is cut into the road's surface: a mark is a set of cells of the same strips as the road, so it can
+/// never lie in the same plane as the asphalt, and it follows every curve exactly. Wear is data for a renderer to blend.
+namespace be.roads
+
+/// What the paint says at `s` across `lat`, if anything: the last mark that covers it.
+pub fn Road.painted(r: Road, s: f32, lat: f32) -> Option<Mat> {
+    let out: Option<Mat> = .None
+    for m in r.marks {
+        if s < m.s0 || s > m.s1 || lat < m.l0 || lat > m.l1 { continue }
+        if m.off > 0.0 && ((s - m.s0) % (m.on + m.off)) > m.on { continue }
+        if m.stripe > 0.0 && (((lat - m.l0) / m.stripe).floor().to_i64() % 2) != 0 { continue }
+        out = .Some(m.mat)
+    }
+    out
+}
+
+pub fn Road.near_gully(r: Road, s: f32, side: f32) -> f32 {
+    let best: f32 = 99.0
+    for gu in r.gullies { if gu.side == side { best = be.core.min(best, be.core.abs(gu.s - s)) } }
+    best
+}
+
+/// The material of the cell between two columns of a ring pair, at the middle of the strip.
+pub fn Road.cell(r: Road, sa: f32, sb: f32, a: Col, b: Col) -> Mat {
+    let s = (sa + sb) * 0.5
+    if a.kind == 0 && b.kind == 0 {
+        match r.painted(s, (a.v + b.v) * 0.5) { .Some(m) => { return m }, .None => { return a.mat } }
+    }
+    // A gully's grate sits in the gutter, cut into it.
+    if a.kind == 1 && b.kind == 1 {
+        let side: f32 = if a.v < 0.0 { -1.0 } else { 1.0 }
+        if r.near_gully(s, side) < 0.24 { return .Metal }
+    }
+    a.mat
+}
+
+priv fn Road.track(r: Road, lat: f32) -> f32 {
+    let w = r.half()
+    let lw = r.spec.width / r.spec.lanes.to_f32()
+    let best: f32 = 0.0
+    for i in 0..r.spec.lanes {
+        let c = -w + (i.to_f32() + 0.5) * lw
+        let d = (be.core.abs(lat - c) - 0.8) / 0.3
+        best = be.core.max(best, be.core.exp(-d * d))
+    }
+    best
+}
+
+/// Wear for one vertex: polish and worn paint (strongest in the wheel tracks), cracks along the edges and patches, oil at stops,
+/// dirt and leaves in the gutter, and where water stands (ruts and the dead-flat stretches of a sag).
+pub fn Road.wear_at(r: Road, s: f32, col: Col) -> Wear {
+    let seed = r.spec.seed * 31
+    let lat = col.v
+    let w = r.half()
+    let flat = 1.0 - be.core.clamp(be.core.abs(r.vert.at(s).1) / 0.015, 0.0, 1.0)
+    let trk = r.track(lat)
+    let edge = w - be.core.abs(lat)
+    let end = be.core.min(if r.end_a.through() { s - r.t0 } else { 999.0 }, if r.end_b.through() { r.align.len - r.t1 - s } else { 999.0 })
+    if col.kind == 0 {
+        let patch: f32 = if noise(seed, ((s / 9.0).floor() + 1.0e6).to_i64().to_u64(), ((lat + 20.0) / 2.2).floor().to_i64().to_u64()) > 0.9 { 0.6 } else { 0.0 }
+        let crack = be.core.exp(-be.core.max(edge, 0.0) / 0.45) * (0.35 + 0.65 * wave(seed + 1, s, 2.5))
+        let oil = be.core.exp(-end / 4.0) * trk * (0.5 + 0.5 * wave(seed + 2, s, 1.3))
+        return Wear {
+            wear: be.core.clamp(0.2 + 0.6 * trk + 0.2 * wave(seed + 3, s, 7.0), 0.0, 1.0)
+            damage: be.core.clamp(crack + patch, 0.0, 1.0)
+            stain: be.core.clamp(oil + 0.15 * be.core.exp(-be.core.max(edge, 0.0) / 0.6), 0.0, 1.0)
+            wet: be.core.clamp(trk * 0.8 * flat + 0.1 * wave(seed + 4, s, 3.0), 0.0, 1.0)
+        }
+    }
+    if col.kind == 1 || col.kind == 6 {
+        let side: f32 = if lat < 0.0 { -1.0 } else { 1.0 }
+        let gul = be.core.exp(-r.near_gully(s, side) / 3.0)
+        return Wear { wear: 0.2, damage: 0.15 * wave(seed + 5, s, 2.0), stain: be.core.clamp(0.35 + 0.4 * wave(seed + 6, s, 1.5) + 0.25 * gul, 0.0, 1.0), wet: be.core.clamp(0.25 + 0.6 * flat, 0.0, 1.0) }
+    }
+    Wear { wear: 0.12, damage: 0.1 * wave(seed + 7, s, 2.0), stain: 0.15 * wave(seed + 8, s, 1.0), wet: 0.0 }
+}
+
+test "a double yellow line holds its spacing through a sharp bend and every strip of it meets the next" {
+    let g = Ground.flat(0.0)
+    let r = lay([p(0.0, 0.0), p(50.0, 0.0), p(50.0 + 50.0 * be.core.cos(1.0472), 50.0 * be.core.sin(1.0472))], Spec { kind: .Street, seed: 5 }, g, 0, 1, 0.5)
+    r.marks.push(Mark { s0: 2.0, s1: r.len() - 2.0, l0: -0.15, l1: -0.05, mat: .Yellow, on: 0.0, off: 0.0, stripe: 0.0 })
+    r.marks.push(Mark { s0: 2.0, s1: r.len() - 2.0, l0: 0.05, l1: 0.15, mat: .Yellow, on: 0.0, off: 0.0, stripe: 0.0 })
+    let m = Mesh.new()
+    r.chunk(g, 0.0, r.len(), 0, mut m)
+    let (open, many) = m.open_edges()
+    assert many == 0
+    let yellow: u64 = m.tris[Mat.Yellow.index()].len() / 3
+    assert yellow > 100
+    // Every ring's four yellow columns: the lines stay 0.10 m wide and 0.10 m apart, whatever the bend does.
+    let st = r.stations(2.0, r.len() - 2.0, 0)
+    for k in 0..st.len() {
+        let ring = r.ring(g, st[k], 0, false)
+        let at: Vec<be.core.Vec3> = []
+        for c in ring.cols { if be.core.abs(c.v) < 0.16 && be.core.abs(c.v) > 0.04 { at.push(c.pos) } }
+        assert at.len() == 4
+        assert be.core.abs(at[1].sub(at[0]).length() - 0.10) < 0.005
+        assert be.core.abs(at[2].sub(at[1]).length() - 0.10) < 0.005
+        assert be.core.abs(at[3].sub(at[2]).length() - 0.10) < 0.005
+    }
+}
