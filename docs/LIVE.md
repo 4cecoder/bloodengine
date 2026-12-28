@@ -33,7 +33,7 @@ isn't the one the program started with, the game is closed, built and opened aga
 
 ## Measured (8-core M1, 2026-12-28, with other work going on)
 
-- A line changed in the walkers' code: 3 to 4 s to build the module. Loading it: a third of a second.
+- A line changed in the walkers' code: 3 to 5 s to build the module. Loading it: a third of a second.
 - A shader changed: 5 s to build, then the world is shown again.
 - Before this, each change cost a build and a new start of about 19 s to the first picture.
 

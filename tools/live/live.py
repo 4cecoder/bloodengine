@@ -71,6 +71,7 @@ def play(flags):
     print(f'live: playing (built in {took:.1f} s)', flush=True)
     game = subprocess.Popen([OUT + '/game', '--live', NOW, '--keep', KEEP, *flags])
     n = 0
+    owed = []  # A module that comes while the world is being made takes the place of the one before, so it asks for that one's words too.
     while game.poll() is None:
         time.sleep(0.2)
         now = stamps()
@@ -85,7 +86,8 @@ def play(flags):
             say('stop')
             game.wait()
             return True
-        say(' '.join([os.path.abspath(path), *words(changed)]))
+        owed = [(at, w) for at, w in owed if time.time() - at < 30.0] + [(time.time(), w) for w in words(changed)]
+        say(' '.join([os.path.abspath(path), *sorted({w for _, w in owed}, reverse=True)]))
         print(f'live: {", ".join(changed)} built in {took:.1f} s', flush=True)
     return False
 

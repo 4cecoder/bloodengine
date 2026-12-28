@@ -302,13 +302,13 @@ static void commit_wait(void) {
 
 // Waits for the GPU, then copies a texture's pixels out.
 int bg_texture_read(int ix, void *out, int n) {
-    // A picture of a frame the card gave up on is no picture.
-    if (faults) { fail(@"the card gave up on a frame"); return 0; }
     BgTex *t = gettex(ix);
     if (!t || t.tex.sampleCount > 1) { fail(@"read of a missing or multisampled texture"); return 0; }
     if (n != t.w * t.h * bpp(t.fmt)) { fail(@"read buffer is the wrong size"); return 0; }
     if (enc) { fail(@"read inside a pass"); return 0; }
     commit_wait();
+    // A picture of a frame the card gave up on is no picture.
+    if (faults) { fail(@"the card gave up on a frame"); return 0; }
     if (t.tex.storageMode == MTLStorageModeShared) {
         [t.tex getBytes:out bytesPerRow:t.w * bpp(t.fmt) fromRegion:MTLRegionMake2D(0, 0, t.w, t.h) mipmapLevel:0];
         return 1;
