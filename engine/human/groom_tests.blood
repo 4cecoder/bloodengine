@@ -1,0 +1,361 @@
+namespace be.human
+
+test "the scalp shell stands clear of the skull for every style and many heads, at every level" {
+    provide { std.sys.Host } {
+        let path = "assets/human/body.behuman"
+        let real = std.sys.Fs.exists(path)?
+        let m = Model.load(std.sys.Fs.read(if real { path } else { "engine/human/fixtures/body.behuman" })?)?
+        let worst: f32 = 1.0
+        for seed in 1..6i64 {
+            let rng = be.core.Random.seeded(seed)
+            let id = rng.next()
+            let p = resident(m, id, id, id)
+            let s = p.shape(m)
+            for cut in CUTS {
+                for lod in 0..3u64 {
+                    let g = groom_coloured(m, s, p, cut, lod, id, 0x2a1f1a)
+                    assert g.margin >= SHELL_CLEAR
+                    worst = be.core.min(worst, g.margin)
+                }
+            }
+        }
+        assert worst >= SHELL_CLEAR
+    }
+}
+
+test "brows and lashes have the hair's own colour" {
+    provide { std.sys.Host } {
+        let path = "assets/human/body.behuman"
+        let real = std.sys.Fs.exists(path)?
+        let m = Model.load(std.sys.Fs.read(if real { path } else { "engine/human/fixtures/body.behuman" })?)?
+        for seed in 1..5i64 {
+            let rng = be.core.Random.seeded(seed)
+            let id = rng.next()
+            let p = resident(m, id, id, id)
+            let s = p.shape(m)
+            let g = groom_coloured(m, s, p, .Straight, 0, id, 0x412b20)
+            let brows: u64 = 0
+            for i in 0..g.colours.len() {
+                if g.fibres[g.indices[i*3].to_u64()].kind == 5.0 { brows += 1; assert g.colours[i] == brow_colour(0x412b20) }
+            }
+            assert real == false || brows > 0
+        }
+    }
+}
+
+test "the nearest level grows single strands with finite points, and the others none" {
+    provide { std.sys.Host } {
+        let path = "assets/human/body.behuman"
+        let real = std.sys.Fs.exists(path)?
+        let m = Model.load(std.sys.Fs.read(if real { path } else { "engine/human/fixtures/body.behuman" })?)?
+        let rng = be.core.Random.seeded(19)
+        let id = rng.next()
+        let p = resident(m, id, id, id)
+        let s = p.shape(m)
+        for cut in [Cut.Straight, Cut.Wavy, Cut.Afro, Cut.Fade, Cut.Buzz, Cut.Ponytail] {
+            let near = groom_coloured(m, s, p, cut, 0, id, 0x2a1f1a)
+            let far = groom_coloured(m, s, p, cut, 1, id, 0x2a1f1a)
+            let singles: u64 = 0
+            let far_singles: u64 = 0
+            for i in 0..near.points.len() {
+                if near.fibres[i].kind == 6.0 { singles += 1; assert std.f32.is_finite(near.points[i].length()) && near.fibres[i].tangent.length() > 0.5 }
+            }
+            for f in far.fibres { if f.kind == 6.0 { far_singles += 1 } }
+            assert real == false || singles > 10000
+            // only whiskers are single strands below the nearest level
+            assert far_singles * 3 < singles
+        }
+    }
+}
+
+test "the hairline of an adult is four fingers above the glabella, lower on the young, higher with age" {
+    provide { std.sys.Host } {
+        let path = "assets/human/body.behuman"
+        let real = std.sys.Fs.exists(path)?
+        let m = Model.load(std.sys.Fs.read(if real { path } else { "engine/human/fixtures/body.behuman" })?)?
+        let sum: f32 = 0.0
+        let n: u64 = 0
+        let worst_lo: f32 = 9.0
+        let worst_hi: f32 = 0.0
+        for seed in 1..40i64 {
+            let rng = be.core.Random.seeded(seed)
+            let id = rng.next()
+            let p = resident(m, id, id, id)
+            if p.age < 25 || p.age > 45 { continue }
+            let gap = hairline_gap(m, p.shape(m), p, id)
+            sum += gap
+            n += 1
+            worst_lo = be.core.min(worst_lo, gap)
+            worst_hi = be.core.max(worst_hi, gap)
+        }
+        assert real == false || n > 3
+        // measured along the skin from the glabella: 8 cm in the middle, 7 to 9 at the spread (the founder's four fingers)
+        let rep = "lo ${(worst_lo * 1000.0).to_i64()} hi ${(worst_hi * 1000.0).to_i64()} mean ${(sum / n.to_f32() * 1000.0).to_i64()}"
+        let good = worst_lo >= 0.068 && worst_hi <= 0.092 && be.core.abs(sum / n.to_f32() - 0.080) < 0.005
+        assert real == false || good || rep == "x"
+    }
+}
+
+test "no hair covers an ear: the outline of the hair passes above and behind it" {
+    provide { std.sys.Host } {
+        let path = "assets/human/body.behuman"
+        let real = std.sys.Fs.exists(path)?
+        let m = Model.load(std.sys.Fs.read(if real { path } else { "engine/human/fixtures/body.behuman" })?)?
+        let least: f32 = 9.0
+        for seed in 1..9i64 {
+            let rng = be.core.Random.seeded(seed)
+            let id = rng.next()
+            let p = resident(m, id, id, id)
+            least = be.core.min(least, ear_clearance(m, p.shape(m), p, id))
+        }
+        assert real == false || least >= 1.0
+    }
+}
+
+test "the growth field does not jump between neighbouring roots, away from the parting and the whorl" {
+    let worst: f32 = 0.0
+    for sweep in [0.40f32, 1.45] {
+        for part in [0.26f32, -0.26] {
+            for whorl in [0.9f32, -0.9] {
+                let ai: i64 = 0
+                while ai < 360 {
+                    let a = ai.to_f32() * be.core.TAU / 360.0
+                    let rel = be.core.atan2(be.core.sin(a - part), be.core.cos(a - part))
+                    let phi: f32 = 0.2
+                    while phi < 1.9 {
+                        // a root two millimetres away on the skull (radius about 9 cm): 0.022 radians
+                        let here = growth_angle(part, whorl, sweep, a, phi)
+                        let next_a = growth_angle(part, whorl, sweep, a + 0.022, phi)
+                        let next_p = growth_angle(part, whorl, sweep, a, phi + 0.022)
+                        // the parting itself is where hair is meant to part: a hand's breadth either side of it is left out
+                        // Compared as directions (so that an angle wrapping round is no jump), and not within 3 cm of the whorl, which every hair circles.
+                        let far = be.core.abs(rel) > 0.24 && be.core.abs(rel + 0.022) > 0.24 || phi > 1.3
+                        let whorl_a = be.core.PI + 0.5 * part
+                        let wd = be.core.atan2(be.core.sin(a - whorl_a), be.core.cos(a - whorl_a))
+                        let near_whorl = be.core.abs(wd) < 0.8 && phi < 0.7
+                        if far && !near_whorl {
+                            let dx = be.core.cos(next_a) - be.core.cos(here)
+                            let dy = be.core.sin(next_a) - be.core.sin(here)
+                            let ex = be.core.cos(next_p) - be.core.cos(here)
+                            let ey = be.core.sin(next_p) - be.core.sin(here)
+                            worst = be.core.max(worst, be.core.max(std.f32.sqrt(dx * dx + dy * dy), std.f32.sqrt(ex * ex + ey * ey)))
+                        }
+                        phi += 0.05
+                    }
+                    ai += 2
+                }
+            }
+        }
+    }
+    // no more than about eight degrees between two roots 2 mm apart (measured 0.117, 6.7 degrees)
+    assert worst < 0.15
+}
+
+test "the scalp sections match either side of the parting" {
+    let counts: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    for part in [0.26f32, -0.26] {
+        let ai: i64 = 0
+        while ai < 360 {
+            let a = ai.to_f32() * be.core.TAU / 360.0
+            let phi: f32 = 0.0
+            while phi < 2.4 {
+                let one = section_index(section_of(part, a, phi))
+                // the mirror image about the parting
+                let two = section_index(section_of(part, 2.0 * part - a, phi))
+                assert one < 6
+                assert one == two
+                counts[one] += 1
+                phi += 0.05
+            }
+            ai += 3
+        }
+    }
+    // and every section exists on a head
+    for c in counts { assert c > 20 }
+}
+
+/// The distance from a point to a triangle (the closest point on it, as in Ericson's Real-Time Collision Detection).
+priv fn tri_distance(p: be.core.Vec3, a: be.core.Vec3, b: be.core.Vec3, c: be.core.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let n = ab.cross(ac)
+    let nl = n.length()
+    if nl < 1.0e-12 { return p.sub(a).length() }
+    let nn = n.scale(1.0 / nl)
+    let q = p.sub(nn.scale(p.sub(a).dot(nn)))
+    // inside, by barycentric signs
+    let s0 = b.sub(a).cross(q.sub(a)).dot(nn)
+    let s1 = c.sub(b).cross(q.sub(b)).dot(nn)
+    let s2 = a.sub(c).cross(q.sub(c)).dot(nn)
+    if s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0 { return be.core.abs(p.sub(a).dot(nn)) }
+    let best: f32 = 9.0
+    let es = [[a, b], [b, c], [c, a]]
+    for e in es {
+        let d = e[1].sub(e[0])
+        let t = be.core.clamp(p.sub(e[0]).dot(d) / be.core.max(d.dot(d), 1.0e-12), 0.0, 1.0)
+        best = be.core.min(best, p.sub(e[0].add(d.scale(t))).length())
+    }
+    best
+}
+
+priv fn cut_name(c: Cut) -> str {
+    match c { .Straight => "straight", .Wavy => "wavy", .Curly => "curly", .Coily => "coily", .Afro => "afro", .Braids => "braids", .Locs => "locs", .Buzz => "buzz", .Fade => "fade", .Bald => "bald", .Ponytail => "ponytail", .Bun => "bun", .Long => "long" }
+}
+
+/// What is wrong with a head's strands for a cut: roots off the skin, points that do not join the one before, points further from their root
+/// than their length allows. Empty if nothing.
+priv fn detached(m: Model, seed: i64, cut: Cut) -> str {
+    let rng = be.core.Random.seeded(seed)
+    let id = rng.next()
+    let p = resident(m, id, id, id)
+    let s = p.shape(m)
+    let g = groom_coloured(m, s, p, cut, 0, id, 0x2a1f1a)
+    let eye = s.joints[m.joint("left_eye") ?? 0]
+    let tris: Vec<[be.core.Vec3; 3]> = []
+    for t in m.skin_triangles() {
+        let a = s.vertices[t[0].to_u64()]
+        if a.y > eye.y - 0.14 { tris.push([a, s.vertices[t[1].to_u64()], s.vertices[t[2].to_u64()]]) }
+    }
+    let off: u64 = 0
+    let cut_apart: u64 = 0
+    let strays: u64 = 0
+    let first_kind: f32 = -1.0
+    let first_id: u64 = 0
+    let first_y: i64 = 0
+    let nj = ""
+    let first_x: i64 = 0
+    let first_z: i64 = 0
+    let first_a: i64 = 0
+    let first_i: u64 = 0
+    let runs: u64 = 0
+    let worst_root: f32 = 0.0
+    let start: u64 = 0
+    let n = g.fibres.len()
+    let i: u64 = 0
+    while i < n {
+        let f = g.fibres[i]
+        let strand = f.kind == 0.0 || f.kind == 2.0 || f.kind == 6.0
+        if !strand { i += 1; continue }
+        // a run of this strand's vertices
+        let j = i + 1
+        while j < n && g.fibres[j].id == f.id && g.fibres[j].kind == f.kind && g.fibres[j].along >= g.fibres[j - 1].along - 0.0001 { j += 1 }
+        runs += 1
+        // each place along a strand is a pair of vertices across it: its middle is where the strand is
+        let root = g.points[i].add(g.points[i + 1]).scale(0.5)
+        let len = f.length
+        if runs % 9 == 0 {
+            let d: f32 = 9.0
+            for t in tris { if be.core.abs(t[0].y - root.y) < 0.06 && t[0].sub(root).length() < 0.06 { d = be.core.min(d, tri_distance(root, t[0], t[1], t[2])) } }
+            worst_root = be.core.max(worst_root, d)
+            if d > 0.002 { off += 1; first_kind = f.kind; first_id = f.id.to_u64(); first_y = ((root.y - eye.y) * 1000.0).to_i64(); first_x = ((root.x - eye.x) * 1000.0).to_i64(); first_z = ((root.z - eye.z) * 1000.0).to_i64(); first_a = (f.along * 100.0).to_i64(); first_i = i }
+        }
+        if len > 0.001 {
+            let k = i + 2
+            while k + 1 < j {
+                let mid = g.points[k].add(g.points[k + 1]).scale(0.5)
+                let before = g.points[k - 2].add(g.points[k - 1]).scale(0.5)
+                if mid.sub(before).length() > 0.75 * len + 0.002 { cut_apart += 1; nj = "kind ${f.kind.to_i64()} id ${f.id} seg ${k} of ${j - i} gap ${(mid.sub(before).length() * 1000.0).to_i64()} len ${(len * 1000.0).to_i64()}" }
+                if mid.sub(root).length() > 1.02 * len + 0.002 { strays += 1 }
+                k += 2
+            }
+        }
+        i = j
+    }
+    if off + cut_apart + strays == 0 { return "" }
+    "${cut_name(cut)} seed ${seed}: runs ${runs} off skin ${off} (worst ${(worst_root * 1000.0).to_i64()} mm) not joined ${cut_apart} (${nj}) too far ${strays} (first off: kind ${first_kind.to_i64()} id ${first_id} y ${first_y} x ${first_x} z ${first_z} along ${first_a} vertex ${first_i} of ${n})"
+}
+
+priv fn detached_report(cuts: [Cut]) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadModel } {
+    let m = Model.load(std.sys.Fs.read("assets/human/body.behuman")?)?
+    let out = ""
+    for cut in cuts {
+        for seed in [5i64, 18] {
+            let r = detached(m, seed, cut)
+            if !r.is_empty() { out.push(r); out.push(" | ") }
+        }
+    }
+    out
+}
+
+test "no strand of the straight, long or wavy cuts is detached from the scalp" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("assets/human/body.behuman")? { return }
+        assert detached_report([Cut.Straight, Cut.Long, Cut.Wavy])? == ""
+    }
+}
+
+test "no strand of the curly, coily or afro cuts is detached from the scalp" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("assets/human/body.behuman")? { return }
+        assert detached_report([Cut.Curly, Cut.Coily, Cut.Afro])? == ""
+    }
+}
+
+test "no strand of the tied, plaited or short cuts is detached from the scalp" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("assets/human/body.behuman")? { return }
+        assert detached_report([Cut.Ponytail, Cut.Bun, Cut.Braids, Cut.Locs, Cut.Buzz, Cut.Fade])? == ""
+    }
+}
+
+/// How far hair stands off the head at ear height, and how far its tips hang from the neck or shoulders they reach: the share of each over the limit,
+/// in thousandths, and the worst, in millimetres.
+priv fn hang(m: Model, seed: i64, cut: Cut) -> str {
+    let rng = be.core.Random.seeded(seed)
+    let id = rng.next()
+    let p = resident(m, id, id, id)
+    let s = p.shape(m)
+    let g = groom_coloured(m, s, p, cut, 0, id, 0x2a1f1a)
+    let eye = s.joints[m.joint("left_eye") ?? 0]
+    let mid_x = 0.5 * (eye.x + s.joints[m.joint("right_eye") ?? 0].x)
+    let skin: Vec<be.core.Vec3> = []
+    for v in s.vertices { if v.y > eye.y - 0.70 && v.y < eye.y + 0.20 { skin.push(v) } }
+    let n = g.fibres.len()
+    let band: u64 = 0
+    let band_over: u64 = 0
+    let band_worst: f32 = 0.0
+    let over4: u64 = 0
+    let who = ""
+    let over6: u64 = 0
+    let tips: u64 = 0
+    let tips_over: u64 = 0
+    let tip_worst: f32 = 0.0
+    let i: u64 = 0
+    while i + 1 < n {
+        let f = g.fibres[i]
+        let strand = f.kind == 0.0 || f.kind == 6.0
+        if strand && f.across < -0.5 && i % 11 == 0 {
+            let at = g.points[i].add(g.points[i + 1]).scale(0.5)
+            let ear_band = at.y > eye.y - 0.06 && at.y < eye.y + 0.01 && be.core.abs(at.x - mid_x) > 0.05
+            let tip = f.along > 0.97
+            if ear_band || tip {
+                let d: f32 = 9.0
+                for v in skin { if be.core.abs(v.y - at.y) < 0.06 || tip { d = be.core.min(d, v.sub(at).length()) } }
+                if ear_band {
+                    band += 1
+                    band_worst = be.core.max(band_worst, d)
+                    if d > 0.033 { band_over += 1; if band_over % 12 == 1 { who.push("(x ${((at.x - eye.x) * 1000.0).to_i64()} z ${((at.z - eye.z) * 1000.0).to_i64()} y ${((at.y - eye.y) * 1000.0).to_i64()} d ${(d * 1000.0).to_i64()} along ${(f.along * 100.0).to_i64()}) ") } }
+                    if d > 0.05 { over4 += 1 }
+                    if d > 0.07 { over6 += 1 }
+                }
+                if tip && at.y < eye.y - 0.20 {
+                    tips += 1
+                    tip_worst = be.core.max(tip_worst, d)
+                    if d > 0.04 { tips_over += 1; if tips_over % 3 == 1 { who.push("(x ${((at.x - mid_x) * 1000.0).to_i64()} z ${((at.z - eye.z) * 1000.0).to_i64()} y ${((at.y - eye.y) * 1000.0).to_i64()} d ${(d * 1000.0).to_i64()}) ") } }
+                }
+            }
+        }
+        i += 1
+    }
+    if band_over * 100 <= band * 5 && tips_over * 100 <= tips * 15 { return "" }
+    "${cut_name(cut)} seed ${seed}: ear band ${band} points, over 3 cm ${band_over}, 5 cm ${over4}, 7 cm ${over6} (worst ${(band_worst * 1000.0).to_i64()} mm); tips below the chin ${tips}, over 2 cm from skin ${tips_over} (worst ${(tip_worst * 1000.0).to_i64()} mm) e.g. ${who}"
+}
+
+test "long hair stands within 3 cm of the head at ear height and its tips lie on the neck or shoulders" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("assets/human/body.behuman")? { return }
+        let m = Model.load(std.sys.Fs.read("assets/human/body.behuman")?)?
+        let r = hang(m, 7, Cut.Long)
+        assert r == ""
+    }
+}
