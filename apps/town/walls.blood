@@ -1,0 +1,87 @@
+/// Walls that carry their bay grid in the length of their normal, so that one draw shows windows that fit the wall, line up with the
+/// floors, and look the same near and far (the shader is `facade` in engine/render/facade.blood).
+namespace town
+
+fn Parcel.family(p:Parcel) -> u64 {
+    match p.style { .Tower => 0, .House => 1, .Shop => 2, .Hillside => 3, .Shed => 4, .Church => 5 }
+}
+
+fn Parcel.variant(p:Parcel) -> u64 { be.core.hash_end(p.seed)%8 }
+
+fn Parcel.storey(p:Parcel) -> f32 {
+    match p.style { .Church => 8.5, .Shed => 7.5, .Shop => 3.85, .Hillside => 2.85, _ => 3.1 }
+}
+
+/// The width of a bay, as the shader has it.
+fn Parcel.bay(p:Parcel) -> f32 {
+    let v=p.variant().to_f32()
+    match p.style { .House => 2.5+0.12*v, .Shop => 3.3+0.15*v, .Tower => 2.9+0.1*v, _ => 3.0+0.2*v }
+}
+
+fn Parcel.floor_phase(p:Parcel) -> u64 {
+    let h=p.storey()
+    let f=(p.top-p.levels.to_f32()*h)/h
+    let r=f-be.core.floor(f)
+    be.core.min(30.0,be.core.floor(r*31.0)).to_u64()
+}
+
+/// The tone of a wall face: family and variant whole, then ten bits after them (grid origin in eighths of a bay, floor phase in 31sts, a tint), which the shader reads back. `grid` is the bay grid's
+/// origin across the wall in eighths of a bay; 992 and the tint is a wall without windows.
+fn wall_code(p:Parcel,grid:u64,blank:bool) -> f32 {
+    let tint=(be.core.hash_end(p.seed*2654435761+7)/4096)%4
+    let code=if blank { 992+tint } else { (tint*31+p.floor_phase())*8+grid }
+    let s=8*p.family()+p.variant()
+    1.0+(s.to_f32()+0.002+0.996*(code.to_f32()+0.5)/1024.0)/128.0
+}
+
+/// One upright quad with an outward normal of this length.
+fn wall_quad(mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3,y0:f32,y1:f32,tone:f32) {
+    let n=be.shape.left(a.sub(b)).normalize().scale(tone)
+    if n.lengthsq()<0.5 { return }
+    let i=m.positions.len().to_u32()
+    for q in [level_at(a,y0),level_at(a,y1),level_at(b,y1),level_at(b,y0)] { m.positions.push(q); m.normals.push(n) }
+    m.triangle(i,i+1,i+2)
+    m.triangle(i,i+2,i+3)
+}
+
+/// The wall from `a` to `b` between two heights: a plain end, whole bays centred on the wall, a plain end.
+fn Parcel.field(p:Parcel,mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3,y0:f32,y1:f32) {
+    let d=b.sub(level_at(a,b.y))
+    let len=level_at(d,0.0).length()
+    let w=p.bay()
+    let count=be.core.floor((len-0.9)/w)
+    if count<1.0 || p.style==.Church {
+        wall_quad(mut m,a,b,y0,y1,wall_code(p,0,true))
+        return
+    }
+    let dir=level_at(d,0.0).scale(1.0/len)
+    let margin=(len-count*w)*0.5
+    let g0=level_at(a,0.0).add(dir.scale(margin))
+    let out=be.shape.left(a.sub(b)).normalize()
+    let across=g0.x*out.z-g0.z*out.x
+    let cells=across/w
+    let grid=be.core.min(7.0,be.core.floor((cells-be.core.floor(cells))*8.0)).to_u64()
+    let mid0=be.shape.mix(a,b,margin/len)
+    let mid1=be.shape.mix(a,b,(margin+count*w)/len)
+    wall_quad(mut m,a,mid0,y0,y1,wall_code(p,0,true))
+    wall_quad(mut m,mid0,mid1,y0,y1,wall_code(p,grid,false))
+    wall_quad(mut m,mid1,b,y0,y1,wall_code(p,0,true))
+}
+
+fn Parcel.fields(p:Parcel,mut m:be.land.Mesh,ring:[be.core.Vec3],y0:f32,y1:f32) {
+    for i in 0..ring.len() { p.field(mut m,ring[i],ring[(i+1)%ring.len()],y0,y1) }
+}
+
+/// Far off a wall is one quad: the grid starts at its first corner, and a bay may be cut at the other.
+fn Parcel.field_far(p:Parcel,mut m:be.land.Mesh,a:be.core.Vec3,b:be.core.Vec3,y0:f32,y1:f32) {
+    let w=p.bay()
+    let out=be.shape.left(a.sub(b)).normalize()
+    let across=(a.x*out.z-a.z*out.x)/w
+    let grid=be.core.min(7.0,be.core.floor((across-be.core.floor(across))*8.0)).to_u64()
+    let len=level_at(b.sub(a),0.0).length()
+    wall_quad(mut m,a,b,y0,y1,wall_code(p,grid,len<w+0.9 || p.style==.Church))
+}
+
+fn Parcel.fields_far(p:Parcel,mut m:be.land.Mesh,ring:[be.core.Vec3],y0:f32,y1:f32) {
+    for i in 0..ring.len() { p.field_far(mut m,ring[i],ring[(i+1)%ring.len()],y0,y1) }
+}
