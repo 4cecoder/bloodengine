@@ -1,0 +1,242 @@
+namespace be.people
+
+pub const FOOT: u8 = 1
+pub const CHAIR: u8 = 2
+pub const BED: u8 = 3
+pub const CELL: f32 = 0.125
+pub const NONE: u32 = 4294967295
+
+pub fn radius(mode: u8) -> f32 {
+    if mode == BED { 0.45 } else if mode == CHAIR { 0.36 } else { be.place.GIRTH }
+}
+
+pub fn point(x: f32, y: f32, z: f32) -> be.core.Vec3 { be.core.Vec3.new(x, y, z) }
+
+/// A one-cell sentinel border makes four-way adjacency local to the tile.
+@derive(Copy)
+pub struct Tile {
+    pub origin: be.core.Vec3
+    pub width: u64
+    pub rows: u64
+    pub base: u64
+}
+
+pub fn Tile.cell(t: Tile, p: be.core.Vec3) -> u64 {
+    let x = be.core.clamp(be.core.floor((p.x - t.origin.x) / CELL), 0.0, (t.width - 1).to_f32())
+    let z = be.core.clamp(be.core.floor((p.z - t.origin.z) / CELL), 0.0, (t.rows - 1).to_f32())
+    t.base + z.to_u64() * t.width + x.to_u64()
+}
+
+pub fn Tile.center(t: Tile, k: u64) -> be.core.Vec3 {
+    let i = k - t.base
+    t.origin.add(point(((i % t.width).to_f32() + 0.5) * CELL, 0.0, ((i / t.width).to_f32() + 0.5) * CELL))
+}
+
+@derive(Copy)
+pub struct Crossing {
+    pub from: u64
+    pub to: u64
+    pub car: u32
+    pub stairs: be.place.Box2
+}
+
+pub struct Mesh {
+    pub tiles: Vec<Tile> = []
+    pub fit: Vec<u8> = []
+    pub height: Vec<f32> = []
+    pub gate: Vec<u32> = []
+    pub links: Vec<Crossing> = []
+    pub special: Vec<bool> = []
+}
+
+pub fn Mesh.tile(mut m: Mesh, b: be.place.Box2, floor: f32) -> Tile {
+    let t = Tile { origin: point(b.x0 - CELL, floor, b.y0 - CELL),
+        width: be.core.ceil((b.x1 - b.x0) / CELL).to_u64() + 2,
+        rows: be.core.ceil((b.y1 - b.y0) / CELL).to_u64() + 2, base: m.fit.len() }
+    for _ in 0..t.width * t.rows {
+        m.fit.push(0)
+        m.height.push(floor)
+        m.gate.push(NONE)
+        m.special.push(false)
+    }
+    m.tiles.push(t)
+    t
+}
+
+pub fn Mesh.level(m: Mesh, k: u64) -> u64 {
+    let i = m.tiles.len() - 1
+    while m.tiles[i].base > k { i -= 1 }
+    i
+}
+
+pub fn Mesh.position(m: Mesh, k: u64) -> be.core.Vec3 {
+    let p = m.tiles[m.level(k)].center(k)
+    p.y = m.height[k]
+    p
+}
+
+priv fn span(t: Tile, p: be.core.Vec3, rx: f32, rz: f32) -> (u64,u64,u64,u64) {
+    let a = t.cell(p.sub(point(rx, 0.0, rz))) - t.base
+    let b = t.cell(p.add(point(rx, 0.0, rz))) - t.base
+    (std.num.max(1, a % t.width), std.num.min(t.width - 1, b % t.width + 1),
+        std.num.max(1, a / t.width), std.num.min(t.rows - 1, b / t.width + 1))
+}
+
+/// Rasterise the support plane first, then subtract the Minkowski sum of
+/// obstacles and each footprint. The extra half diagonal covers cell corners.
+pub fn Mesh.stamp(mut m: Mesh, t: Tile, b: be.place.Block, support: bool) {
+    let axes = b.axes()
+    let u = axes[0]
+    let v = axes[2]
+    let w = b.size.x * 0.5
+    let d = b.size.z * 0.5
+    let pad: f32 = if support { 0.0 } else { 0.55 }
+    let (x0,x1,z0,z1) = span(t, b.at, be.core.abs(u.x)*w + be.core.abs(v.x)*d + pad, be.core.abs(u.z)*w + be.core.abs(v.z)*d + pad)
+    for z in z0..z1 {
+        for x in x0..x1 {
+            let k = t.base + z * t.width + x
+            let p = t.center(k)
+            let q = p.sub(b.at)
+            let dx = be.core.abs(q.dot(u)) - w
+            let dz = be.core.abs(q.dot(v)) - d
+            if support {
+                if dx > 0.0 || dz > 0.0 { continue }
+                let y = b.top(p)
+                if m.fit[k] == 0 || y >= m.height[k] { m.height[k] = y; m.fit[k] = BED }
+            } else {
+                let top = b.top(p)
+                let floor = m.height[k]
+                if top - b.size.y >= floor + be.place.TALL || top <= floor + 0.025 { continue }
+                let r = std.f32.sqrt(be.core.max(dx,0.0)*be.core.max(dx,0.0) + be.core.max(dz,0.0)*be.core.max(dz,0.0)) - 0.08839
+                let fit = m.fit[k]
+                if r < radius(BED) { fit = std.num.min(fit, CHAIR) }
+                if r < radius(CHAIR) { fit = std.num.min(fit, FOOT) }
+                if r < radius(FOOT) && top > floor + be.place.STEP { fit = 0 }
+                m.fit[k] = fit
+            }
+        }
+    }
+}
+
+priv fn slab(b: be.place.Box2, y: f32) -> be.place.Block {
+    be.place.block((b.x0 + b.x1)*0.5, y, (b.y0 + b.y1)*0.5, b.x1-b.x0, 0.03, b.y1-b.y0, 0.0, .Tile)
+}
+
+/// Outdoor tiles include the town's implicit ground at zero. A ramp
+/// supplies its own sloped support instead of a stack of flat obstacles.
+pub fn outside(g: be.place.Grounds, bounds: be.place.Box2) -> Mesh {
+    let m = Mesh {}
+    let t = m.tile(bounds, 0.0)
+    m.stamp(t, slab(bounds, -0.03), true)
+    for (_,a,b,c) in g.flats {
+        // Grounds also contains roofs, well above the pedestrian layer.
+        if a.y > be.place.STEP || a.y <= 0.0 { continue }
+        let lo = point(be.core.min(a.x,be.core.min(b.x,c.x)),0.0,be.core.min(a.z,be.core.min(b.z,c.z)))
+        let hi = point(be.core.max(a.x,be.core.max(b.x,c.x)),0.0,be.core.max(a.z,be.core.max(b.z,c.z)))
+        let half = hi.sub(lo).scale(0.5)
+        let (x0,x1,z0,z1) = span(t,lo.add(half),half.x,half.z)
+        for z in z0..z1 {
+            for x in x0..x1 {
+                let k = t.base + z*t.width+x
+                let q = t.center(k)
+                if b.sub(a).cross(q.sub(a)).y >= 0.0 && c.sub(b).cross(q.sub(b)).y >= 0.0 && a.sub(c).cross(q.sub(c)).y >= 0.0 {
+                    m.height[k] = be.core.max(m.height[k],a.y)
+                }
+            }
+        }
+    }
+    for b in g.blocks { if b.rise != 0.0 { m.stamp(t, b, true) } }
+    for b in g.blocks { if b.rise == 0.0 && b.size.y > 0.01 { m.stamp(t, b, false) } }
+    for c in g.cars { m.stamp(t, c.body(), false) }
+    m
+}
+
+pub fn Mesh.near(m: Mesh, level: u64, at: be.core.Vec3, mode: u8, reach: f32) -> Option<u64> {
+    let t = m.tiles[level]
+    let (x0,x1,z0,z1) = span(t, at, reach, reach)
+    let best = reach * reach
+    let result: Option<u64> = .None
+    for z in z0..z1 {
+        for x in x0..x1 {
+            let k = t.base + z * t.width + x
+            if m.fit[k] < mode { continue }
+            let q = t.center(k).sub(at)
+            let d = q.x*q.x + q.z*q.z
+            if d < best { best = d; result = .Some(k) }
+        }
+    }
+    result
+}
+
+pub fn Mesh.join(mut m: Mesh, a: u64, b: u64, car: u32, stairs: be.place.Box2) {
+    m.links.push(Crossing { from: a, to: b, car, stairs })
+    m.links.push(Crossing { from: b, to: a, car, stairs })
+    m.special[a] = true
+    m.special[b] = true
+}
+
+priv fn mark(mut m: Mesh, t: Tile, d: be.mind.Door, id: u32) {
+    let (x,z) = d.middle()
+    let center = point(x, t.origin.y, z)
+    let angle = be.core.radians(d.heading)
+    let u = point(be.core.cos(angle),0.0,be.core.sin(angle))
+    let v = point(-u.z,0.0,u.x)
+    let half = d.width * 0.5
+    let (x0,x1,z0,z1) = span(t, center, half+0.5, half+0.5)
+    for row in z0..z1 {
+        for col in x0..x1 {
+            let k = t.base + row*t.width + col
+            let q = t.center(k).sub(center)
+            if be.core.abs(q.dot(u)) <= half && be.core.abs(q.dot(v)) < 0.18 { m.gate[k] = id }
+        }
+    }
+}
+
+pub fn building(all: [be.place.Storey]) -> Mesh {
+    let m = Mesh {}
+    let first: u32 = 0
+    for i in 0..all.len() {
+        let s = all[i]
+        let b = be.place.build_storey(all, i)
+        let bounds = be.place.bounds(s.place.rooms[0])
+        for r in s.place.rooms {
+            let a = be.place.bounds(r)
+            bounds.x0 = be.core.min(bounds.x0,a.x0)
+            bounds.y0 = be.core.min(bounds.y0,a.y0)
+            bounds.x1 = be.core.max(bounds.x1,a.x1)
+            bounds.y1 = be.core.max(bounds.y1,a.y1)
+        }
+        let t = m.tile(bounds, s.floor)
+        for f in b.floors { m.stamp(t, f, true) }
+        for r in s.place.rooms {
+            let box = be.place.bounds(r)
+            if r.kind == "lift" { m.stamp(t, slab(box,s.floor),true) }
+            if r.kind == "stairs" || r.kind == "shaft" {
+                let z = if r.kind == "stairs" { box.y0 + be.place.LANDING } else { box.y0 }
+                m.stamp(t, be.place.block((box.x0+box.x1)*0.5,s.floor,(z+box.y1)*0.5,box.x1-box.x0,2.0,box.y1-z,0.0,.Stone),false)
+            }
+        }
+        for k in b.blocks {
+            if be.core.min(k.size.x,k.size.z) >= 0.05 { m.stamp(t,k,false) }
+        }
+        for d in s.place.doors { mark(mut m,t,d,first); first += 1 }
+        if i == 0 { continue }
+        let car: u32 = 0
+        for r in all[0].place.rooms {
+            let lift = r.kind == "lift"
+            if !lift && r.kind != "stairs" { continue }
+            let box = be.place.bounds(r)
+            let z = if lift { (box.y0+box.y1)*0.5 } else { box.y0+0.8 }
+            let p = point((box.x0+box.x1)*0.5,s.floor,z)
+            let a = all[i-1].place.room_at(p.x,p.z,0)
+            let c = s.place.room_at(p.x,p.z,0)
+            if a != be.mind.NO_ROOM && c != be.mind.NO_ROOM && all[i-1].place.rooms[a.to_u64()].kind == r.kind && s.place.rooms[c.to_u64()].kind == r.kind {
+                let lo = m.tiles[i-1].cell(p)
+                let hi = t.cell(p)
+                if m.fit[lo] > 0 && m.fit[hi] > 0 { m.join(lo,hi,if lift { car } else { NONE },box) }
+            }
+            if lift { car += 1 }
+        }
+    }
+    m
+}

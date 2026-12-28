@@ -1,0 +1,278 @@
+namespace be.people
+
+pub const DT: f32 = 0.1
+priv const SIZE: u64 = 4096
+
+pub struct Body {
+    pub trip: Trip
+    pub pose: Sample
+    pub time: f32 = 0.0
+    pub group: u32 = NONE
+    pub space: f32 = 0.16
+    pub file: f32 = 0.0
+    pub stalled: f32 = 0.0
+    pub car: u32 = NONE
+    pub handle: be.core.Vec3 = be.core.Vec3.ZERO
+}
+
+pub struct People {
+    pub bodies: Vec<Body> = []
+    pub feet: Vec<be.core.Vec3> = []
+    pub old: Vec<be.core.Vec3> = []
+    pub previous: Vec<Sample> = []
+    pub next: Vec<u32> = []
+    pub heads: Vec<u32> = []
+}
+
+pub fn People.add(mut s: People, t: Trip) -> u64 {
+    let id = s.bodies.len()
+    let pose = t.at(0.0)
+    s.bodies.push(Body { trip: t.clone(), pose })
+    s.feet.push(pose.at)
+    s.old.push(pose.at)
+    s.previous.push(pose)
+    s.next.push(NONE)
+    id
+}
+
+/// Start companions at their proper separation, with a shared clock.
+pub fn People.pair(mut s: People, t: Trip, group: u32) {
+    for offset in [-0.36f32,0.36] {
+        let i = s.add(t)
+        let p = beside(s.bodies[i].pose,offset)
+        s.bodies[i].group = group
+        s.bodies[i].file = offset
+        s.bodies[i].pose.at = p
+        s.feet[i] = p
+    }
+}
+
+priv fn bin(x: f32,z: f32) -> u64 {
+    (be.core.floor(x/4.0).to_i64()*67+be.core.floor(z/4.0).to_i64()).to_u64() % SIZE
+}
+
+/// Closest approach of two moving discs throughout a tick.
+pub fn conflict(p: be.core.Vec3, delta: be.core.Vec3, r: f32) -> bool {
+    let u = be.core.saturate(-p.dot(delta)/be.core.max(0.00000001,delta.lengthsq()))
+    p.add(delta.scale(u)).lengthsq() < r*r
+}
+
+/// Supporting plane on the cutoff circle or the nearest tangent of
+/// the velocity obstacle (van den Berg et al., Reciprocal n-Body
+/// Collision Avoidance, 2011). One ordered projection per neighbour.
+priv fn avoid(v: be.core.Vec3, other: be.core.Vec3, p: be.core.Vec3, r: f32, share: f32) -> be.core.Vec3 {
+    let rel = v.sub(other)
+    let d = p.lengthsq()
+    let w = rel.sub(p)
+    let dot = w.dot(p)
+    let n = w.normalize()
+    let depth = r-w.length()
+    if d <= r*r {
+        n = p.normalize().scale(-1.0)
+        depth = (r-p.length())*1.5-rel.dot(n)
+    } else if dot >= 0.0 || dot*dot <= r*r*w.lengthsq() {
+        let side: f32 = if p.x*w.z-p.z*w.x >= 0.0 { 1.0 } else { -1.0 }
+        n = point(-p.z,0.0,p.x).scale(side*std.f32.sqrt(d-r*r)).sub(p.scale(r)).scale(1.0/d)
+        depth = -rel.dot(n)
+    }
+    v.add(n.scale(be.core.max(0.0,depth)*share))
+}
+
+priv fn clear(m: Mesh, b: Bank, level: u64, a: be.core.Vec3, delta: be.core.Vec3, mode: u8) -> bool {
+    let t = m.tiles[level]
+    // Traverse every touched cell in boundary order, even on a
+    // diagonal that cuts just the tip of a blocked cell.
+    let k = t.cell(a)
+    let end = t.cell(a.add(delta))
+    let floor = a.y
+    while true {
+        if m.fit[k] < mode || be.core.abs(m.height[k]-floor) > (if mode == FOOT { be.place.STEP } else { 0.036 }) { return false }
+        if m.gate[k] != NONE {
+            let g = m.gate[k].to_u64()
+            for i in b.first[g]..b.first[g+1] {
+                let swing = b.doors[i].now
+                if swing.goal == 0.0 || be.core.abs(swing.open) < be.core.abs(swing.goal)*0.9 { return false }
+            }
+        }
+        if k == end { break }
+        floor = m.height[k]
+        let c = t.center(k)
+        let dx = if (k-t.base)%t.width == (end-t.base)%t.width { 2.0 } else { (c.x+be.core.sign(delta.x)*CELL*0.5-a.x)/delta.x }
+        let dz = if (k-t.base)/t.width == (end-t.base)/t.width { 2.0 } else { (c.z+be.core.sign(delta.z)*CELL*0.5-a.z)/delta.z }
+        if dx < dz { k = if delta.x > 0.0 { k+1 } else { k-1 } }
+        else { k = if delta.z > 0.0 { k+t.width } else { k-t.width } }
+    }
+    true
+}
+
+priv fn Body.service(mut a: Body, mut b: Bank, id: u32, goal: Sample) -> bool {
+    let leg = a.trip.stops[goal.leg]
+    let p = a.pose.at
+    if leg.action == RIDE && goal.activity == RIDE {
+        let j = leg.id.to_u64()
+        if b.lines[j].join(id) != 0 { return false }
+        a.car = leg.id
+        b.cars[j].goal = b.floors[leg.level]
+        return be.core.abs(b.cars[j].y+0.03-goal.at.y) < 0.21
+    }
+    if leg.action == DOOR && p.sub(leg.at).length() < 1.6 {
+        let ready = b.request(leg.id,id,p)
+        let first = b.first[leg.id.to_u64()]
+        let d = b.doors[first]
+        let (hinge,h) = d.leaf.place(d.now)
+        a.handle = hinge.add(point(be.core.cos(h)*(d.leaf.wide-0.09),1.0,be.core.sin(h)*(d.leaf.wide-0.09)))
+        if d.car is .Some(j) { if ready { a.car = j.to_u32() } }
+        return ready
+    }
+    if a.car != NONE {
+        let j = a.car.to_u64()
+        let box = b.cars[j].shaft
+        if p.x < box.x0-0.6 || p.x > box.x1+0.6 || p.z < box.y0-0.6 || p.z > box.y1+0.6 {
+            b.lines[j].leave(id)
+            a.car = NONE
+        }
+    }
+    true
+}
+
+priv fn part(t: Trip,p: Sample,index: u64) -> be.core.Vec3 {
+    if index == 0 { p.at } else { t.handler(p,index == 1).at }
+}
+
+priv fn touches(a: Trip,from: Sample,to: Sample,b: Trip,old: Sample,now: Sample) -> bool {
+    let na: u64 = if a.mode == BED { 3 } else { 1 }
+    let nb: u64 = if b.mode == BED { 3 } else { 1 }
+    for i in 0..na {
+        let p = part(a,from,i)
+        let v = part(a,to,i).sub(p)
+        for j in 0..nb {
+            let q = part(b,old,j)
+            let u = part(b,now,j).sub(q)
+            let r = radius(if i == 0 { a.mode } else { FOOT }) + radius(if j == 0 { b.mode } else { FOOT })
+            if conflict(p.sub(q),v.sub(u),r+0.035) { return true }
+        }
+    }
+    false
+}
+
+priv fn People.move_one(mut s: People, i: u64, m: Mesh, mut b: Bank, mut near: Vec<u64>) {
+    let p = s.old[i]
+    let goal = s.bodies[i].trip.at(s.bodies[i].time+DT)
+    if goal.activity == DOOR && goal.at.sub(s.bodies[i].trip.stops[goal.leg].at).length() > 1.6 { goal.activity = WALK }
+    let current = s.bodies[i].trip.at(s.bodies[i].time)
+    if current.activity == RIDE && current.leg != goal.leg {
+        let stop = s.bodies[i].trip.stops[current.leg]
+        s.feet[i].y = b.cars[stop.id.to_u64()].y+0.03
+        s.bodies[i].pose.at = s.feet[i]
+        if be.core.abs(stop.at.y-s.feet[i].y) < 0.001 { s.bodies[i].pose.level = stop.level; s.bodies[i].time = s.bodies[i].trip.ends[current.leg] }
+        return
+    }
+    if !s.bodies[i].service(mut b,i.to_u32(),goal) {
+        s.bodies[i].pose.speed = 0.0
+        s.bodies[i].pose.activity = goal.activity
+        s.bodies[i].stalled += DT
+        return
+    }
+    let a = s.bodies[i]
+    let special = goal.activity == STAIR || goal.activity == RIDE || a.pose.activity == STAIR || a.pose.activity == RIDE
+    let side = right(goal.heading)
+    let forward = point(side.z,0.0,-side.x)
+    let passing = false
+    let target = if special { goal.at } else { beside(goal,a.file) }
+    let desired = target.sub(p).scale(1.0/DT)
+    let v = desired
+    let r = radius(a.trip.mode)
+    near.clear()
+    for x in 0..3 {
+        for z in 0..3 {
+            let k = s.heads[bin(p.x+(x.to_f32()-1.0)*4.0,p.z+(z.to_f32()-1.0)*4.0)]
+            while k != NONE {
+                let j = k.to_u64()
+                k = s.next[j]
+                let q = s.old[j].sub(p)
+                if j == i || q.lengthsq() > 16.0 { continue }
+                near.push(j)
+                if special || be.core.abs(q.y) > 0.45 { continue }
+                let other = s.bodies[j]
+                let close = a.group != NONE && a.group == other.group
+                let margin = if close { 0.05 } else if m.gate[m.tiles[goal.level].cell(p)] != NONE { 0.08 } else { a.space }
+                let priority = other.trip.mode == BED
+                let share: f32 = if priority { 1.0 } else if a.trip.mode == BED { 0.0 } else { 0.5 }
+                let h = other.pose.heading
+                let u = point(be.core.sin(h),0.0,be.core.cos(h)).scale(other.pose.speed)
+                if q.dot(forward) > -0.25 && u.dot(forward) < -0.01 && be.core.abs(q.dot(side)) < r+radius(other.trip.mode)+margin+0.19 && share > 0.0 {
+                    let offset = (r+radius(other.trip.mode)+margin+0.12)*share
+                    let drift = be.core.clamp((offset+target.sub(p).dot(side))*3.0,-0.65,0.65)
+                    v = v.add(side.scale(drift-v.dot(side)))
+                    passing = true
+                }
+                v = avoid(v,u,q,r+radius(other.trip.mode)+margin,share)
+            }
+        }
+    }
+    let max = be.core.min(2.55,be.core.max(goal.speed,a.pose.speed)+0.32)
+    if v.length() > max && !special { v = v.normalize().scale(max) }
+    // A following queue may constrain a walk to a crawl. Keep the
+    // lateral correction without reversing into the next person.
+    if v.dot(forward) < 0.0 && desired.dot(forward) > 0.0 {
+        v = v.sub(forward.scale(v.dot(forward)))
+    }
+    let delta = v.scale(DT)
+    if !special && !clear(m,b,goal.level,p,delta,a.trip.mode) {
+        delta = desired.scale(DT)
+        if delta.length() > 0.26 || !clear(m,b,goal.level,p,delta,a.trip.mode) { delta = be.core.Vec3.ZERO }
+    }
+    // Earlier bodies have committed their sweep. Later bodies still
+    // occupy their old points, hence even a full stop is safe.
+    let proposed = goal
+    proposed.at = p.add(delta)
+    for j in near {
+        if touches(a.trip,s.previous[i],proposed,s.bodies[j].trip,s.previous[j],s.bodies[j].pose) {
+            // Preserve a small feasible step when braking. Recheck
+            // earlier sweeps too, since their endpoints are moving.
+            delta = desired.scale(DT)
+            if delta.length() > 0.2 { delta = delta.normalize().scale(0.2) }
+            if special || !clear(m,b,goal.level,p,delta,a.trip.mode) { delta = be.core.Vec3.ZERO; break }
+            for _ in 0..6 {
+                proposed.at = p.add(delta)
+                let safe = for n in near {
+                    if touches(a.trip,s.previous[i],proposed,s.bodies[n].trip,s.previous[n],s.bodies[n].pose) { break false }
+                } else { true }
+                if safe { break }
+                delta = delta.scale(0.5)
+                if delta.length() <= 0.0032 { delta = be.core.Vec3.ZERO }
+            }
+            break
+        }
+    }
+    let q = p.add(delta)
+    let pose = if delta.lengthsq() == 0.0 && desired.lengthsq() > 0.0 { a.pose } else { goal }
+    pose.at = q
+    pose.speed = if goal.activity == RIDE { 0.0 } else { delta.length()/DT }
+    let progress = q.sub(target)
+    let ahead = progress.dot(forward) > 0.0 && be.core.abs(progress.dot(side)) < 0.15
+    let aligned = passing && be.core.abs(progress.dot(forward)) < 0.14
+    let waiting = delta.length() < 0.001 && a.time < a.trip.duration
+    if ahead || aligned || progress.length() < 0.055 || delta.dot(desired) > 0.0 && progress.length() < 0.18 {
+        s.bodies[i].time += DT
+    }
+    if waiting { s.bodies[i].stalled += DT } else { s.bodies[i].stalled = 0.0 }
+    s.bodies[i].pose = pose
+    s.feet[i] = q
+}
+
+pub fn People.step(mut s: People, m: Mesh, mut b: Bank) {
+    b.step(s.feet,DT)
+    if s.heads.len() == 0 { s.heads = Vec.filled<u32>(SIZE,NONE) }
+    for i in 0..SIZE { s.heads[i] = NONE }
+    for i in 0..s.feet.len() {
+        let p = s.feet[i]
+        let k = bin(p.x,p.z)
+        s.old[i] = p
+        s.previous[i] = s.bodies[i].pose
+        s.next[i] = s.heads[k]
+        s.heads[k] = i.to_u32()
+    }
+    let near: Vec<u64> = []
+    for i in 0..s.feet.len() { s.move_one(i,m,mut b,mut near) }
+}

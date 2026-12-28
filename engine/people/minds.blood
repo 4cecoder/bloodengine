@@ -1,0 +1,71 @@
+namespace be.people
+
+pub fn destination(w: be.mind.World, i: u64) -> be.core.Vec3 {
+    let c = w.act_cand[i]
+    if c.target != NONE && c.act != NONE && (c.kind == be.mind.K_ACT || c.kind == be.mind.K_TASK) {
+        let kind = w.cat.acts[c.act.to_u64()].target
+        let j = c.target.to_u64()
+        if kind == be.mind.T_THING { return point(w.things[j].x,0.0,w.things[j].y) }
+        if kind == be.mind.T_PERSON { return point(w.x[j],0.0,w.y[j]) }
+    }
+    point(c.tx,0.0,c.ty)
+}
+
+pub fn People.sync(s: People, mut w: be.mind.World) {
+    for i in 0..w.n {
+        if w.ride[i] != NONE { continue }
+        let p = s.bodies[i].pose
+        w.x[i] = p.at.x
+        w.y[i] = p.at.z
+        w.fx[i] = be.core.sin(p.heading)
+        w.fy[i] = be.core.cos(p.heading)
+        w.room[i] = w.place.room_at(p.at.x,p.at.z,p.level.to_u32())
+    }
+}
+
+/// Keep perception, decisions and effects in World.step. Consume the
+/// walking budget there while the physical trip is pending. A choice
+/// made inside step gets at most a sub-millimetre of abstract motion.
+pub fn People.tick(mut s: People, m: Mesh, mut b: Bank, mut w: be.mind.World) {
+    s.sync(mut w)
+    let speeds = w.speed.clone()
+    for i in 0..w.n {
+        if w.ride[i] != NONE { continue }
+        w.speed[i] = 0.000001
+        if w.phase[i] == be.mind.P_WALK && s.bodies[i].time < s.bodies[i].trip.duration { w.wait[i] = 100000.0 }
+    }
+    w.step()
+    w.speed = speeds
+    s.sync(mut w)
+    for i in 0..w.n {
+        if w.ride[i] != NONE { continue }
+        w.wait[i] = 0.0
+        let pose = s.bodies[i].pose
+        let mode = if w.chair[i] { CHAIR } else { FOOT }
+        if w.phase[i] != be.mind.P_WALK {
+            if s.bodies[i].time < s.bodies[i].trip.duration {
+                s.bodies[i].trip = trip([Stop { at: pose.at, level: pose.level }],mode,1.0,IDLE)
+                s.bodies[i].time = 0.0
+            }
+            continue
+        }
+        let target = destination(w,i)
+        let level = if w.dest_room[i] == be.mind.NO_ROOM { pose.level } else { w.place.level_of(w.dest_room[i]).to_u64() }
+        let act = w.act_cand[i].act
+        let reach = if act == NONE { 0.3 } else { w.cat.acts[act.to_u64()].reach*0.8 }
+        let end = s.bodies[i].trip.stops[s.bodies[i].trip.stops.len()-1]
+        let diff = end.at.sub(target)
+        if end.level == level && diff.x*diff.x+diff.z*diff.z <= reach*reach { continue }
+        if m.near(level,target,mode,reach) is .Some(to) {
+            let path = m.route(m.tiles[pose.level].cell(pose.at),to,mode,true)
+            if path.len() > 0 {
+                path[0].at = pose.at
+                let speed = be.core.max(0.18,w.speed[i]*(1.0-0.6*be.core.saturate(w.body[i].pain))-w.carrying[i]/72.0)
+                s.bodies[i].trip = trip(path,mode,speed,IDLE)
+                s.bodies[i].time = 0.0
+            }
+        }
+    }
+    s.step(m,mut b)
+    s.sync(mut w)
+}

@@ -1,0 +1,183 @@
+namespace be.people
+
+pub const SIT: u8 = 4
+pub const LIE: u8 = 5
+pub const PHONE: u8 = 6
+pub const PUSH: u8 = 7
+pub const IDLE: u8 = 8
+
+/// Bohannon & Andrews (2011), decade means averaged over sexes.
+/// Fast/comfortable ratio from Bohannon (1997), load energy proxy
+/// from DSTO-TR-2765. Pain is a game scale, not a clinical score.
+pub fn pace(age: u64, kg: f32, hurry: f32, pain: f32) -> f32 {
+    let normal: [f32; 7] = [1.35,1.385,1.41,1.37,1.29,1.195,0.955]
+    let base = normal[std.num.min(8,std.num.max(2,age/10))-2]
+    be.core.max(0.18,(base*(1.0+0.38*be.core.saturate(hurry))-kg/72.0)*(1.0-0.6*be.core.saturate(pain)))
+}
+
+pub struct Trip {
+    pub stops: Vec<Stop>
+    pub ends: Vec<f32> = []
+    pub ramps: Vec<f32> = []
+    pub duration: f32 = 0.0
+    pub mode: u8
+    pub finish: u8
+}
+
+/// Integrate a trapezoidal speed profile once. Short legs have a
+/// triangular profile. Both levels of detail read this same clock.
+pub fn trip(stops: Vec<Stop>, mode: u8, speed: f32, finish: u8) -> Trip {
+    let t = Trip { stops: stops.clone(), mode, finish }
+    for i in 0..stops.len() {
+        let ramp: f32 = 0.0
+        if i > 0 {
+            let b = stops[i]
+            let d = b.at.sub(stops[i-1].at).length()
+            let v = if b.action == RIDE { 2.0 } else if b.action == STAIR { 0.72 } else { be.core.clamp(speed,0.1,2.5) }
+            if b.action != RIDE && b.action != STAIR { ramp = be.core.min(v/2.0,std.f32.sqrt(d/2.0)) }
+            t.duration += be.core.max(d/v,ramp)+ramp
+        }
+        t.ends.push(t.duration)
+        t.ramps.push(ramp)
+    }
+    t
+}
+
+@derive(Copy)
+pub struct Sample {
+    pub at: be.core.Vec3
+    pub level: u64
+    pub leg: u64
+    pub activity: u8
+    pub heading: f32
+    pub speed: f32
+    pub phase: f32
+}
+
+pub fn Trip.at(t: Trip, seconds: f32) -> Sample {
+    let last = t.stops.len()-1
+    let lo: u64 = if last > 0 { 1 } else { 0 }
+    let hi = last
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if t.ends[mid] <= seconds { lo = mid+1 } else { hi = mid }
+    }
+    let b = t.stops[lo]
+    let prev = if lo == 0 { 0 } else { lo-1 }
+    let a = t.stops[prev]
+    let delta = b.at.sub(a.at)
+    let heading = be.core.atan2(delta.x,delta.z)
+    if seconds >= t.duration {
+        return Sample { at: b.at, level: b.level, leg: lo, activity: t.finish, heading, speed: 0.0, phase: be.core.saturate((seconds-t.duration)/1.4) }
+    }
+    let d = t.ends[lo]-t.ends[prev]
+    let x = be.core.clamp(seconds-t.ends[prev],0.0,d)
+    let r = t.ramps[lo]
+    let run = be.core.max(0.000001,d-r)
+    let f = if x < r { x*x/(2.0*r) } else if d-x < r { run-(d-x)*(d-x)/(2.0*r) } else { x-0.5*r }
+    let phase = be.core.saturate(f/run)
+    let speed = if b.action == RIDE { 0.0 } else { delta.length()/run*be.core.saturate(be.core.min(x,d-x)/be.core.max(r,0.000001)) }
+    Sample { at: a.at.add(delta.scale(phase)), level: a.level, leg: lo, activity: if t.mode == BED && b.action == WALK { PUSH } else { b.action }, heading, speed, phase }
+}
+
+pub fn right(heading: f32) -> be.core.Vec3 { point(-be.core.cos(heading),0.0,be.core.sin(heading)) }
+
+/// Signed file coordinate for companions. Use one shared speed and clock.
+pub fn beside(s: Sample, file: f32) -> be.core.Vec3 { s.at.add(right(s.heading).scale(file)) }
+
+pub struct Line { pub ids: Vec<u32> = [] }
+
+pub fn Line.join(mut q: Line, id: u32) -> u64 {
+    for i in 0..q.ids.len() { if q.ids[i] == id { return i } }
+    q.ids.push(id)
+    q.ids.len()-1
+}
+
+pub fn Line.leave(mut q: Line, id: u32) {
+    let keep: Vec<u32> = []
+    for n in q.ids { if n != id { keep.push(n) } }
+    q.ids = keep
+}
+
+pub fn Line.slot(mut q: Line, id: u32, front: be.core.Vec3, back: be.core.Vec3) -> be.core.Vec3 {
+    front.add(back.scale(q.join(id).to_f32()*0.86))
+}
+
+/// Walk the centreline in metres, including a bend between the trolley
+/// and its handler. The two handlers ride beside the bed in the car.
+pub fn Trip.handler(t: Trip, s: Sample, front: bool) -> Sample {
+    let out = s
+    let sign: f32 = if front { 1.0 } else { -1.0 }
+    out.activity = PUSH
+    for i in 1..t.stops.len() {
+        let car = t.stops[i]
+        if car.action != RIDE { continue }
+        let entry = t.stops[i-1]
+        if s.level != entry.level && s.level != car.level { continue }
+        let entering = s.activity == RIDE || be.core.abs(s.at.y-entry.at.y) < 0.1
+        let axis = if entering { entry.at } else { car.at }
+        let dist = if s.activity == RIDE { 0.0 } else { s.at.sub(axis).length() }
+        if dist >= 0.55 { continue }
+        let range: f32 = if front { 0.55 } else { 0.30 }
+        let blend = be.core.saturate(1.0-dist/range)
+        let angle = blend*be.core.PI*0.5
+        let h = if entering { t.at(t.ends[i-1]-0.01).heading } else { t.at(t.ends[i]+0.01).heading }
+        let side = right(h)
+        let f = point(side.z,0.0,-side.x)
+        let lateral = if entering { sign } else { -sign }
+        out.at = s.at.add(f.scale(1.31*sign*be.core.cos(angle))).add(side.scale(0.82*lateral*be.core.sin(angle)*be.core.sin(angle)))
+        out.heading = be.core.atan2(s.at.x-out.at.x,s.at.z-out.at.z)
+        return out
+    }
+    let remaining: f32 = 1.31
+    let index = if front || s.leg == 0 { s.leg } else { s.leg-1 }
+    let dir = point(be.core.sin(s.heading),0.0,be.core.cos(s.heading)).scale(sign)
+    while true {
+        let next = t.stops[index]
+        if next.level != s.level { break }
+        let d = next.at.sub(out.at)
+        let len = d.length()
+        if len > 0.001 { dir = d.scale(1.0/len) }
+        if len >= remaining { break }
+        out.at = next.at
+        remaining -= len
+        if front {
+            if index+1 >= t.stops.len() { break }
+            index += 1
+        } else {
+            if index == 0 { break }
+            index -= 1
+        }
+    }
+    out.at = out.at.add(dir.scale(remaining))
+    out.heading = be.core.atan2(s.at.x-out.at.x,s.at.z-out.at.z)
+    out
+}
+
+/// Piecewise clock corrections for a booked route. Record only the
+/// boundaries of holds. Queries do not run steering or doors.
+@derive(Copy)
+pub struct Hold { pub start: f32, pub end: f32, pub elapsed: f32 }
+
+pub struct Schedule { pub holds: Vec<Hold> = [] }
+
+pub fn Schedule.record(mut q: Schedule, tick: u64, before: f32, after: f32) {
+    if before != after { return }
+    let n = q.holds.len()
+    let start = tick.to_f32()*DT
+    let end = (tick+1).to_f32()*DT
+    if n > 0 && q.holds[n-1].end == start { q.holds[n-1].end = end }
+    else { q.holds.push(Hold { start,end,elapsed: before }) }
+}
+
+pub fn Schedule.elapsed(q: Schedule, seconds: f32) -> f32 {
+    let lo: u64 = 0
+    let hi = q.holds.len()
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if q.holds[mid].start <= seconds { lo = mid+1 } else { hi = mid }
+    }
+    if lo == 0 { return seconds }
+    let hold = q.holds[lo-1]
+    hold.elapsed+be.core.max(0.0,seconds-hold.end)
+}

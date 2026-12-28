@@ -1,0 +1,188 @@
+namespace be.people
+
+priv const ROOM: str = "room a 0,0 20,0 20,10 0,10\n"
+
+test "a choice spends its walking time on the mesh and only eats within reach" {
+    let w = be.mind.World.new(3,ROOM,"act eat secs=60 fx=need:food:-0.8 pre=stock:1 uses=1\nkind stall acts=eat stock=5\njob clerk rank=1 hours=8-17\n")?
+    let t = w.add_thing("stall","stall",10.0,5.0,0.0)?
+    let i = w.add_person(be.mind.Spec { name: "a", job: be.mind.NONE, home: 0, work: 0, x: 2.0, y: 5.0, traits: [0.5,0.5,0.5,0.5,0.5], values: [0.5,0.5,0.5,0.5,0.5], skills: [0.0,0.0,0.0,0.0,0.0], speed: 1.4, phone: true }).to_u64()
+    w.needs[i*6+be.mind.FOOD] = 0.95
+    let _ = w.learn(i,be.mind.Fact { kind: be.mind.F_THING, source: be.mind.S_OWN, subj: t, from: be.mind.NONE, x: 10.0,y: 5.0,val: -1.0,when: w.tick,cert: 1.0,aux: w.things[0].kind,room: 0 })
+    let all = be.place.storeys(ROOM)?
+    let m = building(all)
+    let b = bank(all)
+    let s = People {}
+    let _ = s.add(trip([Stop { at: point(2.0,0.03,5.0), level: 0 }],FOOT,1.4,IDLE))
+    for k in 0..105 {
+        s.tick(m,mut b,mut w)
+        if k == 30 { assert w.phase[i] == be.mind.P_WALK && w.x[i] > 4.0 && w.x[i] < 7.0 }
+    }
+    assert w.phase[i] == be.mind.P_DO && w.x[i] > 9.5
+    let j = w.add_person(be.mind.Spec { name: "b", job: be.mind.NONE, home: 0, work: 0, x: 13.0,y: 5.0, traits: [0.5,0.5,0.5,0.5,0.5], values: [0.5,0.5,0.5,0.5,0.5], skills: [0.0,0.0,0.0,0.0,0.0], speed: 1.4, phone: true })
+    let _ = s.add(trip([Stop { at: point(14.0,0.03,5.0),level: 0 }],FOOT,1.4,IDLE))
+    s.sync(mut w)
+    w.fx[i] = 1.0
+    w.fy[i] = 0.0
+    w.grid_build()
+    w.sense(i)
+    assert w.find_fact(i,be.mind.F_PERSON,j) is .Some(f) && f.x == 14.0 && f.source == be.mind.S_SAW
+}
+
+test "sweeps catch a crossing between endpoints and a wall stops a bad command" {
+    assert conflict(point(1.0,0.0,0.0),point(-2.0,0.0,0.0),0.48)
+    assert !conflict(point(1.0,0.0,0.5),point(-2.0,0.0,0.0),0.48)
+    let m = building(be.place.storeys(ROOM)?)
+    assert !clear(m,Bank {},0,point(1.0,0.03,2.0),point(-1.5,0.0,0.0),FOOT)
+    assert pace(80,12.0,0.0,0.5) < pace(30,0.0,0.0,0.0)
+    assert pace(40,0.0,1.0,0.0) > pace(40,0.0,0.0,0.0)
+    let q = Line {}
+    assert q.join(4) == 0 && q.join(2) == 1 && q.join(4) == 0
+    q.leave(4)
+    assert q.join(2) == 0
+}
+
+test "free movement meets its timetable and settles onto a seat" {
+    let all = be.place.storeys(ROOM)?
+    let m = building(all)
+    let b = bank(all)
+    let s = People {}
+    let f = Frames {}
+    let start = point(2.0,0.03,4.0)
+    let end = point(15.0,0.03,4.0)
+    let t = trip([Stop { at: start, level: 0 },Stop { at: end, level: 0 }],FOOT,1.4,SIT)
+    let _ = s.add(t)
+    for i in 1..=130 {
+        s.step(m,mut b)
+        f.write(0,s.bodies[0],end,DT)
+        assert s.feet[0].sub(t.at(i.to_f32()*DT).at).length() < 0.001
+    }
+    assert f.activity[0] == SIT && f.data[26] > 0.99
+    assert t.at(14.0).at.sub(end).length() == 0.0
+}
+
+test "bed makes the hospital transfer with the actual leaves and interlocked car" {
+    provide { std.sys.Host } {
+        let all = be.place.storeys(aligned(std.sys.Fs.read_text("assets/world/hospital.txt")?)?)?
+        let m = building(all)
+        let b = bank(all)
+        let s = People {}
+        let a = m.tiles[0].cell(point(-6.0,0.0,20.0))
+        let z = m.tiles[6].cell(point(6.0,0.0,38.5))
+        assert m.route(a,z,BED,false).len() == 0
+        let path = m.route(a,z,BED,true)
+        assert path.len() > 2
+        let _ = s.add(trip(path,BED,1.1,IDLE))
+        let opened = false
+        let schedule = Schedule {}
+        for tick in 0..1800 {
+            let before = s.bodies[0].time
+            s.step(m,mut b)
+            let body = s.bodies[0]
+            schedule.record(tick,before,body.time)
+            for front in [false,true] {
+                let h = body.trip.handler(body.pose,front)
+                assert m.fit[m.tiles[h.level].cell(h.at)] >= FOOT
+            }
+            if body.time >= body.trip.duration {
+                assert schedule.holds.len() >= 4
+                assert body.trip.at(schedule.elapsed((tick+1).to_f32()*DT)).at.sub(body.pose.at).length() < 0.001
+                break
+            }
+            if b.doors[b.first[32]].now.open > 0.9 { opened = true }
+            assert s.bodies[0].stalled < 60.0
+        }
+        assert opened && b.cars[0].y == all[6].floor
+        assert s.feet[0].sub(m.position(z)).length() < 0.001
+    }
+}
+
+test "even a wide stair is excluded for both wheeled modes and has tread targets for feet" {
+    let m = Mesh {}
+    let box = be.place.Box2 { x0: 0.0,y0: 0.0,x1: 6.0,y1: 7.6 }
+    let a = m.tile(box,0.03).cell(point(3.0,0.0,0.8))
+    let b = m.tile(box,4.23).cell(point(3.0,0.0,0.8))
+    m.fit[a] = BED
+    m.fit[b] = BED
+    m.join(a,b,NONE,box)
+    assert m.route(a,b,BED,true).len() == 0
+    assert m.route(a,b,CHAIR,true).len() == 0
+    let path = m.route(a,b,FOOT,false)
+    assert path.len() >= 2*be.place.STEPS
+    assert path[2].action == STAIR && path[2].at.y < path[3].at.y
+}
+
+test "two oncoming walkers keep right and cannot exchange sides by tunnelling" {
+    let all = be.place.storeys(ROOM)?
+    let m = building(all)
+    let b = bank(all)
+    let s = People {}
+    let a = Stop { at: point(2.0,0.03,5.0),level: 0 }
+    let z = Stop { at: point(18.0,0.03,5.0),level: 0 }
+    let _ = s.add(trip([a,z],FOOT,1.4,IDLE))
+    let _ = s.add(trip([z,a],FOOT,1.4,IDLE))
+    let passed = false
+    for _ in 0..240 {
+        s.step(m,mut b)
+        assert s.feet[0].sub(s.feet[1]).length() >= 0.48
+        if !passed && s.feet[0].x > s.feet[1].x {
+            assert s.feet[0].z > s.feet[1].z
+            passed = true
+        }
+    }
+    assert passed && s.feet[0].x > 17.9
+}
+
+test "a local outdoor tile samples the pitch of a ramp and cuts out posts" {
+    let g = be.place.Grounds.parse("")?
+    let ramp = be.place.block(5.0,0.0,4.0,8.0,0.4,2.0,0.0,.Stone)
+    ramp.rise = 0.8
+    g.blocks.push(ramp)
+    g.blocks.push(be.place.block(3.0,0.0,7.0,0.5,1.2,0.5,0.0,.Stone))
+    let m = outside(g,be.place.Box2 { x0: 0.0,y0: 0.0,x1: 10.0,y1: 10.0 })
+    let t = m.tiles[0]
+    let a = t.cell(point(1.0,0.0,4.0))
+    let b = t.cell(point(8.0,0.0,4.0))
+    assert m.height[b]-m.height[a] > 0.65
+    assert m.route(a,b,CHAIR,true).len() > 2
+    assert m.fit[t.cell(point(3.0,0.0,7.0))] == 0
+}
+
+test "companions keep formation and lie down over time" {
+    let all = be.place.storeys(ROOM)?
+    let m = building(all)
+    let b = bank(all)
+    let s = People {}
+    let f = Frames {}
+    let a = Stop { at: point(1.0,0.03,5.0),level: 0 }
+    let z = Stop { at: point(6.0,0.03,5.0),level: 0 }
+    s.pair(trip([a,z],FOOT,1.4,LIE),5)
+    for _ in 0..80 {
+        s.step(m,mut b)
+        f.write(0,s.bodies[0],z.at,DT)
+        assert be.core.abs(s.feet[0].sub(s.feet[1]).length()-0.72) < 0.01
+    }
+    assert f.activity[0] == LIE && f.data[26] > 0.99 && s.feet[1].x > 5.9
+}
+
+test "a queue can catch its clock after bunching up at a closed double door" {
+    let all = be.place.storeys("room a 0,0 10,0 10,14 0,14 kind=lobby\nroom b 0,14 10,14 10,28 0,28 kind=street\ndoor front rooms=a,b hinge=3.5,14 width=3 heading=0\n")?
+    let m = building(all)
+    let b = bank(all)
+    let s = People {}
+    for j in 0..8 {
+        let z = 12.2-j.to_f32()*1.05
+        let a = Stop { at: point(5.0,0.03,z), level: 0 }
+        let gate = Stop { at: point(5.0,0.03,14.0), level: 0, action: DOOR,id: 0 }
+        let end = Stop { at: point(5.0,0.03,z+12.0), level: 0 }
+        let _ = s.add(trip([a,gate,end],if j == 3 { CHAIR } else { FOOT },1.72,IDLE))
+    }
+    for tick in 0..300 {
+        s.step(m,mut b)
+        if tick == 2 { assert s.feet[0].z < 14.0 }
+        for i in 1..8 {
+            let gap = s.feet[i].sub(s.feet[i-1]).length()
+            assert gap >= radius(s.bodies[i].trip.mode)+radius(s.bodies[i-1].trip.mode)
+        }
+    }
+    for a in s.bodies { assert a.time >= a.trip.duration }
+}

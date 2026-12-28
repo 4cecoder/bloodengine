@@ -1,0 +1,175 @@
+namespace be.people
+
+/// Breadth first over shared edges. Stop at a goal, or use NONE for a
+/// complete reachability field. A predecessor points back to the source.
+pub fn Mesh.flood(m: Mesh, start: u64, goal: u32, mode: u8, lifts: bool) -> Vec<u32> {
+    let prev = Vec.filled<u32>(m.fit.len(), NONE)
+    if m.fit[start] < mode { return prev }
+    let queue: Vec<u32> = [start.to_u32()]
+    prev[start] = start.to_u32()
+    let i: u64 = 0
+    let step: f32 = if mode == FOOT { be.place.STEP } else { 0.035 }
+    while i < queue.len() {
+        let here = queue[i]
+        i += 1
+        if here == goal { break }
+        let k = here.to_u64()
+        let w = m.tiles[m.level(k)].width
+        for next in [k+1,k+w,k-1,k-w] {
+            if prev[next] != NONE || m.fit[next] < mode || be.core.abs(m.height[next]-m.height[k]) > step { continue }
+            prev[next] = here
+            queue.push(next.to_u32())
+        }
+        if m.special[k] {
+            for link in m.links {
+                if link.from != k || prev[link.to] != NONE || m.fit[link.to] < mode { continue }
+                if link.car == NONE && mode != FOOT || link.car != NONE && !lifts { continue }
+                prev[link.to] = here
+                queue.push(link.to.to_u32())
+            }
+        }
+    }
+    prev
+}
+
+pub const WALK: u8 = 0
+pub const DOOR: u8 = 1
+pub const RIDE: u8 = 2
+pub const STAIR: u8 = 3
+
+@derive(Copy)
+pub struct Stop {
+    pub at: be.core.Vec3
+    pub level: u64
+    pub action: u8 = WALK
+    pub id: u32 = NONE
+}
+
+@derive(Copy)
+priv struct Portal { left: be.core.Vec3, right: be.core.Vec3 }
+
+priv fn area(a: be.core.Vec3, b: be.core.Vec3, c: be.core.Vec3) -> f32 {
+    (b.x-a.x)*(c.z-a.z) - (b.z-a.z)*(c.x-a.x)
+}
+
+priv fn same(a: be.core.Vec3,b: be.core.Vec3) -> bool { a.x == b.x && a.z == b.z }
+
+/// Lee and Preparata's simple-polygon funnel. The plan's z grows
+/// southward, so a positive signed area turns to the right.
+priv fn pull(mut path: Vec<Stop>, mut edges: Vec<Portal>, end: Stop) {
+    edges.push(Portal { left: end.at, right: end.at })
+    let apex = path[path.len()-1].at
+    let left = apex
+    let right = apex
+    let li: u64 = 0
+    let ri: u64 = 0
+    let i: u64 = 0
+    while i < edges.len() {
+        let e = edges[i]
+        if area(apex,right,e.right) <= 0.0 {
+            if same(apex,right) || area(apex,left,e.right) > 0.0 {
+                right = e.right
+                ri = i
+            } else {
+                path.push(Stop { at: left, level: end.level })
+                apex = left
+                right = apex
+                i = li + 1
+                continue
+            }
+        }
+        if area(apex,left,e.left) >= 0.0 {
+            if same(apex,left) || area(apex,right,e.left) < 0.0 {
+                left = e.left
+                li = i
+            } else {
+                path.push(Stop { at: right, level: end.level })
+                apex = right
+                left = apex
+                i = ri + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    if same(path[path.len()-1].at,end.at) { path[path.len()-1] = end } else { path.push(end) }
+    edges.clear()
+}
+
+priv fn flights(mut path: Vec<Stop>, a: Stop, b: Stop, box: be.place.Box2) {
+    let up = b.at.y > a.at.y
+    let low = if up { a } else { b }
+    let high = if up { b } else { a }
+    let stair = be.place.flights(box, low.at.y-0.03, high.at.y-low.at.y)
+    let steps: Vec<be.core.Vec3> = []
+    for side in 0..2 {
+        let x = box.x0 + (box.x1-box.x0) * (0.25+0.5*side.to_f32())
+        let y = if side == 0 { low.at.y } else { high.at.y }
+        if side == 0 { steps.push(point(x,y,box.y0+0.8)) }
+        else { steps.push(point(x,(low.at.y+high.at.y)*0.5-0.03,box.y1-0.8)) }
+        for j in 0..be.place.STEPS {
+            let tread = stair[j*4+side]
+            steps.push(point(tread.at.x,tread.at.y+tread.size.y,tread.at.z))
+        }
+        if side == 0 { steps.push(point(x,(low.at.y+high.at.y)*0.5-0.03,box.y1-0.8)) }
+        else { steps.push(point(x,y,box.y0+0.8)) }
+    }
+    for i in 0..steps.len() {
+        let k = if up { i } else { steps.len()-1-i }
+        path.push(Stop { at: steps[k], level: a.level, action: STAIR })
+    }
+    path.push(Stop { at: b.at, level: b.level, action: STAIR })
+}
+
+/// Pull a corridor back out of a reusable field. Force a knot at each
+/// door and landing so string pulling cannot remove an interaction.
+pub fn Mesh.path(m: Mesh, prev: [u32], goal: u64) -> Vec<Stop> {
+    if prev[goal] == NONE { return [] }
+    let cells: Vec<u64> = [goal]
+    let k = goal
+    while prev[k].to_u64() != k {
+        k = prev[k].to_u64()
+        cells.push(k)
+    }
+    let path: Vec<Stop> = [Stop { at: m.position(k), level: m.level(k) }]
+    let edges: Vec<Portal> = []
+    let i = cells.len()-1
+    while i > 0 {
+        let a = cells[i]
+        i -= 1
+        let b = cells[i]
+        let p = m.position(a)
+        let q = m.position(b)
+        let level = m.level(b)
+        if m.level(a) != level {
+            let from = Stop { at: p, level: m.level(a) }
+            if edges.len() > 0 { pull(mut path,mut edges,from) }
+            for link in m.links {
+                if link.from != a || link.to != b { continue }
+                if link.car == NONE { flights(mut path,from,Stop { at: q, level },link.stairs) }
+                else {
+                    let last = path.len()-1
+                    if path[last].action == RIDE && path[last].id == link.car { path[last] = Stop { at: q, level, action: RIDE, id: link.car } }
+                    else { path.push(Stop { at: q, level, action: RIDE, id: link.car }) }
+                }
+                break
+            }
+            continue
+        }
+        let mid = p.add(q).scale(0.5)
+        let half = point(q.z-p.z,0.0,p.x-q.x).scale(0.48)
+        edges.push(Portal { left: mid.add(half), right: mid.sub(half) })
+        if m.gate[b] != NONE && m.gate[b] != m.gate[a] {
+            pull(mut path,mut edges,Stop { at: q, level, action: DOOR, id: m.gate[b] })
+        } else if be.core.abs(p.y-q.y) > 0.01 {
+            pull(mut path,mut edges,Stop { at: q, level })
+        }
+    }
+    if edges.len() > 0 { pull(mut path,mut edges,Stop { at: m.position(goal), level: m.level(goal) }) }
+    path
+}
+
+pub fn Mesh.route(m: Mesh, start: u64, goal: u64, mode: u8, lifts: bool) -> Vec<Stop> {
+    let prev = m.flood(start,goal.to_u32(),mode,lifts)
+    m.path(prev,goal)
+}
