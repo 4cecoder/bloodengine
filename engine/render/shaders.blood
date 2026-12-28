@@ -623,14 +623,18 @@ void paint(int id, float3 p, float3 world, float far, thread float3& base, threa
 """
 
 /// All of it: light and sky, then the patterns of surfaces, then lacquer, then what draws with all of it.
-pub const MSL: str = "$LIGHT_MSL$SURFACE_MSL$PAINT_MSL$DRAW_MSL"
+pub const MSL: str = "$LIGHT_MSL$SURFACE_MSL$PAINT_MSL$FACADE_MSL$DRAW_MSL"
 
 const DRAW_MSL: str = """
 fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant Material& m [[buffer(1)]],
                         depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]], texture2d<float> heaven [[texture(3)]],
                         texture2d<float> past [[texture(4)]], depth2d<float> hdepth [[texture(5)]], texture2d<float> cube [[texture(6)]], texture2d<float> lies [[texture(7)]],
                         texture2d<float> sand_dry [[texture(9)]], texture2d<float> sand_dry_n [[texture(10)]], texture2d<float> sand_damp [[texture(11)]],
-                        texture2d<float> sand_damp_n [[texture(12)]], texture2d<float> sand_far [[texture(13)]]) {
+                        texture2d<float> sand_damp_n [[texture(12)]], texture2d<float> sand_far [[texture(13)]],
+                        texture2d<float> wl_plaster [[texture(14)]], texture2d<float> wl_plaster_n [[texture(15)]], texture2d<float> wl_concrete [[texture(16)]],
+                        texture2d<float> wl_tile [[texture(17)]], texture2d<float> wl_tile_n [[texture(18)]], texture2d<float> wl_roof [[texture(19)]], texture2d<float> wl_roof_n [[texture(20)]]) {
+    FacadeMaps fm = { wl_plaster, wl_plaster_n, wl_concrete, wl_tile, wl_tile_n, wl_roof, wl_roof_n };
+    float3 emit = float3(0.0);
     SandMaps sm = { sand_dry, sand_dry_n, sand_damp, sand_damp_n, sand_far };
     float3 base = m.base.rgb, n = in.n;
     float rough = m.pbr.x;
@@ -660,10 +664,24 @@ fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], c
         // The city from afar: two levels cross over by a dither, and the plainer one's normals are twice as long to tell it.
         bool distant = dot(in.ln, in.ln) > 3.0;
         float3 ln = distant ? 0.5 * in.ln : in.ln;
-        dress(30, in.local, ln, in.world, base, rough, n, lk.tangent);
+        float xs = (length(ln) - 1.0) * 128.0;
+        int S = int(floor(xs + 0.0004));
+        float fx = xs - float(S);
+        float3 un = normalize(ln);
+        bool photos = fm.plaster.get_width() > 4;
+        if (photos && xs < 47.999 && fx > 0.0015 && abs(un.y) < 0.3) {
+            int code = int(floor((fx - 0.002) / 0.996 * 1024.0));
+            facade(S, clamp(code, 0, 1023), in.world, ln, normalize(f.cam.xyz - in.world), far, f.params.x, fm, f, base, rough, n, lk, emit);
+            // The soft shade is grainy on a long flat wall seen aslant: the wall has its own dirt in its corners.
+            ao = mix(ao, 1.0, 0.6);
+        } else {
+            dress(30, in.local, ln, in.world, base, rough, n, lk.tangent);
+            if (photos && xs >= 47.999 && S >= 54 && S < 80) trim_look(S - 48, in.world, ln, far, f.params.x, fm, f, base, rough, n, lk, emit);
+            if (photos && xs < 47.999 && un.y > 0.45 && (S / 8 == 1 || S / 8 == 5)) roof_tiles(in.world, ln, far, float(S % 8) / 7.0, fm, base, rough, n);
+        }
         float threshold = fract(52.982 * fract(dot(floor(in.clip.xy), float2(0.06711056, 0.00583715))));
         if (distant ? threshold < m.base.x : threshold >= m.base.x) discard_fragment();
-        if (dot(ln, ln) > 1.88 && threshold >= 1.0 - smoothstep(125.0, 165.0, far)) discard_fragment();
+        if ((length(ln) - 1.0) * 128.0 >= 47.999 && threshold >= 1.0 - smoothstep(125.0, 165.0, far)) discard_fragment();
     }
     else if (kind >= 25) paint(kind, in.local, in.world, length(f.cam.xyz - in.world), base, rough, n, lk);
     else dress(kind, in.local, in.ln, in.world, base, rough, n, lk.tangent);
@@ -671,6 +689,7 @@ fragment float4 fs_main(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], c
     if (kind == 11 && m.pbr.y > 0.5) lk.aniso = 0.7;
     Maps mp = { past, hdepth, cube, heaven };
     float3 c = shade(in.world, n, base, rough, m.pbr.y, ao, f, map, in.clip.xy, mp, lk);
+    c += emit;
     c = fog(c, in.world, f, heaven);
     if (f.refl.y > 0.5) return float4(c, 1.0);
     return float4(finish(c, in.clip.xy, f), 1.0);

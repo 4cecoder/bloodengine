@@ -11,3 +11,7 @@ Real surfaces and plants, made into engine files by `tools/scan`. Only sources w
 | pachira_aquatica_01_{c,d}.plant, pachira_aquatica_01_*.pic | Poly Haven, "Pachira Aquatica 01" (glTF and its pictures, 1k), made with tools/scan/plant.py and picture.py | CC0 |
 | shrub_02_{a,d}.plant, shrub_02_*.pic | Poly Haven, "Shrub 02" (glTF and its pictures, 1k), made with tools/scan/plant.py and picture.py | CC0 |
 | hair.bpic | Drawn by `tools/scan/hair_atlas.py` (our own script, no outside pictures): eight tiles of strands, alpha, strand number, height in the lock and direction | Ours, MIT like the rest of the engine |
+| facade_plaster.pic, facade_plaster_n.pic | Poly Haven, "Plastered Wall 02" (Diffuse and nor_gl, 1k), made with tools/scan/picture.py at 512; sampled at 3.4 m and tinted by the shader's paints | CC0 |
+| facade_concrete.pic | Poly Haven, "White Stucco 02" (Diffuse, 1k), 512; concrete walls, plinths, steps | CC0 |
+| facade_tile.pic, facade_tile_n.pic | Poly Haven, "Rectangular Facade Tiles" (Diffuse and nor_gl, 1k), 512; small ceramic tiles of tower walls, 2 m | CC0 |
+| facade_roof.pic, facade_roof_n.pic | Poly Haven, "Clay Roof Tiles 03" (Diffuse and nor_gl, 1k), 512; clay roofs, 2.6 m | CC0 |
