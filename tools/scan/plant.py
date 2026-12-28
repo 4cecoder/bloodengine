@@ -64,8 +64,9 @@ def hash01(i,salt):
     x=(i*2654435761+salt*40503)&0xFFFFFFFF;x^=x>>15;x=(x*2246822519)&0xFFFFFFFF;x^=x>>13
     return (x&0xFFFFFF)/16777216.0
 
-def leaf_mesh(P,pts,T,centre,grow,rows,tris,phase):
-    """One leaf as a 2 by 3 grid (tip and base; edge, midrib, edge) over its own shape. Appends vertex rows and triangles."""
+def leaf_mesh(P,pts,T,centre,grow,rows,tris,phase,anchor=0.0):
+    """One leaf as a 2 by 3 grid (tip and base; edge, midrib, edge) over its own shape. Appends vertex rows and triangles.
+    `anchor` (-0.5 or 0.5, or 0) is the end that sits on the twig: the leaf grows from there, so that it stays joined. Returns that point."""
     p=P[pts];c,f=frame(p);loc=(p-c)@f.T
     s,t,z=loc[:,0],loc[:,1],loc[:,2]
     ls=s.max()-s.min()+1e-9;lt=t.max()-t.min()+1e-9
@@ -79,7 +80,7 @@ def leaf_mesh(P,pts,T,centre,grow,rows,tris,phase):
     for si in (-0.5,0.5):
         for ti in (-1.0,0.0,1.0):
             zz=co[0]+co[1]*si+co[2]*si*si+co[3]*abs(ti)+co[4]*ti
-            lp=np.array([sm+si*ls*grow,tm+ti*lt/2*grow,zz*grow])
+            lp=np.array([sm+anchor*ls+(si-anchor)*ls*grow,tm+ti*lt/2*grow,zz*grow])
             w=lp@f+c
             ps=sm+si*ls;pt=tm+ti*lt/2
             dzds=co[1]+2*co[2]*si;dzdt=co[3]*np.sign(ti)+co[4]
@@ -89,23 +90,31 @@ def leaf_mesh(P,pts,T,centre,grow,rows,tris,phase):
     for q in range(2):
         a=base+q;b=a+1;cc=a+3;d=cc+1
         tris+=[[a,b,d],[a,d,cc]]
+    return c+f[0]*(sm+anchor*ls)+f[1]*tm
 
 def twig_mesh(P,pts,rows,tris,phase):
+    """A four sided tube along the twig's axis, a station every 20 cm or so that follows the bend of a long limb, with the taper it had."""
     p=P[pts];c,f=frame(p);ax=f[0]
     if ax[1]<0: ax=-ax
     proj=(p-c)@ax;lo,hi=proj.min(),proj.max();L=hi-lo+1e-9
-    def radius(sel):
-        q=p[sel]-c;perp=q-np.outer(q@ax,ax);return max(np.linalg.norm(perp,axis=1).mean()*0.95,0.0015)
-    r0=radius(proj<lo+0.3*L);r1=radius(proj>hi-0.3*L)
+    n=max(1,int(round(L/0.2)))+1
+    ds=np.linspace(lo,hi,n)
     e1=f[1];e2=np.cross(ax,e1)
+    q=p-c;perp=q-np.outer(proj,ax)
     base=len(rows)
-    for k,(d,r) in enumerate(((lo,r0),(hi,r1))):
+    half=max(L/(n-1),0.02)*0.75
+    for k,d in enumerate(ds):
+        sel=np.abs(proj-d)<=half
+        if sel.sum()<3: sel=np.argsort(np.abs(proj-d))[:3]
+        mid=c+ax*d+perp[sel].mean(0)
+        r=max(np.linalg.norm(perp[sel]-perp[sel].mean(0),axis=1).mean()*0.95,0.0015)
         for i in range(4):
             a=i/4*2*np.pi;dirn=np.cos(a)*e1+np.sin(a)*e2
-            rows.append((c+ax*d+dirn*r,dirn,i/4*0.12,d/0.30,phase))
-    for i in range(4):
-        j=(i+1)%4;a,b,cc,d=base+i,base+j,base+4+i,base+4+j
-        tris+=[[a,b,d],[a,d,cc]]
+            rows.append((mid+dirn*r,dirn,i/4*0.12,d/0.30,phase))
+    for k in range(n-1):
+        for i in range(4):
+            j=(i+1)%4;a,b,cc,d=base+4*k+i,base+4*k+j,base+4*k+4+i,base+4*k+4+j
+            tris+=[[a,b,d],[a,d,cc]]
 
 def trunk_mesh(P,N,T,I,cell,uvcell):
     """Clusters on a grid: positions by 3D cell only, picture coordinates by cell and picture cell."""
@@ -139,10 +148,10 @@ def trunk_mesh(P,N,T,I,cell,uvcell):
 
 SINK=0.16   # metres of the scan that go under the ground, so that the foot always meets it, slopes too
 LEVELS=[  # twig share, leaves wanted, leaf growth, trunk cell. Leaves times growth squared stay about the same, so the crown keeps its mass
-    (0.12,11000,3.0,0.045),
-    (0.03,3500,5.3,0.12),
-    (0.0,900,10.5,0.28),
-    (0.0,230,21.0,0.45),
+    (0.12,11000,3.0,0.028),
+    (0.03,3500,5.3,0.07),
+    (0.0,900,9.5,0.15),
+    (0.0,230,19.0,0.45),
 ]
 
 def load_meshes(path,ids):
@@ -198,11 +207,12 @@ def build(path,scale):
     # prim order in the scan: trunk, leaves, twigs
     leaf_pts=split(lp,ln,lt,li);twig_pts=split(bp,bn,bt,bi)
     lcent=np.array([lp[x].mean(0) for x in leaf_pts])
-    # Short thin twigs only: the long thick ones read as bare sticks (and their leaves are there anyway).
-    twig_ok=[]
+    # Short thin twigs are picked by share; the limbs that carry them are kept whole wherever a kept twig or leaf is near, so that none hangs in the air.
+    twig_ok=[];limb=[]
     for pts in twig_pts:
-        p=bp[pts];c,f=frame(p);proj=(p-c)@f[0];q=p-c;perp=q-np.outer(q@f[0],f[0])
-        twig_ok.append(proj.max()-proj.min()<0.22 and np.linalg.norm(perp,axis=1).mean()<0.006)
+        p=bp[pts];c,f=frame(p);proj=(p-c)@f[0];q=p-c;perp=q-np.outer(proj,f[0])
+        short=proj.max()-proj.min()<0.22 and np.linalg.norm(perp,axis=1).mean()<0.006
+        twig_ok.append(short);limb.append(False)  # whole limbs as tubes came out as bare straight sticks
     top=max(tp[:,1].max(),lp[:,1].max())
     allp=np.vstack([lp[::40]]);centre=np.array([allp[:,0].mean(),np.median(allp[:,1]),allp[:,2].mean()])
     radius=np.linalg.norm((allp-centre)*np.array([1,1.4,1]),axis=1).max()
@@ -222,16 +232,26 @@ def build(path,scale):
         rows=[];tris=[]
         for i in cand:
             first=len(rows)
-            leaf_mesh(lp,leaf_pts[i],lt,centre,grow,rows,tris,hash01(i,3))
-            # The scan's crown is open and lopsided. Half of the leaves are turned about the trunk's line by a random angle, which
-            # fills the gaps without adding any: same count, same size, an even crown.
-            if hash01(i,17)<0.5:
-                a=(hash01(i,19)-0.5)*3.0;ca,sa=np.cos(a),np.sin(a)
-                def turn(v):
-                    x,z=v[0]-centre[0],v[2]-centre[2]
-                    return np.array([centre[0]+ca*x-sa*z,v[1],centre[2]+sa*x+ca*z])
+            # The end of the leaf that is nearer to wood (a twig, else the crown's middle) is its stalk: it grows from there.
+            p=lp[leaf_pts[i]];c,f=frame(p);ls=(((p-c)@f[0]).max()-((p-c)@f[0]).min())
+            ends=[c+f[0]*ls*0.5,c-f[0]*ls*0.5]
+            def wood(e):
+                q=np.floor(e/0.04).astype(np.int64)
+                return any((q[0]+a,q[1]+b,q[2]+d) in near for a in (-1,0,1) for b in (-1,0,1) for d in (-1,0,1))
+            hit=[wood(e) for e in ends]
+            if hit[0]!=hit[1]: anchor=0.5 if hit[0] else -0.5
+            else: anchor=0.5 if np.linalg.norm(ends[0]-centre)<np.linalg.norm(ends[1]-centre) else -0.5
+            pivot=leaf_mesh(lp,leaf_pts[i],lt,centre,grow,rows,tris,hash01(i,3),anchor)
+            # The scan's crown is open and lopsided. Half of the leaves are turned about their own stalk by a random angle, which
+            # fills the gaps without adding any and without leaving the twig.
+            if hash01(i,17)<0.6:
+                a=(hash01(i,19)-0.5)*5.0;ca,sa=np.cos(a),np.sin(a)
+                def turn(v,o):
+                    x,z=v[0]-o[0],v[2]-o[2]
+                    return np.array([o[0]+ca*x-sa*z,v[1],o[2]+sa*x+ca*z])
                 for k in range(first,len(rows)):
-                    w,nw,u,vv,ph=rows[k];rows[k]=(turn(w),turn(nw+centre)-centre,u,vv,ph)
+                    w,nw,u,vv,ph=rows[k];rows[k]=(turn(w,pivot),turn(nw+pivot,pivot)-pivot,u,vv,ph)
+
         groups.append(('leaf',rows,tris))
         rows=[];tris=[]
         have=set()
@@ -240,7 +260,14 @@ def build(path,scale):
             for a in (-1,0,1):
                 for b in (-1,0,1):
                     for d in (-1,0,1): have.add((q[0]+a,q[1]+b,q[2]+d))
-        if ft>0: kept=[i for i in kept if any(tuple(np.floor(bp[twig_pts[i]][::8]/0.05).astype(np.int64)) in have for _ in (0,))] if False else [i for i in kept if any(tuple(q) in have for q in np.floor(bp[twig_pts[i]][::8]/0.05).astype(np.int64))]
+        if ft>0:
+            kept=[i for i in kept if any(tuple(q) in have for q in np.floor(bp[twig_pts[i]][::8]/0.05).astype(np.int64))]
+            for i in kept:
+                for q in np.floor(bp[twig_pts[i]][::3]/0.05).astype(np.int64):
+                    for a in (-1,0,1):
+                        for b in (-1,0,1):
+                            for d in (-1,0,1): have.add((q[0]+a,q[1]+b,q[2]+d))
+            kept+=[i for i in range(len(twig_pts)) if limb[i] and any(tuple(q) in have for q in np.floor(bp[twig_pts[i]][::8]/0.05).astype(np.int64))]
         for i in kept: twig_mesh(bp,twig_pts[i],rows,tris,hash01(i,5))
         groups.append(('twig',rows,tris))
         pos,nor,uv,idx=trunk_mesh(tp,tn,tt,ti,cell,1/48)
