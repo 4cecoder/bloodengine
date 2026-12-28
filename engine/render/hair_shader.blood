@@ -59,6 +59,8 @@ Lobes hair_lobes(float3 t, float3 l, float3 v, float3 col, float beta, float shi
 }
 
 // Whether a strand (cell `i` of card `id`) lies at `x` across its cell, as 0 to 1, with a width of its own.
+constexpr sampler hair_s(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(4));
+
 float strand_edge(float x, float i, float id) {
     float w = 0.52 + 0.4 * hash21(float2(i, id + 3.1));
     float d = abs(fract(x) - 0.5) * 2.0;
@@ -66,7 +68,7 @@ float strand_edge(float x, float i, float id) {
 }
 
 fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant HairMat& m [[buffer(1)]],
-                         depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]], texture2d<float> heaven [[texture(3)]]) {
+                         depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]], texture2d<float> heaven [[texture(3)]], texture2d<float> hair_atlas [[texture(1)]]) {
     float kind = in.info.w, id = in.info.x, across = in.info.y, depth = in.info.z, along = in.along;
     float wid = in.size.x, span = max(in.size.y, 0.01);
     float shine = m.look.x, grey = m.look.y, curl = m.look.z, seed = m.look.w;
@@ -77,32 +79,32 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
     float cov = 1.0, strand = id, cell = 0.0, edge = 0.5;
     float ago = along;
     if (kind < 0.5) {
-        // Three scales: the card is a lock; across it, clumps a few millimetres wide with gaps between; within a clump, strands, whose
-        // detail fades out as it gets smaller than a pixel.
-        float u = across * 0.5 + 0.5;
-        float n = clamp(wid / 0.0019, 3.0, 36.0);
-        float x = u * n + hash21(float2(id, 17.0)) * 40.0;
-        // Coils and waves: each strand weaves across the card as it runs along it.
-        x += curl * 2.2 * sin(along * span / 0.007 * 6.2831853 * (0.5 + 0.5 * hash21(float2(id, 5.0))) + hash21(float2(id, 9.0)) * 6.28);
-        cell = floor(x);
-        float nc = max(2.0, wid / (0.0075 + 0.010 * curl));
-        float xc = u * nc + hash21(float2(id, 23.0)) * 30.0;
-        float cc = floor(xc), fc = fract(xc);
-        float clen = 0.78 + 0.22 * hash21(float2(cc, id + 11.0));
-        float gap = smoothstep(0.0, 0.22, fc) * smoothstep(1.0, 0.78, fc);
-        float clump = mix(0.30 + 0.70 * gap, 0.9, smoothstep(0.25, 0.7, fwidth(xc)));
-        float len = clen * (0.92 + 0.08 * hash21(float2(cell, id)));
-        float seen = fwidth(x);
-        float pat = strand_edge(x, cell, id);
-        float strands = mix(0.74 + 0.26 * pat, 0.9, smoothstep(0.12, 0.5, seen));
-        float tipcut = 1.0 - smoothstep(len - 0.2, len, along);
-        cov = clump * strands * tipcut;
-        // The card's two edges are ragged, and a coil's whole outline breaks up into a soft cloud.
-        cov *= 1.0 - smoothstep(0.80, 1.0, abs(across)) * (0.5 + 0.4 * curl);
-        cov *= smoothstep(0.0, 0.10, along);
-        if (curl > 0.5) cov *= 0.40 + 0.60 * smoothstep(0.25, 0.75, noise2(in.local.xy * 150.0 + in.local.z * 110.0 + id * 0.37));
-        strand = cell * 1.37 + id * 7.1;
-        ago = along / max(len, 0.3);
+        // A card is a picture of a lock of hair (the atlas, drawn by tools/scan/hair_atlas.py): thousands of strands, dense at the root and
+        // thinning to the tip, so that the picture's own smaller sizes fade the strands out as they get under a pixel. Eight locks sit in
+        // the atlas; curlier hair and shorter cards pick their own, and each card a different place along the picture's width.
+        float pick = hash21(float2(id, 31.0));
+        float tile;
+        if (span < 0.10) tile = pick < 0.5 ? 4.0 : 7.0;
+        else if (curl > 0.6) tile = pick < 0.7 ? 3.0 : 2.0;
+        else if (curl > 0.2) tile = pick < 0.5 ? 2.0 : 1.0;
+        else tile = pick < 0.34 ? 0.0 : (pick < 0.67 ? 1.0 : 6.0);
+        // Across, the picture repeats every 5 cm (3 cm for coils), so that its strands keep their size on wide and narrow cards.
+        float rep = max(wid / (0.05 - 0.02 * saturate(curl * 1.5)), 0.4);
+        float xr = fract((across * 0.5 + 0.5) * rep + hash21(float2(id, 7.0)));
+        float px = 8.0 + xr * 112.0;
+        float py = 8.0 + saturate(along) * 368.0;
+        float2 uv = float2((fmod(tile, 4.0) * 128.0 + px) / 512.0, (floor(tile / 4.0) * 384.0 + py) / 768.0);
+        float4 a = hair_atlas.sample(hair_s, uv);
+        cov = a.a;
+        // A few card edges are cut soft so that the stack of cards does not show its seams, and the root is lost in the scalp's paint.
+        cov *= 1.0 - smoothstep(0.88, 1.0, abs(across)) * 0.8;
+        cov *= smoothstep(0.0, 0.12, along);
+        strand = floor(a.r * 255.0) * 1.37 + id * 7.1;
+        cell = a.r * 255.0;
+        ago = along;
+        depth = mix(depth, a.g, 0.6);
+        // A coil's whole outline breaks up into a soft cloud.
+        if (curl > 0.5) cov *= 0.55 + 0.45 * smoothstep(0.25, 0.75, noise2(in.local.xy * 150.0 + in.local.z * 110.0 + id * 0.37));
     } else if (kind < 1.5) {
         // The shell under the hair, painted in its colour: it ends at a soft hairline of single strands, and `depth` says how much paint.
         float k = noise2(in.local.xy * 230.0 + in.local.z * 170.0) * 0.6 + noise2(in.local.xz * 520.0) * 0.4;
