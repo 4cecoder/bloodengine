@@ -1,0 +1,115 @@
+/// Cloth in Metal Shading Language, after `PAINT_MSL`: a weave drawn from scans, soft light with fuzz at the edges, dye that
+/// has been washed, and the making of it: hems with a fold and a row of stitches, seams, ribbed collars and waistbands.
+/// Original code; the weave pictures are CC0 scans (see assets/scans/README.md).
+namespace be.render
+
+pub const CLOTH_MSL: str = """
+constexpr sampler weave_s(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(4));
+
+// Per weave: metres a picture covers, roughness, how much of the scan's relief shows, how much fuzz stands at the edges.
+constant float FABRIC_TILE[6]  = {0.42, 0.40, 0.40, 0.40, 0.40, 0.45};
+constant float FABRIC_ROUGH[6] = {0.94, 0.93, 0.90, 0.88, 0.82, 0.95};
+constant float FABRIC_BUMP[6]  = {1.1, 1.3, 1.1, 1.0, 0.6, 1.2};
+constant float FABRIC_FUZZ[6]  = {0.55, 0.30, 0.30, 0.65, 0.18, 0.65};
+
+float luma3(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+// A line `width` metres across at distance `at` from something, softened by what a pixel covers.
+float stripe(float d, float at, float width, float foot) {
+    float s = max(foot * 0.7, 0.00012);
+    return smoothstep(width * 0.5 + s, width * 0.5 - s * 0.5, abs(d - at));
+}
+
+// tag: metres to the nearest hem, to the nearest seam, to the nearest edge of an opening (collar, waistband), and a spare.
+// tag2: the cut (1 top, 2 trousers, 3 coat), where the neck or waist ring is in z, a spare, a spare.
+void cloth(float4 mat_base, float4 mat_pbr, float3 p, float3 ln, float4 tag, float4 tag2, float3 world,
+           thread float3& base, thread float& rough, thread float3& n, thread Look& lk, texture2d<float> weave) {
+    int fab = clamp(int(floor(mat_pbr.w)), 0, 5);
+    float wear = fract(mat_pbr.w);
+    n = normalize(n);
+    float3 a = normalize(ln);
+    float3 w = pow(abs(a), float3(4.0)); w /= (w.x + w.y + w.z);
+    float tile = FABRIC_TILE[fab];
+    const float2 span = float2(1.0 / 3.0, 0.5);
+    float2 origin = float2(float(fab % 3) / 3.0, float(fab / 3) / 2.0);
+    float3 sx = dfdx(world), sy = dfdy(world);
+    float foot = max(length(sx), length(sy));
+    float lum = 0.0, cav = 0.0;
+    float3 slope = float3(0.0);
+    float bump_k = FABRIC_BUMP[fab] * (1.0 - smoothstep(0.004, 0.02, foot / tile * 0.0 + foot));
+    for (int k = 0; k < 3; k++) {
+        if (w[k] < 0.03) continue;
+        float2 uv = (k == 0 ? p.zy : (k == 1 ? p.xz : p.xy)) / tile;
+        float2 ux = dfdx(uv), uy = dfdy(uv);
+        float4 t = weave.sample(weave_s, origin + fract(uv) * span, gradient2d(ux * span, uy * span));
+        lum += w[k] * t.r * 2.0; cav += w[k] * t.a;
+        float2 g = (t.gb * 2.0 - 1.0) * bump_k;
+        float det = ux.x * uy.y - uy.x * ux.y;
+        if (abs(det) < 1e-12) continue;
+        float3 Tu = normalize((sx * uy.y - sy * ux.y) / det), Tv = normalize((sx * uy.x * -1.0 + sy * ux.x) / det);
+        slope += w[k] * (Tu * g.x - Tv * g.y);
+    }
+    slope -= n * dot(slope, n);
+    float3 nw = normalize(n + slope * 0.9);
+    // Dye, with a pattern printed or woven on it: the design is 4096 times its kind (1 vertical bands, 2 hoops, 3 dots, 4 leaves, 5 a team's
+    // wide bars) and a second colour in four bits each. Patterns are worked out in metres on the cloth's own cut, so they go with it.
+    float3 dye = base;
+    int design = int(mat_base.w + 0.5);
+    if (design >= 4096 && tag.w > 0.5 && tag.w < 1.5) {
+        int kind = design >> 12;
+        float3 accent = pow(float3(float((design >> 8) & 15), float((design >> 4) & 15), float(design & 15)) / 15.0, float3(2.2));
+        int major = w.x > w.z ? 0 : 2;
+        float2 q = major == 0 ? p.zy : p.xy;
+        bool trunk = tag2.z > 0.5;
+        float on = 0.0;
+        float fw = max(foot, 0.0005);
+        if (kind == 1) on = fract(p.x / 0.022) < 0.5 ? 1.0 : 0.0;
+        else if (kind == 2 && trunk) on = fract(p.y / 0.046) < 0.5 ? 1.0 : 0.0;
+        else if (kind == 3 || kind == 4) {
+            float2 g = q / 0.05;
+            float odd = fmod(floor(g.x), 2.0);
+            float2 cell = float2(floor(g.x), floor(g.y + 0.5 * odd));
+            float2 c = float2(fract(g.x) - 0.5, fract(g.y + 0.5 * odd) - 0.5);
+            float a = hash21(cell) * 6.2831853;
+            float2 r = float2(c.x * cos(a) + c.y * sin(a), -c.x * sin(a) + c.y * cos(a));
+            float d = kind == 3 ? length(c) / 0.2 : length(r / float2(0.42, 0.17));
+            on = (1.0 - smoothstep(0.9, 1.0, d)) * step(0.35, hash21(cell + 7.0));
+        }
+        else if (kind == 5 && trunk) on = fract(p.x * 7.4 + 0.5) < 0.31 ? 1.0 : 0.0;
+        dye = mix(dye, accent, on * shows(0.02, foot));
+        dye = mix(dye, mix(dye, accent, 0.5), on * (1.0 - shows(0.02, foot)));
+    }
+    float lump = noise2(p.xy * 9.0 + p.z * 4.0) * 0.6 + noise2(p.xz * 3.1 + 11.0) * 0.4;
+    float f = wear * (0.55 + 0.45 * saturate(lum - 0.7)) * (0.7 + 0.6 * lump);
+    float3 faded = mix(float3(luma3(dye)), dye, 1.0 - 0.55 * f) * (1.0 + 0.55 * f) + 0.05 * f;
+    // Mottled by wear at a few centimetres, and lighter where it has been rubbed: along hems and seams.
+    float rub = wear * (1.0 - smoothstep(0.0, 0.03, min(tag.x, tag.y)));
+    faded = mix(faded, faded * 1.28 + 0.05, rub * (0.5 + 0.5 * lump));
+    base = faded * mix(1.0, lum, 0.9) * mix(1.0, cav / 0.88, 0.5) * (0.92 + 0.16 * lump + 0.08 * wear * (noise2(p.xy * 38.0 + p.z * 21.0) - 0.5));
+    rough = FABRIC_ROUGH[fab];
+    // Making: a fold at the hem with a row of stitches above it, flat seams, ribbed bands.
+    float hem = tag.x, seam = tag.y, band = tag.z;
+    float h = 0.0;
+    float edge = 1.0 - smoothstep(0.0, 0.004, hem);
+    float fold = smoothstep(0.0, 0.006, hem) * (1.0 - smoothstep(0.010, 0.016, hem));
+    float row = stripe(hem, 0.0135, 0.0007, foot) * shows(0.002, foot);
+    h += 0.0009 * fold - 0.00045 * row - 0.0004 * edge;
+    base *= 1.0 - 0.18 * edge - 0.22 * row - 0.05 * fold * 0.0;
+    float sline = stripe(seam, 0.0, 0.0035, foot) * shows(0.003, foot);
+    float sstitch = stripe(seam, 0.0045, 0.0007, foot) * shows(0.002, foot) + stripe(seam, -0.0045, 0.0007, foot) * shows(0.002, foot);
+    h += 0.0007 * sline - 0.0004 * sstitch;
+    base *= 1.0 - 0.16 * sstitch;
+    if (tag2.x > 0.5 && band < 0.028 && band >= 0.0) {
+        // A ribbed band: ridges run across it, round the neck or the waist.
+        float around = atan2(p.x, p.z - tag2.y) * (tag2.x > 1.5 ? 0.17 : 0.085);
+        float rib = 0.5 + 0.5 * cos(around * 6.2831853 / 0.0032);
+        rib = mix(0.5, rib, shows(0.0032, foot));
+        float inside = 1.0 - smoothstep(0.024, 0.028, band);
+        h += 0.0006 * (rib - 0.5) * inside;
+        base *= 1.0 - 0.14 * (1.0 - rib) * inside;
+        base *= 1.0 - 0.14 * stripe(band, 0.027, 0.0008, foot);
+    }
+    n = bump(world, nw, h);
+    lk.sheen = FABRIC_FUZZ[fab];
+}
+"""
