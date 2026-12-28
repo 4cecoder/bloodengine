@@ -1,0 +1,140 @@
+/// A tree from a scan (`tools/scan/plant.py`): leaves as real leaf photographs with their own outline, bark from the scan's own pictures,
+/// and the crown dark inside, lit through from behind. Original code; the scan is CC0 (assets/scans/README.md).
+namespace be.render
+
+/// The levels of one scanned tree, three batches each (leaves, twigs, trunk), in that order, `levels * 3` in all.
+pub struct ScanTree { pub batches: Vec<Foliage>, pub levels: u64 }
+
+priv fn read_group(b: [u8], at: u64, mut out: Vec<f32>, mut idx: Vec<u32>) -> u64 {
+    let nv = std.bytes.load_u32_le(b, at).to_u64()
+    let ni = std.bytes.load_u32_le(b, at + 4).to_u64()
+    let p = at + 8
+    out.reserve(nv * 12)
+    for i in 0..nv * 12 { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, p + i * 4))) }
+    let q = p + nv * 48
+    idx.reserve(ni)
+    for i in 0..ni { idx.push(std.bytes.load_u32_le(b, q + i * 4)) }
+    q + ni * 4
+}
+
+/// From the plant file and nine pictures: leaf, leaf normals, leaf roughness, trunk, trunk normals, trunk roughness, then the same for twigs.
+pub fn ScanTree.new(plant: [u8], pics: [Vec<u8>]) -> ScanTree needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if plant.len() < 8 || plant[0] != 66 || plant[1] != 80 || plant[2] != 76 || plant[3] != 84 || pics.len() != 9 { fail be.gfx.GpuError { why: "not a plant file" } }
+    let maps: Vec<be.gfx.Texture> = []
+    for p in pics { maps.push(picture(p)?) }
+    let levels = std.bytes.load_u32_le(plant, 4).to_u64()
+    let at: u64 = 8
+    let batches: Vec<Foliage> = []
+    for _ in 0..levels {
+        for g in 0..3u64 {
+            let v: Vec<f32> = []
+            let ix: Vec<u32> = []
+            at = read_group(plant, at, mut v, mut ix)
+            // Order in the file: leaves, twigs, trunk. Pictures: leaf, trunk, twig.
+            // A level without twigs: one point's worth of nothing, since a batch can't be empty.
+            if v.is_empty() { for _ in 0..36 { v.push(0.0) }; ix.push(0); ix.push(1); ix.push(2) }
+            let m = if g == 0 { 0 } else if g == 1 { 6 } else { 3 }
+            let f = Foliage.new(v, ix)?
+            f.scan = true
+            f.leaf = g == 0
+            f.colour = maps[m]; f.normal = maps[m + 1]; f.rough = maps[m + 2]
+            f.twin = g != 0
+            batches.push(f)
+        }
+    }
+    ScanTree { batches, levels }
+}
+
+pub const SCAN_MSL: str = """
+struct ScanOut { float4 clip [[position]]; float3 world; float3 n; float3 uvi; float height; float tint; };
+vertex ScanOut vs_scan(uint vid [[vertex_id]], uint iid [[instance_id]],
+                       device const PlantVertex* corners [[buffer(0)]], device const PlantPose* places [[buffer(1)]],
+                       constant Frame& f [[buffer(4)]], constant float4& clock_p [[buffer(5)]]) {
+    PlantVertex v = corners[vid];
+    PlantPose p = places[iid];
+    float2x2 rot = float2x2(p.turn.xy, float2(-p.turn.y,p.turn.x));
+    float3 q = v.point.xyz * p.root.w;
+    q.xz = rot * q.xz;
+    float a = clock_p.x * 1.257, ph = p.turn.z;
+    float gust = 1.0 + 0.4*(0.65*sin(1.4*a+ph) + 0.35*sin(2.94*a+ph+1.73));
+    float sway = sin(a+ph+0.37);
+    float along = 0.04*(0.60*gust + 0.40*(0.5+0.5*sway) + 0.25*sway);
+    float crosswind = 0.01375*sin(2.7*a+ph+2.11)*gust;
+    q.xz += float2(along,crosswind)*max(q.y,0.0)*v.colour.w;
+    float flutter = sin(9.0*clock_p.x+ph+6.283*v.normal.w);
+    q.y += 0.02*v.point.w*flutter*p.root.w;
+    ScanOut o;
+    o.world = q + p.root.xyz;
+    o.clip = f.view_proj * float4(o.world,1.0);
+    o.n = v.normal.xyz;
+    o.n.xz = rot * o.n.xz;
+    o.uvi = v.colour.xyz;
+    o.height = v.colour.w;
+    o.tint = p.turn.w;
+    return o;
+}
+
+struct ScanFrag { float4 colour [[color(0)]]; uint mask [[sample_mask]]; };
+
+constexpr sampler scan_s(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(4));
+
+fragment ScanFrag fs_scan(ScanOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant float4& kind [[buffer(1)]],
+                          depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]],
+                          texture2d<float> tex [[texture(14)]], texture2d<float> nor [[texture(15)]], texture2d<float> arm [[texture(16)]]) {
+    bool leaf = kind.x > 0.5;
+    float2 uv = in.uvi.xy;
+    float4 c = tex.sample(scan_s, uv);
+    float cover = 1.0;
+    if (leaf) {
+        // Alpha to coverage, sharpened so that the leaf keeps its area in the smaller sizes of the picture (Golus 2017).
+        float a = (c.a - 0.5) / max(fwidth(c.a) * 0.9, 1e-3) + 0.5;
+        cover = saturate(a);
+        if (cover < 0.01) discard_fragment();
+    }
+    ScanFrag out;
+    float dither = fract(52.9829189 * fract(dot(in.clip.xy, float2(0.06711056, 0.00583715))));
+    uint count = uint(clamp(cover * 4.0 + dither, 0.0, 4.0));
+    out.mask = count >= 4 ? 0xFu : ((1u << count) - 1u);
+    float3 v = normalize(f.cam.xyz - in.world), l = f.sun_dir.xyz;
+    float3 ng = normalize(in.n);
+    if (dot(ng, v) < 0.0) ng = -ng;
+    // Normal picture, over the baked normal that leans away from the crown's middle.
+    float3 dp1 = dfdx(in.world), dp2 = dfdy(in.world);
+    float2 du1 = dfdx(uv), du2 = dfdy(uv);
+    float3 dp2p = cross(dp2, ng), dp1p = cross(ng, dp1);
+    float3 T = dp2p * du1.x + dp1p * du2.x, B = dp2p * du1.y + dp1p * du2.y;
+    float inv = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
+    float3 tn = nor.sample(scan_s, uv).xyz * 2.0 - 1.0;
+    float3 n = normalize(T * (tn.x * inv) + B * (tn.y * inv) + ng * max(tn.z, 0.2));
+    n = normalize(mix(ng, n, leaf ? 0.55 : 0.8));
+    float rough = clamp(arm.sample(scan_s, uv).g, 0.3, 1.0);
+    float inside = in.uvi.z;
+    // Deep in the crown the sun is mostly blocked by the leaves between, and the sky is dim.
+    float open = leaf ? mix(0.28, 1.0, smoothstep(0.15, 0.95, inside)) : 1.0;
+    float3 albedo = c.rgb * in.tint;
+    // A few trees are yellower than others, and the odd old leaf: the tree's own number shifts the hue.
+    albedo *= mix(float3(1.0), float3(1.10, 1.02, 0.80), saturate(fract(in.tint * 97.0) * 1.3 - 0.35));
+    float4 lp = f.light_view_proj * float4(in.world + n * 0.04, 1.0);
+    float2 suv = float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    float sh = 1.0;
+    if (all(suv > 0.0) && all(suv < 1.0) && lp.z < 1.0) {
+        float phi = 6.2831853 * dither, wide = 0.06 / (f.params.y * f.shadow.y);
+        sh = 0.0;
+        for (int i = 0; i < 5; i++) sh += map.sample_compare(cmp, suv + vogel(i, 5, phi) * wide, lp.z - 0.03 / f.shadow.x);
+        sh /= 5.0;
+    }
+    float3 sun = f.sun_color.rgb * sh * open;
+    float ndl = dot(n, l);
+    float front = saturate(ndl), wrap = saturate(ndl * 0.5 + 0.5);
+    // Light through the leaf from behind: the colour it comes out is the leaf's, yellower.
+    float behind = leaf ? pow(saturate(dot(-v, l)), 2.0) * 0.55 + saturate(-ndl) * 0.35 : 0.0;
+    float3 trans = albedo * float3(1.15, 1.05, 0.45) * behind;
+    float3 amb = ambient_at(in.world, n, f) * mix(0.45, 1.0, open) * soft_shade(in.clip.xy, shades, f);
+    float3 col = albedo * (sun * mix(front, wrap, leaf ? 0.5 : 0.0) + amb) + sun * trans * 0.9;
+    float3 h = normalize(l + v);
+    col += sun * pow(saturate(dot(n, h)), mix(120.0, 24.0, rough)) * (1.0 - rough) * 0.12;
+    col = fog(col, in.world, f);
+    out.colour = float4(finish(col, in.clip.xy, f), 1.0);
+    return out;
+}
+"""
