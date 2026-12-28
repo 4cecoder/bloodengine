@@ -109,7 +109,10 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
         // The shell under the hair, painted in its colour: it ends at a soft hairline of single strands, and `depth` says how much paint.
         float k = noise2(in.local.xy * 230.0 + in.local.z * 170.0) * 0.6 + noise2(in.local.xz * 520.0) * 0.4;
         float fade = smoothstep(0.80, 1.0, along + 0.16 * (k - 0.5));
+        // Where the paint thins (the fade, the hairline) it breaks into the grain of cropped hair, not a clean edge.
+        float grain = noise2(in.local.xz * 900.0 + in.local.y * 700.0);
         cov = saturate(depth) * (1.0 - fade * (0.35 + 0.65 * k));
+        cov *= mix(0.45 + 1.1 * grain, 1.0, smoothstep(0.55, 1.0, depth));
         strand = floor(in.local.x * 400.0) * 3.7 + floor(in.local.z * 400.0);
         ago = 0.2;
     } else if (kind < 2.5 || kind > 4.5) {
@@ -123,7 +126,7 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
         float k = hash21(floor(q)), near = max(1.0 - far * 0.4, 0.0);
         float dens = saturate(depth + 0.06);
         float sub = fwidth(q.x) + fwidth(q.y);
-        cov = 0.5 * dens + 0.5 * mix(step(k, dens), dens, smoothstep(0.5, 1.4, sub));
+        cov = dens * (0.8 + 0.2 * k);
         cov *= 1.0 - smoothstep(0.82, 1.0, along + 0.3 * (k - 0.5));
         strand = floor(q.x) + floor(q.y) * 13.0;
         ago = 0.6;
@@ -134,6 +137,8 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
     // Greyed strands carry no pigment. Dark ones have a little less colour than their neighbours.
     float h1 = hash21(float2(strand, seed * 91.0 + 5.0)), h2 = hash21(float2(strand + 0.5, seed * 53.0 + 9.0));
     float3 col = m.base.rgb * (0.62 + 0.76 * h1) * (kind > 4.5 ? 0.7 : 1.0);
+    // Even black hair is not black: its albedo is a few per cent, which is what lets the strands and the waves show.
+    col = max(col, float3(0.022, 0.021, 0.020) * (0.6 + 0.8 * h1));
     col = col * mix(float3(1.0), float3(1.08, 0.98, 0.88), h2 * (1.0 - saturate(dot(col, float3(0.3, 0.6, 0.1)) * 4.0)));
     float silver = (kind < 3.5 || kind > 4.5) ? step(h2, grey * (kind == 1.0 ? 0.85 : (kind == 2.0 ? 0.6 : 1.0))) : 0.0;
     if (kind == 3.0) silver = step(h2, grey);
@@ -179,11 +184,14 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
     float3 c = ((diff + spec) * sun + amb * (0.8 + 0.2 * saturate(ndl)) + sky) * root * inner;
     c = fog(c, in.world, f, heaven);
     float4 shown = f.refl.y > 0.5 ? float4(c, 1.0) : float4(finish(c, in.clip.xy, f), 1.0);
-    // Alpha to coverage by hand: each of the four samples is covered if the share is over its own threshold, which
-    // differs from pixel to pixel so the edges dither instead of banding.
-    float r = ign(in.clip.xy);
+    // An alpha test, sharpened by how fast the alpha changes across the screen so that strands keep crisp edges and a distant lock keeps
+    // the share of cover its smaller mip sizes hold; only the last pixel of an edge is left to the four samples. The same samples
+    // for every pixel, so that nothing can make a dotted pattern.
+    float soft = fwidth(cov) + 0.12;
+    // (Paint, shell and stubble are smooth already, and their share of cover is the share of samples.)
+    if (kind < 0.5 || kind > 1.5 && kind < 2.5 || kind > 4.5) cov = saturate((cov - 0.42) / soft + 0.5);
     uint mask = 0;
-    for (int s = 0; s < 4; s++) if (cov > fract(r + (float(s) + 0.5) * 0.25) ) mask |= (1u << s);
+    for (int s = 0; s < 4; s++) if (cov > (float(s) + 0.5) * 0.25) mask |= (1u << s);
     if (cov >= 0.98) mask = 15u;
     HairOut o; o.colour = shown; o.mask = mask;
     return o;
