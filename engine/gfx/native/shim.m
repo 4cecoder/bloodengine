@@ -73,6 +73,7 @@ static BgView *view;
 static CAMetalLayer *layer;
 static BgDelegate *delegate;
 static int closed, buttons, held;
+static int want_focus;   // polls left in which to ask for the keyboard again
 static float sharpness = 8;
 static float mouse_dx, mouse_dy, scroll_acc;
 static unsigned char down[256], pressed[256];
@@ -114,7 +115,7 @@ int bg_window(int w, int h, const unsigned char *title, int flags) {
     win.delegate = delegate;
     win.contentView = view;
     [win makeFirstResponder:view];
-    if (flags & 1) { [NSApp activateIgnoringOtherApps:YES]; [win makeKeyAndOrderFront:nil]; }
+    if (flags & 1) { want_focus = 90; [NSApp activateIgnoringOtherApps:YES]; [win makeKeyAndOrderFront:nil]; }
     else [win orderFrontRegardless];
     return 1;
 }
@@ -143,6 +144,12 @@ void bg_poll(float *st, unsigned char *keys) {
             }
             [NSApp sendEvent:e];
         }
+    }
+    // Asked while the world was still loading, the system may have said no: ask again for the first second or two, then leave it be.
+    if (want_focus > 0) {
+        want_focus--;
+        if (win.isKeyWindow && NSApp.isActive) want_focus = 0;
+        else if (want_focus % 15 == 0) { [NSApp activateIgnoringOtherApps:YES]; [win makeKeyAndOrderFront:nil]; }
     }
     // Whoever turns to another window has let go of the keys, whether or not we're told.
     if (!win.isKeyWindow) { hold(0); memset(down, 0, sizeof down); buttons = 0; }
