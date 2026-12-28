@@ -336,3 +336,22 @@ they go there. Everything costs in proportion to how much of it a player can not
 - Changing between levels must never show, and never change what happens: a far mind takes the same decisions, less often.
 - A server runs minds and physics but draws nothing.
 - Each part has a budget in milliseconds and a benchmark that measures it. Sixty frames a second on a plain laptop is the aim.
+
+## Big reveals
+
+Places are led up to and then shown whole, as they are in life; each is judged beside photographs of the real view.
+
+- Windsor Tower's 18th floor: the lift shuts the world out, and its doors open on the rooftop bar, the gym and the pool, with the open deck all
+  round: the pool on one side and the beach, the lagoons and the mountains on the other three.
+- Mountain roads: out of a tunnel or round a bend, a range opens over a town below, with houses built up the slopes; by night their lights
+  climb the mountain.
+- What they need: far things that hold up at once (no popping as the doors open), haze by distance, lit windows and street lamps kept to the
+  horizon, and roads whose bends and cuttings hide the view until it's due.
+
+## After graphics and speed
+
+In this order, once the picture and the frame rate are where they should be:
+
+1. Bodies that meet the world: feet, hands and wheels that touch what's really there (kerbs, steps, sand that gives, slopes), calibrated against
+   measured walking; weight that shows in the ankles, the knees and the hips; no foot that slides or sinks.
+2. A behaviour engine: people with somewhere to go and a reason to, who notice, remember, wait, give way, talk, shop, work and go home.
