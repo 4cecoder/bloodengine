@@ -1,0 +1,112 @@
+namespace be.fly
+
+@derive(Copy)
+pub struct Rotor { pub thrust:f32, pub torque:f32, pub stalled:f32 }
+
+/// Blade element integration, six radial strips and four azimuths.
+/// Small-angle flow at each strip. Ignore reverse-flow lift.
+pub fn blades(a:Type,rho:f32,rpm:f32,speed:f32,axial:f32,collective:f32) -> Rotor {
+    let r=a.span*0.5
+    let omega=rpm*a.rpm*be.core.TAU/60.0
+    let scale=0.5*rho*a.chord*a.blades.to_f32()*r*0.8/24.0
+    let out=Rotor { thrust:0.0,torque:0.0,stalled:0.0 }
+    for i in 0..6 {
+        let f=0.2+0.8*(i.to_f32()+0.5)/6.0
+        let pitch=0.012+collective*0.32+(0.75-f)*0.13
+        for az in [-1.0f32,0.0,1.0,0.0] {
+            let u=be.core.max(0.0,omega*r*f+az*speed)
+            let flow=axial/be.core.max(u,12.0)
+            let alpha=pitch-flow
+            let separated=be.core.saturate((be.core.abs(alpha)-0.23)*5.0)
+            let cl=limit(5.7*alpha,a.max_lift)*(1.0-0.62*separated)
+            let cd=0.009+0.009*cl*cl+0.25*separated
+            let q=scale*u*u
+            out.thrust+=q*cl
+            // Allow for nonuniform induced velocity in powered flight.
+            let work=cl*flow
+            out.torque+=q*(cd+work+0.09*be.core.max(0.0,work))*r*f
+            if az<0.0 { out.stalled+=separated/6.0 }
+        }
+    }
+    out
+}
+
+/// Glauert streamtube iteration, with the Cheeseman–Bennett image rotor.
+pub fn induced(a:Type,rho:f32,thrust:f32,speed:f32,vertical:f32,height:f32) -> f32 {
+    let load=be.core.max(0.0,thrust)/(2.0*rho*a.area)
+    let hover=std.f32.sqrt(load)
+    let x=be.core.max(0.0,vertical)+hover
+    for _ in 0..4 {
+        x=0.5*(x+be.core.max(0.0,vertical)+load/std.f32.sqrt(0.1+speed*speed+x*x))
+    }
+    let image=be.core.min(0.65,a.span/(8.0*be.core.max(1.0,height)))
+    be.core.max(0.0,x-be.core.max(0.0,vertical))*std.f32.sqrt(1.0-image*image)
+}
+
+/// Tail rotor momentum power, allowing for profile and tip losses.
+fn tail_power(a:Type,rho:f32,force:f32) -> f32 {
+    let area=be.core.PI*sq(0.106*a.length)
+    let t=be.core.abs(force)
+    1.32*t*std.f32.sqrt(t/(2.0*rho*area))
+}
+
+pub fn hover(a:Type,rho:f32,mass:f32,height:f32) -> (f32,f32) {
+    let flow=induced(a,rho,mass*G,0.0,0.0,height)
+    let lo:f32=0.0
+    let hi:f32=1.0
+    for _ in 0..14 {
+        let mid=(lo+hi)*0.5
+        if blades(a,rho,1.0,0.0,flow,mid).thrust<mass*G { lo=mid } else { hi=mid }
+    }
+    let torque=blades(a,rho,1.0,0.0,flow,hi).torque
+    (hi,torque*a.rpm*be.core.TAU/60.0*1.05+tail_power(a,rho,torque/(0.57*a.length)))
+}
+
+fn Craft.rotor(mut c:Craft,a:Type,u:Input,rho:f32,air:be.core.Vec3,agl:f32) -> be.core.Vec3 {
+    let planar=v(air.x,0.0,air.z)
+    let speed=planar.length()
+    let h=agl+a.span*0.31
+    let weight=c.mass()*G
+    let target=induced(a,rho,be.core.max(c.lift,weight*0.12),speed,air.y,h)
+    c.inflow+=0.09*(target-c.inflow)
+    let descent=-air.y/be.core.max(2.0,c.inflow)
+    c.vortex=be.core.saturate(1.0-be.core.abs(descent-1.0)*1.4)*be.core.saturate(1.0-speed/12.0)*be.core.saturate(u.collective*3.0)
+    let b=blades(a,rho,c.rpm,speed,c.inflow+air.y,u.collective)
+    c.lift=b.thrust*(1.0-0.5*c.vortex)
+    c.torque=b.torque
+    c.stall=b.stalled
+    let omega=a.rpm*be.core.TAU/60.0
+    let available=if u.engine && c.fuel>0.0 { a.power*u.throttle*be.core.min(1.0,1.25*rho/1.225) } else { 0.0 }
+    let arm=a.length*0.57
+    let tailMax=weight*0.16*sq(c.rpm)*rho/1.225
+    c.tail=limit(b.torque/arm+tailMax*u.pedals,tailMax)
+    let tailW=tail_power(a,rho,c.tail)
+    c.tail_torque=tailW/(5.0*omega*be.core.max(0.1,c.rpm))
+    let load=b.torque*1.05+5.0*c.tail_torque
+    let demand=load*omega+a.power*(1.0-c.rpm)*6.0
+    c.power+=(be.core.clamp(demand,0.0,available)-c.power)*0.085
+    // The freewheel cannot drive the engine. Negative aerodynamic
+    // torque in a descent still accelerates the rotor.
+    let inertia=0.013*a.mass*sq(a.span*0.5)
+    c.rpm=be.core.clamp(c.rpm+DT*(c.power/omega-load)/(inertia*omega),0.0,1.28)
+    c.rate.y+=DT*((c.tail*arm-b.torque)/(a.mass*sq(arm)*0.32)-1.8*c.rate.y)
+    c.yaw=be.core.wrapangle(c.yaw+c.rate.y*DT)
+    c.tilt.x+=(0.43*u.roll+0.16*c.stall-c.tilt.x)*0.105
+    c.tilt.z+=(0.43*u.pitch-c.tilt.z)*0.105
+    c.pitch+=(-c.tilt.z-c.pitch)*0.05
+    c.bank+=(c.tilt.x-c.bank)*0.05
+    let axis=v(0.0,1.0,0.0).add(forward(c.yaw).scale(c.tilt.z)).add(lateral(c.yaw).scale(c.tilt.x)).normalize()
+    axis.scale(c.lift).sub(air.scale(0.5*rho*a.drag*air.length()))
+}
+
+pub fn Craft.wash(c:Craft,point:be.core.Vec3) -> be.core.Vec3 {
+    if c.kind>=SINGLE { return be.core.Vec3.ZERO }
+    let r=aircraft(c.kind).span*0.5
+    let d=point.sub(c.at)
+    let z=0.62*r-d.y
+    if z<0.0 { return be.core.Vec3.ZERO }
+    let radial=v(d.x,0.0,d.z)
+    let edge=be.core.saturate(1.3-radial.length()/(r+0.22*z))
+    let spread=be.core.saturate(z/r)
+    radial.normalize().scale(spread).add(v(0.0,-1.0+0.6*spread,0.0)).scale(2.0*c.inflow*edge/(1.0+z/r))
+}

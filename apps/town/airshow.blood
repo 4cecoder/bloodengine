@@ -1,0 +1,75 @@
+namespace town
+
+@derive(Copy)
+struct AirShow { first:u64=0, last:u64=0, lod:u32=9, chase:f32=0.0, kind:u32=99 }
+
+priv fn paint(id:u32) -> be.render.Material {
+    let rgb:[u32;16]=[0xf8f6ee,0xc5c9c7,0x153849,0x394855,0xd37230,0x9e5e33,0xbe6749,0xfff9ed,0x145895,0x008982,0xa69a86,0x334955,0xffbf49,0xff3827,0x718395,0x142732]
+    let c=rgb[id.to_u64()]
+    be.render.Material.srgb((c>>16).to_f32()/255.0,((c>>8)&255).to_f32()/255.0,(c&255).to_f32()/255.0,if id==2 { 0.08 } else { 0.34 },0.24)
+}
+
+priv fn plane(c:be.fly.Craft,lod:u32) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let m=be.fly.model(c,lod)
+    let p:Vec<be.core.Vec3> = []
+    let n:Vec<be.core.Vec3> = []
+    let ix:Vec<u32> = []
+    let parts:Vec<be.render.Part> = []
+    for mat in 0..16 {
+        let first=ix.len()
+        for i in 0..m.faces.len() {
+            let f=m.faces[i]
+            // The opaque pass uses spaced streaks for rotor blur.
+            if f.mat.to_u64()!=mat || mat==14 && i%8!=0 { continue }
+            for a in [f.a,f.b,f.c] { ix.push(p.len().to_u32()); p.push(a.p); n.push(a.n) }
+        }
+        if ix.len()>first { parts.push(be.render.Part { first:first.to_u32(),count:(ix.len()-first).to_u32(),material:paint(mat.to_u32()) }) }
+    }
+    be.render.Mesh.new(p,n,ix,parts,false)?
+}
+
+fn AirShow.add(mut a:AirShow,mut scene:be.render.Scene,f:Flight,grade:be.place.Grade,land:[Landscape],kit:[be.render.Material]) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    a.first=scene.objects.len()
+    if f.fleet.is_empty() { return }
+    for i in 0..3 {
+        let c=if i==0 { f.fleet[0].clone() } else { be.fly.arrival(0,i-1) }
+        scene.objects.push(be.render.Object { mesh:plane(c,2)?,model:placed(c.at,0.0),casts_shadow:i==0,floor:false })
+    }
+    if f.fleet.len()>1 {
+        scene.objects.push(be.render.Object { mesh:plane(f.fleet[1],1)?,model:placed(f.fleet[1].at,0.0),casts_shadow:true,floor:false })
+        scene.objects.push(object(runway(grade,land),false,kit)?)
+    }
+}
+
+fn AirShow.follow(mut a:AirShow,mut scene:be.render.Scene,f:Flight,eye:be.core.Vec3) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if f.fleet.is_empty() || scene.objects.len()<a.first+3 { return }
+    let c=f.fleet[0]
+    let dist=c.at.sub(eye).length()
+    let lod:u32=if dist<50.0 { 0 } else if dist<220.0 { 1 } else { 2 }
+    if f.fleet.len()>1 {
+        let parked=f.fleet[1]
+        let j=a.first+3
+        if a.kind!=c.kind {
+            let replacement=plane(parked,1)?
+            scene.objects[j].mesh.free()
+            scene.objects[j].mesh=replacement
+        }
+        scene.objects[j].model=placed(parked.at,-parked.yaw)
+    }
+    if a.kind!=c.kind || a.lod!=lod || f.tick>=a.last+4 && (c.rpm>0.01 || c.door<1.0 || f.tick<80) {
+        let fresh=plane(c,lod)?
+        scene.objects[a.first].mesh.free()
+        scene.objects[a.first].mesh=fresh
+        a.kind=c.kind
+        a.last=f.tick
+        a.lod=lod
+    }
+    a.chase=if f.seated() { be.fly.aircraft(c.kind).length } else { 0.0 }
+    scene.objects[a.first].model=be.core.Float4x4.trs_quat(c.at,c.orientation(),be.core.Vec3.splat(1.0))
+    for i in 0..2 {
+        let far=be.fly.arrival(f.tick,i)
+        let d=far.at.sub(be.fly.v(2681.0,76.487,-2329.0))
+        let local=be.fly.v(57.0+0.258819*d.x-0.965926*d.z,d.y,39.0+0.965926*d.x+0.258819*d.z)
+        scene.objects[a.first+1+i].model=placed(local,1.308997-far.yaw)
+    }
+}

@@ -1,0 +1,258 @@
+namespace be.fly
+
+/// Sections are measured from the wheel plane. Local +Z is the nose.
+@derive(Copy)
+priv struct Ring { z:f32,y:f32,w:f32,h:f32 }
+priv fn ring(z:f32,y:f32,w:f32,h:f32) -> Ring { Ring { z,y,w,h } }
+
+priv fn vert(p:be.core.Vec3,n:be.core.Vec3) -> be.shape.Vertex {
+    be.shape.Vertex { p,n,u:p.x,v:p.z }
+}
+
+priv fn tri(mut m:be.shape.Model,a:be.core.Vec3,b:be.core.Vec3,c:be.core.Vec3,mat:u32) {
+    let n=b.sub(a).cross(c.sub(a))
+    if n.lengthsq()<0.000000000001 { return }
+    let normal=n.normalize()
+    m.faces.push(be.shape.Face { a:vert(a,normal),b:vert(b,normal),c:vert(c,normal),mat })
+}
+
+priv fn panel(mut m:be.shape.Model,a:be.core.Vec3,b:be.core.Vec3,c:be.core.Vec3,d:be.core.Vec3,mat:u32) {
+    tri(mut m,a,b,c,mat)
+    tri(mut m,c,d,a,mat)
+}
+
+priv fn tube(mut m:be.shape.Model,a:be.core.Vec3,b:be.core.Vec3,r:f32,s:f32,mat:u32) {
+    let axis=b.sub(a).normalize()
+    let u=axis.cross(if be.core.abs(axis.y)<0.9 { v(0.0,1.0,0.0) } else { v(1.0,0.0,0.0) }).normalize()
+    let w=axis.cross(u)
+    let n=m.steps()/2
+    let prev=u
+    for i in 1..=n {
+        let angle=i.to_f32()*be.core.TAU/n.to_f32()
+        let next=u.scale(be.core.cos(angle)).add(w.scale(be.core.sin(angle)))
+        let p=a.add(prev.scale(r))
+        let q=a.add(next.scale(r))
+        let x=b.add(next.scale(s))
+        let y=b.add(prev.scale(s))
+        panel(mut m,p,q,x,y,mat)
+        tri(mut m,a,q,p,mat)
+        tri(mut m,b,y,x,mat)
+        prev=next
+    }
+}
+
+priv fn Ring.at(r:Ring,u:f32) -> be.core.Vec3 { v(r.w*be.core.cos(u),r.y+r.h*be.core.sin(u),r.z) }
+
+priv fn hull(mut m:be.shape.Model,sections:[Ring],offset:be.core.Vec3,scale:f32,paint:u32,cockpit:u64) {
+    let n=m.steps()
+    for i in 1..sections.len() {
+        let a=sections[i-1]
+        let b=sections[i]
+        for j in 0..n {
+            let angle=be.core.TAU/n.to_f32()
+            let u=j.to_f32()*angle
+            let w=u+angle
+            let height=be.core.sin((u+w)*0.5)
+            let mat=if i>=cockpit && i+1<sections.len() && (cockpit!=5 || i==5) && height>(if cockpit==5 { 0.14 } else { -0.08 }) && height<(if cockpit==5 && scale>12.0 { 0.56 } else { 1.01 }) { be.shape.GLASS } else if height< -0.64 { be.shape.DARK } else if height< -0.16 { paint } else { be.shape.WHITE }
+            panel(mut m,a.at(u).scale(scale).add(offset),a.at(w).scale(scale).add(offset),b.at(w).scale(scale).add(offset),b.at(u).scale(scale).add(offset),mat)
+        }
+    }
+}
+
+priv fn wheel(mut m:be.shape.Model,p:be.core.Vec3,r:f32) {
+    let d=v(0.43*r,0.0,0.0)
+    tube(mut m,p.sub(d),p.add(d),r,r,15)
+    tube(mut m,p.sub(d.scale(1.05)),p.add(d.scale(1.05)),r*0.52,r*0.52,1)
+}
+
+priv fn cabin(mut m:be.shape.Model,c:Craft,l:f32,r:f32,y:f32,paint:u32) {
+    let rotor=c.kind<SINGLE
+    let large=c.kind>SINGLE
+    let rows:u64=if large { if c.kind==JET { 26 } else { 15 } } else { 2 }
+    for s in [-1.0f32,1.0] {
+        for i in 0..rows {
+            let z=if large { (0.305-i.to_f32()*0.535/rows.to_f32())*l } else { (0.135-0.118*i.to_f32())*l }
+            let w=if large { 0.012*l } else { 0.092*l }
+            let h=if large { 0.014*l } else { 0.064*l }
+            let p=v(s*r*(if large { 1.012 } else { 1.026 }),y+0.08*r,z)
+            if m.lod<2 {
+                let opening=if i==0 && s>0.0 { c.door } else { 0.0 }
+                let dx=s*w*be.core.sin(opening*1.25)
+                let dz=w*be.core.cos(opening*1.25)
+                let base=p.add(v(0.0,-h*0.18,w*0.5))
+                let back=base.add(v(dx,0.0,-dz))
+                let top=v(-s*r*(if large { 0.016 } else { 0.059 }),h,0.0)
+                panel(mut m,base,back,back.add(top),base.add(top),2)
+                if i==0 {
+                    let bottom=v(-s*r*0.04,-r*0.66,0.0)
+                    panel(mut m,base,base.add(bottom),back.add(bottom),back,paint)
+                    tube(mut m,back,back.add(top),l*0.002,l*0.002,3)
+                    tube(mut m,base,base.add(top),l*0.002,l*0.002,3)
+                }
+            }
+            if m.lod==0 {
+                let seat=v(s*r*0.48,y-r*0.43,z)
+                m.box(seat,r*0.6,r*0.14,r*0.58,11)
+                m.box(seat.sub(v(0.0,0.0,r*0.25)),r*0.6,r*0.88,r*0.12,3)
+            }
+        }
+        if rotor && c.kind!=HEAVY {
+            let skid=v(s*l*0.113,l*0.006,0.0)
+            tube(mut m,skid.add(v(0.0,0.0,-l*0.19)),skid.add(v(0.0,0.0,l*0.23)),l*0.006,l*0.006,3)
+            tube(mut m,skid.add(v(0.0,0.0,l*0.23)),skid.add(v(0.0,l*0.028,l*0.29)),l*0.006,l*0.004,3)
+            for z in [-0.105f32,0.125] { tube(mut m,v(s*0.065,0.085,z).scale(l),skid.add(v(0.0,0.0,l*z)),l*0.007,l*0.007,3) }
+        } else if c.gear>0.1 {
+            let p=v(s*0.11,0.023+(1.0-c.gear)*0.08,-0.055).scale(l)
+            tube(mut m,v(s*r*0.6,y,0.0),p,l*0.006,l*0.006,3)
+            wheel(mut m,p,l*0.023)
+        }
+    }
+    if (!rotor || c.kind==HEAVY) && c.gear>0.1 {
+        let p=v(0.0,0.019+(1.0-c.gear)*0.09,if rotor { 0.195 } else { 0.29 }).scale(l)
+        tube(mut m,p,v(0.0,y,p.z),l*0.004,l*0.004,3)
+        wheel(mut m,p,l*0.019)
+    }
+}
+
+priv fn rotor_mesh(mut m:be.shape.Model,c:Craft,a:Type,paint:u32) {
+    let l=a.length
+    let r=a.span*0.5
+    let hub=v(0.0,a.span*0.31,0.0)
+    tube(mut m,v(0.0,l*0.23,0.0),hub,l*0.018,l*0.011,3)
+    tube(mut m,hub,hub.add(v(0.0,l*0.016,0.0)),l*0.042,l*0.034,15)
+    let tail=v(0.0,0.2,-0.595).scale(l)
+    tube(mut m,v(0.0,0.155,-0.11).scale(l),tail,l*0.059,l*0.018,paint)
+    for s in [-1.0f32,1.0] {
+        let x=0.008*s
+        panel(mut m,v(x,0.17,-0.51).scale(l),v(x,0.34,-0.59).scale(l),v(x,0.34,-0.63).scale(l),v(x,0.13,-0.604).scale(l),paint)
+        panel(mut m,v(0.0,0.19,-0.41).scale(l),v(s*0.135,0.19,-0.445).scale(l),v(s*0.135,0.19,-0.50).scale(l),v(0.0,0.19,-0.49).scale(l),0)
+    }
+    let centre=tail.add(v(l*0.035,l*0.047,0.0))
+    tube(mut m,tail,centre,l*0.012,l*0.01,15)
+    for i in 0..4 {
+        let phi=c.phase*5.0+i.to_f32()*1.5707963
+        let d=v(0.0,be.core.cos(phi),be.core.sin(phi))
+        let w=v(0.0,-d.z,d.y).scale(l*0.008)
+        let end=centre.add(d.scale(l*0.091))
+        panel(mut m,centre.sub(w),end.sub(w),end.add(w),centre.add(w),15)
+        panel(mut m,end.sub(w),end.add(w),end.add(w).add(d.scale(l*0.015)),end.sub(w).add(d.scale(l*0.015)),12)
+    }
+    for i in 0..a.blades.to_u64() {
+        let h=c.phase+i.to_f32()*be.core.TAU/a.blades.to_f32()
+        let d=forward(h)
+        let w=lateral(h).scale(a.chord*0.5)
+        let prev=hub
+        for j in 1..=8 {
+            let f=j.to_f32()/8.0
+            let bend=(0.058*c.rpm-0.064*(1.0-c.rpm))*f*f-c.tilt.dot(d)*f
+            let end=hub.add(d.scale(r*f)).add(v(0.0,r*bend,0.0))
+            panel(mut m,prev.sub(w),end.sub(w),end.add(w),prev.add(w),if j==8 { 12 } else { 15 })
+            prev=end
+        }
+    }
+    if c.rpm>0.65 && !c.on_ground {
+        for j in 0..96 {
+            let h=j.to_f32()*be.core.TAU/96.0
+            let x=forward(h)
+            let y=forward(h+0.063)
+            let u=hub.add(x.scale(r)).add(v(0.0,(0.055-c.tilt.dot(x))*r,0.0))
+            let w=hub.add(y.scale(r)).add(v(0.0,(0.055-c.tilt.dot(y))*r,0.0))
+            tri(mut m,hub,u,w,14)
+        }
+    }
+}
+
+/// NACA four-digit thickness polynomial, NACA Report 460.
+priv fn foil(x:f32) -> f32 {
+    0.6*(0.2969*std.f32.sqrt(x)-0.126*x-0.3516*x*x+0.2843*x*x*x-0.1036*sq(x*x))
+}
+
+priv fn wing(mut m:be.shape.Model,root:be.core.Vec3,tip:be.core.Vec3,chord:f32,taper:f32,control:f32,paint:u32) {
+    let n=m.steps()/2
+    for side in [-1.0f32,1.0] {
+        let old=root
+        let end=tip
+        for i in 0..=n {
+            let x=i.to_f32()/n.to_f32()
+            let y=foil(x)*side+0.05*x*(1.0-x)-control*be.core.max(0.0,x-0.74)
+            let d=v(0.0,y,0.36-x).scale(chord)
+            let p=root.add(d)
+            let q=tip.add(d.scale(taper))
+            if i>0 {
+                let mat=if x>0.8 { paint } else if side<0.0 { 1 } else { 0 }
+                if side*(tip.x-root.x)>0.0 { panel(mut m,old,end,q,p,mat) } else { panel(mut m,p,q,end,old,mat) }
+            }
+            old=p
+            end=q
+        }
+    }
+}
+
+priv fn airplane(mut m:be.shape.Model,c:Craft,a:Type,paint:u32,y:f32) {
+    let jet=c.kind==JET
+    let l=a.length
+    let z=if jet { -0.015 } else { 0.035 }
+    let wy=if jet { y-l*0.026 } else { y+l*0.057 }
+    let chord=if jet { 0.165*l } else { 0.17*l }
+    for s in [-1.0f32,1.0] {
+        let root=v(0.0,wy,z*l)
+        let tip=v(a.span*s*0.5,wy+l*0.028,if jet { -0.23*l } else { 0.0 })
+        wing(mut m,root,tip,chord,if jet { 0.28 } else { 0.63 },0.58*c.input.flap-s*c.input.roll*0.34,paint)
+        let rear=v(0.0,y+l*(if c.kind==TWIN { 0.184 } else { 0.026 }),-0.40*l)
+        wing(mut m,rear,rear.add(v(0.18*s,0.015,-0.055).scale(l)),l*0.105,0.45,-c.input.pitch*0.55,paint)
+        let top=v(s*0.006,y/l+0.21,-0.482).scale(l)
+        panel(mut m,v(s*0.01,y/l,-0.29).scale(l),top,top.sub(v(0.0,0.0,0.05*l)),v(s*0.008+0.042*c.input.pedals,y/l,-0.49).scale(l),paint)
+        if jet { panel(mut m,tip,tip.add(v(s*0.021,0.062,-0.03).scale(l)),tip.add(v(s*0.021,0.062,-0.046).scale(l)),tip.sub(v(0.0,0.0,l*0.044)),paint) }
+        if c.kind==SINGLE { tube(mut m,v(s*l*0.06,y*0.7,0.0),tip.scale(0.62).add(v(0.0,wy*0.38,0.0)),0.032,0.025,3) }
+        if c.kind>SINGLE || s>0.0 {
+            let nose=if c.kind==SINGLE { v(0.0,y,0.5*l) } else { v(s*0.18*l,wy-l*0.05,if jet { 0.053*l } else { 0.19*l }) }
+            let r=l*(if jet { 0.035 } else { 0.027 })
+            let back=nose.sub(v(0.0,0.0,l*0.151))
+            if c.kind!=SINGLE {
+                let sit=if jet { -0.076 } else { 0.025 }
+                tube(mut m,v(s*0.18*l,wy+0.01*l,sit*l),nose.sub(v(0.0,0.0,l*0.084)),l*0.014,l*0.018,1)
+            }
+            tube(mut m,back,nose,r*0.69,r,paint)
+            tube(mut m,nose,nose.add(v(0.0,0.0,0.003*l)),r*0.87,r*0.86,15)
+            tube(mut m,nose,nose.add(v(0.0,0.0,l*0.026)),r*0.41,r*0.09,1)
+            if !jet {
+                for i in 0..a.blades.to_u64() {
+                    let h=c.phase+be.core.TAU*i.to_f32()/a.blades.to_f32()
+                    let d=v(be.core.sin(h),be.core.cos(h),0.0)
+                    let u=v(d.y,-d.x,0.0).scale(0.005*l)
+                    let p=nose.add(v(0.0,0.0,l*0.012))
+                    let q=p.add(d.scale(l*(if c.kind==SINGLE { 0.117 } else { 0.074 })))
+                    panel(mut m,p.sub(u),p.add(u),q.add(u),q.sub(u),15)
+                }
+            }
+        }
+        tube(mut m,tip,tip.add(v(s*0.01*l,0.0,0.0)),0.005*l,0.005*l,if s>0.0 { 13 } else { 9 })
+    }
+}
+
+pub fn model(c:Craft,lod:u32) -> be.shape.Model {
+    let m=be.shape.Model.new(lod)
+    let a=aircraft(c.kind)
+    let l=a.length
+    let rotor=c.kind<SINGLE
+    let small=c.kind==SINGLE
+    let paint:u32=match c.kind { 0=>8,1=>13,2=>4,3=>13,4=>8,_=>9 }
+    let y:f32=if rotor { 0.146 } else if small { 0.157 } else { 0.109 }
+    let w:f32=if rotor { 0.095 } else if small { 0.078 } else { 0.053 }
+    if rotor {
+        hull(mut m,[ring(-0.32,0.16,0.001,0.001),ring(-0.19,0.16,0.055,0.056),ring(-0.10,y,w,0.097),ring(0.085,y,w,0.103),ring(0.177,0.141,0.087,0.091),ring(0.245,0.13,0.063,0.068),ring(0.28,0.126,0.033,0.035),ring(0.291,0.121,0.0,0.0)],be.core.Vec3.ZERO,l,paint,4)
+        hull(mut m,[ring(-0.22,0.234,0.01,0.01),ring(-0.09,0.234,0.069,0.042),ring(0.064,0.232,0.062,0.036),ring(0.14,0.224,0.0,0.0)],be.core.Vec3.ZERO,l,paint,99)
+        rotor_mesh(mut m,c,a,paint)
+    } else {
+        if small {
+            hull(mut m,[ring(-0.5,0.176,0.0,0.0),ring(-0.34,0.17,0.026,0.029),ring(-0.09,0.159,0.069,0.068),ring(0.03,y,w,w),ring(0.175,y,w,w),ring(0.26,0.14,0.071,0.051),ring(0.438,0.14,0.055,0.044),ring(0.49,0.15,0.001,0.001)],be.core.Vec3.ZERO,l,paint,5)
+        } else {
+        hull(mut m,[ring(-0.51,y+0.026,0.0,0.0),ring(-0.38,y+0.02,w*0.55,w*0.61),ring(-0.25,y,w,w),ring(0.16,y,w,w),ring(0.34,y,w,w),ring(0.405,y-0.006,w*0.81,w*0.78),ring(0.47,y-0.014,w*0.51,w*0.51),ring(0.503,y-0.016,0.0,0.0)],be.core.Vec3.ZERO,l,paint,5)
+        }
+        airplane(mut m,c,a,paint,y*l)
+    }
+    cabin(mut m,c,l,w*l,y*l,paint)
+    let lamp=v(0.0,if rotor { 0.342 } else { y+0.211 },if rotor { -0.61 } else { -0.50 }).scale(l)
+    tube(mut m,lamp,lamp.add(v(0.0,l*0.009,0.0)),l*0.006,l*0.006,if c.tick%60<8 { 13 } else { 3 })
+    m
+}

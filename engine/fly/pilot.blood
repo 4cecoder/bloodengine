@@ -1,0 +1,131 @@
+namespace be.fly
+
+/// Invert the unstalled strip slope around the current inflow. This
+/// gives collective feed-forward even before the hover wake develops.
+pub fn Craft.assist(c:Craft,wanted:be.core.Vec3,heading:f32,breeze:be.core.Vec3) -> Input {
+    let a=aircraft(c.kind)
+    let air=c.velocity.sub(breeze)
+    let rho=density(c.at.y)
+    let speed=v(air.x,0.0,air.z).length()
+    let weight=c.mass()*G
+    let drag=air.scale(0.5*rho*a.drag*speed/weight)
+    let error=wanted.sub(c.velocity)
+    let tilt=error.scale(0.115).add(drag)
+    let control=Input { pitch:limit(tilt.dot(forward(c.yaw))/0.43,1.0),roll:limit(tilt.dot(lateral(c.yaw))/0.43,1.0),pedals:limit(be.core.deltaangle(c.yaw,heading)*1.2-c.rate.y*0.64,1.0) }
+    let desired=weight*(1.0+limit(error.y*0.18,0.25))*std.f32.sqrt(1.0+c.tilt.lengthsq())
+    let b=blades(a,rho,c.rpm,speed,c.inflow+air.y,0.48)
+    let slope=0.5*rho*a.chord*a.blades.to_f32()*a.span*0.5*sq(c.rpm*a.rpm*a.span*be.core.PI/60.0)*5.7*0.32/3.0
+    control.collective=be.core.saturate(0.48+(desired-b.thrust)/be.core.max(slope,weight))
+    if c.on_ground { control.collective*=be.core.saturate((c.rpm-0.82)/0.15) }
+    control
+}
+
+pub fn Craft.keys(mut c:Craft,turn:f32,ahead:f32,up:f32,pedals:f32,breeze:be.core.Vec3) -> Input {
+    if c.kind>=SINGLE {
+        return Input { pitch:up,roll:turn,pedals,throttle:be.core.saturate(c.input.throttle+ahead*DT),brake:be.core.saturate(-ahead),gear:c.input.gear,flap:c.input.flap }
+    }
+    c.target=c.target.add(forward(c.yaw).scale(ahead*18.0*DT)).add(lateral(c.yaw).scale(turn*12.0*DT))
+    c.target.y+=up*DT*3.0
+    let offset=c.target.sub(c.at)
+    if offset.length()>24.0 { c.target=c.at.add(offset.normalize().scale(24.0)) }
+    c.assist(v(limit(offset.x,18.0),limit(offset.y,3.0),limit(offset.z,18.0)),c.yaw+pedals,breeze)
+}
+
+pub const PASS:u32=0
+pub const LAND:u32=1
+pub const HOLD:u32=2
+pub const DEPART:u32=3
+
+@derive(Copy)
+pub struct Fix { pub at:be.core.Vec3,pub action:u32=PASS,pub heading:f32=0.0 }
+
+pub struct Pilot {
+    pub route:Vec<Fix>
+    pub next:u64=0
+    pub dwell:u32=0
+    pub looped:bool=false
+    pub done:bool=false
+}
+
+pub fn ambulance(scene:be.core.Vec3,pad:be.core.Vec3,clearance:f32) -> Pilot {
+    let top=be.core.max(scene.y,pad.y)+clearance
+    Pilot { route:[Fix { at:v(scene.x,top,scene.z) },Fix { at:v(pad.x,top,pad.z) },Fix { at:pad,action:LAND }] }
+}
+
+pub fn circuit(start:be.core.Vec3,end:be.core.Vec3) -> Pilot {
+    let f=end.sub(start).normalize()
+    let h=be.core.atan2(f.x,f.z)
+    let offset=lateral(h).scale(1350.0).add(v(0.0,155.0,0.0))
+    let far=end.add(f.scale(1050.0))
+    let base=start.sub(f.scale(2350.0))
+    Pilot { route:[Fix { at:far.add(v(0.0,155.0,0.0)),action:DEPART,heading:h },Fix { at:far.add(offset) },Fix { at:base.add(offset) },Fix { at:base.add(v(0.0,135.0,0.0)) },Fix { at:start,action:LAND,heading:h }],looped:true }
+}
+
+/// Predict closest approach over eight seconds. The higher stable id
+/// yields vertically, leaving the other aircraft's plan alone.
+pub fn separate(id:u64,at:be.core.Vec3,velocity:be.core.Vec3,others:[Craft]) -> f32 {
+    for j in 0..std.num.min(id,others.len()) {
+        let d=others[j].at.sub(at)
+        let dv=others[j].velocity.sub(velocity)
+        let t=be.core.clamp(-d.dot(dv)/be.core.max(0.01,dv.lengthsq()),0.0,8.0)
+        if d.add(dv.scale(t)).length()<90.0 { return 65.0 }
+    }
+    0.0
+}
+
+pub fn clearance(t:be.land.Terrain,from:be.core.Vec3,to:be.core.Vec3) -> f32 {
+    let delta=to.sub(from)
+    let n=1+(delta.length()/12.0).to_u64()
+    let y=from.y
+    for i in 0..=n {
+        let p=from.add(delta.scale(i.to_f32()/n.to_f32()))
+        y=be.core.max(y,t.height(p.x,p.z)+45.0)
+    }
+    y
+}
+
+pub fn Pilot.guide(mut p:Pilot,c:Craft,breeze:be.core.Vec3,obstacle:f32,separation:f32) -> Input {
+    if p.done || p.next>=p.route.len() { return Input { brake:1.0,throttle:0.0,engine:false } }
+    let fix=p.route[p.next]
+    let delta=fix.at.sub(c.at)
+    let horizontal=v(delta.x,0.0,delta.z)
+    let d=horizontal.length()
+    let land=fix.action==LAND
+    let rotor=c.kind<SINGLE
+    let reached=if land { c.on_ground && c.velocity.length()<0.65 && (if rotor { d<1.8 } else { d<1100.0 }) } else { d<(if rotor { 3.0 } else { 210.0 }) && be.core.abs(delta.y)<(if rotor { 2.0 } else { 110.0 }) }
+    if reached && fix.action!=HOLD {
+        p.next+=1
+        if p.next==p.route.len() {
+            if p.looped { p.next=0 } else { p.done=true }
+        }
+    }
+    let heading=if d<2.0 { fix.heading } else { be.core.atan2(delta.x,delta.z) }
+    let target=if land && d<(if rotor { 12.0 } else { 2600.0 }) { fix.at.y } else { be.core.max(fix.at.y,obstacle) }
+    let height=target+separation-c.at.y
+    if rotor {
+        let speed=be.core.min(28.0,be.core.min(0.56*d,std.f32.sqrt(4.1*d)))
+        let wanted=horizontal.normalize().scale(speed)
+        wanted.y=be.core.clamp(0.55*height,if land { -2.4 } else { -4.0 },4.5)
+        if land && d<1.0 && height > -0.65 { wanted.y= -0.58 }
+        return c.assist(wanted,if land || d<4.0 { fix.heading } else { heading },breeze)
+    }
+    let a=aircraft(c.kind)
+    let f=forward(fix.heading)
+    let cross=delta.dot(lateral(fix.heading))
+    let along=delta.dot(f)
+    let course=if land { fix.heading+limit(cross/300.0,0.45) } else if fix.action==DEPART { fix.heading } else { heading }
+    let error=be.core.deltaangle(c.yaw,course)
+    let vs=stall_speed(a,density(c.at.y),c.mass(),if land { 1.0 } else { 0.0 })
+    let speed=be.core.max(1.0,c.airspeed)
+    let desired=vs*(if land { 1.31 } else { 1.58 })
+    let path=if land { be.core.max(0.0,along*0.057)+height } else { height }
+    let climb=if land { limit(path*0.42-1.65,3.5) } else { limit(path*0.22,4.0) }
+    let q=0.5*density(c.at.y)*speed*speed
+    let trim=(c.mass()*G/(a.area*q)-0.21-(if land { 0.56 } else { 0.0 }))/5.1
+    let rotate=c.on_ground && speed<1.12*vs
+    let aim=limit(trim+climb/speed,0.22)
+    let pitch=if rotate { 0.0 } else { limit((trim+1.6*(aim-c.pitch)-0.42*c.rate.x)/0.28,1.0) }
+    let bank=limit(error*1.4,if land { 0.35 } else { 0.55 })
+    let stop=land && c.on_ground
+    Input { pitch,roll:limit((bank-c.bank)*2.4-c.rate.z*0.6,1.0),pedals:limit(error*0.7,1.0),gear:land || c.on_ground || fix.action==DEPART,flap:if land { 1.0 } else { 0.0 },brake:if stop { 1.0 } else { 0.0 },throttle:if stop || land && along<65.0 { 0.0 } else { be.core.saturate(0.5+(desired-speed)*0.11+climb*0.14) } }
+}

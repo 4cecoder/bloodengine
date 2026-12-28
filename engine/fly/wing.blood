@@ -1,0 +1,132 @@
+namespace be.fly
+
+@derive(Copy)
+pub struct Loads {
+    pub lift:f32 = 0.0
+    pub drag:f32 = 0.0
+    pub pitch:f32 = 0.0
+    pub roll:f32 = 0.0
+    pub yaw:f32 = 0.0
+    pub stall:f32 = 0.0
+}
+
+/// Finite wing polar CD0 + CL²/(π e AR). Past separation blend
+/// toward a flat plate, retaining drag at broadside.
+pub fn surfaces(a:Type,rho:f32,speed:f32,alpha:f32,slip:f32,thrust:f32,u:Input) -> Loads {
+    let q=0.5*rho*sq(speed)
+    let total=Loads {}
+    for side in [-1.0f32,1.0] {
+        let raw=0.21+5.1*alpha+0.56*u.flap-side*0.24*u.roll
+        let peak=a.max_lift+0.56*u.flap
+        let separated=be.core.saturate((be.core.abs(raw)-peak)*1.9)
+        let cl=be.core.lerp(limit(raw,peak),be.core.sin(2.0*alpha),separated)
+        let mach=speed/(305.0+29.0*rho)
+        let wave=if a.kind==JET { 2.8*sq(be.core.max(0.0,mach-0.78)) } else { 0.0 }
+        let cd=wave+a.drag+a.induced*sq(cl)+0.065*sq(u.flap)+separated*(0.16+1.2*sq(be.core.sin(alpha)))
+        let force=q*a.area*0.5
+        total.lift+=force*cl
+        total.drag+=force*cd
+        total.roll-=force*cl*side*a.span*0.23
+        total.yaw+=force*cd*side*a.span*0.23
+        total.stall=be.core.max(total.stall,separated)
+    }
+    let wash=if a.kind==JET { 0.0 } else { 0.8*thrust/a.area }
+    let tail=(q+wash)*a.area*0.16
+    let vertical=tail*limit(2.8*(alpha-0.28*u.pitch),0.9)
+    let fin=tail*limit(1.8*slip+0.38*u.pedals,0.85)
+    total.lift+=vertical
+    total.pitch=-vertical*a.length*0.43
+    total.yaw+=fin*a.length*0.42
+    total.drag+=0.06*(be.core.abs(vertical)+be.core.abs(fin))
+    total
+}
+
+pub fn thrust(a:Type,rho:f32,speed:f32,power:f32) -> f32 {
+    let sigma=rho/1.225
+    if a.kind==JET { return power*sigma*be.core.clamp(1.0-0.00135*speed,0.55,1.0) }
+    let static=if a.kind==SINGLE { 29.0 } else { 41.0 }
+    let efficiency:f32=if a.kind==SINGLE { 0.78 } else { 0.84 }
+    efficiency*power*be.core.min(1.0,sigma*(if a.kind==SINGLE { 1.0 } else { 1.18 }))/std.f32.sqrt(sq(static)+sq(speed))
+}
+
+pub fn stall_speed(a:Type,rho:f32,mass:f32,flap:f32) -> f32 {
+    std.f32.sqrt(2.0*mass*G/(rho*a.area*(a.max_lift+0.56*flap)))
+}
+
+fn Craft.wings(mut c:Craft,a:Type,u:Input,rho:f32,air:be.core.Vec3) -> be.core.Vec3 {
+    let axis=forward(c.yaw)
+    let side=lateral(c.yaw)
+    let speed=air.length()
+    let along=be.core.max(0.1,air.dot(axis))
+    let angle=be.core.atan2(air.y,along)
+    let slip=be.core.atan2(air.dot(side),along)
+    let demand=if u.engine && c.fuel>0.0 { u.throttle*a.power } else { 0.0 }
+    c.power+=(demand-c.power)*(if a.kind==JET { 0.009 } else { 0.05 })
+    c.rpm=std.f32.sqrt(c.power/a.power)
+    let drive=thrust(a,rho,speed,c.power)
+    let load=surfaces(a,rho,speed,c.pitch-angle,slip,drive,u)
+    c.stall=load.stall
+    c.lift=load.lift
+    let inertia=c.mass()*0.07
+    let steer=if c.on_ground { 0.52*u.pedals*be.core.saturate(along/3.0) } else { 0.0 }
+    c.rate.x+=DT*(load.pitch/(inertia*sq(a.length))-4.0*c.rate.x)
+    c.rate.z+=DT*(load.roll/(inertia*sq(a.span))-3.8*c.rate.z)
+    c.rate.y+=DT*((if c.on_ground { 0.0 } else { load.yaw/(inertia*sq(a.length)) })+4.0*(steer-c.rate.y))
+    c.pitch=be.core.clamp(c.pitch+DT*limit(c.rate.x,0.6),if c.on_ground { 0.0 } else { -1.35 },if c.on_ground { 0.23 } else { 1.35 })
+    c.bank=if c.on_ground { 0.0 } else { limit(c.bank+DT*limit(c.rate.z,1.5),1.4) }
+    c.yaw=be.core.wrapangle(c.yaw+DT*limit(c.rate.y,0.9))
+    let normal=v(0.0,be.core.cos(angle),0.0).sub(axis.scale(be.core.sin(angle)))
+    let up=normal.scale(be.core.cos(c.bank)).add(side.scale(be.core.sin(c.bank)))
+    let gearDrag=if a.kind==SINGLE { 0.0 } else { c.gear*0.009*rho*a.area*sq(speed) }
+    let prop=axis.scale(be.core.cos(c.pitch)).add(v(0.0,be.core.sin(c.pitch),0.0))
+    prop.scale(drive).add(up.scale(c.lift)).sub(air.normalize().scale(load.drag+gearDrag)).sub(side.scale(slip*0.12*rho*a.area*speed*speed))
+}
+
+/// Position is the uncompressed wheel or skid contact datum.
+/// Sound mask bits are motor, blade passage, stall, touchdown and braking.
+pub fn Craft.step(mut c:Craft,command:Input,ground:f32,breeze:be.core.Vec3) {
+    let a=aircraft(c.kind)
+    let u=command
+    u.collective=be.core.saturate(u.collective)
+    u.throttle=be.core.saturate(u.throttle)
+    u.roll=limit(u.roll,1.0)
+    u.pitch=limit(u.pitch,1.0)
+    u.pedals=limit(u.pedals,1.0)
+    u.flap=be.core.saturate(u.flap)
+    u.brake=be.core.saturate(u.brake)
+    c.input=u
+    c.gear=be.core.movetowards(c.gear,if u.gear || c.kind<=SINGLE { 1.0 } else { 0.0 },DT*0.25)
+    c.door=be.core.movetowards(c.door,if c.occupied || !c.on_ground { 0.0 } else { 1.0 },DT)
+    let air=c.velocity.sub(breeze)
+    c.airspeed=air.length()
+    let rho=density(c.at.y)
+    let rotor=c.kind<SINGLE
+    let force=if rotor { c.rotor(a,u,rho,air,c.at.y-ground) } else { c.wings(a,u,rho,air) }
+    let touch=c.on_ground
+    let m=c.mass()
+    let accel=force.scale(1.0/m).sub(v(0.0,G,0.0))
+    let floor=ground-0.35*(1.0-c.gear)
+    c.compression=be.core.clamp(floor-c.at.y,0.0,0.24)
+    c.on_ground=c.at.y<=floor+0.002 && (accel.y<0.0 || c.velocity.y<0.0)
+    if c.on_ground {
+        let normal=be.core.max(0.0,185.0*c.compression-23.0*c.velocity.y)
+        accel.y+=normal
+        let side=lateral(c.yaw)
+        let along=forward(c.yaw)
+        let friction:f32=if rotor || c.gear<0.5 { 0.75 } else { 0.024+0.55*u.brake }
+        accel=accel.sub(side.scale(limit(c.velocity.dot(side)/DT+accel.dot(side),0.7*normal)))
+        accel=accel.sub(along.scale(limit(c.velocity.dot(along)/DT+accel.dot(along),friction*normal)))
+    }
+    c.velocity=c.velocity.add(accel.scale(DT))
+    c.at=c.at.add(c.velocity.scale(DT))
+    if c.at.y<floor-0.24 { c.at.y=floor-0.24; c.velocity.y=be.core.max(c.velocity.y,0.0) }
+    c.fuel=be.core.max(0.0,c.fuel-c.power*DT*(if c.kind==JET { 0.000016 } else { 0.000000085 }))
+    let last=c.phase
+    c.phase=be.core.wrapangle(c.phase+c.rpm*a.rpm*DT*be.core.TAU/60.0)
+    c.sound=if c.power>0.0 { 1 } else { 0 }
+    if last>c.phase { c.sound+=2 }
+    if c.stall>0.1 || c.vortex>0.25 { c.sound+=4 }
+    if c.on_ground && !touch { c.sound+=8 }
+    if c.on_ground && u.brake>0.3 { c.sound+=16 }
+    c.tick+=1
+}

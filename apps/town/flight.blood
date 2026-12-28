@@ -1,0 +1,139 @@
+namespace town
+
+struct Flight {
+    fleet: Vec<be.fly.Craft> = []
+    remainder:f32 = 0.0
+    roof:bool = false
+    yaw:f32 = 0.0
+    tick:u64 = 0
+}
+
+fn Flight.spawn(mut f:Flight,kind:u32,at:be.core.Vec3) {
+    let c=be.fly.spawn(kind,at,0.0)
+    c.rpm=0.0
+    c.input=be.fly.Input { engine:false,throttle:0.0,brake:1.0 }
+    f.fleet=[c]
+}
+
+fn hangar(all:[be.place.Storey],count:u64,grade:be.place.Grade,land:[Landscape]) -> Flight {
+    let f=Flight {}
+    for i in 0..count {
+        for room in all[i].place.rooms {
+            if room.name=="roof.helipad" { f.roof=true; f.spawn(be.fly.RESCUE,be.fly.LOCAL) }
+        }
+    }
+    if f.roof {
+        let start=strip(be.fly.RW03,grade,land)
+        let dir=strip(be.fly.RW21,grade,land).sub(start).normalize()
+        let single=be.fly.spawn(be.fly.SINGLE,start.add(dir.scale(12.0)),be.core.atan2(dir.x,dir.z))
+        single.rpm=0.0
+        single.input=be.fly.Input { engine:false,brake:1.0,throttle:0.0 }
+        f.fleet.push(single)
+    }
+    f
+}
+
+fn Flight.seated(f:Flight) -> bool { f.fleet.len()>0 && f.fleet[0].occupied }
+
+fn Flight.blocks(f:Flight,mut out:Vec<be.place.Block>) {
+    for c in f.fleet {
+        for s in c.solid() {
+            out.push(be.place.block(s.at.x,s.at.y,s.at.z,s.size.x,s.size.y,s.size.z,-s.yaw,.Metal))
+        }
+    }
+}
+
+fn Flight.advance(mut f:Flight,mut p:Player,c:Controls,dt:f32,grade:be.place.Grade,land:[Landscape]) -> bool {
+    if f.fleet.len()==0 { return false }
+    if c.use_ {
+        if f.seated() {
+            if f.fleet[0].leave() is .Some(exit) {
+                p.body.at=exit
+                p.speed=be.core.Vec3.ZERO
+                p.ground=exit.y
+                return true
+            }
+        } else if !p.fly {
+            for i in 0..f.fleet.len() {
+                if !f.fleet[i].enter(p.body.at) { continue }
+                if i!=0 {
+                    let old=f.fleet[0].clone()
+                    f.fleet[0]=f.fleet[i].clone()
+                    f.fleet[i]=old
+                }
+                break
+            }
+            if !f.seated() { return false }
+            f.fleet[0].target.y+=0.05
+            f.fleet[0].input=be.fly.Input { throttle:0.0 }
+        }
+    }
+    if f.seated() && f.fleet[0].kind>=be.fly.SINGLE {
+        if c.up { f.fleet[0].input.gear = !f.fleet[0].input.gear }
+        if c.down { f.fleet[0].input.flap=1.0-f.fleet[0].input.flap }
+    }
+    f.remainder+=dt
+    if f.seated() { f.yaw+=c.turn }
+    while f.remainder>=be.fly.DT {
+        f.remainder-=be.fly.DT
+        f.tick+=1
+        let pos=f.fleet[0].at
+        let pad=f.roof && pos.x>=62.0 && pos.x<=88.0 && pos.z>=35.0 && pos.z<=59.0
+        let ground=if pad { be.fly.LOCAL.y } else { soil(land,grade,pos.x,pos.z) }
+        let centre=strip(be.fly.RW03,grade,land)
+        let direction=strip(be.fly.RW21,grade,land).sub(centre).normalize()
+        let along=pos.sub(centre).dot(direction)
+        if along>=0.0 && along<=895.0 && be.core.abs(pos.sub(centre).cross(direction).y)<15.0 { ground+=0.04 }
+        let input=f.fleet[0].input
+        let breeze=be.core.Vec3.ZERO
+        if f.seated() {
+            let dx=pos.x-57.0
+            let dz=pos.z-39.0
+            let global=be.fly.v(2681.0+0.258819*dx+0.965926*dz,pos.y+76.487,-2329.0-0.965926*dx+0.258819*dz)
+            let w=be.fly.wind(19,f.tick.to_f64()/60.0,global)
+            breeze=be.fly.v(0.258819*w.x-0.965926*w.z,w.y,0.965926*w.x+0.258819*w.z)
+            let up:f32=if c.jump || c.run { 1.0 } else if c.crouch { -1.0 } else { 0.0 }
+            input=f.fleet[0].keys(-c.side,c.ahead,up,f.yaw*30.0,breeze)
+            if f.fleet[0].kind<be.fly.SINGLE { f.fleet[0].target.y=be.core.max(ground-0.5,f.fleet[0].target.y) }
+        }
+        f.yaw=0.0
+        f.fleet[0].step(input,ground,breeze)
+    }
+    if !f.seated() { return false }
+    let a=f.fleet[0]
+    p.body.at=a.at
+    p.ground=a.at.y
+    p.body.falling=0.0
+    p.speed=a.velocity
+    p.yaw=be.core.wrapangle(a.yaw+be.core.PI)
+    true
+}
+
+/// The land's height, or the campus grade's where no land is loaded. The sea is as firm as its surface, for now.
+fn soil(land:[Landscape],grade:be.place.Grade,x:f32,z:f32) -> f32 {
+    if !land.is_empty() { return be.core.max(land[0].height(x,z),-land[0].altitude()) }
+    if grade.nx>0 { grade.height(x,z) } else { 0.0 }
+}
+
+/// A place on the map in the campus frame, on the ground.
+fn strip(p:be.core.Vec3,grade:be.place.Grade,land:[Landscape]) -> be.core.Vec3 {
+    let dx=p.x-2681.0
+    let dz=p.z+2329.0
+    let x=57.0+0.258819*dx-0.965926*dz
+    let z=39.0+0.965926*dx+0.258819*dz
+    be.fly.v(x,soil(land,grade,x,z)+0.04,z)
+}
+
+fn runway(grade:be.place.Grade,land:[Landscape]) -> Vec<be.place.Block> {
+    let start=strip(be.fly.RW03,grade,land)
+    let end=strip(be.fly.RW21,grade,land)
+    let axis=end.sub(start).normalize()
+    let mid=start.add(end).scale(0.5)
+    let turn=be.core.atan2(axis.z,axis.x)
+    let out=[be.place.block(mid.x,mid.y-0.04,mid.z,end.sub(start).length(),0.04,30.0,turn,.Road)]
+    for i in 0..29 {
+        let p=start.add(axis.scale(22.0+i.to_f32()*30.0))
+        out.push(be.place.block(p.x,p.y,p.z,14.0,0.01,0.5,turn,.Line))
+    }
+    out
+}

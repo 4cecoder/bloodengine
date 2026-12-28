@@ -1,0 +1,150 @@
+namespace be.fly
+
+pub const DT:f32 = 1.0/60.0
+pub const G:f32 = 9.80665
+pub const LIGHT:u32 = 0
+pub const RESCUE:u32 = 1
+pub const HEAVY:u32 = 2
+pub const SINGLE:u32 = 3
+pub const TWIN:u32 = 4
+pub const JET:u32 = 5
+
+pub fn v(x:f32,y:f32,z:f32) -> be.core.Vec3 { be.core.Vec3.new(x,y,z) }
+pub fn forward(h:f32) -> be.core.Vec3 { v(be.core.sin(h),0.0,be.core.cos(h)) }
+pub fn lateral(h:f32) -> be.core.Vec3 { v(be.core.cos(h),0.0,-be.core.sin(h)) }
+fn limit(x:f32,r:f32) -> f32 { be.core.clamp(x,-r,r) }
+fn sq(x:f32) -> f32 { x*x }
+pub fn density(alt:f32) -> f32 {
+    let x = be.core.clamp(1.0-alt*0.00002256,0.55,1.02)
+    1.225*sq(sq(x))*(0.75+0.25*x)
+}
+
+@derive(Copy)
+pub struct Type {
+    pub kind:u32
+    pub mass:f32
+    pub fuel:f32
+    pub span:f32
+    pub length:f32
+    pub area:f32
+    pub power:f32
+    pub blades:u32
+    pub rpm:f32
+    pub chord:f32
+    pub drag:f32
+    pub induced:f32
+    pub max_lift:f32
+}
+
+pub fn name(k:u32) -> str {
+    match k { 0 => "Pingo",1 => "Socorro",2 => "Baleia",3 => "Andorinha",4 => "Tucano Azul",_ => "Aurora" }
+}
+
+/// Gross mass, usable fuel, diameter or span, overall body length,
+/// shaft watts (static newtons for the jet). Remaining coefficients fitted.
+pub fn aircraft(k:u32) -> Type {
+    let a = Type { kind:k,mass:1134.0,fuel:126.0,span:10.06,length:8.97,area:0.0,power:182000.0,blades:2,rpm:408.0,chord:0.254,drag:0.85,induced:0.0,max_lift:1.25 }
+    match k {
+        1 => { a.mass=3800.0; a.fuel=720.0; a.span=10.8; a.length=11.69; a.power=1096000.0; a.blades=5; a.rpm=383.0; a.chord=0.32; a.drag=1.8 }
+        2 => { a.mass=11160.0; a.fuel=2500.0; a.span=16.2; a.length=16.8; a.power=3120000.0; a.blades=5; a.rpm=265.0; a.chord=0.54; a.drag=3.4 }
+        3 => { a.mass=1157.0; a.fuel=144.0; a.span=11.0; a.length=8.28; a.area=16.2; a.power=134230.0; a.drag=0.034; a.induced=0.081; a.max_lift=1.32; a.rpm=2700.0 }
+        4 => { a.mass=23000.0; a.fuel=5000.0; a.span=27.05; a.length=27.17; a.area=61.0; a.power=4100000.0; a.drag=0.024; a.induced=0.036; a.max_lift=1.64; a.rpm=1200.0; a.blades=6 }
+        5 => { a.mass=73500.0; a.fuel=18500.0; a.span=35.8; a.length=37.57; a.area=122.6; a.power=240000.0; a.drag=0.022; a.induced=0.043; a.max_lift=1.57; a.rpm=5100.0 }
+        _ => {}
+    }
+    if k < SINGLE { a.area=be.core.PI*sq(a.span*0.5) }
+    a
+}
+
+@derive(Copy)
+pub struct Input {
+    pub collective:f32 = 0.0
+    pub pitch:f32 = 0.0
+    pub roll:f32 = 0.0
+    pub pedals:f32 = 0.0
+    pub throttle:f32 = 1.0
+    pub flap:f32 = 0.0
+    pub brake:f32 = 0.0
+    pub gear:bool = true
+    pub engine:bool = true
+}
+
+pub struct Craft {
+    pub kind:u32
+    pub at:be.core.Vec3
+    pub velocity:be.core.Vec3 = be.core.Vec3.ZERO
+    pub yaw:f32 = 0.0
+    pub bank:f32 = 0.0
+    pub pitch:f32 = 0.0
+    pub rate:be.core.Vec3 = be.core.Vec3.ZERO
+    pub tilt:be.core.Vec3 = be.core.Vec3.ZERO
+    pub fuel:f32
+    pub rpm:f32 = 1.0
+    pub phase:f32 = 0.0
+    pub power:f32 = 0.0
+    pub inflow:f32 = 0.0
+    pub lift:f32 = 0.0
+    pub torque:f32 = 0.0
+    pub tail:f32 = 0.0
+    pub tail_torque:f32 = 0.0
+    pub stall:f32 = 0.0
+    pub vortex:f32 = 0.0
+    pub gear:f32 = 1.0
+    pub compression:f32 = 0.0
+    pub on_ground:bool = true
+    pub occupied:bool = false
+    pub door:f32 = 0.0
+    pub tick:u64 = 0
+    pub input:Input = Input {}
+    pub sound:u32 = 0
+    pub airspeed:f32 = 0.0
+    pub target:be.core.Vec3
+}
+
+pub fn spawn(kind:u32,at:be.core.Vec3,yaw:f32) -> Craft {
+    Craft { kind,at,yaw,fuel:aircraft(kind).fuel,target:at }
+}
+
+pub fn wind(seed:u64,seconds:f64,p:be.core.Vec3) -> be.core.Vec3 {
+    let a = be.weather.sample(seed,seconds/86400.0,p.x.to_f64(),p.z.to_f64())
+    let gust = a.gust.to_f32()
+    let t = seconds.to_f32()+p.x*0.02+p.z*0.01
+    v(a.east.to_f32()+0.18*gust*be.core.sin(t),0.08*gust*be.core.sin(t*2.0),a.south.to_f32()+0.12*gust*be.core.cos(t))
+}
+
+pub fn Craft.mass(c:Craft) -> f32 { let a=aircraft(c.kind); a.mass-a.fuel+c.fuel }
+pub fn Craft.adopt(mut c:Craft,s:Craft) { c=s.clone() }
+
+pub fn Craft.enter(mut c:Craft,p:be.core.Vec3) -> bool {
+    if c.occupied || !c.on_ground || c.velocity.length()>0.8 || p.sub(c.at).length()>aircraft(c.kind).length*0.19+1.5 { return false }
+    c.occupied=true
+    c.target=c.at
+    true
+}
+
+pub fn Craft.leave(mut c:Craft) -> Option<be.core.Vec3> {
+    if !c.occupied || !c.on_ground || c.velocity.length()>0.8 { return .None }
+    c.occupied=false
+    c.input=Input { brake:1.0,throttle:0.0,engine:false }
+    .Some(c.at.add(lateral(c.yaw).scale(aircraft(c.kind).length*0.14+0.6)))
+}
+
+@derive(Copy)
+pub struct Panel {
+    pub knots:f32
+    pub altitude:f32
+    pub climb:f32
+    pub heading:f32
+    pub pitch:f32
+    pub bank:f32
+    pub rpm:f32
+    pub fuel:f32
+    pub torque:f32
+    pub gear:f32
+    pub warning:bool
+}
+
+pub fn Craft.panel(c:Craft) -> Panel {
+    let a=aircraft(c.kind)
+    Panel { knots:c.airspeed*1.94384,altitude:c.at.y,climb:c.velocity.y,heading:c.yaw,pitch:c.pitch,bank:c.bank,rpm:c.rpm*a.rpm,fuel:c.fuel/a.fuel,torque:c.torque,gear:c.gear,warning:c.vortex>0.4 || c.stall>0.1 || c.fuel<a.fuel*0.08 }
+}

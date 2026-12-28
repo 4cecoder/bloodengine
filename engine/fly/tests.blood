@@ -1,0 +1,156 @@
+namespace be.fly
+
+test "all rotors trim within installed power and hold against a crosswind" {
+    for k in 0..3 {
+        let a=aircraft(k.to_u32())
+        let (collective,power)=hover(a,1.225,a.mass,500.0)
+        let ideal=a.mass*G*std.f32.sqrt(a.mass*G/(2.45*a.area))
+        assert power>ideal && power<a.power && ideal/power>0.55
+        if k==2 {
+            let flow=induced(a,1.225,a.mass*G,0.0,0.0,500.0)
+            let torque=blades(a,1.225,1.0,0.0,flow,collective).torque
+            assert ideal/(torque*a.rpm*be.core.TAU/60.0)<0.75
+        }
+        assert collective>0.3 && collective<0.7
+        let c=spawn(a.kind,v(0.0,50.0,0.0),0.0)
+        let p=Pilot { route:[Fix { at:c.at,action:HOLD }] }
+        let w=v(6.0,0.0,-3.0)
+        for _ in 0..1800 {
+            let u=p.guide(c,w,0.0,0.0)
+            c.step(u,0.0,w)
+        }
+        assert c.at.sub(p.route[0].at).length()<0.35
+        assert c.tail>0.0 && c.tail_torque>0.0 && c.fuel<a.fuel
+        assert c.wash(c.at).y< -1.0 && c.wash(c.at.add(v(0.0,90.0,0.0))).lengthsq()==0.0
+    }
+}
+
+test "ground effect, translation, vortex ring, flapping, retreating stall and autorotation" {
+    let a=aircraft(LIGHT)
+    let w=a.mass*G
+    let flow=induced(a,1.225,w,0.0,0.0,500.0)
+    assert induced(a,1.225,w,0.0,0.0,3.0)<flow*0.96
+    assert induced(a,1.225,w,28.0,0.0,500.0)<flow*0.65
+    assert blades(a,1.225,1.0,90.0,flow,0.65).stalled>0.0
+    assert blades(a,1.225,0.85,15.0,-14.0,0.08).torque<0.0
+    let c=spawn(LIGHT,v(0.0,100.0,0.0),0.0)
+    c.lift=w
+    c.inflow=flow
+    c.velocity.y= -flow
+    c.step(Input { collective:0.4,roll:1.0 },0.0,be.core.Vec3.ZERO)
+    assert c.vortex>0.8 && c.tilt.x>0.01 && c.tilt.x<0.1
+    c.velocity.y= -25.0
+    c.rpm=0.85
+    c.power=0.0
+    c.step(Input { engine:false,collective:0.08 },0.0,be.core.Vec3.ZERO)
+    assert c.rpm>0.85
+}
+
+test "light single performance polar, ground roll, flap and control signs" {
+    let a=aircraft(SINGLE)
+    let vs=stall_speed(a,1.225,a.mass,1.0)
+    assert be.core.abs(vs-24.69)<1.25 && stall_speed(a,1.225,a.mass,0.0)>vs
+    let c=spawn(SINGLE,be.core.Vec3.ZERO,0.0)
+    for _ in 0..1700 {
+        c.step(Input { pitch:if c.airspeed>1.08*vs { 0.7 } else { 0.0 } },0.0,be.core.Vec3.ZERO)
+        if c.at.y>0.1 { break }
+    }
+    assert c.at.y>0.1 && be.core.abs(c.at.z-293.0)<44.0
+    let best:f32=0.0
+    let glide:f32=0.0
+    let top:f32=0.0
+    for i in 29..90 {
+        let speed=i.to_f32()
+        let alpha=(a.mass*G/(0.5*1.225*speed*speed*a.area)-0.21)/5.1
+        let load=surfaces(a,1.225,speed,alpha,0.0,0.0,Input { pitch:alpha/0.28 })
+        let extra=thrust(a,1.225,speed,a.power)-load.drag
+        best=be.core.max(best,extra*speed/(a.mass*G))
+        glide=be.core.max(glide,load.lift/load.drag)
+        if extra>0.0 { top=speed }
+    }
+    assert be.core.abs(best-3.72)<0.56 && be.core.abs(glide-9.0)<0.9 && be.core.abs(top-63.8)<6.4
+    let post=surfaces(a,1.225,40.0,0.43,0.0,0.0,Input {})
+    let peak=surfaces(a,1.225,40.0,0.2,0.0,0.0,Input {})
+    assert post.stall>0.9 && post.lift<peak.lift && post.drag>peak.drag
+    let control=surfaces(a,1.225,30.0,0.0,0.0,1000.0,Input { pitch:1.0,roll:1.0,pedals:1.0 })
+    assert control.pitch>0.0 && control.roll>0.0 && control.yaw>0.0
+}
+
+test "a circuit lifts off and stops on the paved strip" {
+    let axis=RW21.sub(RW03).normalize()
+    let c=spawn(SINGLE,RW03,be.core.atan2(axis.x,axis.z))
+    let p=circuit(RW03,RW21)
+    p.looped=false
+    let top:f32=0.0
+    for _ in 0..24000 {
+        let u=p.guide(c,be.core.Vec3.ZERO,3.0,0.0)
+        c.step(u,3.0,be.core.Vec3.ZERO)
+        top=be.core.max(top,c.at.y)
+        if p.done { break }
+    }
+    let d=c.at.sub(RW03)
+    assert p.done && top>125.0 && c.on_ground
+    assert d.dot(axis)>0.0 && d.dot(axis)<895.0 && be.core.abs(d.cross(axis).y)<15.0
+}
+
+test "a crosswind pickup lands on the roof and knows the terrain" {
+    provide { std.sys.Host } {
+        let t=be.land.load(std.sys.Fs.read("assets/world/land.bin")?)?
+        t.attach(std.sys.Fs.read("assets/world/hospital.grade")?)?
+        let places=pads(t)
+        assert places.len()==24 && be.core.abs(RW03.x)<5998.5
+        let start=places[2]
+        let p=dispatch(t,start)
+        let c=spawn(RESCUE,start,0.0)
+        let w=v(5.0,0.0,-2.0)
+        for _ in 0..36000 {
+            let u=p.guide(c,w,0.0,0.0)
+            let floor=if c.at.sub(ROOF).length()<18.0 && p.next>=2 { ROOF.y } else { t.height(c.at.x,c.at.z) }
+            c.step(u,floor,w)
+            if p.next==1 { assert c.at.y>floor+15.0 }
+            if p.done { break }
+        }
+        assert p.done && c.at.sub(ROOF).length()<1.0
+    }
+}
+
+test "replay includes governor, inflow and gear and a stable id yields" {
+    for k in 0..6 {
+        let c=spawn(k.to_u32(),be.core.Vec3.ZERO,0.0)
+        assert !c.enter(v(100.0,0.0,0.0)) && c.enter(c.at)
+        let w=wind(19,12345.0,c.at)
+        for _ in 0..120 { c.step(Input { collective:0.45 },0.0,w) }
+        let copy=spawn(LIGHT,c.at,1.0)
+        copy.adopt(c)
+        for _ in 0..120 {
+            let u=Input { collective:0.48,roll:0.05 }
+            c.step(u,0.0,w)
+            copy.step(u,0.0,w)
+        }
+        assert c.at.sub(copy.at).lengthsq()==0.0 && c.panel().rpm==copy.panel().rpm
+        assert separate(1,c.at,c.velocity,[copy.clone()])>0.0
+        let near=model(c,0)
+        assert near.count()>model(c,1).count() && model(c,1).count()>model(c,2).count()
+        for f in near.faces { assert be.core.abs(f.a.n.length()-1.0)<0.001 }
+    }
+}
+
+test "larger wings brake, lose thrust at altitude and reach the expected speed bands" {
+    for kind in [TWIN,JET] {
+        let a=aircraft(kind)
+        let c=spawn(kind,v(0.0,0.0,0.0),0.0)
+        c.velocity.z=25.0
+        let rho=density(if kind==TWIN { 7315.0 } else { 10668.0 })
+        assert thrust(a,rho,100.0,a.power)<thrust(a,1.225,100.0,a.power)
+        for _ in 0..540 { c.step(Input { throttle:0.0,brake:1.0 },0.0,be.core.Vec3.ZERO) }
+        assert c.velocity.length()<0.2 && c.compression>0.0 && c.at.z<95.0
+        let reference:f32=if kind==TWIN { 138.9 } else { 231.0 }
+        for factor in [0.88f32,1.12] {
+            let speed=reference*factor
+            let cl=2.0*a.mass*0.95*G/(rho*a.area*speed*speed)
+            let alpha=(cl-0.21)/5.1
+            let drag=surfaces(a,rho,speed,alpha,0.0,0.0,Input { pitch:alpha/0.28 }).drag
+            assert (thrust(a,rho,speed,a.power)>drag)==(factor<1.0)
+        }
+    }
+}
