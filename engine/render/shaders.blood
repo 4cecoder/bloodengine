@@ -98,9 +98,31 @@ float3 ray_dir(float2 ndc, constant Frame& f) {
     return normalize(b.xyz / b.w - a.xyz / a.w);
 }
 
+// AgX view transform (Sobotka's, as in Blender): inset the primaries, log-encode, a sigmoid, outset. The constants and the sigmoid's
+// polynomial are from Bloodshot's `cinema_math.blood` (MIT, see licenses/Bloodshot-MIT.txt), adapted to the card. The outset matrix is
+// the inverse of the inset one. It desaturates highlights gently instead of clipping them to a hue, which is what film does.
+constant float3x3 AGX_IN = float3x3(float3(0.84247906, 0.04232824, 0.04237565), float3(0.07843360, 0.87846864, 0.07843360), float3(0.07922375, 0.07916613, 0.87914297));
+constant float3x3 AGX_OUT = float3x3(float3(1.196879, -0.05289685, -0.05297164), float3(-0.09802088, 1.151903, -0.09804345), float3(-0.09902974, -0.09896118, 1.151074));
+
+float3 agx_sigmoid(float3 x) {
+    float3 x2 = x * x, x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+// Display-linear colour for scene light `x` (already exposed). `look` lifts contrast around middle grey (the log pivot) and saturation.
+float3 agx(float3 x) {
+    const float slope = 1.12, pivot = 10.0 / 16.5;
+    float3 e = AGX_IN * max(x, 0.0);
+    float3 l = saturate((log2(max(e, 1e-7)) + 12.47393) / 16.5);
+    l = saturate((l - pivot) * slope + pivot);
+    float3 s = saturate(AGX_OUT * agx_sigmoid(l));
+    float g = dot(s, float3(0.2126, 0.7152, 0.0722));
+    s = saturate(mix(float3(g), s, 1.08));
+    return pow(s, 2.2);
+}
+
 float3 finish(float3 hdr, float2 frag, constant Frame& f) {
-    float3 x = hdr * f.params.x;
-    float3 c = saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+    float3 c = agx(hdr * f.params.x);
     // A little noise before 8-bit rounding, so smooth gradients do not band.
     float n = fract(52.9829189 * fract(dot(frag, float2(0.06711056, 0.00583715))));
     float n2 = fract(n * 7.31 + 0.37);
@@ -225,12 +247,26 @@ constexpr sampler lin_s(filter::linear, mip_filter::linear, address::clamp_to_ed
 
 float ign(float2 p) { return fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715)))); }
 
-// The tone curve's inverse (Narkowicz's fit), for reading back a finished picture as light.
+// The tone curve's inverse, for reading back a finished picture as light: undo the display gamma, the saturation, the outset, the
+// sigmoid (Newton's steps on its polynomial, which only rises) and the log, then the inset. The saturation step is undone roughly.
 float3 untone(float3 y, float exposure) {
-    y = clamp(y, 0.0, 0.996);
-    float3 a = 2.43 * y - 2.51, b = 0.59 * y - 0.03, c = 0.14 * y;
-    float3 x = (-b - sqrt(max(b * b - 4.0 * a * c, 0.0))) / (2.0 * a);
-    return max(x, 0.0) / max(exposure, 0.01);
+    const float slope = 1.12, pivot = 10.0 / 16.5;
+    y = clamp(y, 0.0005, 0.97);
+    float3 s = pow(y, 1.0 / 2.2);
+    float g = dot(s, float3(0.2126, 0.7152, 0.0722));
+    s = saturate(mix(float3(g), s, 1.0 / 1.08));
+    // The outset matrix is the inset's inverse and the inset the outset's.
+    s = AGX_IN * s;
+    float3 l = float3(0.5);
+    for (int i = 0; i < 6; i++) {
+        float3 l2 = l * l, l4 = l2 * l2;
+        float3 v = agx_sigmoid(l) - s;
+        float3 d = 93.0 * l4 * l - 200.7 * l4 + 127.84 * l2 * l - 20.604 * l2 + 0.8596 * l + 0.1191;
+        l = clamp(l - v / max(d, 0.05), 0.0, 1.0);
+    }
+    l = (l - pivot) / slope + pivot;
+    float3 e = exp2(l * 16.5 - 12.47393);
+    return max(AGX_OUT * e, 0.0) / max(exposure, 0.01);
 }
 
 float eye_depth(float d, constant Frame& f) { return f.proj.x * f.proj.y / (f.proj.y - d * (f.proj.y - f.proj.x)); }
