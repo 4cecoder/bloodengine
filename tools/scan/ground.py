@@ -10,6 +10,7 @@ from PIL import Image
 #        name       scan                         side  size of the second picture
 SURFACES={'grass_a':('grass_ground',512,512),'grass_b':('sparse_grass',512,0),'soil':('dirt_floor',512,512),'path':('grass_path_2',512,512),
     'litter':('forest_leaves_02',512,0),'asphalt':('asphalt_02',1024,512),'paving':('pavement_03',512,512),'yard':('cracked_concrete',512,512),
+    'straw':('withered_grass',512,512),'weeds':('leafy_grass',512,512),
     'slabs':('concrete_pavement',512,512),'pavers':('overgrown_concrete_pavers',512,512)}
 
 def load(folder,scan,what,side,mode='RGB'):
