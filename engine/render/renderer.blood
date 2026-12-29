@@ -500,7 +500,7 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
         throng, still, copy_out: be.gfx.Gpu.pipeline(copy_out)?, move_pass: be.gfx.Gpu.pipeline(move_pass)?, moved: be.gfx.Gpu.pipeline(moved)?, moved_posed: be.gfx.Gpu.pipeline(moved_posed)?, moved_hair: be.gfx.Gpu.pipeline(moved_hair)?
         width, height, samples, offscreen, inner: 1.0, shown_w: width, shown_h: height, out: be.gfx.NONE_TEXTURE
         up_win: be.gfx.Gpu.pipeline(up_win)?, up_out: be.gfx.Gpu.pipeline(up_out)?
-        shadow_map: be.gfx.Gpu.texture(SHADOW_SIZE, SHADOW_SIZE, .Depth32f, true, true, 1)?
+        shadow_map: be.gfx.Gpu.texture(SHADOW_SIZE, 2 * SHADOW_SIZE, .Depth32f, true, true, 1)?
         colour: be.gfx.NONE_TEXTURE, depth: be.gfx.NONE_TEXTURE, hist_a: be.gfx.NONE_TEXTURE, hist_b: be.gfx.NONE_TEXTURE, small: be.gfx.NONE_TEXTURE, bright: be.gfx.NONE_TEXTURE, halo: be.gfx.NONE_TEXTURE, bright_pass: be.gfx.Gpu.pipeline(bright_pass)?, halo_pass: be.gfx.Gpu.pipeline(halo_pass)?, down: be.gfx.Gpu.pipeline(down)?, cur: 0, frames: 0
         last_vp: be.core.Float4x4.IDENTITY, last_at: be.core.Vec3.ZERO, last_dir: be.core.Vec3.ZERO, face: 0
         cube: be.gfx.Gpu.texture_mipped(CUBE_FACE * 3, CUBE_FACE * 2, .Rgba16f)?, cube_depth: be.gfx.Gpu.texture(CUBE_FACE * 3, CUBE_FACE * 2, .Depth32f, false, true, 1)?
@@ -543,6 +543,38 @@ pub fn light_matrix(scene: Scene) -> be.core.Float4x4 {
     let eye = scene.focus.add(scene.sun.toward.scale(d))
     let view = look_at(eye, scene.focus, be.core.Vec3 { x: 0.0, y: 1.0, z: 0.0 })
     ortho(2.0 * r, 2.0 * r, d - r - 1.0, d + r + 1.0).mul(view)
+}
+
+/// How far the fine square of the sun's map reaches each way from its middle, in metres.
+priv const NEAR_REACH: f32 = 6.0
+
+/// The fine square: its middle in the wide one, 0 to 1 across and down, and how many times finer it is. The people wholly in it are drawn
+/// there and nowhere else; as both look down the light, all of a person's shadow is in the square that they are in, however long it is.
+pub fn near_box(scene: Scene, camera: Camera) -> (f32, f32, f32) {
+    let m = light_matrix(scene)
+    let k = scene.shadow_radius / NEAR_REACH
+    if k <= 1.5 { return (0.5, 0.5, 0.0) }
+    let ahead = camera.ahead()
+    ahead.y = 0.0
+    let p = camera.position().add(ahead.scale(3.5))
+    (0.5 + 0.5 * (m.c0.x * p.x + m.c1.x * p.y + m.c2.x * p.z + m.c3.x), 0.5 - 0.5 * (m.c0.y * p.x + m.c1.y * p.y + m.c2.y * p.z + m.c3.y), k)
+}
+
+/// Whether a person (what has a ball about it, `Object.about`) is wholly in the fine square whose four numbers are the last of the constants.
+priv fn in_near(o: Object, consts: [f32]) -> bool {
+    let (p, r) = o.about ?? return false
+    ball_near(p, r, consts)
+}
+
+priv fn ball_near(p: be.core.Vec3, r: f32, consts: [f32]) -> bool {
+    let e = consts.len() - 4
+    let k = consts[e + 2]
+    if consts[e + 3] <= 0.0 { return false }
+    let u = 0.5 + 0.5 * (consts[32] * p.x + consts[36] * p.y + consts[40] * p.z + consts[44])
+    let v = 0.5 - 0.5 * (consts[33] * p.x + consts[37] * p.y + consts[41] * p.z + consts[45])
+    // The wide square is `k` times NEAR_REACH each way.
+    let edge = 0.5 - 0.5 * r / NEAR_REACH
+    be.core.abs((u - consts[e]) * k) < edge && be.core.abs((v - consts[e + 1]) * k) < edge
 }
 
 /// How far the light's depth range reaches, in metres.
@@ -649,6 +681,8 @@ priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, h
     }
     if shade.is_empty() { for _ in 0..8 + SHADE_SIDE * SHADE_SIDE { out.push(0.0) } }
     for v in shade { out.push(v) }
+    let near = near_box(scene, camera)
+    for v in [near.0, near.1, near.2, if scene.within is .Some(_) { 0.0 } else { 1.0 }] { out.push(v) }
     out
 }
 
@@ -983,12 +1017,16 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
     sp.keep_depth = true
     be.gfx.Gpu.label("shadow map")
     be.gfx.Gpu.begin_pass(sp)?
+    be.gfx.Gpu.set_viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE)
     be.gfx.Gpu.set_pipeline(r.shadow)
     be.gfx.Gpu.set_bias(2.0, 2.0)
     be.gfx.Gpu.vertex_constants(0, consts)
     // Which shadow pipeline is set: 0 for plain meshes, 1 for posed ones, 2 for neither yet.
     let shadow_set: u8 = 2
-    for o in scene.objects {
+    let close: Vec<u64> = []
+    for i in 0..scene.objects.len() {
+        let o = scene.objects[i]
+        if !shut && o.casts_shadow && in_near(o, consts) { close.push(i); continue }
         if !shut && o.casts_shadow && in_view(o, consts, 32, true) {
             let posed = if o.shadow is .Some(sm) { sm.is_posed() } else { o.mesh.is_posed() }
             let want: u8 = if posed { 1 } else { 0 }
@@ -1008,6 +1046,30 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
         be.gfx.Gpu.set_pipeline(r.scan_shadow)
         be.gfx.Gpu.vertex_constants(0, consts)
         for batch in scene.foliage { if batch.scan { batch.draw(scene.time) } }
+    }
+    if !close.is_empty() {
+        // The people close by, in the lower square: the light's view, moved and drawn larger.
+        let fine = consts.clone()
+        let e = consts.len() - 4
+        let k = consts[e + 2]
+        for c in 0..4u64 {
+            fine[32 + c * 4] = k * (consts[32 + c * 4] - consts[35 + c * 4] * (2.0 * consts[e] - 1.0))
+            fine[33 + c * 4] = k * (consts[33 + c * 4] - consts[35 + c * 4] * (1.0 - 2.0 * consts[e + 1]))
+        }
+        be.gfx.Gpu.set_viewport(0, SHADOW_SIZE, SHADOW_SIZE, SHADOW_SIZE)
+        shadow_set = 2
+        for i in close {
+            let o = scene.objects[i]
+            let posed = if o.shadow is .Some(sm) { sm.is_posed() } else { o.mesh.is_posed() }
+            let want: u8 = if posed { 1 } else { 0 }
+            if shadow_set != want {
+                be.gfx.Gpu.set_pipeline(if posed { r.shadow_posed } else { r.shadow })
+                be.gfx.Gpu.vertex_constants(0, fine)
+                shadow_set = want
+            }
+            be.gfx.Gpu.vertex_constants(1, model_constants(o))
+            if o.shadow is .Some(sm) { sm.draw(.Shadow) } else { o.draw(from_, .Shadow) }
+        }
     }
     be.gfx.Gpu.end_pass()
 

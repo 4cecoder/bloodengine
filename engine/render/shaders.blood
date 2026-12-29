@@ -39,6 +39,7 @@ struct Frame {
     float4 cloud_at;    // where the first place of the clouds' shade is (x, z), one over the gap between places, how much it counts
     float4 cloud_up;    // how high the clouds are
     float4 cloud[36];   // how full of cloud the sky is at 12 by 12 places
+    float4 near_map;    // the fine square of the sun's map: its middle in the wide one, how many times finer it is, and whether there's one
 };
 
 // Where a place shows. It is taken from the eye before anything else: kilometres from the middle of the map the matrix's own large
@@ -300,42 +301,60 @@ float mapped_shadow(float3 world, float3 n, float ndl, depth2d<float> map, const
 float shadow_term(float3 world, float3 n, float ndl, depth2d<float> map, constant Frame& f, float2 frag) {
     return cloud_shade(world, f) * mapped_shadow(world, n, ndl, map, f, frag);
 }
-float mapped_shadow(float3 world, float3 n, float ndl, depth2d<float> map, constant Frame& f, float2 frag) {
-    float texel = f.params.y;
-    float3 p = world + n * (texel * (1.5 + 3.0 * (1.0 - ndl)));
-    float4 lp = f.light_view_proj * float4(p, 1.0);
-    float2 uv = float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
-    float z = lp.z;
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || z > 1.0) return 1.0;
+// The sun's map is two squares, one over the other. The upper is of all that throws a shadow for tens of metres about, but the people close by; those are in the
+// lower, a few metres wide and as many times finer (`near_box` in renderer.blood). The two have the same depths. A place is lit if both say so.
+float sun_map(depth2d<float> map, float2 uv, float z, float half_) { return map.sample_compare(cmp, float2(uv.x, clamp(uv.y, 0.0005, 0.9995) * 0.5 + half_), z); }
+
+// Where a place of the wide square is in the fine one; outside of 0 to 1 it isn't there.
+float2 near_uv(float2 uv, constant Frame& f) { return f.near_map.w > 0.0 ? (uv - f.near_map.xy) * f.near_map.z + 0.5 : float2(-1.0); }
+bool in_map(float2 uv) { return all(uv >= 0.0) && all(uv <= 1.0); }
+
+// For what is itself too fine to tell where in a shadow's edge it is: a look at the people's square.
+float near_lit(depth2d<float> map, float2 uv, float z, constant Frame& f) { float2 q = near_uv(uv, f); return in_map(q) ? sun_map(map, q, z, 0.5) : 1.0; }
+
+float square_shadow(float2 uv, float z, float texel, float bias, float half_, float away, float phi, depth2d<float> map, constant Frame& f) {
     float range = f.shadow.x;
-    float inv_size = 1.0 / f.shadow.y;
-    float metres_to_uv = inv_size / texel;
-    float phi = 6.2831853 * fract(52.9829189 * fract(dot(frag + f.still.x, float2(0.06711056, 0.00583715))));
-    float bias = (texel * 2.0 + texel * 3.0 * (1.0 - ndl)) / range;
+    float metres_to_uv = 1.0 / (f.shadow.y * texel);
     float search = 0.2 * metres_to_uv;
     float sum = 0.0; int found = 0;
     // Far off, the edge's width is a pixel or so, and few looks find it.
-    float away = distance(world, f.cam.xyz);
     // The picture is made of several, each with its looks turned another way, so a few do for each.
     int look = away < 14.0 ? 8 : 6, taps = away < 4.0 ? 14 : away < 14.0 ? 10 : 7;
     float2 turn = float2(cos(phi), sin(phi));
     for (int i = 0; i < look; i++) {
-        float d = map.sample(pt, uv + turn * sqrt((float(i) + 0.5) / float(look)) * search);
+        float2 at = uv + turn * sqrt((float(i) + 0.5) / float(look)) * search;
+        float d = map.sample(pt, float2(at.x, clamp(at.y, 0.0005, 0.9995) * 0.5 + half_));
         turn = golden(turn);
         if (d < z - bias) { sum += d; found++; }
     }
     if (found == 0) {
         // The search is wide and can miss something as thin as a finger, so look closely too.
         float near = 0.0;
-        for (int i = 0; i < 4; i++) { near += map.sample_compare(cmp, uv + turn * sqrt((float(i) + 0.5) / 4.0) * texel * 2.5 * metres_to_uv, z - bias); turn = golden(turn); }
+        for (int i = 0; i < 4; i++) { near += sun_map(map, uv + turn * sqrt((float(i) + 0.5) / 4.0) * texel * 2.5 * metres_to_uv, z - bias, half_); turn = golden(turn); }
         return near / 4.0;
     }
     float blocker = sum / float(found);
     float penumbra = clamp((z - blocker) * range * f.params.w * 2.0, texel * 2.5, 0.3);
     float radius = penumbra * metres_to_uv;
     float lit = 0.0;
-    for (int i = 0; i < taps; i++) { lit += map.sample_compare(cmp, uv + turn * sqrt((float(i) + 0.5) / float(taps)) * radius, z - bias); turn = golden(turn); }
+    for (int i = 0; i < taps; i++) { lit += sun_map(map, uv + turn * sqrt((float(i) + 0.5) / float(taps)) * radius, z - bias, half_); turn = golden(turn); }
     return lit / float(taps);
+}
+
+float mapped_shadow(float3 world, float3 n, float ndl, depth2d<float> map, constant Frame& f, float2 frag) {
+    float texel = f.params.y, slant = 1.0 - ndl;
+    float4 lp = f.light_view_proj * float4(world + n * (texel * (1.5 + 3.0 * slant)), 1.0);
+    float2 uv = float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    if (!in_map(uv) || lp.z > 1.0) return 1.0;
+    float phi = 6.2831853 * fract(52.9829189 * fract(dot(frag + f.still.x, float2(0.06711056, 0.00583715))));
+    float away = distance(world, f.cam.xyz);
+    float lit = square_shadow(uv, lp.z, texel, texel * (2.0 + 3.0 * slant) / f.shadow.x, 0.0, away, phi, map, f);
+    if (lit <= 0.0 || f.near_map.w <= 0.0) return lit;
+    texel /= f.near_map.z;
+    lp = f.light_view_proj * float4(world + n * (texel * (1.5 + 3.0 * slant)), 1.0);
+    uv = near_uv(float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5), f);
+    if (!in_map(uv)) return lit;
+    return min(lit, square_shadow(uv, lp.z, texel, texel * (2.0 + 3.0 * slant) / f.shadow.x, 0.5, away, phi, map, f));
 }
 
 float3 ambient_light(float3 n, constant Frame& f) {
@@ -988,7 +1007,8 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
     }
     Look lk = no_look();
     float far = length(f.cam.xyz - in.world), ao = soft_shade(in.clip.xy, shades, f);
-    lk.sun = contact_sun(in.clip.xy, shades, f);
+    // Not on cloth: it's for the ground, and has the grain of eight pixels where there's little of it about.
+    if (kind != 31) lk.sun = contact_sun(in.clip.xy, shades, f);
     if (kind == 24) {
         float open = 1.0, lot = 0.0;
         if (f.lie_map.z > 0.0) {
