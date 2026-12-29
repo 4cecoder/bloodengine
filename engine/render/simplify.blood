@@ -1,0 +1,167 @@
+/// Fewer triangles over the same points: for a thing seen from further off. After Garland and Heckbert, "Surface Simplification Using Quadric
+/// Error Metrics" (1997): the ends of an edge become one where that moves the surface least. Points stay where they are, so the one set of
+/// them on the card serves every level. Original code.
+namespace be.render
+
+/// The sum of the squared distances to some planes, each counting for its triangle's area.
+@derive(Copy)
+priv struct Quadric { xx: f32, xy: f32, xz: f32, yy: f32, yz: f32, zz: f32, x: f32, y: f32, z: f32, c: f32, w: f32 }
+
+priv fn Quadric.add(a: Quadric, b: Quadric) -> Quadric {
+    Quadric { xx: a.xx + b.xx, xy: a.xy + b.xy, xz: a.xz + b.xz, yy: a.yy + b.yy, yz: a.yz + b.yz, zz: a.zz + b.zz, x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, c: a.c + b.c, w: a.w + b.w }
+}
+
+/// The mean squared distance of `p` from its planes.
+priv fn Quadric.off(q: Quadric, p: be.core.Vec3) -> f32 {
+    let e = p.x * (q.xx * p.x + 2.0 * (q.xy * p.y + q.xz * p.z + q.x)) + p.y * (q.yy * p.y + 2.0 * (q.yz * p.z + q.y)) + p.z * (q.zz * p.z + 2.0 * q.z) + q.c
+    be.core.max(e, 0.0) / be.core.max(q.w, 1.0e-12)
+}
+
+/// The triangles round each point: those of point `v` are `list[starts[v]..starts[v + 1]]`.
+priv fn round_points(points: u64, indices: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let starts: Vec<u32> = Vec.filled(points + 1, 0u32)
+    for i in indices { starts[i.to_u64() + 1] += 1 }
+    for v in 0..points { starts[v + 1] += starts[v] }
+    let at = starts.clone()
+    let list: Vec<u32> = Vec.filled(indices.len(), 0u32)
+    for k in 0..indices.len() {
+        let v = indices[k].to_u64()
+        list[at[v].to_u64()] = (k / 3).to_u32()
+        at[v] += 1
+    }
+    (starts, list)
+}
+
+/// Whether some triangle round `a` goes from `a` to `b`.
+priv fn goes(indices: [u32], starts: [u32], list: [u32], a: u32, b: u32) -> bool {
+    for k in starts[a.to_u64()]..starts[a.to_u64() + 1] {
+        let t = list[k.to_u64()].to_u64() * 3
+        for e in 0..3u64 { if indices[t + e] == a && indices[t + (e + 1) % 3] == b { return true } }
+    }
+    false
+}
+
+/// The triangles `indices` over `points` with as many taken out as can be without the surface moving by more than about `error` metres.
+/// Open edges (hems, necks, seams between parts) keep every point they have, so what is cut stays cleanly cut and parts still meet.
+pub fn simplify(points: [be.core.Vec3], indices: [u32], error: f32) -> Vec<u32> {
+    let left = indices.to_vec()
+    let n = points.len()
+    let none = Quadric { xx: 0.0, xy: 0.0, xz: 0.0, yy: 0.0, yz: 0.0, zz: 0.0, x: 0.0, y: 0.0, z: 0.0, c: 0.0, w: 0.0 }
+    let planes: Vec<Quadric> = Vec.filled(n, none)
+    for t in 0..left.len() / 3 {
+        let (a, b, c) = (points[left[t * 3].to_u64()], points[left[t * 3 + 1].to_u64()], points[left[t * 3 + 2].to_u64()])
+        let out = b.sub(a).cross(c.sub(a))
+        let size = out.length()
+        if size < 1.0e-12 { continue }
+        let m = out.scale(1.0 / size)
+        let d = -m.dot(a)
+        let q = Quadric { xx: size * m.x * m.x, xy: size * m.x * m.y, xz: size * m.x * m.z, yy: size * m.y * m.y, yz: size * m.y * m.z, zz: size * m.z * m.z, x: size * m.x * d, y: size * m.y * d, z: size * m.z * d, c: size * d * d, w: size }
+        for e in 0..3u64 { planes[left[t * 3 + e].to_u64()] = planes[left[t * 3 + e].to_u64()].add(q) }
+    }
+    let fixed: Vec<bool> = Vec.filled(n, false)
+    let first = true
+    for _ in 0..16 {
+        let (starts, list) = round_points(n, left)
+        if first {
+            first = false
+            for t in 0..left.len() / 3 {
+                for e in 0..3u64 {
+                    let (a, b) = (left[t * 3 + e], left[t * 3 + (e + 1) % 3])
+                    if !goes(left, starts, list, b, a) { fixed[a.to_u64()] = true; fixed[b.to_u64()] = true }
+                }
+            }
+        }
+        // For each point, the neighbour it could best become.
+        let ways: Vec<(f32, u32, u32)> = []
+        for v in 0..n {
+            if fixed[v] || starts[v] == starts[v + 1] { continue }
+            let best: f32 = error * error
+            let to: u32 = v.to_u32()
+            for k in starts[v]..starts[v + 1] {
+                let t = list[k.to_u64()].to_u64() * 3
+                for e in 0..3u64 {
+                    let u = left[t + e]
+                    if u.to_u64() == v { continue }
+                    let off = planes[v].add(planes[u.to_u64()]).off(points[u.to_u64()])
+                    if off < best { best = off; to = u }
+                }
+            }
+            if to.to_u64() != v { ways.push((best, v.to_u32(), to)) }
+        }
+        ways.sort_by_key({ w => (w.0 * 1.0e12).to_i64() })
+        let busy: Vec<bool> = Vec.filled(n, false)
+        let becomes: Vec<u32> = Vec.with_capacity(n)
+        for v in 0..n { becomes.push(v.to_u32()) }
+        let made: u64 = 0
+        for (_, a, b) in ways {
+            let (v, u) = (a.to_u64(), b.to_u64())
+            if busy[v] || busy[u] { continue }
+            // No triangle may turn over or become a splinter, and the two may share only the triangles on their edge.
+            let fine = true
+            let shared: u64 = 0
+            for k in starts[v]..starts[v + 1] {
+                let t = list[k.to_u64()].to_u64() * 3
+                let has = false
+                for e in 0..3u64 { if left[t + e] == b { has = true } }
+                if has { shared += 1; continue }
+                let e: u64 = if left[t] == a { 0 } else if left[t + 1] == a { 1 } else { 2 }
+                let (p, q) = (points[left[t + (e + 1) % 3].to_u64()], points[left[t + (e + 2) % 3].to_u64()])
+                let was = p.sub(points[v]).cross(q.sub(points[v]))
+                let now = p.sub(points[u]).cross(q.sub(points[u]))
+                let long = be.core.max(p.sub(q).length(), be.core.max(p.sub(points[u]).length(), q.sub(points[u]).length()))
+                if was.dot(now) < 0.5 * was.length() * now.length() || now.length() < 0.12 * long * long { fine = false; break }
+            }
+            if !fine || shared != 2 { continue }
+            let meet: u64 = 0
+            for k in starts[v]..starts[v + 1] {
+                let t = list[k.to_u64()].to_u64() * 3
+                for e in 0..3u64 { if left[t + e] == a && (left[t + (e + 1) % 3] == b || goes(left, starts, list, left[t + (e + 1) % 3], b) || goes(left, starts, list, b, left[t + (e + 1) % 3])) { meet += 1 } }
+            }
+            if meet > 3 { continue }
+            becomes[v] = b
+            planes[u] = planes[u].add(planes[v])
+            busy[u] = true
+            for k in starts[v]..starts[v + 1] { let t = list[k.to_u64()].to_u64() * 3; for e in 0..3u64 { busy[left[t + e].to_u64()] = true } }
+            made += 1
+        }
+        if made == 0 { break }
+        let kept: Vec<u32> = Vec.with_capacity(left.len())
+        for t in 0..left.len() / 3 {
+            let (a, b, c) = (becomes[left[t * 3].to_u64()], becomes[left[t * 3 + 1].to_u64()], becomes[left[t * 3 + 2].to_u64()])
+            if a != b && b != c && c != a { for i in [a, b, c] { kept.push(i) } }
+        }
+        left = kept
+    }
+    left
+}
+
+test "a sheet of small folds keeps its edge and its shape with far fewer triangles, and none turned over" {
+    let side: u64 = 41
+    let points: Vec<be.core.Vec3> = []
+    for i in 0..side { for j in 0..side {
+        let (x, z) = (i.to_f32() * 0.01, j.to_f32() * 0.01)
+        points.push(be.core.Vec3.new(x, 0.02 * be.core.sin(x * 12.0), z))
+    } }
+    let all: Vec<u32> = []
+    for i in 0..side - 1 { for j in 0..side - 1 {
+        let a = (i * side + j).to_u32()
+        for k in [a, a + 1, a + side.to_u32(), a + 1, a + side.to_u32() + 1, a + side.to_u32()] { all.push(k) }
+    } }
+    let few = simplify(points, all, 0.0015)
+    assert few.len() < all.len() / 3 && few.len() > 300
+    let used: Vec<bool> = Vec.filled(points.len(), false)
+    for i in few { used[i.to_u64()] = true }
+    for i in 0..side { for v in [i, i * side, side * (side - 1) + i, i * side + side - 1] { assert used[v] } }
+    let (whole, area) = (0.4f32 * 0.4, 0.0f32)
+    for t in 0..few.len() / 3 {
+        let (a, b, c) = (points[few[t * 3].to_u64()], points[few[t * 3 + 1].to_u64()], points[few[t * 3 + 2].to_u64()])
+        let up = b.sub(a).cross(c.sub(a)).y * 0.5
+        assert up > 0.0
+        area += up
+        // Its middle is on the sheet, within the error and a little.
+        let m = a.add(b).add(c).scale(1.0 / 3.0)
+        assert be.core.abs(m.y - 0.02 * be.core.sin(m.x * 12.0)) < 0.004
+    }
+    // It covers the whole sheet once: no holes, nothing folded over.
+    assert be.core.abs(area - whole) < 1.0e-4
+}
