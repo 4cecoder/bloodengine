@@ -1,7 +1,8 @@
-/// What people do besides walk: who sits at a bar and what they hold, and the arm that brings a drink to the mouth. Every choice is one
-/// function of a seed, so that the same person does the same thing on every machine. STUBS: the tests come first.
+/// What people do besides walk: who sits at a bar and what they hold, when they sip, and the arm that brings the drink to the mouth.
+/// Every choice here is one function of a seed (and the hour and weather), so the same person does the same on every machine.
 namespace be.crowd
 
+/// What is held: a glass of beer, a soft drink in a glass, a can, a green coconut with a straw.
 @derive(Copy, Eq)
 pub enum Vessel { Beer, Soda, Can, Coconut }
 
@@ -9,30 +10,93 @@ pub enum Vessel { Beer, Soda, Can, Coconut }
 pub struct Held {
     pub vessel: Vessel = .Beer
     pub alcohol: bool = false
+    /// Held in the left hand: one in eight.
     pub left: bool = false
 }
 
+/// Where a sip is: how far the drink is up, 0 held low to 1 at the lips, and which part of the sip it is (0 between sips, 1 going up,
+/// 2 at the lips, 3 coming down).
 @derive(Copy)
 pub struct Sip { pub lift: f32, pub stage: u64 }
 
-pub fn doing_unit(seed: u64, k: u64) -> f32 { 0.5 }
+@overflow(wrap)
+pub fn doing_unit(seed: u64, k: u64) -> f32 {
+    let h: u64 = (seed + 1) * 0x9E3779B97F4A7C15 + k * 0xD1B54A32D192ED03
+    h = (h ^ (h >> 31)) * 0xBF58476D1CE4E5B9
+    h = h ^ (h >> 29)
+    ((h >> 40) % 100000).to_f32() / 100000.0
+}
 
-pub fn seat_share(hour: f32, wet: bool) -> f32 { 0.0 }
+/// How much of a kiosk's seating is taken at an hour (0 to 24), 0 to 1: nobody before the kiosk opens or after it shuts, the most after
+/// lunch. Rain sends most home.
+pub fn seat_share(hour: f32, wet: bool) -> f32 {
+    let by_hour: [f32; 25] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.05, 0.2, 0.35, 0.5, 0.62, 0.68, 0.68, 0.62, 0.56, 0.5, 0.46, 0.4, 0.3, 0.2, 0.1, 0.03, 0.0]
+    let h = be.core.clamp(hour - 24.0 * be.core.floor(hour / 24.0), 0.0, 24.0)
+    let i = h.to_u64()
+    let k = std.num.min(i + 1, 24)
+    let t = h - i.to_f32()
+    let share = by_hour[i] + (by_hour[k] - by_hour[i]) * t
+    if wet { share * 0.3 } else { share }
+}
 
-pub fn seats_taken(seed: u64, hour: f32, wet: bool, seats: u64) -> Vec<bool> { Vec.filled(seats, false) }
+/// Which of `seats` have somebody in them: this many, the share of the hour give or take a tenth, chosen by the seed.
+pub fn seats_taken(seed: u64, hour: f32, wet: bool, seats: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(seats, false)
+    let want = (seats.to_f32() * seat_share(hour, wet) * (0.9 + 0.2 * doing_unit(seed, 99)) + 0.5).floor().to_u64()
+    for _ in 0..std.num.min(want, seats) {
+        let best: f32 = 2.0
+        let at: u64 = 0
+        for i in 0..seats {
+            let r = doing_unit(seed, 100 + i)
+            if !out[i] && r < best { best = r; at = i }
+        }
+        out[at] = true
+    }
+    out
+}
 
-pub fn vessel_for(seed: u64, hour: f32, adult: bool) -> Held { Held { vessel: .Beer, alcohol: true } }
+/// What somebody holds. Children never hold alcohol, nor a glass of beer; adults hold beer, cans (more often alcohol after noon),
+/// coconuts and soft drinks.
+pub fn vessel_for(seed: u64, hour: f32, adult: bool) -> Held {
+    let r = doing_unit(seed, 1)
+    let a = doing_unit(seed, 2)
+    let left = doing_unit(seed, 3) < 0.125
+    if !adult { return Held { vessel: if r < 0.5 { .Coconut } else if r < 0.8 { .Soda } else { .Can }, alcohol: false, left } }
+    let drinks: f32 = if hour < 12.0 { 0.25 } else { 0.7 }
+    if r < 0.30 { return Held { vessel: .Beer, alcohol: true, left } }
+    if r < 0.58 { return Held { vessel: .Can, alcohol: a < drinks, left } }
+    if r < 0.84 { return Held { vessel: .Coconut, alcohol: false, left } }
+    Held { vessel: .Soda, alcohol: false, left }
+}
 
-pub fn sip_at(seed: u64, t: f32) -> Sip { Sip { lift: 1.0, stage: 2 } }
+/// Where in a sip somebody is at `t` seconds. Each has a period of their own (16 to 32 s) and a place in it, so that neighbours differ.
+pub fn sip_at(seed: u64, t: f32) -> Sip {
+    let period = 16.0 + 16.0 * doing_unit(seed, 11)
+    let up = 0.8 + 0.5 * doing_unit(seed, 13)
+    let stay = 0.6 + 1.0 * doing_unit(seed, 14)
+    let down = 0.9 + 0.5 * doing_unit(seed, 15)
+    let x = t + period * doing_unit(seed, 12)
+    x = x - period * be.core.floor(x / period)
+    if x < up { return Sip { lift: be.core.smoothstep(0.0, 1.0, x / up), stage: 1 } }
+    if x < up + stay { return Sip { lift: 1.0, stage: 2 } }
+    if x < up + stay + down { return Sip { lift: 1.0 - be.core.smoothstep(0.0, 1.0, (x - up - stay) / down), stage: 3 } }
+    Sip { lift: 0.0, stage: 0 }
+}
 
-/// Metres from the grip to the rim, and the most the vessel is tipped, in radians.
-pub fn Held.rim(h: Held) -> f32 { 0.08 }
-pub fn Held.tilt(h: Held) -> f32 { 0.5 }
+/// Metres from where the hand holds it to the rim.
+pub fn Held.rim(h: Held) -> f32 { match h.vessel { .Beer => 0.085, .Soda => 0.075, .Can => 0.075, .Coconut => 0.105 } }
 
-/// The vessel's own up, base to rim, in the body's frame (+z ahead), when it is `lift` of the way to the mouth.
-pub fn Held.axis(h: Held, lift: f32) -> be.core.Vec3 { be.core.Vec3.new(0.0, -1.0, 0.0) }
+/// The most it is tipped to drink, in radians.
+pub fn Held.tilt(h: Held) -> f32 { match h.vessel { .Beer => 0.75, .Soda => 0.7, .Can => 0.9, .Coconut => 1.0 } }
 
-/// Where somebody's hand holds a vessel: the wrist joint, and where the palm is from it at rest.
+/// The vessel's own up, base to rim, in the body's frame (+z ahead), when it is `lift` of the way to the mouth: it tips back towards the face.
+pub fn Held.axis(h: Held, lift: f32) -> be.core.Vec3 {
+    let a = h.tilt() * be.core.clamp(lift, 0.0, 1.0)
+    be.core.Vec3.new(0.0, be.core.cos(a), -be.core.sin(a))
+}
+
+/// Where somebody's hand holds a vessel: the wrist joint, and where the palm is from it at rest (the way to the middle finger's base, a
+/// little over half).
 @derive(Copy)
 pub struct Grip { pub hand: u64, pub off: be.core.Vec3 }
 
@@ -46,10 +110,48 @@ pub fn Grip.of(m: be.human.Model, shape: be.human.Shape, left: bool) -> Option<G
 /// Where the palm is, from the forward kinematics.
 pub fn Grip.palm(g: Grip, fk: be.ik.Fk) -> be.core.Vec3 { fk.at[g.hand].add(be.ik.rotate(fk.turns[g.hand], g.off)) }
 
-/// Where the lips are, from the eyes of a posed body.
-pub fn mouth_of(body: be.ik.Body, fk: be.ik.Fk) -> be.core.Vec3 { fk.at[body.head] }
+/// Where the lips are: below the middle of the eyes, in the head's own frame (an estimate, from the eye joints; the face has no lip joint).
+pub fn mouth_of(body: be.ik.Body, fk: be.ik.Fk) -> be.core.Vec3 {
+    let eyes = fk.at[body.left_eye].add(fk.at[body.right_eye]).scale(0.5)
+    let up = be.ik.rotate(fk.turns[body.head], be.ik.UP)
+    let ahead = be.ik.rotate(fk.turns[body.head], be.core.Vec3.new(0.0, 0.0, 1.0))
+    eyes.sub(up.scale(0.068)).add(ahead.scale(0.02))
+}
 
-/// The pose with the drink `lift` of the way from held low to the lips.
-pub fn drink_arm(body: be.ik.Body, limits: be.ik.Limits, pose: be.anim.Pose, g: Grip, h: Held, lift: f32) -> be.anim.Pose { be.ik.copy(pose) }
+/// The pose with the drink `lift` of the way from held in front of the chest to the lips, the head going back as it does. The arm is solved
+/// to put the palm where the rim would meet the lips, again and again until the palm the skin has is where it was wanted.
+pub fn drink_arm(body: be.ik.Body, limits: be.ik.Limits, pose: be.anim.Pose, g: Grip, h: Held, lift: f32) -> be.anim.Pose {
+    let side = if h.left { be.ik.Side.Left } else { be.ik.Side.Right }
+    let out = be.ik.copy(pose)
+    let fk = body.forward(out)
+    let back = -0.3 * be.core.smoothstep(0.25, 1.0, lift) * (if h.vessel == .Coconut { 1.4 } else { 1.0 })
+    for j in [body.neck, body.head] { body.turn_to(mut out, mut fk, j, be.ik.mul(be.ik.about(be.ik.RIGHT, back * 0.5), fk.turns[j])) }
+    let arm = body.arm(side)
+    let sx: f32 = if fk.at[arm.root].x > 0.0 { 1.0 } else { -1.0 }
+    let held_low = fk.at[arm.root].add(be.core.Vec3.new(sx * 0.07, -0.34, 0.27))
+    let at_lips = mouth_of(body, fk).sub(h.axis(lift).scale(h.rim()))
+    let palm_goal = held_low.add(at_lips.sub(held_low).scale(be.core.clamp(lift, 0.0, 1.0)))
+    let wrist = palm_goal.sub(be.ik.rotate(fk.turns[g.hand], g.off))
+    let pole = be.core.Vec3.new(sx * 0.6, -0.7, -0.5)
+    let made = be.ik.copy(out)
+    for _ in 0..5 {
+        made = be.ik.reach(body, limits, out, side, be.ik.Goal { at: wrist, pole: .Some(pole) }, 1.0)
+        wrist = wrist.add(palm_goal.sub(g.palm(body.forward(made))))
+    }
+    made
+}
 
-pub fn perch_pose(kit: be.life.Kit, limits: be.ik.Limits, body: be.ik.Body, shape: be.human.Shape, legs: f32, seat: f32, hip: f32) -> be.anim.Pose { chair_pose(kit, limits, body, shape, legs, seat, hip) }
+/// Somebody sitting on a stool or a high chair: the low chair's pose, sat up, with the hands on the lap.
+pub fn perch_pose(kit: be.life.Kit, limits: be.ik.Limits, body: be.ik.Body, shape: be.human.Shape, legs: f32, seat: f32, hip: f32) -> be.anim.Pose {
+    let pose = chair_pose(kit, limits, body, shape, legs, seat, hip)
+    let fk = body.forward(pose)
+    let up = be.ik.about(be.ik.RIGHT, 0.1)
+    for j in [body.spine_1, body.spine_2, body.spine_3] { body.turn_to(mut pose, mut fk, j, be.ik.mul(up, fk.turns[j])) }
+    let hips = fk.at[body.hips]
+    for side in [be.ik.Side.Left, be.ik.Side.Right] {
+        let limb = body.arm(side)
+        let out: f32 = if fk.at[limb.root].x > 0.0 { 1.0 } else { -1.0 }
+        body.solve(limits, mut pose, mut fk, limb, be.ik.Goal { at: be.core.Vec3 { x: out * 0.27, y: hips.y + 0.13, z: hips.z + 0.3 }, pole: .Some(be.core.Vec3 { x: out, y: -0.3, z: -0.4 }) })
+    }
+    pose
+}
