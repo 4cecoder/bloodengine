@@ -36,7 +36,7 @@ from streets_test import tiles
 
 VERSION = 1
 REACH = 30.0        # a plot reaches this far from its tower, at most
-STREET_GAP = 0.6    # the fence stands this far from the pavement's edge
+STREET_GAP = 0.8    # the fence stands this far from the pavement's edge
 GROUND_GAP = 1.5    # and this far from water, sand and parks
 NEIGHBOUR_GAP = 0.5  # from another building's wall
 WALL_GAP = 0.4      # what stands in a plot keeps this far from its fence
@@ -85,7 +85,12 @@ class World:
         n, m = struct.unpack_from("<II", a)
         rec = np.frombuffer(a[len(a)-36*m:], np.dtype([("name", "<u4"), ("x", "<i4"), ("z", "<i4"), ("rest", "<i4", 6)]))
         self.alley_points = MultiPoint(np.stack([rec["x"], rec["z"]], 1) * .01)
-        self.alley_tree = STRtree(sh.points(np.stack([rec["x"], rec["z"]], 1) * .01))
+        self.alley_geoms = sh.points(np.stack([rec["x"], rec["z"]], 1) * .01)
+        self.alley_tree = STRtree(self.alley_geoms)
+
+    def alleys(self, area):
+        hit = self.alley_tree.query(area)
+        return sh.union_all([self.alley_geoms[i] for i in hit]) if len(hit) else Polygon()
 
     def streets(self, area):
         return sh.union_all(self.street_tris[self.street_tree.query(area)])
@@ -109,21 +114,63 @@ def ring_points(poly, step=2.0):
     return out
 
 
-def cell_of(world, idx, area):
-    """The part of `area` that is nearer to building `idx` than to any other building or site: its share of the block."""
-    pts = ring_points(world.polys[idx], 1.5)
-    mine = len(pts)
-    for i in world.tree.query(area.buffer(40)):
-        if i != idx:
-            pts += ring_points(world.polys[i], 1.5)
-    pts = np.array(pts)
-    # The first points are the tower's own; a repeated point keeps its first owner.
-    _, first = np.unique(pts.round(3), axis=0, return_index=True)
-    first = np.sort(first)
-    own = first[first < mine]
-    cells = sh.get_parts(sh.voronoi_polygons(MultiPoint(pts[first]), extend_to=area.buffer(120)))
-    hit = STRtree(cells).query(sh.points(pts[own]), predicate="intersects")[1]
-    return sh.union_all(cells[np.unique(hit)])
+def cell_of(world, idx, area, street):
+    """The part of `area` that belongs to building `idx`: the block cut by one straight line for each neighbour, parallel to the
+    wall of this building that faces it and midway across the gap. Returns the cell and the cuts (long segments, for naming edges)."""
+    mine = world.polys[idx]
+    cell = area
+    cuts = []
+    big = 400.0
+    for i in world.tree.query(area.buffer(REACH)):
+        if i == idx:
+            continue
+        other = world.polys[i]
+        if other.distance(mine) > 2*REACH+6:
+            continue
+        # One line for each pair, worked out from the same side whichever of the two is asking, so that the plots never overlap.
+        lo, hi = (mine, other) if idx < i else (other, mine)
+        pa, pb = shortest_points(lo, hi)
+        v = (pb[0]-pa[0], pb[1]-pa[1])
+        dist = math.hypot(*v)
+        if dist < .2:
+            continue
+        # A road between the two is the boundary already: no wall is cut across it.
+        across = LineString([pa, pb]).intersects(street)
+        # The wall of the first building nearest the other whose outward normal looks at it, or else the line of sight.
+        c = list(lo.exterior.coords)
+        n = None
+        best = 1e9
+        for (x0, z0), (x1, z1) in zip(c, c[1:]):
+            e = Point(pa).distance(LineString([(x0, z0), (x1, z1)]))
+            if e < .05:
+                o = out_of((x0, z0), (x1, z1))
+                cosv = (o[0]*v[0]+o[1]*v[1])/dist
+                if cosv > .5 and e < best:
+                    best, n = e, o
+        if n is None or across:
+            # With a road between them the road is the boundary; the straight line is only for where the land joins round its end.
+            n = (v[0]/dist, v[1]/dist)
+        # Where the other's nearest point lies along that normal, from the wall.
+        t = (v[0]*n[0]+v[1]*n[1])*.5
+        if t <= .1:
+            continue
+        m = (pa[0]+n[0]*t, pa[1]+n[1]*t)
+        d = (-n[1], n[0])
+        sign = 1 if idx < i else -1      # keep the side of `lo` for the lower index, the other for the higher
+        nn = (n[0]*sign, n[1]*sign)
+        keep = Polygon([(m[0]-d[0]*big, m[1]-d[1]*big), (m[0]+d[0]*big, m[1]+d[1]*big),
+                        (m[0]+d[0]*big-nn[0]*big, m[1]+d[1]*big-nn[1]*big), (m[0]-d[0]*big-nn[0]*big, m[1]-d[1]*big-nn[1]*big)])
+        cell = cell.intersection(keep)
+        cuts.append(LineString([(m[0]-d[0]*big, m[1]-d[1]*big), (m[0]+d[0]*big, m[1]+d[1]*big)]))
+    if cell.geom_type != "Polygon":
+        cell = max(sh.get_parts(cell), key=lambda g: g.area)
+    return cell, sh.union_all(cuts) if cuts else LineString()
+
+
+def shortest_points(a, b):
+    from shapely.ops import nearest_points
+    p, q = nearest_points(a, b)
+    return (p.x, p.y), (q.x, q.y)
 
 
 class Ctx:
@@ -136,15 +183,19 @@ class Ctx:
         self.floors = world.rows[idx][2]
         region = self.foot.buffer(REACH+4)
         self.region = region
-        self.cell = cell_of(world, idx, region)
-        self.rect = self.foot.minimum_rotated_rectangle.buffer(REACH, join_style="mitre", mitre_limit=1.5)
         self.street = world.streets(region)
-        streets = self.street.buffer(STREET_GAP, quad_segs=2)
+        self.cell, self.cuts = cell_of(world, idx, region, self.street)
+        self.rect = self.foot.minimum_rotated_rectangle.buffer(REACH, join_style="mitre", mitre_limit=1.5)
+        # A road's bend is many short edges and every edge costs a fence panel: take the margin a little wider and straighten its outline, so
+        # that the fence is never nearer the pavement than STREET_GAP and has few corners.
+        streets = self.street.buffer(STREET_GAP+.3, quad_segs=2).simplify(.3)
         self.others = sh.union_all([world.polys[i] for i in world.tree.query(region) if i != idx] or [Polygon()])
         ground = world.wet(region).buffer(GROUND_GAP, quad_segs=2)
         park = world.park(region).buffer(GROUND_GAP)
+        alley = world.alleys(region).buffer(1.5, quad_segs=2)
         avail = (self.rect.intersection(self.cell).difference(streets).difference(self.others.buffer(NEIGHBOUR_GAP))
-                 .difference(ground).difference(park).difference(world.front).difference(world.sites))
+                 .difference(ground).difference(park).difference(world.front).difference(world.sites).difference(alley))
+        avail = avail
         parts = [g for g in sh.get_parts(avail) if g.geom_type == "Polygon" and g.intersects(self.foot.buffer(.5))]
         self.poly = None
         if not parts:
@@ -152,13 +203,18 @@ class Ctx:
         plot = sh.union_all(parts).union(self.foot)
         plot = Polygon(max(sh.get_parts(plot), key=lambda g: g.area).exterior)
         # Round off slivers and spurs: what a fence would have to follow in a corner can't be built.
-        plot = plot.buffer(-1.2, quad_segs=2).buffer(1.2, quad_segs=2).union(self.foot)
+        plot = plot.buffer(-1.2, join_style="mitre").buffer(1.2, join_style="mitre").union(self.foot)
         plot = Polygon(max(sh.get_parts(plot), key=lambda g: g.area).exterior)
-        plot = sh.set_precision(plot.simplify(.7), .01)
+        # Straight sides, then the set-backs again: simplifying must not move a fence nearer a road or a wall.
+        plot = plot.simplify(.35).difference(streets).difference(self.others.buffer(NEIGHBOUR_GAP)).difference(alley).union(self.foot)
+        plot = Polygon(max(sh.get_parts(plot), key=lambda g: g.area).exterior)
+        plot = sh.set_precision(plot.simplify(.25).union(self.foot.buffer(.05, join_style="mitre")), .01)
+        plot = Polygon(max(sh.get_parts(plot), key=lambda g: g.area).exterior)
         if plot.geom_type != "Polygon" or plot.is_empty:
             return
         self.poly = sh.orient_polygons(plot)
-        self.shared = self.cell.boundary
+        self.shared = self.cuts
+        self.alley = alley
         for g in (self.street, self.others, self.shared, self.rect.boundary):
             sh.prepare(g)
 
@@ -167,7 +223,7 @@ class Ctx:
         if self.street.distance(q) < STREET_GAP+.9:
             return STREET
         if (self.others.distance(q) < NEIGHBOUR_GAP+.9 or self.world.sites.distance(q) < 1.9
-                or (self.shared.distance(q) < .9 and self.rect.boundary.distance(q) > 1.2)):
+                or self.shared.distance(q) < 1.2):
             return NEIGHBOUR
         return GARDEN
 
@@ -250,6 +306,8 @@ class Plot:
         self.keep = []          # polygons that nothing else may overlap: the drive, the path, the pool
         self.drive = []
         self.path_from = (0.0, 0.0)
+        self.aisle = None
+        self.soft = []
 
     def hash(self, salt):
         return (self.key*2654435761 + salt*40503) % 4294967291
@@ -271,13 +329,13 @@ def fit(ctx):
     pl.ring, pl.kinds = pts, kinds
     n = len(pts)
     edges = [(pts[i], pts[(i+1) % n], kinds[i]) for i in range(n)]
-    street = [(i, a, b) for i, (a, b, k) in enumerate(edges) if k == STREET and math.dist(a, b) >= 3.6]
+    street = [(i, a, b) for i, (a, b, k) in enumerate(edges) if k == STREET and math.dist(a, b) >= 2.4]
     if not street:
         return None
     fc = list(foot.exterior.coords)[:-1]
     nf = len(fc)
-    inner = poly.buffer(-WALL_GAP)
-    room = poly.buffer(-0.05)
+    inner = poly.buffer(-WALL_GAP).difference(ctx.alley)
+    room = poly.buffer(-0.05).difference(ctx.alley)
     tower_walls = foot.buffer(0.1)
     # The lobby's wall and the pedestrian gate: the way in is the shortest straight line from a wall's middle out to a street fence, kept
     # square to both.
@@ -294,8 +352,9 @@ def fit(ctx):
             el = math.dist(ea, eb)
             ed = unit(ea, eb)
             eo = out_of(ea, eb)
-            s = 1.8
-            while s <= el-1.8:
+            mg = min(1.8, el/2-.5)
+            s = mg
+            while s <= el-mg:
                 G = at(ea, ed, s)
                 v = (G[0]-L[0], G[1]-L[1])
                 dist = math.hypot(*v)
@@ -323,9 +382,14 @@ def fit(ctx):
     pathline = LineString([at(L, wo, .1), G])
     pl.keep.append(pathline.buffer(1.0))
     mid = ((L[0]+G[0])/2, (L[1]+G[1])/2)
-    pl.rect(R_PATH, mid, unit(L, G), math.dist(L, G)/2+.4, .8)
-    pl.rect(R_DECK, at(L, wo, 2.1), wd, min(flen*.45, 6.0), 2.3)
-    pl.keep.append(oriented(at(L, wo, 2.1), wd, min(flen*.45, 6.0), 2.3))
+    pl.rect(R_PATH, mid, unit(L, G), math.dist(L, G)/2, .8)
+    # A forecourt along the wall as big as the plot allows.
+    for hl, hw in ((min(flen*.45, 6.0), 2.3), (4.0, 2.0), (3.0, 1.6), (2.2, 1.2)):
+        deck = oriented(at(L, wo, hw), wd, hl, hw)
+        if room.buffer(-.2).contains(deck) and deck.intersection(foot.buffer(.05)).area < .01:
+            pl.rect(R_DECK, at(L, wo, hw), wd, hl, hw)
+            pl.keep.append(deck)
+            break
     # The garage: a mouth in another wall, and a vehicle gate with a drive to it that crosses nothing else.
     fp = [(fe, pl.lobby)]
     drive_best = None
@@ -337,20 +401,22 @@ def fit(ctx):
         if glen < 7:
             continue
         gd, go = unit(a2, b2), out_of(a2, b2)
-        for frac in (.4, .6):
+        for frac, D in [(f, d) for d in (7.8, 6.6) for f in (.4, .6)]:
             M = at(a2, gd, glen*frac)
             mouth_w = min(glen*.45, 4.4)
-            # Room to turn in front of it: an apron 6 m deep and as wide as the mouth and a car more.
-            apron = oriented(at(M, go, 3.3), gd, mouth_w/2+1.5, 3.0)
+            # Room to turn in front of it: an apron as deep as the aisle that runs along the wall.
+            apron = oriented(at(M, go, D/2), gd, mouth_w/2+1.5, D/2)
             if not room.contains(apron.buffer(-.01)) or not apron.buffer(-.02).intersection(foot).is_empty:
                 continue
-            Q = at(M, go, 6.6)
+            Q = at(M, go, D)
+            open_area = room.difference(foot.buffer(.3)).intersection(Point(Q).buffer(24)).area
             for si, ea, eb in street:
                 el = math.dist(ea, eb)
                 ed = unit(ea, eb)
                 eo = out_of(ea, eb)
-                s = 2.4
-                while s <= el-2.4:
+                mg = min(2.4, el/2-.5)
+                s = mg
+                while s <= el-mg:
                     V = at(ea, ed, s)
                     if si == gi and abs(s-gs) < 5.0:
                         s += .5
@@ -359,21 +425,37 @@ def fit(ctx):
                     path = LineString([at(V, eo, -1.9), P1, Q])
                     if room.contains(path.buffer(1.7).buffer(-.01)) and path.buffer(1.5).intersection(foot).is_empty and not path.buffer(1.5).intersects(pathline.buffer(.8)):
                         bend = 0 if abs((Q[0]-P1[0])*ed[0]+(Q[1]-P1[1])*ed[1]) < 1 else 1
-                        cost = path.length+9*bend+(0 if si == gi else 6)
+                        cost = path.length+9*bend+(0 if si == gi else 6)-min(open_area/60, 30)
                         if drive_best is None or cost < drive_best[0]:
-                            drive_best = (cost, ge, frac, M, go, gd, glen, mouth_w, V, si, s, ed, eo, P1, Q, apron)
+                            drive_best = (cost-(5 if D > 7 else 0), ge, frac, M, go, gd, glen, mouth_w, V, si, s, ed, eo, P1, Q, apron, D)
                     s += .75
+    if drive_best is None:
+        # No way for a car: the garage wall is the back one and there is no mouth in it (the engine reads 655.35 m as none).
+        pl.garage = (fe+nf//2) % nf
+        pl.mouth = 655.35
     if drive_best is not None:
-        _, ge, frac, M, go, gd, glen, mouth_w, V, vi, vs, ved, veo, P1, Q, apron = drive_best
+        _, ge, frac, M, go, gd, glen, mouth_w, V, vi, vs, ved, veo, P1, Q, apron, D = drive_best
+        pl.aisle = (M, go, gd, mouth_w, D)
         pl.garage = ge
         pl.mouth = glen*frac
         pl.gates.append((VEHICLE, V, veo, 3.5))
         pl.drive = [V, P1, Q]
-        for u, v in ((V, P1), (P1, Q)):
-            pl.rect(R_DRIVE, ((u[0]+v[0])/2, (u[1]+v[1])/2), unit(u, v), math.dist(u, v)/2+1.7, 1.7)
-        pl.rect(R_DRIVE, at(M, go, 3.3), gd, mouth_w/2+1.5, 3.0)
-        pl.keep.append(LineString(pl.drive).buffer(1.7))
-        pl.keep.append(apron)
+        for j, (u, v) in enumerate(((V, P1), (P1, Q))):
+            # The first stretch starts at the gate, not beyond it; each turns 1.7 m past the corner so that the two meet square.
+            d = unit(u, v)
+            lo, hi = (0.0, math.dist(u, v)+1.7) if j == 0 else (-1.7, math.dist(u, v))
+            pl.rect(R_DRIVE, at(u, d, (lo+hi)/2), d, (hi-lo)/2, 1.7)
+        pl.rect(R_DRIVE, at(M, go, D/2), gd, mouth_w/2+1.5, D/2)
+        pl.soft = [LineString(pl.drive).buffer(1.7), apron]
+        pl.keep.extend(pl.soft)
+    # The engine insets a footprint 3.2 m for the recessed storey only if it is convex with walls of at least 11 m.
+    fcs = list(foot.exterior.coords)
+    edge_min = min(math.dist(fcs[i], fcs[i+1]) for i in range(len(fcs)-1))
+    roomy = foot.convex_hull.area < foot.area*1.01 and edge_min >= 11.0
+    if ctx.floors >= 8 and roomy and pl.hash(77) % 2 == 0:
+        # Open columns under the first floor: the lobby stands back behind them, and the path goes in under the slab.
+        pl.flags |= 1
+        pl.rect(R_PATH, at(L, wo, -1.7), wo, 1.8, .8)
     garden(pl, inner, foot, fc, street, edges)
     return pl
 
@@ -428,17 +510,55 @@ def garden(pl, inner, foot, fc, street, edges):
         for side in (1, -1):
             c = at(at(V, ved, side*(3.6 if best is None or side != best[3] else 99)), veo, -1.3)
             sh_ = oriented(c, ved, 1.1, .8)
-            if inner.contains(sh_.buffer(.2)) and free_of(pl, sh_.buffer(.4), foot, 1.5, False):
-                door = at(V, ved, side*(3.6+.0))
+            door = at(V, ved, side*3.6)
+            if inner.contains(sh_.buffer(.2)) and free_of(pl, sh_.buffer(.4), foot, 1.5, False) and ctx.poly.exterior.distance(Point(door)) < .25 and all(ctx.poly.exterior.distance(Point(at(door, ved, f))) < .3 for f in (-.5, .5)):
                 pl.item(SHELTER, c, veo, 2.2, 1.6)
                 for j in (-.55, 0, .55):
                     pl.item(BIN, at(at(c, ved, j), veo, .9), veo, 0, 0)
                 pl.keep.append(sh_.buffer(.6))
                 pl.gates.append((SERVICE, at(door, veo, 0), veo, 1.0))
                 break
-        # Bays on both sides of the drive.
+        # Bays along the drive, then a car park along the garage wall: an aisle with a row of bays each side.
+        flats = ctx.floors*4
+        target = max(12, min(30, flats//3))
         drive = LineString(pl.drive)
-        cars = 0
+        def bay(ctr, nrm, d, sgn, ps=None):
+            shape = oriented(ctr, nrm, 2.6, 1.25)
+            if len(pl.bay_shapes) < target and inner.contains(shape) and free_of(pl, shape, foot, .4):
+                pl.bay_shapes.append(shape)
+                pl.rect(R_BAY, ctr, nrm, 2.6, 1.25)
+                pl.rect(R_LINE, at(ctr, d, 1.25), nrm, 2.6, .05)
+                pl.rect(R_LINE, at(ctr, d, -1.25), nrm, 2.6, .05)
+                if pl.hash(len(pl.bay_shapes)) % 5 < 3:
+                    pl.item(CAR, ctr, at((0, 0), nrm, -sgn), pl.hash(len(pl.bay_shapes)+9) % 7)
+                return True
+            return False
+        if pl.aisle:
+            M, go, gd, mouth_w, D = pl.aisle
+            centre = at(M, go, D)
+            for direction in (1, -1):
+                k = 0
+                while k < 14:
+                    c = at(centre, gd, direction*(mouth_w/2+1.5+1.25+2.5*k) if False else direction*(2.5*k))
+                    piece = oriented(c, gd, 1.25+.01, 2.75)
+                    if direction == -1 and k == 0:
+                        k += 1
+                        continue
+                    if not (inner.contains(piece) and piece.intersection(foot.buffer(.3)).area < .01 and all(piece.intersection(q).area < .01 for q in pl.keep if not any(q is z for z in pl.soft))):
+                        break
+                    pl.rect(R_DRIVE, c, gd, 1.26, 2.75)
+                    pl.aisle_shapes = getattr(pl, "aisle_shapes", []) + [piece]
+                    for sgn in (1, -1):
+                        if sgn == -1 and D < 7:
+                            continue
+                        ctr = at(c, go, sgn*5.25)
+                        # Not in front of the garage mouth.
+                        if sgn == -1 and abs((ctr[0]-M[0])*gd[0]+(ctr[1]-M[1])*gd[1]) < mouth_w/2+1.0:
+                            continue
+                        bay(ctr, go, gd, -sgn)
+                    k += 1
+            for sh_ in getattr(pl, "aisle_shapes", []):
+                pl.keep.append(sh_)
         for t in [6.0+2.6*k for k in range(int((drive.length-6.0)/2.6)+1)]:
             if t > drive.length-.3:
                 break
@@ -448,20 +568,7 @@ def garden(pl, inner, foot, fc, street, edges):
             d = unit((c1.x, c1.y), (c2.x, c2.y))
             nrm = (-d[1], d[0])
             for sgn in (-1, 1):
-                ctr = at((c.x, c.y), nrm, sgn*(1.7+2.6))
-                shape = oriented(ctr, nrm, 2.6, 1.25)
-                if inner.contains(shape) and free_of(pl, shape, foot, 1.2):
-                    pl.bay_shapes.append(shape)
-                    pl.rect(R_BAY, ctr, nrm, 2.6, 1.25)
-                    pl.rect(R_LINE, at(ctr, d, 1.25), nrm, 2.6, .05)
-                    pl.rect(R_LINE, at(ctr, d, -1.25), nrm, 2.6, .05)
-                    if pl.hash(len(pl.bay_shapes)) % 5 < 3:
-                        pl.item(CAR, ctr, at((0, 0), nrm, -sgn), pl.hash(len(pl.bay_shapes)+9) % 7)
-                        cars += 1
-                    if len(pl.bay_shapes) >= 14:
-                        break
-            if len(pl.bay_shapes) >= 14:
-                break
+                bay(at((c.x, c.y), nrm, sgn*(1.7+2.6)), nrm, d, sgn)
     # Planting.
     lobby_zone = pl.keep[0]
     palms = 0
@@ -546,7 +653,8 @@ def pool_and_play(pl, inner, foot):
                 for al in (along, (-along[1], along[0])):
                     c = (gx, gz)
                     shape = oriented(c, al, hl, hw)
-                    if free.buffer(-.01).contains(shape) and all(shape.distance(q) > 1.5 for _, q, *_ in placed):
+                    margin = 1.4 if name == "pool" else 0.0
+                    if free.buffer(-.01).contains(oriented(c, al, hl+margin, hw+margin)) and all(shape.distance(q) > 1.5 for _, q, *_ in placed):
                         near_foot = shape.distance(foot)
                         edge = shape.distance(inner_edge)
                         cost = abs(near_foot-6)+max(0, 9-edge)*.8+max(0, 12-math.dist(c, lobby))*.5+(3 if name == "play" else 0)
@@ -585,8 +693,6 @@ def encode(plots):
     for pl in plots:
         ox, oz = round(pl.ctx.foot.centroid.x*100), round(pl.ctx.foot.centroid.y*100)
         pl.style = style_of(pl)
-        if pl.ctx.floors >= 8 and pl.hash(3) % 4 == 0:
-            pl.flags |= 1
         rel = lambda p: (round(p[0]*100)-ox, round(p[1]*100)-oz)
         ang = lambda a: round(a*1e4) % 62832
         out += struct.pack("<Iii", pl.key, ox, oz)
@@ -602,6 +708,31 @@ def encode(plots):
         for kind, c, a, hl, hw in pl.rects:
             out += struct.pack("<Bhh", kind, *rel(c)) + struct.pack("<HHH", ang(a), round(hl*100), round(hw*100))
     return bytes(out)
+
+
+def encode_dicts(plots):
+    """`encode` for what `decode` gives back (for the round-trip test): the same bytes up to the origin each plot is written round."""
+    class P:
+        pass
+    out = []
+    for d in plots:
+        pl = P()
+        pl.ctx = P()
+        pl.ctx.foot = Polygon(d["ring"])
+        pl.ctx.floors = 0
+        pl.key, pl.flags, pl.front, pl.garage = d["key"], d["flags"], d["front"], d["garage"]
+        pl.lobby, pl.mouth, pl.ring, pl.kinds = d["lobby"], d["mouth"], d["ring"], d["kinds"]
+        pl.gates = [(k, c, (math.cos(a), math.sin(a)), w) for k, c, a, w in d["gates"]]
+        pl.items, pl.rects = d["items"], d["rects"]
+        pl.style = d["style"]
+        pl.hash = lambda salt: 1
+        out.append(pl)
+    saved = globals()["style_of"]
+    globals()["style_of"] = lambda pl: pl.style
+    try:
+        return encode(out)
+    finally:
+        globals()["style_of"] = saved
 
 
 def decode(data):
@@ -642,12 +773,15 @@ def decode(data):
     return plots
 
 
-def build(source=None, keys=None, parks=None, out=None, jobs=1):
-    world = World(parks=parks)
+def build(source=None, keys=None, parks=None, out=None, jobs=1, near=None):
+    box = None if near is None else (near[0]-near[2]-300, near[1]-near[2]-300, near[0]+near[2]+300, near[1]+near[2]+300)
+    world = World(parks=parks, near=box)
     plots = []
     for idx, key in enumerate(world.keys):
         row = world.rows[idx]
         if row[1] != 0 or row[2] <= 3 or (keys and key not in keys):
+            continue
+        if near is not None and world.polys[idx].centroid.distance(Point(near[0], near[1])) > near[2]:
             continue
         pl = fit(Ctx(world, idx))
         if pl is not None:
@@ -661,9 +795,11 @@ def main():
     ap.add_argument("--keys")
     ap.add_argument("--out", default=str(city.WORLD/"condos.bin"))
     ap.add_argument("--parks")
+    ap.add_argument("--near", help="X,Z,R: only towers whose middle is within R metres of the world point X,Z")
     a = ap.parse_args()
     keys = {int(k) for k in a.keys.split(",")} if a.keys else None
-    plots = build(a.source, keys)
+    near = tuple(float(v) for v in a.near.split(",")) if a.near else None
+    plots = build(a.source, keys, near=near)
     data = encode(plots)
     Path(a.out).write_bytes(data)
     print(len(plots), "plots", len(data), "bytes")
