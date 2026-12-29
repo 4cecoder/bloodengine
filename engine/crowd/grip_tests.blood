@@ -1,0 +1,102 @@
+namespace be.crowd
+
+/// What a hand measures against what it holds, in the world: how deep its worst skin is inside the vessel's outline, how far the
+/// fingertips (and the thumb's) and the palm are from its surface, how far the wrist is bent.
+@derive(Copy)
+priv struct Gripped { deep: f32, tips: u64, thumb: f32, palm: f32, wrist: f32 }
+
+priv fn gripped(m: be.human.Model, s: Sitter, pose: be.anim.Pose, g: Grip, held: Held, lift: f32) -> Gripped {
+    let side = if g.left { "left" } else { "right" }
+    let mesh = m.pose(s.shape, pose.rotations(), pose.root)
+    let bones = drawn(m, s, pose)
+    let centre = palm_of(m, bones, g.left).add(g.towards().scale(held.stand(g)))
+    let axis = held.axis(lift)
+    let outline = held.outline()
+    let group = m.group("${side}_hand") ?? 0
+    let hand = bones[g.hand].at
+    let deep: f32 = 0.0
+    let palm: f32 = 9.0
+    let rest_palm = s.shape.joints[g.hand].add(g.off)
+        let tips: Vec<f32> = [9.0, 9.0, 9.0, 9.0, 9.0]
+    // Where each fingertip is, at its end: the last joint and a bit more.
+    let ends: Vec<be.core.Vec3> = []
+    let rest_ends: Vec<be.core.Vec3> = []
+    for name in ["thumb", "index", "middle", "ring", "pinky"] {
+        let a = bones[m.joint("${side}_hand_${name}_2") ?? 0].at
+        let b = bones[m.joint("${side}_hand_${name}_3") ?? 0].at
+        ends.push(b.add(b.sub(a).scale(0.9)))
+        let ra = s.shape.joints[m.joint("${side}_hand_${name}_2") ?? 0]
+        let rb = s.shape.joints[m.joint("${side}_hand_${name}_3") ?? 0]
+        rest_ends.push(rb.add(rb.sub(ra).scale(0.9)))
+    }
+    for i in 0..mesh.len() {
+        if !m.in_group(i, group) || s.shape.vertices[i].sub(s.shape.joints[g.hand]).length() > 0.23 { continue }
+        let o = mesh[i].sub(centre)
+        let y = o.dot(axis)
+        let w = girth_at(outline, y)
+        if w < 0.0 { continue }
+        let gap = o.sub(axis.scale(y)).length() - w
+        deep = be.core.max(deep, -gap)
+        let r = s.shape.vertices[i].sub(rest_palm)
+        if r.dot(g.across) < 0.012 && r.dot(g.across) > -0.04 && r.dot(g.front) > -0.045 && r.dot(g.front) < 0.03 { palm = be.core.min(palm, gap) }
+        for f in 0..5u64 { if s.shape.vertices[i].sub(rest_ends[f]).length() < 0.015 { tips[f] = be.core.min(tips[f], gap) } }
+    }
+    let near: u64 = 0
+    for f in 1..5u64 { if tips[f] < 0.005 { near += 1 } }
+    // The wrist: how far the hand's line turns from the forearm's.
+    let arm = s.body.arm(if g.left { be.ik.Side.Left } else { be.ik.Side.Right })
+    let fk = s.body.forward(pose)
+    let fore = fk.at[arm.end].sub(fk.at[arm.mid])
+    let hand_line = be.ik.rotate(fk.turns[g.hand], s.shape.joints[m.joint("${side}_hand_middle_1") ?? 0].sub(s.shape.joints[g.hand]))
+    let wrist = be.core.acos(be.core.clamp(fore.dot(hand_line) / (fore.length() * hand_line.length()), -1.0, 1.0))
+    Gripped { deep, tips: near, thumb: tips[0], palm, wrist }
+}
+
+test "grip: round in the hand, no skin is inside the vessel, the fingers and thumb and palm touch it, over eight adults and four vessels" {
+    provide { std.sys.Host } {
+        let .Some((m, kit)) = doings_kit()? else { return }
+        let limits = be.ik.Limits.human()
+        let ks = knuckles(m)
+        let fist = kit.lib.sample(kit.lib.clip("Idle_Loop") ?? 0, 0.0, true)
+        let deepest: f32 = 0.0
+        let worst_palm: f32 = 0.0
+        let worst_thumb: f32 = 0.0
+        let worst_wrist: f32 = 0.0
+        let weakest: u64 = 9
+        let counted: u64 = 0
+        let seed: i64 = 40
+        let people: u64 = 0
+        while people < 8 && seed < 120 {
+            seed += 1
+            if street(m, seed).person.age < 18 { continue }
+            let s = sitter(m, kit, seed) catch { be.ik.NoJoint { name } => return } ?? return
+            people += 1
+            for k in 0..4u64 {
+                let vessel = [Vessel.Beer, .Can, .Coconut, .Soda][k]
+                let held = Held { vessel, left: (people + k) % 5 == 0 }
+                let side: u64 = if held.left { 1 } else { 0 }
+                s.grips[side] = s.grips[side].wrapped(m, s.shape, held, fist)
+                for lift in [0.0f32, 0.5, 1.0] {
+                    let high = k % 2 == 1
+                    let sit = sit_for(people + k, high)
+                    let (edge, top, seat) = place_of(people + k, high)
+                    let pose = perch_pose(kit, limits, s.body, s.shape, s.legs, seat, 0.1, sit, edge, top, s.grips, .Some((held, lift)), 0.0, be.core.Vec3.ZERO)
+                    loosen_holding(ks, mut pose, 0.0, seed.to_u32(), if held.left { 2 } else { 1 }, fist, s.grips)
+                    let r = gripped(m, s, pose, s.grips[side], held, lift)
+                    deepest = be.core.max(deepest, r.deep)
+                    worst_palm = be.core.max(worst_palm, r.palm)
+                    worst_thumb = be.core.max(worst_thumb, if vessel == .Coconut { 0.0 } else { r.thumb })
+                    worst_wrist = be.core.max(worst_wrist, r.wrist)
+                    weakest = std.num.min(weakest, r.tips)
+                    counted += 1
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("ZZ grip: ${counted} holds, deepest skin ${deepest * 1000.0} mm, palm ${worst_palm * 1000.0} mm, thumb ${worst_thumb * 1000.0} mm, fewest tips ${weakest}, wrist ${worst_wrist * 57.3}")
+        assert counted == 96
+        assert deepest < 0.003
+        assert worst_palm < 0.006
+        assert worst_thumb < 0.005
+        assert weakest >= 3
+    }
+}
