@@ -1,0 +1,65 @@
+namespace be.crowd
+
+test "no shoe goes into the ground: flip-flops, sandals and trainers, standing, walking and running, on the flat and on a slope" {
+    provide { std.sys.Host } {
+        let .Some((m, kit)) = g_kit()? else { return }
+        let file = std.sys.Fs.read("assets/human/body.behuman")?
+        let sk = Skeleton.read(file)?
+        let rest: Vec<u32> = []
+        for i in m.indices { rest.push(m.corners[i.to_u64()].vertex) }
+        let limits = be.ik.Limits.human()
+        let bare: f32 = 0.0
+        let worst: f32 = 0.0
+        for seed in [21i64, 24, 27, 32] {
+            let shape = street(m, seed).person.shape(m)
+            let body = be.ik.Body.new(m, shape)?
+            let feet = soles(sk, body, shape)
+            assert feet.len() == 8
+            let legs = kit.lib.leg_ratio(m, shape)
+            for shoe in [Shoes.Flip, .Sandal, .Trainer] {
+                let c = Cutting { top: .Tee, bottom: .Short, top_fit: .Easy, bottom_fit: .Easy, coat: false, bra: false, shoe }
+                let pattern = cut(m, sk, m.shape([]), [], rest, c)
+                let sewn = pattern.sew(shape.vertices, vertex_normals(shape.vertices, rest))
+                let worn = shod(feet, shoe, shape)
+                for name in ["Idle_Loop", "Walk_Loop", "Jog_Fwd_Loop"] {
+                    let clip = kit.lib.clip(name) ?? continue
+                    for step in 0..12u64 {
+                        let pose = kit.lib.sample(clip, step.to_f32() / 12.0, true)
+                        // The run's clip travels; in the game the body stays over its own place.
+                        pose.root = be.core.Vec3.new(0.0, pose.root.y * legs, 0.0)
+                        for slope in [0.0f32, 0.12] {
+                            // As the crowd does it: on the flat the lower foot comes to the floor, on a slope each foot is placed first.
+                            let placed = if slope > 0.0 { be.movement.plant(body, limits, pose, be.core.Vec3.ZERO, 0.0, 1.0 / 60.0, { q => q.z * slope }) } else { be.ik.copy(pose) }
+                            let moved: Vec<f32> = []
+                            sk.matrices(m.parents, shape.joints, placed.rotations(), placed.root, mut moved)
+                            if slope == 0.0 { settle(feet, 0.0, false, mut moved) }
+                            for v in pattern.shoes..sewn.len() { let q = posed_vertex(sk, moved, pattern.from[v].to_u64(), sewn[v]); bare = be.core.max(bare, q.z * slope - q.y) }
+                            let up = out_of_ground(worn, moved, { q => q.z * slope })
+                            for k in 0..moved.len() / 12 { moved[k * 12 + 7] += up }
+                            let deep: f32 = 0.0
+                            for v in pattern.shoes..sewn.len() {
+                                let q = posed_vertex(sk, moved, pattern.from[v].to_u64(), sewn[v])
+                                deep = be.core.max(deep, q.z * slope - q.y)
+                            }
+                            if deep > 0.004 { std.sys.Stdio.eprintln("shoe $name step $step slope $slope seed $seed deep ${deep * 1000.0} mm") }
+                            worst = be.core.max(worst, deep)
+                        }
+                    }
+                }
+            }
+        }
+        // Without it they do go in.
+        assert bare > 0.01 && worst < 0.005
+    }
+}
+
+/// A garment's vertex where the card has it, moved by the skin it follows.
+priv fn posed_vertex(sk: Skeleton, m: [f32], v: u64, p: be.core.Vec3) -> be.core.Vec3 {
+    let out = be.core.Vec3.ZERO
+    let sum: f32 = 0.0
+    for i in sk.starts[v]..sk.starts[v + 1] {
+        let w = sk.weight_of[i]
+        out = out.add(through(m, sk.joint_of[i].to_u64(), p, true).scale(w)); sum += w
+    }
+    out.scale(1.0 / be.core.max(sum, 0.0001))
+}

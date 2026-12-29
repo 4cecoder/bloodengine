@@ -20,10 +20,81 @@ float stripe(float d, float at, float width, float foot) {
     return smoothstep(width * 0.5 + s, width * 0.5 - s * 0.5, abs(d - at));
 }
 
+// A crease: 0 in the open cloth, 1 along lines where `v`, a noise, passes its middle. `sharp` narrows it.
+float crease(float v, float sharp) { return exp(-pow((v - 0.5) * sharp, 2.0)); }
+
+// How far cloth stands out in folds at a place, in metres: what hangs from the chest and shoulders falls in long soft folds that deepen to the hem
+// and lean as the body turns them; it is pulled in slanting lines from the armpits; a sleeve or trouser leg gathers in rings, most behind the
+// knee, at the crotch and over the shoe. `hem` is metres from the lower edge, `turn` the place round the trunk or limb (0 to 1), `own` differs by person.
+float folds(float3 p, float hem, float turn, bool trunk, bool legs, float own) {
+    float2 warp = float2(noise2(p.xy * 5.0 + own), noise2(p.zy * 5.0 + own + 7.0)) - 0.5;
+    if (trunk && !legs) {
+        float near_hem = 1.0 - smoothstep(0.02, 0.42, hem);
+        // Round the trunk in the plane of its angle, so that no line shows where the angle starts again.
+        float a = turn * 6.2831853 + warp.x * 0.45 + (p.y - 1.0) * 0.9 * sin(own);
+        float2 ring = float2(cos(a), sin(a));
+        float hang = noise2(ring * 1.7 + own * 3.0 + p.y * float2(1.3, 0.9)) * 0.7 + noise2(ring * 3.6 + own + p.y * float2(1.9, 2.6)) * 0.3;
+        float side = abs(sin(turn * 6.2831853));
+        float lean = (sin(turn * 6.2831853) > 0.0 ? 1.0 : -1.0) * p.y;
+        float pull = crease(noise2(float2((turn * 0.95 + lean * 0.75) * 13.0 + own * 5.0, (p.y - lean * 0.2) * 2.2)), 7.0) * smoothstep(0.35, 0.9, side) * smoothstep(0.12, 0.35, hem);
+        return 0.0105 * (hang - 0.5) * (0.35 + 0.65 * near_hem) - 0.0030 * pull;
+    }
+    // Along a limb, metres: a sleeve lies along x at rest, a leg along y.
+    float along = legs ? p.y : p.x;
+    float a = turn * 6.2831853;
+    float2 round = float2(cos(a), sin(a));
+    float rings = noise2(float2(along * (legs ? 17.0 : 24.0) + warp.y * 1.6 + round.y * 0.9 + own, round.x * 1.3 + own * 2.0));
+    float gather = legs ? 0.45 + 0.55 * (1.0 - smoothstep(0.02, 0.22, hem)) : 0.8;
+    float long_ = noise2(float2(round.x * 2.6 + own, round.y * 2.6 + along * 2.0));
+    return (0.0075 * (rings - 0.5) - 0.0022 * crease(rings, 8.0)) * gather + 0.0050 * (long_ - 0.5);
+}
+
+// A laced shoe: `tag` is how far along it is from heel to toe, the cosine and the sine of the way round it (1 is the top). Its parts are drawn: a
+// toe cap, a tongue under laces, a padded opening, a panel on the side, rows of stitches, a sole with a groove, and dirt from the street.
+void shoe(float4 tag, float3 p, float3 world, thread float3& base, thread float& rough, thread float3& n, thread Look& lk) {
+    float t = tag.x, c = tag.y, s = tag.z, foot = max(length(dfdx(world)), length(dfdy(world)));
+    float3 paint = base;
+    float light = luma3(paint), h = 0.0;
+    // Canvas or leather is never pure white, and no part is the very colour of the next.
+    base = min(paint, float3(0.62)) * (0.93 + 0.14 * noise2(p.xz * 60.0));
+    rough = 0.72;
+    float soft = max(foot * 6.0, 0.012);
+    if (s > 0.02) {
+        float3 second = light > 0.3 ? paint * 0.42 + float3(0.02, 0.025, 0.04) : paint * 1.5 + 0.10;
+        float cap = smoothstep(0.80 - soft, 0.80 + soft, t + 0.05 * abs(c));
+        float panel = smoothstep(soft, -soft, abs(t - 0.47 - 0.16 * s) - 0.055) * smoothstep(0.75, 0.55, s);
+        float heel = smoothstep(0.13 + soft, 0.13 - soft, t - 0.06 * s);
+        base = mix(base, second, saturate(panel + heel * 0.85));
+        base *= 1.0 - 0.10 * cap;
+        h += 0.0009 * cap + 0.0008 * panel;
+        float top = smoothstep(0.34 + soft, 0.34 - soft, abs(c));
+        float laced = top * smoothstep(0.40, 0.43, t) * smoothstep(0.76, 0.73, t);
+        base = mix(base, base * 0.5, laced);
+        float bar = smoothstep(0.30, 0.16, abs(fract((t + 0.02 * abs(c)) / 0.052) - 0.5)) * shows(0.006, foot);
+        base = mix(base, float3(0.55, 0.54, 0.51), laced * bar);
+        h += laced * (0.0022 * bar - 0.0014);
+        float open_ = smoothstep(0.62, 0.74, s) * smoothstep(0.40, 0.37, t);
+        base = mix(base, float3(0.035, 0.036, 0.04), open_);
+        float seam = max(stripe(t + 0.05 * abs(c), 0.785, 0.006, foot * 4.0), stripe(abs(t - 0.47 - 0.16 * s), 0.066, 0.005, foot * 4.0) * smoothstep(0.75, 0.55, s)) * shows(0.002, foot);
+        base *= 1.0 - 0.3 * seam;
+        // Shade where the upper goes down into the sole.
+        base *= 0.55 + 0.45 * smoothstep(0.0, 0.16, s);
+    } else {
+        rough = 0.85;
+        float groove = stripe(s, -0.35, 0.10, foot * 20.0) * shows(0.004, foot);
+        base *= 1.0 - 0.45 * groove;
+    }
+    float dirt = smoothstep(0.35, -0.3, s) * (0.35 + 0.65 * noise2(p.xz * 34.0 + p.y * 20.0)) + 0.25 * smoothstep(0.55, 0.8, noise2(p.xz * 21.0 + 3.0));
+    base = mix(base, float3(0.15, 0.125, 0.10), saturate(dirt * 0.55));
+    n = bump(world, normalize(n), h);
+    lk.sheen = 0.08;
+}
+
 // tag: metres to the nearest hem, to the nearest seam, to the nearest edge of an opening (collar, waistband), and a spare.
 // tag2: the cut (1 top, 2 trousers, 3 coat), where the neck or waist ring is in z, 3 plus the cosine of the angle round the trunk (or minus 3 minus it, on a limb), and the sine of it (stripes run along the angle).
 void cloth(float4 mat_base, float4 mat_pbr, float3 p, float3 ln, float4 tag, float4 tag2, float3 world,
            thread float3& base, thread float& rough, thread float3& n, thread Look& lk, texture2d<float> weave) {
+    if (tag.w > 3.5 && tag.w < 4.5) { shoe(tag, p, world, base, rough, n, lk); return; }
     int fab = clamp(int(floor(mat_pbr.w)), 0, 5);
     float wear = fract(mat_pbr.w);
     n = normalize(n);
@@ -110,6 +181,16 @@ void cloth(float4 mat_base, float4 mat_pbr, float3 p, float3 ln, float4 tag, flo
         h += 0.0006 * (rib - 0.5) * inside;
         base *= 1.0 - 0.14 * (1.0 - rib) * inside;
         base *= 1.0 - 0.14 * stripe(band, 0.027, 0.0008, foot);
+    }
+    // Folds: seen as slope, and as the shade that gathers in them.
+    float cut = floor(tag.w + 0.05);
+    if (cut > 0.5 && cut < 2.5) {
+        float round = atan2(tag2.w, abs(tag2.z) - 3.0) / 6.2831853;
+        // Which person: from the dye, whose shade is each one's own.
+        float own = fract(dot(mat_base.rgb, float3(37.1, 91.7, 53.3))) * 9.0;
+        float deep = folds(p, tag.x, round, tag2.z > 0.5, cut > 1.5, own) * shows(0.05, foot) * smoothstep(0.0, 0.03, tag.z);
+        h += deep;
+        base *= 1.0 + clamp(deep * 26.0, -0.16, 0.06);
     }
     n = bump(world, nw, h);
     lk.sheen = FABRIC_FUZZ[fab];

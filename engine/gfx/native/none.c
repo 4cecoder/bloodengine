@@ -28,6 +28,7 @@ int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigne
 int bg_pass_begin(int color, int resolve, int depth, const float *clear, int flags) { (void)color; (void)resolve; (void)depth; (void)clear; (void)flags; return 0; }
 void bg_set_pipeline(int ix) { (void)ix; }
 void bg_set_vertices(int idx, int ix, int offset) { (void)idx; (void)ix; (void)offset; }
+void bg_set_vertices_before(int idx, int ix, int offset) { (void)idx; (void)ix; (void)offset; }
 void bg_set_uniforms(int stage, int idx, const void *data, int n) { (void)stage; (void)idx; (void)data; (void)n; }
 void bg_set_texture(int idx, int ix) { (void)idx; (void)ix; }
 void bg_set_bias(float constant, float slope) { (void)constant; (void)slope; }
