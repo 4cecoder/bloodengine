@@ -34,6 +34,8 @@ struct Frame {
     float4 lie;         // the land's turn, and where the scene's zero is on it
     float4 lie_map;     // one over how wide its picture is, where its zero is there, and whether there's one
     float4 still;       // steady pictures: how far the grain has moved on, whether a pixel is one sample, and the jitter of the view
+    float4 lamp_n;      // how many lamps
+    float4 lamps[18];   // three each: place and strength; its room's low corner and how much it counts; the high corner and whether it shines down, or below 0 that the box is open above and below
 };
 
 // Where a place shows. It is taken from the eye before anything else: kilometres from the middle of the map the matrix's own large
@@ -317,10 +319,34 @@ float4 indoors(float3 world, constant Frame& f) {
     return best;
 }
 
+// What the nearest lamps give a surface, over the room's own light, each only within its room; and in w how much of that even light
+// they stand for. A lamp has some size, so its light goes a little round corners.
+float4 lamp_light(float3 world, float3 n, constant Frame& f) {
+    float4 sum = float4(0.0);
+    for (int i = 0; i < int(f.lamp_n.x); i++) {
+        float4 a = f.lamps[i * 3], lo = f.lamps[i * 3 + 1], hi = f.lamps[i * 3 + 2];
+        if (any(world < lo.xyz) || any(world > hi.xyz)) continue;
+        float3 d = a.xyz - world;
+        float d2 = dot(d, d);
+        d /= sqrt(d2 + 1e-4);
+        float shed = mix(1.0, 0.35 + 0.65 * saturate(d.y), saturate(hi.w));
+        float reach = hi.w < 0.0 ? smoothstep(0.0, 1.6, min(world.y - lo.y, hi.y - world.y)) : 1.0;
+        sum.rgb += a.w * reach * shed * saturate(dot(n, d) * 0.87 + 0.13) / (d2 + 0.35);
+        sum.w = max(sum.w, lo.w * reach * 24.0 / (24.0 + d2));
+    }
+    sum.rgb *= float3(1.03, 1.0, 0.94);
+    return sum;
+}
+
 // The light all around: the sky and ground outside, and the walls, floor and lamps inside.
 float3 ambient_at(float3 world, float3 n, constant Frame& f) {
     float4 room = indoors(world, f);
-    return mix(ambient_light(n, f), room.rgb * (0.9 - 0.1 * n.y + 0.06 * n.x), room.w);
+    float3 inside = room.rgb * (0.9 - 0.1 * n.y + 0.06 * n.x);
+    if (room.w > 0.0 && f.lamp_n.x > 0.0) {
+        float4 l = lamp_light(world, n, f);
+        inside = inside * (1.0 - 0.42 * l.w) + room.rgb * l.rgb;
+    }
+    return mix(ambient_light(n, f), inside, room.w);
 }
 
 constexpr sampler smooth_s(filter::linear, address::clamp_to_edge);

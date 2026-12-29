@@ -168,3 +168,10 @@ outright. Car paint, lacquer and lenses now have their own function, `fs_paint` 
 A new family of materials should have its own too.
 
 `BG_DEBUG=1` names the pass in which the card gave up, and saving a picture fails once it has: before that, a script said "ok" to a black one.
+
+## Lamps indoors
+
+A room has an even light (`Scene.room_light`), and the six lamps nearest the viewer light their own rooms over that (`Scene.lamps`,
+`lamp_light` in the shaders). They come from the buildings' own `.Lamp` blocks (`apps/town/lamps.blood`), are kept to the room's box so that
+nothing shines through a wall, throw no shadows, and fade out before they are dropped for a nearer one. `lamps 0` in a script puts them
+out; `without lamps` and `time against 60` say what they cost.
