@@ -85,3 +85,9 @@ of the last two after. Nobody goes further than 1.8 standard deviations along an
 Assumed: soldiers stand for residents of Rio, a loose upper arm is 6% less round than a flexed one, and how far a belly hangs out (the survey doesn't
 have it). Children are still drawn as before. To see many people at once, use `who N` before each `shot` in one script.
 
+## Bearing
+
+`be.ik.hold_upright` corrects the clips people stand and walk with, once, when the town loads them, so it costs nothing in a frame. The clip for standing was drawn
+as a fighter waiting for the bell: one foot 39 cm before the other, knees bent, shoulders rolled forward, bobbing. Now the ankles are 18 cm apart, the toes turn out
+by 7 degrees each, the hips stand 4 to 5 cm before the ankles on nearly straight legs, and the back is as the body has it at rest. Walks keep 40% of the clip's
+mean stoop. The test in `engine/crowd/stature.blood` holds people of several builds to a plumb line from the side.
