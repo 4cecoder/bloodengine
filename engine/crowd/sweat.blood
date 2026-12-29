@@ -1,0 +1,85 @@
+/// Sweat that comes with heat and effort and dries slowly, more on some people than on others. Where on the body it shows is in the skin's shader.
+namespace be.crowd
+
+/// What the air is like for whoever is in it.
+@derive(Copy)
+pub struct Climate {
+    /// In degrees, and how much of what the air can hold of water it holds, 0 to 1.
+    pub warmth: f32 = 29.0
+    pub damp: f32 = 0.72
+    /// How hard it rains on them, 0 to 1.
+    pub rain: f32 = 0.0
+}
+
+/// How hot it feels, from 0 where nobody sweats at rest to 1. Damp air takes little sweat away, so it shows more.
+pub fn Climate.heat(c: Climate) -> f32 { be.core.saturate((c.warmth - 23.0) / 14.0) * be.core.lerp(0.7, 1.15, be.core.saturate((c.damp - 0.4) / 0.5)) }
+
+/// How wet someone's skin is with sweat, 0 to 1 (`SkinLook.sweat`), and what it is wet with from outside.
+@derive(Copy)
+struct Damp { sweat: f32 = 0.0, wet: f32 = 0.0, rate: f32 = 1.0, started: bool = false }
+
+/// Seconds for most of a change: getting wet, and drying.
+priv const SWEAT_COMES: f32 = 75.0
+priv const SWEAT_DRIES: f32 = 260.0
+
+/// How much someone sweats next to others: men half as much again as women at the same effort, and people differ by about a third (assumed from
+/// Smith and Havenith 2011 and 2012); children far less.
+fn Damp.born(seed: u32, feminine: bool, age: u32) -> Damp {
+    let r = be.core.Random.seeded(seed.to_i64() + 90211)
+    let own = 0.68 + 0.64 * 0.5 * (r.next_float() + r.next_float())
+    Damp { rate: own * (if age < 14 { 0.35 } else if feminine { 0.8 } else { 1.15 }) }
+}
+
+/// Moves it on by `dt` seconds. `effort` is 0 at rest and 1 at the most.
+fn Damp.step(mut d: Damp, air: Climate, effort: f32, dt: f32) {
+    let want = be.core.saturate(d.rate * (0.34 * air.heat() + 0.62 * effort * (0.6 + 0.4 * air.heat())))
+    if !d.started { d.started = true; d.sweat = want; d.wet = air.rain * 0.8; return }
+    d.sweat += (want - d.sweat) * (1.0 - std.f32.exp(-dt / (if want > d.sweat { SWEAT_COMES } else { SWEAT_DRIES })))
+    d.wet += (air.rain - d.wet) * (1.0 - std.f32.exp(-dt / (if air.rain > d.wet { 25.0 } else { 240.0 })))
+}
+
+/// Effort at a speed on the flat, 0 to 1: a stroll is a tenth, a jog half.
+fn effort_at(speed: f32) -> f32 { be.core.saturate(0.02 + 0.075 * speed + 0.032 * speed * speed) }
+
+test "people glisten in the heat, run with sweat when they run, dry slowly, and differ" {
+    let hot = Climate { warmth: 34.0, damp: 0.75 }
+    let cool = Climate { warmth: 20.0 }
+    let least: f32 = 1.0
+    let most: f32 = 0.0
+    let men: f32 = 0.0
+    let women: f32 = 0.0
+    for seed in 0..60u32 {
+        for sex in 0..2u64 {
+            let d = Damp.born(seed, sex == 0, 30)
+            d.step(hot, effort_at(1.3), 0.016)
+            // At a stroll in the heat: a sheen, no streams.
+            assert d.sweat > 0.12 && d.sweat < 0.58
+            least = be.core.min(least, d.sweat)
+            most = be.core.max(most, d.sweat)
+            if sex == 0 { women += d.sweat } else { men += d.sweat }
+            let calm = d.sweat
+            for _ in 0..300u64 { d.step(hot, effort_at(3.2), 1.0) }
+            assert d.sweat > calm + 0.12
+            let after = d.sweat
+            // A minute's rest doesn't dry anyone.
+            for _ in 0..60u64 { d.step(hot, 0.0, 1.0) }
+            assert d.sweat > after * 0.75 && d.sweat < after
+            for _ in 0..3600u64 { d.step(cool, 0.0, 1.0) }
+            assert d.sweat < 0.02
+        }
+    }
+    assert men > women * 1.2 && most > least * 1.6
+    let child = Damp.born(3, false, 8)
+    child.step(hot, effort_at(1.3), 0.016)
+    assert child.sweat < 0.2
+}
+
+test "rain wets skin in half a minute, and it stays wet for minutes" {
+    let d = Damp.born(1, true, 30)
+    d.step(Climate {}, 0.0, 0.1)
+    assert d.wet == 0.0
+    for _ in 0..30u64 { d.step(Climate { rain: 1.0 }, 0.0, 1.0) }
+    assert d.wet > 0.6
+    for _ in 0..60u64 { d.step(Climate {}, 0.0, 1.0) }
+    assert d.wet > 0.4
+}

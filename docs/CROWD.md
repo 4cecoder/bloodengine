@@ -90,3 +90,11 @@ the bulge of a muscle. The skin and any clothes over it follow it as well as the
 
 The test: the bones' weights still sum to 1; stiff pads leave the skin within 0.5 mm of where it was; nothing goes past its limit at a jog; all of it is under
 0.6 mm a second and a half after the last step; a bent arm's muscle stands out by 5 to 25 mm; nobody under 18 has any.
+
+## Sweat
+
+`sweat.blood` keeps how wet each person's skin is. It rises within a minute or so with the hour's heat and damp (`be.weather`, through
+`Crowd.climate`) and with how hard they go, and takes four minutes and more to dry. Men sweat about half as much again as women, people of one sex
+differ by a third or so, and young children hardly sweat. The skin's shader spreads it as it was measured on runners (Smith and Havenith 2011,
+2012): the forehead and upper lip most, then the middle of the back and chest, little on cheeks, arms and legs. Rain can wet skin in the same way, but
+nothing sets it yet, as rain isn't drawn. Clothes don't take sweat up yet.
