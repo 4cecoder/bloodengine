@@ -39,6 +39,8 @@ take out. Weight shows in how someone walks. NPCs carry the same way, and people
 
 ## The order of work
 
+Beside all of it runs fun: what it is made of, what this game claims, and the tests and playtests that can prove it wrong are in [FUN.md](FUN.md).
+
 1. **Looks real, and runs at sixty pictures a second with a fifth of the card free.** Judged against photographs of Rio at three
    distances: across a street, at arm's length, and close up (skin, hair, cloth, leaves, bark, grass, water). Colours are measured,
    not guessed. Crowds of hundreds. Streets, bridges, wires, signs and signals as they are there.
