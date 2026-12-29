@@ -1,0 +1,288 @@
+namespace be.props
+
+priv fn tiles() -> be.place.Ground { be.place.Ground.new([be.place.block(0.0,-0.4,0.0,24.0,0.4,24.0,0.0,.Tile)]) }
+
+/// A wooden table top 0.735 m up, 1.2 m square, on a tile floor.
+priv fn tabled() -> be.place.Ground {
+    be.place.Ground.new([be.place.block(0.0,-0.4,0.0,24.0,0.4,24.0,0.0,.Stone),be.place.block(0.0,0.7,0.0,1.2,0.035,1.2,0.0,.Wood)])
+}
+
+priv fn upness(w: Room, id: u64) -> f32 { w.items[id].q.rotate(be.core.Vec3.new(0.0,1.0,0.0)).y }
+
+priv fn run(mut w: Room, g: be.place.Ground, steps: u64) { for _ in 0..steps { w.step(g) } }
+
+priv fn v3(x: f32, y: f32, z: f32) -> be.core.Vec3 { be.core.Vec3.new(x,y,z) }
+
+/// Hand figures: each kind's mass is what its boxes weigh, and sits in the range the real thing has.
+test "bar things weigh what they should" {
+    let chair = shape(.BarChair).mass()
+    assert chair > 4.0 && chair < 5.0
+    let plastic = shape(.PlasticChair).mass()
+    assert plastic > 2.0 && plastic < 3.5
+    let stool = shape(.Stool).mass()
+    assert stool > 5.0 && stool < 9.0
+    let table = shape(.Table).mass()
+    assert table > 4.0 && table < 9.0
+    let glass = shape(.Tumbler).mass()
+    assert glass > 0.2 && glass < 0.35
+    assert be.core.abs(shape(.Can).mass()-0.36) < 0.01
+    let bottle = shape(.Bottle).mass()
+    assert bottle > 0.55 && bottle < 0.8
+    let napkins = shape(.Napkins).mass()
+    assert napkins > 0.1 && napkins < 0.3
+    // The solver's own mass agrees with the catalogue's.
+    let w = Room.new()
+    let g = tiles()
+    let id = w.add("glass",.Tumbler,v3(0.0,0.0,0.0),0.0)
+    w.wake(id)
+    w.step(g)
+    let n = w.loaded[0]
+    assert n == id
+    assert be.core.abs(1.0/w.solver.sims[0].inv_mass-glass) < 0.004
+}
+
+/// The glass's centre of mass is at (0.091*0.0045 + 0.146*0.0595)/0.237 = 0.0384 m, and its base reaches 0.035 m from the middle, so
+/// it falls over past atan(0.035/0.0384) = 42.3 degrees from upright. Leaned 3 degrees short of that it comes back, 3 over it goes.
+test "a glass tips at the angle its base and centre of mass say" {
+    let g = tabled()
+    for (deg,falls) in [(39.0f32,false),(46.0,true)] {
+        let w = Room.new()
+        let id = w.add("glass",.Tumbler,v3(0.0,0.735,0.0),0.0)
+        let phi = -deg*be.core.PI/180.0
+        let pivot = v3(0.035,0.735,0.0)
+        let d = w.items[id].at.sub(pivot)
+        let turned = v3(d.x*be.core.cos(phi)-d.y*be.core.sin(phi),d.x*be.core.sin(phi)+d.y*be.core.cos(phi),0.0)
+        w.items[id].at = pivot.add(turned)
+        w.items[id].q = be.core.Quat.axis_angle(v3(0.0,0.0,1.0),phi)
+        w.wake(id)
+        run(mut w,g,50)
+        if falls { assert upness(w,id) < 0.5 } else { assert upness(w,id) > 0.995 }
+    }
+}
+
+/// Pushed at its rim a glass turns about its base edge: the push (0.12 N s on 0.237 kg, 0.5 m/s at the rim) puts about 0.07 J into the
+/// turn and 0.03 J is what lifts the centre of mass over the edge. At the base the same push cannot turn it (it would need 8 N against
+/// 0.9 N of friction): it slides, v squared over twice mu g.
+test "a glass pushed at its rim tips, and at its base slides" {
+    let g = tabled()
+    let w = Room.new()
+    let rim = w.add("rim",.Tumbler,v3(-0.3,0.735,0.0),0.0)
+    let base = w.add("base",.Tumbler,v3(0.3,0.735,0.0),0.0)
+    w.impulse(rim,v3(0.12,0.0,0.0),w.items[rim].at.add(v3(0.0,0.052,0.0)))
+    w.impulse(base,v3(-0.12,0.0,0.0),w.items[base].at.add(v3(0.0,-0.05,0.0)))
+    let start = w.items[base].at.x
+    run(mut w,g,10)
+    assert w.items[base].spin.length() < 3.0
+    run(mut w,g,150)
+    assert upness(w,rim) < 0.5
+    assert upness(w,base) > 0.99
+    let mu = be.place.contact(.Glass,.Wood).friction
+    let v = 0.12/shape(.Tumbler).mass()
+    let expect = v*v/(2.0*mu*9.81)
+    let slid = start-w.items[base].at.x
+    assert slid > 0.6*expect && slid < 1.3*expect
+}
+
+/// A person walking (1.3 m/s) into the side of a chair at seat height: it moves at their speed while they push for 8 cm, then coasts
+/// v squared over twice mu g (about 19 cm on tile). It slides between 5 and 60 cm and does not tip.
+test "a walker nudges a chair along tiles and it stays upright" {
+    let g = tiles()
+    let w = Room.new()
+    let id = w.add("chair",.BarChair,v3(0.0,0.0,0.0),0.0)
+    // Thighs and hips: 0.3 to 0.9 m above the floor.
+    let z: f32 = -0.75
+    let touched: f32 = 0.0
+    for n in 0..150u64 {
+        let v = if z < -0.215-0.2+0.08 { 1.3 } else { 0.0 }
+        z += v/60.0
+        w.walk(v3(0.0,0.0,z),v3(0.0,0.0,v),0.2,0.3,0.9)
+        w.step(g)
+        if w.items[id].at.z > 0.001 && touched == 0.0 { touched = z }
+    }
+    assert touched != 0.0
+    run(mut w,g,200)
+    let slid = w.items[id].at.z
+    assert slid > 0.05 && slid < 0.6
+    assert upness(w,id) > 0.99
+    assert !w.items[id].awake
+}
+
+/// Pulled backwards at the top of its back: the back legs' edge is 0.22 m behind the middle and the centre of mass about 0.35 m up,
+/// so it falls past atan(0.19/0.35) = 28 degrees. Lifting the centre of mass over the edge takes 4.85 kg x 9.81 x 0.02 m = 0.95 J,
+/// and at 0.81 m up the push turns it with about (0.8 J)^2/(2 x 0.9 kg m2) = 0.36 J per N s squared: at least 1.6 N s even with a
+/// foot that holds. The feet slide on tile, so it takes more (3 N s tips it in the engine, 2.5 does not). 1 N s cannot tip it, and
+/// 3.5 N s at the seat only slides it.
+test "a chair pulled at the top of its back tips, at the seat it slides" {
+    let g = tiles()
+    let w = Room.new()
+    let top = w.add("top",.BarChair,v3(-1.0,0.0,0.0),0.0)
+    let seat = w.add("seat",.BarChair,v3(1.0,0.0,0.0),0.0)
+    let weak = w.add("weak",.BarChair,v3(3.0,0.0,0.0),0.0)
+    w.impulse(weak,v3(-1.0,0.0,0.0),w.items[weak].at.add(v3(-0.22,0.38,0.0)))
+    w.impulse(top,v3(-3.5,0.0,0.0),w.items[top].at.add(v3(-0.22,0.38,0.0)))
+    w.impulse(seat,v3(-3.5,0.0,0.0),w.items[seat].at.add(v3(-0.2,0.0,0.0)))
+    run(mut w,g,240)
+    assert upness(w,top) < 0.6
+    assert upness(w,seat) > 0.99
+    assert upness(w,weak) > 0.99
+    assert w.items[seat].at.x < 0.99
+}
+
+/// Everything dropped 2 cm lands, settles and sleeps inside 3 s; nothing breaks, nothing sinks more than 2 mm, and nothing moves
+/// after it has gone to sleep.
+test "bar things settle, sleep, and sink less than 2 mm" {
+    let g = tiles()
+    let w = Room.new()
+    let kinds = [Kind.BarChair,.PlasticChair,.Stool,.Table,.Tumbler,.Can,.Bottle,.Napkins]
+    for i in 0..kinds.len() {
+        let id = w.add("thing",kinds[i],v3(1.2*i.to_f32(),0.02,0.0),0.3)
+        w.wake(id)
+    }
+    run(mut w,g,180)
+    for i in 0..kinds.len() {
+        assert !w.items[i].awake && !w.items[i].broken
+        let low = w.items[i].at.y-0.5*shape(kinds[i]).size.y
+        assert low > -0.002 && low < 0.006
+        assert upness(w,i) > 0.99
+    }
+    let before = w.digest()
+    run(mut w,g,60)
+    assert w.digest() == before
+    assert w.live.is_empty()
+}
+
+/// Dropped on a table top the same holds, with the glass on the wood.
+test "a glass on a table sinks less than 2 mm and sleeps" {
+    let g = tabled()
+    let w = Room.new()
+    let id = w.add("glass",.Tumbler,v3(0.1,0.735,0.1),0.0)
+    let can = w.add("can",.Can,v3(-0.2,0.735,0.0),0.0)
+    w.items[id].at.y += 0.015
+    w.items[can].at.y += 0.015
+    w.wake(id)
+    w.wake(can)
+    let last = w.items[id].at
+    let jitter: f32 = 0.0
+    for n in 0..180u64 {
+        w.step(g)
+        if n > 60 && w.items[id].awake { jitter = be.core.max(jitter,w.items[id].at.sub(last).length()) }
+        last = w.items[id].at
+    }
+    // 0.2 mm a step is 1.2 cm a second: a rest.
+    assert jitter < 0.0002
+    assert !w.items[id].awake && !w.items[can].awake
+    assert w.items[id].at.y-0.055 > 0.735-0.002
+    assert w.items[can].at.y-0.0575 > 0.735-0.002
+}
+
+/// A glass knocked off a table's edge falls 0.735 m, at 3.8 m/s: far over its breaking energy on stone.
+test "a glass pushed off a table breaks on stone" {
+    let g = tabled()
+    let w = Room.new()
+    let id = w.add("glass",.Tumbler,v3(0.55,0.735,0.0),0.0)
+    // 0.55 is beyond the 0.6 edge of the top once the glass's 0.035 radius is counted: it begins on the edge.
+    w.impulse(id,v3(0.15,0.0,0.0),w.items[id].at.add(v3(0.0,-0.045,0.0)))
+    run(mut w,g,120)
+    assert w.items[id].broken
+    assert w.items.len() > 5
+}
+
+/// A walker hitting a table at 1.3 m/s moves it (it coasts v squared over twice mu g on tile, about 40 cm on top of the push). A
+/// tumbler on it slides along with it (the table's jerk is 78 m/s squared, the friction on the glass holds 0.9 mu g and tips it
+/// only if mu g h is over g r, which a tumbler's low centre does not give); a bottle, whose centre is 0.11 m up on a base 0.0325 m
+/// from its middle, does not stay up. A jogger at 2.5 m/s throws a glass off the top and it breaks on the tile.
+test "a bumped table moves, topples a bottle, and a jogger throws a glass off it" {
+    let g = tiles()
+    for (speed,kind) in [(1.3f32,Kind.Bottle),(2.5,Kind.Tumbler)] {
+        let w = Room.new()
+        let table = w.add("table",.Table,v3(0.0,0.0,0.0),0.0)
+        let thing = w.add("thing",kind,v3(0.1,0.735,0.1),0.0)
+        let z: f32 = -2.0
+        for n in 0..300u64 {
+            let v = if z < -0.49 { speed } else { 0.0 }
+            z += v/60.0
+            w.walk(v3(0.0,0.0,z),v3(0.0,0.0,v),0.2,0.3,0.9)
+            w.step(g)
+        }
+        assert w.items[table].at.z > 0.3 && upness(w,table) > 0.99
+        if kind == .Bottle { assert upness(w,thing) < 0.5 && !w.items[thing].broken }
+        else { assert w.items[thing].broken && w.items[thing].at.y < 0.1 }
+    }
+}
+
+/// A seat somebody sits on is fixed; it is a static body to the walker, and so is the drink they hold.
+test "a seat in use does not move" {
+    let g = tiles()
+    let w = Room.new()
+    let id = w.add("chair",.BarChair,v3(0.0,0.0,0.0),0.0)
+    let at = w.items[id].at
+    w.use_(id,true)
+    w.impulse(id,v3(0.0,0.0,5.0),at)
+    w.push(id,v3(0.0,0.0,5.0))
+    let z: f32 = -1.0
+    for _ in 0..100u64 {
+        z += 1.3/60.0
+        w.walk(v3(0.0,0.0,z),v3(0.0,0.0,1.3),0.2,0.3,0.9)
+        w.step(g)
+    }
+    assert w.items[id].at == at && !w.lift(id)
+    w.use_(id,false)
+    w.push(id,v3(0.0,0.0,2.0))
+    run(mut w,g,60)
+    assert w.items[id].at.z > 0.01
+}
+
+priv fn scene() -> Room {
+    let g = tabled()
+    let w = Room.new()
+    let table = w.add("table",.Table,v3(0.0,0.0,0.0),0.0)
+    for i in 0..6u64 {
+        let id = w.add("glass",.Tumbler,v3(-0.3+0.12*i.to_f32(),0.735,0.1),0.0)
+        w.wake(id)
+    }
+    let _chair = w.add("chair",.BarChair,v3(1.5,0.0,0.0),0.7)
+    for n in 0..200u64 {
+        let z = -2.0+n.to_f32()/60.0*1.2
+        w.walk(v3(1.5,0.0,z),v3(0.0,0.0,1.2),0.2,0.3,0.9)
+        w.step(g)
+    }
+    w.impulse(table,v3(2.0,0.0,0.0),v3(0.0,0.5,0.0))
+    run(mut w,g,120)
+    w
+}
+
+test "two runs of the same bar scene have the same hash" {
+    let a = scene()
+    let b = scene()
+    assert a.digest() == b.digest()
+    assert a.digest() != Room.new().digest()
+}
+
+test "sixty sleepers cost nothing and ten awake things stay cheap" {
+    provide { std.sys.Host } {
+        let g = tiles()
+        let w = Room.new()
+        for i in 0..60u64 { let _ = w.add("far",.BarChair,v3(30.0+1.0*i.to_f32(),0.0,5.0),0.0) }
+        let t0 = std.sys.Clock.now()
+        for _ in 0..600u64 { w.step(g) }
+        let sleeping = std.sys.Clock.now()-t0
+        assert w.solver.sims.len() == 0
+        // Ten things sliding over a tile floor: five chairs and five tumblers, 20 steps with all ten awake.
+        let v = Room.new()
+        let ids: Vec<u64> = []
+        for i in 0..5u64 { ids.push(v.add("chair",.BarChair,v3(0.7*i.to_f32(),0.0,0.0),0.0)) }
+        for i in 0..5u64 { ids.push(v.add("glass",.Tumbler,v3(0.7*i.to_f32(),0.0,2.0),0.0)) }
+        for i in 0..10u64 { v.impulse(ids[i],v3(0.0,0.0,if i < 5 { 1.6 } else { 0.1 }),v.items[ids[i]].at.add(v3(0.0,-0.1,0.0))) }
+        v.step(g)
+        let t1 = std.sys.Clock.now()
+        let steps: u64 = 0
+        let busy: u64 = 0
+        for _ in 0..20u64 { v.step(g); steps += 1; busy += v.live.len() }
+        let awake = std.sys.Clock.now()-t1
+        assert busy == 200
+        say("ZZ props sleeping_ms_per_step=${sleeping.to_f32()/600.0/1.0e6} awake_ms_per_step=${awake.to_f32()/steps.to_f32()/1.0e6} awake=${busy/steps}")
+        assert sleeping.to_f32()/600.0 < 0.05e6 && awake.to_f32()/steps.to_f32() < 0.5e6
+    }
+}
+
+priv fn say(t: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(t) }

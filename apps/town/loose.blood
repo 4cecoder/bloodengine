@@ -42,9 +42,28 @@ fn Town.loose(mut t: Town,p: Player,c: Controls,dt: f32) {
             }
         }
     } else if t.props.held != be.props.NONE { t.props.drop(be.core.Vec3.ZERO) }
+    t.focus = p.body.at
+    // A person on foot is a body in the room, so that whatever they walk into slides or tips.
+    if !p.fly && t.pool.seated == NONE && !t.flight.seated() && !p.health.dead { t.props.walk(p.body.at,be.core.Vec3.new(p.speed.x,0.0,p.speed.z),0.2,0.3,be.core.min(p.body.tall,1.7)) } else { t.props.walk_off() }
+    t.bar_time += dt
+    if t.bar_time > 2.0 && !t.bars.is_empty() {
+        t.bar_time = 0.0
+        t.seat_bars((if t.homes.hour < 24 { t.homes.hour } else { 12 }).to_f32(),t.pool.rain)
+    }
+    let near_bars = !t.bars.is_empty() && !t.land.is_empty() && !t.props.near(p.body.at,24.0).is_empty()
+    if near_bars && (t.walk_ground.is_empty() || p.body.at.sub(t.walk_centre).lengthsq() > 36.0) {
+        let blocks: Vec<be.place.Block> = []
+        for b in t.ground.nearby(p.body.at,30.0) { blocks.push(b) }
+        t.land[0].front.nearby(p.body.at,30.0,mut blocks)
+        t.land[0].street_blocks(p.body.at,30.0,mut blocks)
+        let g = be.place.Ground.new(blocks)
+        g.grade = t.ground.grade.clone()
+        t.walk_ground = [g]
+        t.walk_centre = p.body.at
+    }
     t.prop_time += dt
     while t.prop_time >= be.props.DT {
-        t.props.step(t.ground)
+        if near_bars && !t.walk_ground.is_empty() { t.props.step(t.walk_ground[0]) } else { t.props.step(t.ground) }
         t.prop_time -= be.props.DT
         for event in t.props.events {
             if t.impacts.len() == 128 { t.impacts = t.impacts[64..].to_vec() }
@@ -56,6 +75,8 @@ fn Town.loose(mut t: Town,p: Player,c: Controls,dt: f32) {
 /// Approximate the walker by its existing radius and transfer momentum on approach.
 fn Town.bump(mut t: Town,p: Player,stride: be.core.Vec3,mut more: Vec<be.place.Block>) {
     for id in t.props.near(p.body.at,2.5) {
+        // Bar things are pushed by the person's own body in the room (Room.walk), not blocked by a box.
+        if is_bar(t.props.items[id].kind) { continue }
         let at = t.props.items[id].at
         let size = t.props.items[id].spec.size
         let q = t.props.items[id].q
@@ -79,18 +100,21 @@ fn Shown.loose_objects(mut s: Shown,r: be.props.Room,at: be.core.Vec3) needs { b
     s.last_props = []
     while s.props.len() < r.items.len() { s.props.push(be.props.NONE) }
     let near = r.near(at,32.0)
+    // Bar things are drawn farther, as the baked kiosks were, but cast no shadow beyond 30 m.
+    if r.items.len() > 400 { for id in r.near(at,90.0) { if is_bar(r.items[id].kind) && !near.contains(id) { near.push(id) } } }
     if r.held != be.props.NONE { near.push(r.held) }
     for id in near {
         let item = r.items[id]
         if be.core.abs(item.at.y-at.y)>6.0 || item.broken { continue }
         if s.props[id] == be.props.NONE {
             s.props[id] = s.scene.objects.len()
-            s.scene.objects.push(object(be.props.model(item.kind,item.spec),true,s.kit)?)
+            s.scene.objects.push(layered(if is_bar(item.kind) { bar_model(item.kind,item.style,item.spec.size) } else { be.props.model(item.kind,item.spec) },true,s.kit)?)
         }
         let k = s.props[id]
         s.scene.objects[k].model = be.core.Float4x4.trs_quat(item.at,item.q,be.core.Vec3.splat(1.0))
         s.scene.objects[k].visible = true
-        s.scene.objects[k].casts_shadow = true
+        let far = item.at.sub(at)
+        s.scene.objects[k].casts_shadow = far.x*far.x+far.z*far.z < 900.0
         s.last_props.push(k)
     }
 }
@@ -115,6 +139,24 @@ fn Script.handle_prop(mut s: Script, ws: [str]) -> Result<str,str> {
         s.town.impacts = []
         return .Ok(text)
     }
+    if cmd == "bars" {
+        // bars: where each site's first thing is; bars X Z R: the bar things within R metres of x z, by name.
+        let text = "bars ${s.town.bars.len()}"
+        let seen: Vec<str> = []
+        let at = be.core.Vec3.new(number(ws,1,0.0),0.0,number(ws,2,0.0))
+        for i in 0..s.town.props.items.len() {
+            let item = s.town.props.items[i]
+            if !is_bar(item.kind) { continue }
+            if ws.len() > 3 {
+                let d = item.at.sub(at)
+                if d.x*d.x+d.z*d.z < number(ws,3,5.0)*number(ws,3,5.0) { text = "$text ${item.name}:${be.props.kind_name(item.kind)}${if item.used { "*" } else { "" }} ${round(item.at.x*100.0)/100.0} ${round(item.at.y*100.0)/100.0} ${round(item.at.z*100.0)/100.0};" }
+            } else {
+                let site = item.name.split(".")[0].clone()
+                if !seen.contains(site) { seen.push(site); text = "$text ${item.name} ${round(item.at.x)} ${round(item.at.y)} ${round(item.at.z)};" }
+            }
+        }
+        return .Ok(text)
+    }
     if cmd == "drop" || cmd == "throw" {
         if s.town.props.held == be.props.NONE { return .Err("empty hands") }
         let speed = if cmd == "throw" { be.core.clamp(number(ws,1,6.0),0.0,15.0) } else { 0.0 }
@@ -132,7 +174,7 @@ fn Script.handle_prop(mut s: Script, ws: [str]) -> Result<str,str> {
         for id in 0..s.town.props.items.len() {
             let item = s.town.props.items[id]
             if item.name != name { continue }
-            let state = if item.broken { "broken" } else if s.town.props.held == id { "held" } else if item.awake { "awake" } else { "asleep" }
+            let state = if item.broken { "broken" } else if item.used { "used" } else if s.town.props.held == id { "held" } else if item.awake { "awake" } else { "asleep" }
             if ws.len()>2 && state != ws[2] { return .Err("$name is $state") }
             return .Ok("$name $state ${round(item.at.x)} ${round(item.at.y)} ${round(item.at.z)}")
         }

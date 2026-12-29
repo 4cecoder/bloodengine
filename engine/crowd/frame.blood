@@ -89,27 +89,49 @@ priv fn parts_of(s: Shared, q: Quality, p: Person, level: u64) -> Vec<be.render.
 }
 
 /// The garments drawn now: underwear only when nothing is over it, the shirt and trousers, a coat, and the shoes.
-priv fn cloth_parts(w: Pattern, p: Person) -> Vec<be.render.Part> {
+priv fn cloth_parts(s: Shared, p: Person, level: u64) -> Vec<be.render.Part> {
     let parts: Vec<be.render.Part> = []
-    for g in 0..w.parts.len() {
-        if w.parts[g].1 == 0 { continue }
+    let style = s.styles[p.style]
+    let runs = if level == 1 { style.lighter.clone() } else { style.patterns[level].parts.clone() }
+    for g in 0..runs.len() {
+        if runs[g].1 == 0 { continue }
         let shown = if g == UNDER { !p.inner } else if g == SHIRT || g == TROUSERS { p.inner } else if g == OUTER { p.outer } else { true }
-        if shown { parts.push(be.render.Part { first: w.parts[g].0, count: w.parts[g].1, material: p.wears[g] }) }
+        if shown { parts.push(be.render.Part { first: runs[g].0, count: runs[g].1, material: p.wears[g] }) }
     }
     parts
 }
 
-/// Their clothes at a level, sewn for their shape.
-priv fn dress(s: Shared, p: Person, level: u64) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+/// Their clothes' points at a level: some milliseconds for the full cut, so that is a frame's work by itself.
+priv fn sew(s: Shared, p: Person, level: u64) -> Vec<be.core.Vec3> {
+    if level == 0 { return s.styles[p.style].patterns[0].sew(p.neutral.vertices, p.normals) }
     let skin: Vec<be.core.Vec3> = []
-    if level == 0 { skin = p.neutral.vertices.clone() } else { for k in s.levels[level - 1].keep { skin.push(p.neutral.vertices[k.to_u64()]) } }
-    let normals = if level == 0 { p.normals.clone() } else { vertex_normals(skin, s.levels[level - 1].indices) }
+    for k in s.levels[level - 1].keep { skin.push(p.neutral.vertices[k.to_u64()]) }
+    s.styles[p.style].patterns[level].sew(skin, vertex_normals(skin, s.levels[level - 1].indices))
+}
+
+/// Their clothes at a level, sewn for their shape. Cut from a simpler body they come out torn, with ragged necks and holes at the shoulders: so
+/// whoever is seen wears the full cut, over whichever body, and the simplest one's only casts shadows. The two levels that are seen are one mesh, with
+/// two sets of triangles: only the first to be needed is sewn.
+priv fn dress(s: Shared, p: Person, seen_at: u64) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let level: u64 = if seen_at < 2 { 0 } else { 2 }
+    if seen_at < 2 && p.have[1 - seen_at] {
+        let same = p.clothes[1 - seen_at].clone()
+        same.parts = cloth_parts(s, p, seen_at)
+        return same
+    }
     let w = s.styles[p.style].patterns[level]
-    let at = w.sew(skin, normals)
+    let at = if level == 0 && !p.seams.is_empty() { p.seams.clone() } else { sew(s, p, level) }
     p.look.hang(w, mut at, p.neutral.joints[s.m.joint("hips") ?? 0])
     // The simplest casts the finer ones' shadows, and must not stand out of them.
     if level == 2 { let out = vertex_normals(at, w.indices); for v in 0..at.len() { at[v] = at[v].sub(out[v].scale(0.011)) } }
-    be.render.Mesh.posed(s.styles[p.style].rigs[level], at, vertex_normals(at, w.indices), cloth_parts(w, p), s.palette, 0, false)?
+    be.render.Mesh.posed(s.styles[p.style].rigs[level], at, vertex_normals(at, w.indices), cloth_parts(s, p, seen_at), s.palette, 0, false)?
+}
+
+/// Throws a level's clothes away: what the two seen levels share, only with the last of them. Call it before `have[level]` is cleared.
+priv fn undress(mut p: Person, level: u64, nothing: be.render.Mesh) needs { be.gfx.Gpu } {
+    if level > 1 || !p.have[1 - level] { p.clothes[level].free() }
+    p.clothes[level] = nothing.clone()
+    p.have[level] = false
 }
 
 /// The longest single thing done in a frame, to know what a stutter was.
@@ -174,6 +196,11 @@ priv fn through(m: [f32], joint: u64, v: be.core.Vec3, point: bool) -> be.core.V
 /// Works out the matrices for where someone is now (`near` for their eyes and gaze too), into `p.to`.
 priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Vec3, terrain: bool, ground: (be.core.Vec3) -> f32) {
     let kit = s.kit
+    // Fingers close round what is held once for each person and kind of vessel, and stay so.
+    if p.intent.sip >= 0.0 && p.grips.len() == 2 && p.intent.held.round() {
+        let k: u64 = if p.intent.held.left { 1 } else { 0 }
+        if p.grips[k].wrapped != p.intent.held.vessel.index() + 1 { p.grips[k] = p.grips[k].wrapped(s.m, p.neutral, p.intent.held, fist_of(kit)) }
+    }
     if p.intent.seat >= 0.0 || p.intent.ground > 0 {
         let holding: u64 = if p.intent.sip >= 0.0 && p.grips.len() == 2 { if p.intent.held.left { 2 } else { 1 } } else { 0 }
         let drink: Option<(Held, f32)> = if holding != 0 { .Some((p.intent.held, p.intent.sip)) } else { .None }
@@ -183,13 +210,19 @@ priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Ve
             if p.ground_key != key || p.ground_pose is .None { p.ground_pose = .Some(ground_base(kit, s.m, s.limits, p.body, p.neutral, p.legs, way, key)); p.ground_key = key }
             ground_tilt(p.body, ground_life(p.body, s.limits, p.ground_pose ?? be.anim.Pose.rest(p.body.joint_count()), way, key, p.intent.ground_t, near), rotate_about_y(-p.intent.heading, p.intent.slope))
         } else if p.intent.seat > 0.3 {
-            perch_pose(kit, s.limits, p.body, p.neutral, p.legs, p.intent.seat, p.intent.seat_hip, p.intent.sit, p.intent.edge, p.intent.top, p.grips, drink, p.intent.twist, p.intent.wave)
+            // The hips are set so that the flesh just presses the seat: worked out once for each seat and way of sitting, and kept.
+            let key = (p.intent.seat * 1000.0).to_u64() * 1000003 + p.intent.sit.way * 8191 + (p.intent.edge * 1000.0).to_u64() + (p.intent.top * 1000.0).to_u64() * 65537
+            if p.fit_key != key {
+                p.fit_hip = fit_hip(kit, s.m, s.limits, p.body, p.neutral, p.legs, Furniture { seat: p.intent.seat, edge: p.intent.edge, top: p.intent.top, table: 0, back: -9.0, arm: 0.0 }, p.intent.sit)
+                p.fit_key = key
+            }
+            perch_pose(kit, s.limits, p.body, p.neutral, p.legs, p.intent.seat, p.fit_hip, p.intent.sit, p.intent.edge, p.intent.top, p.grips, drink, p.intent.twist, p.intent.wave)
         } else {
             let low = chair_pose(kit, s.limits, p.body, p.neutral, p.legs, p.intent.seat, p.intent.seat_hip)
             if holding != 0 { low = drink_arm(p.body, s.limits, low, p.grips[if p.intent.held.left { 1u64 } else { 0u64 }], p.intent.held, p.intent.sip, .None) }
             low
         }
-        loosen_holding(s.knuckles, mut seated, 0.0, p.look.seed, holding, fist_of(kit))
+        loosen_holding(s.knuckles, mut seated, 0.0, p.look.seed, holding, fist_of(kit), p.grips)
         let turns = seated.rotations()
         let root = seated.root
         if near {
@@ -223,7 +256,7 @@ priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Ve
     if p.intent.clip == NO_CLIP { placed = p.motion.pose(p.body,s.limits,p.neutral.joints,placed) } else { p.motion = be.movement.State.new() }
     if p.intent.clip == NO_CLIP {
         let speed = p.life.ground_speed()
-        loosen_holding(s.knuckles, mut placed, speed, p.look.seed, if p.intent.sip >= 0.0 && p.grips.len() == 2 { if p.intent.held.left { 2u64 } else { 1u64 } } else { 0u64 }, fist_of(kit))
+        loosen_holding(s.knuckles, mut placed, speed, p.look.seed, if p.intent.sip >= 0.0 && p.grips.len() == 2 { if p.intent.held.left { 2u64 } else { 1u64 } } else { 0u64 }, fist_of(kit), p.grips)
         if p.intent.lean > 0.0 { placed = lean_back(p.body, placed, p.intent.lean) }
         // A runner's elbows go out as they will.
         if near { be.ik.hang_arms(p.body, mut placed, p.wrists, 1.0 - be.core.smoothstep(1.8, 3.0, speed)) }
@@ -359,6 +392,18 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
         if built && !mine && !c.people[i].have[level] {
             for other in [1u64, 0, 2] { if c.people[i].have[other] { level = other; break } }
         }
+        // Whoever has nothing yet to be seen in is made at the simplest first, which costs little and is needed for their shadow. Then their clothes
+        // are sewn in one frame and put on in the next.
+        if !mine && level < 2 && !c.people[i].have[level] {
+            if !c.people[i].have[0] && !c.people[i].have[1] && !c.people[i].have[2] { level = 2 }
+            else if !c.people[i].have[1 - level] && c.people[i].seams.is_empty() {
+                let began_sewing = std.perf.now_ns()
+                c.people[i].seams = sew(s, c.people[i], 0)
+                longest.took("clothes", began_sewing)
+                built = true
+                level = 2
+            }
+        }
         if !c.people[i].have[level] {
             let began_body = std.perf.now_ns()
             c.people[i].meshes[level] = make_mesh(s, q, mut c.people[i], level)?
@@ -366,6 +411,7 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
             let began_clothes = std.perf.now_ns()
             c.people[i].clothes[level] = dress(s, c.people[i], level)?
             longest.took("clothes", began_clothes)
+            if level < 2 { c.people[i].seams = [] }
             c.people[i].have[level] = true
             built = true
         }
@@ -373,13 +419,11 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
             c.people[i].far_for += dt
             if c.people[i].far_for > 4.0 {
                 c.people[i].meshes[0].free()
-                c.people[i].clothes[0].free()
+                undress(mut c.people[i], 0, s.nothing)
                 if c.people[i].combed[0] { c.people[i].hair[0].free() }
                 c.people[i].hair[0] = s.nothing.clone()
                 c.people[i].combed[0] = false
-                c.people[i].clothes[0] = s.nothing.clone()
                 c.people[i].meshes[0] = s.nothing.clone()
-                c.people[i].have[0] = false
                 c.people[i].has_now = false
                 c.people[i].now = be.human.Shape { vertices: [], joints: [] }
                 c.people[i].now_normals = []
@@ -514,7 +558,7 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
             let g = c.people[i].grips[k]
             let local = through(c.people[i].shown, c.people[i].grip_skin[k], c.people[i].neutral.joints[g.hand].add(g.off), true)
             let held = c.people[i].intent.held
-            let place = rotate_about_y(h, local).add(at)
+            let place = rotate_about_y(h, local.add(through(c.people[i].shown, c.people[i].grip_skin[k], held.hold(g), false))).add(at)
             let up = rotate_about_y(h, held.axis(c.people[i].intent.sip))
             let turn = be.core.Vec3.new(0.0, 1.0, 0.0).cross(up)
             let tipped = if turn.length() > 1.0e-4 { be.core.Quat.axis_angle(turn.scale(1.0 / turn.length()), be.core.acos(be.core.clamp(up.y, -1.0, 1.0))) } else { be.core.Quat.IDENTITY }
