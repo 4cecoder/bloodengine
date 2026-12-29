@@ -553,56 +553,92 @@ priv fn Pattern.find_openings(mut p: Pattern, points: [be.core.Vec3], bodies: u6
 
 /// Where the clothes' vertices are for someone of this shape at rest, over their skin and its normals.
 pub fn Pattern.sew(p: Pattern, skin: [be.core.Vec3], normals: [be.core.Vec3]) -> Vec<be.core.Vec3> {
-    let out: Vec<be.core.Vec3> = Vec.with_capacity(p.from.len())
+    let w = p.sewing(skin, normals)
+    while p.stitch(mut w) {}
+    p.finish(w, skin, normals)
+}
+
+/// Clothes half sewn: `sew` takes some tens of milliseconds, too long for one frame, so it can be done a `stitch` at a time.
+struct Sewing {
+    base: Vec<be.core.Vec3>
+    way: Vec<be.core.Vec3>
+    room: Vec<f32> = []
+    out: Vec<be.core.Vec3> = []
+    smoothed: u64 = 0
+    garment: u64 = 0
+    round: u64 = 0
+    /// The garment's vertices, which are together, as its triangles are.
+    low: u64 = 0
+    high: u64 = 0
+}
+
+/// How many times the ways off the skin are smoothed.
+priv const SMOOTHED: u64 = 8
+
+fn Pattern.sewing(p: Pattern, skin: [be.core.Vec3], normals: [be.core.Vec3]) -> Sewing {
     let base: Vec<be.core.Vec3> = Vec.with_capacity(p.from.len())
     let way: Vec<be.core.Vec3> = Vec.with_capacity(p.from.len())
     for v in 0..p.shoes {
         base.push(skin[p.from[v].to_u64()].add(p.shift[v]))
         way.push(normals[p.from[v].to_u64()])
     }
+    Sewing { base, way }
+}
+
+/// The next bit of the work, well under a millisecond or two; false when there is only `finish` left.
+fn Pattern.stitch(p: Pattern, mut w: Sewing) -> bool {
     // Which way is off the skin, without the skin's small hollows.
-    for _ in 0..8u64 {
-        let before = way.clone()
+    if w.smoothed < SMOOTHED {
+        let before = w.way.clone()
         for v in 0..p.shoes {
             let sum = before[v]
             for i in p.starts[v]..p.starts[v + 1] { sum = sum.add(before[p.next[i.to_u64()].to_u64()]) }
-            way[v] = sum.normalize()
+            w.way[v] = sum.normalize()
         }
-    }
-    // Where a trouser leg faces the other leg there is less room, or the two would run into each other.
-    let room: Vec<f32> = []
-    for v in 0..p.shoes {
-        let medial = if p.leg[v] { be.core.saturate(way[v].x * (if base[v].x > 0.0 { -1.0 } else { 1.0 })) } else { 0.0 }
-        // Held to the body at an armhole, a neck or a waist, standing off further from them.
-        room.push(be.core.max(p.ease[v] * (1.0 - 0.6 * medial) * be.core.smoothstep(0.0, SNUG, p.snug[v]), be.core.min(p.ease[v], 0.003)))
-    }
-    for v in 0..p.shoes { out.push(base[v].add(way[v].scale(room[v]))) }
-    for g in 0..GARMENTS {
-        let (first, count) = p.parts[g];
-        if count == 0 || p.rounds[g] == 0 { continue }
-        // A garment's vertices are together, as its triangles are.
-        let low: u64 = 0xffffffff
-        let high: u64 = 0
-        for i in first..first + count { let v = p.indices[i.to_u64()].to_u64(); if v < low { low = v }; if v > high { high = v } }
-        for _ in 0..p.rounds[g] {
-            let before = out.slice(low, high + 1)
-            for v in low..=high {
-                let sum = be.core.Vec3.ZERO
-                let n: f32 = 0.0
-                for i in p.starts[v]..p.starts[v + 1] {
-                    let o = p.next[i.to_u64()].to_u64()
-                    // A hem runs smoothly along itself, not up into the cloth.
-                    if p.hem[v] && !p.hem[o] { continue }
-                    sum = sum.add(before[o - low])
-                    n += 1.0
-                }
-                if n < 1.0 { continue }
-                // Only in and out: sideways the points would run into each other. Never nearer the skin than its ease.
-                let off = sum.scale(1.0 / n).add(before[v - low]).scale(0.5).sub(base[v]).dot(way[v])
-                out[v] = base[v].add(way[v].scale(be.core.clamp(off, room[v], room[v] + (if room[v] < 0.0034 { 0.0025 } else { 0.05 }))))
-            }
+        w.smoothed += 1
+        if w.smoothed < SMOOTHED { return true }
+        // Where a trouser leg faces the other leg there is less room, or the two would run into each other.
+        for v in 0..p.shoes {
+            let medial = if p.leg[v] { be.core.saturate(w.way[v].x * (if w.base[v].x > 0.0 { -1.0 } else { 1.0 })) } else { 0.0 }
+            // Held to the body at an armhole, a neck or a waist, standing off further from them.
+            w.room.push(be.core.max(p.ease[v] * (1.0 - 0.6 * medial) * be.core.smoothstep(0.0, SNUG, p.snug[v]), be.core.min(p.ease[v], 0.003)))
         }
+        for v in 0..p.shoes { w.out.push(w.base[v].add(w.way[v].scale(w.room[v]))) }
+        return true
     }
+    while w.garment < GARMENTS && (p.parts[w.garment].1 == 0 || w.round >= p.rounds[w.garment]) { w.garment += 1; w.round = 0 }
+    if w.garment >= GARMENTS { return false }
+    if w.round == 0 {
+        let (first, count) = p.parts[w.garment];
+        w.low = 0xffffffff
+        w.high = 0
+        for i in first..first + count { let v = p.indices[i.to_u64()].to_u64(); if v < w.low { w.low = v }; if v > w.high { w.high = v } }
+    }
+    let low = w.low
+    let before = w.out.slice(low, w.high + 1)
+    for v in low..=w.high {
+        let sum = be.core.Vec3.ZERO
+        let n: f32 = 0.0
+        for i in p.starts[v]..p.starts[v + 1] {
+            let o = p.next[i.to_u64()].to_u64()
+            // A hem runs smoothly along itself, not up into the cloth.
+            if p.hem[v] && !p.hem[o] { continue }
+            sum = sum.add(before[o - low])
+            n += 1.0
+        }
+        if n < 1.0 { continue }
+        // Only in and out: sideways the points would run into each other. Never nearer the skin than its ease.
+        let off = sum.scale(1.0 / n).add(before[v - low]).scale(0.5).sub(w.base[v]).dot(w.way[v])
+        w.out[v] = w.base[v].add(w.way[v].scale(be.core.clamp(off, w.room[v], w.room[v] + (if w.room[v] < 0.0034 { 0.0025 } else { 0.05 }))))
+    }
+    w.round += 1
+    true
+}
+
+fn Pattern.finish(p: Pattern, w: Sewing, skin: [be.core.Vec3], normals: [be.core.Vec3]) -> Vec<be.core.Vec3> {
+    let base = w.base.clone()
+    let way = w.way.clone()
+    let out = w.out.clone()
     // The cut puts an open edge's points on the line itself; they only need sliding along it a little to be spaced evenly, which cuts corners and
     // curves by a millimetre or two at most (more rounds did by 3 to 8 mm).
     for _ in 0..1u64 {
