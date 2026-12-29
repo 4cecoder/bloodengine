@@ -197,7 +197,13 @@ priv fn through(m: [f32], joint: u64, v: be.core.Vec3, point: bool) -> be.core.V
 }
 
 /// Works out the matrices for where someone is now (`near` for their eyes and gaze too), into `p.to`.
-priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Vec3, terrain: bool, ground: (be.core.Vec3) -> f32) {
+/// How many people take a step of fitting to their seat in one frame: a step is one pose of part of the skin, and eleven whole poses in a frame cost
+/// 50 ms at the beach. The others wait a frame or two, at their first guess.
+priv const FIT_PEOPLE: u64 = 4
+
+/// Returns whether the person took a step of fitting.
+priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Vec3, terrain: bool, ground: (be.core.Vec3) -> f32, may_fit: bool) -> bool {
+    let fitted = false
     let kit = s.kit
     // Fingers close round what is held once for each person and kind of vessel, and stay so.
     if p.intent.sip >= 0.0 && p.grips.len() == 2 && p.intent.held.round() {
@@ -222,20 +228,18 @@ priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Ve
             if p.ground_key != key || p.ground_pose is .None { p.ground_pose = .Some(ground_base(kit, s.m, s.limits, p.body, p.neutral, p.legs, way, key)); p.ground_key = key }
             ground_tilt(p.body, ground_life(p.body, s.limits, p.ground_pose ?? be.anim.Pose.rest(p.body.joint_count()), way, key, p.intent.ground_t, near), rotate_about_y(-p.intent.heading, p.intent.slope))
         } else if p.intent.seat > 0.3 {
-            // The hips are set so that the flesh just presses the seat: worked out once for each seat and way of sitting, and kept.
-            let key = (p.intent.seat * 1000.0).to_u64() * 1000003 + p.intent.sit.way * 8191 + (p.intent.edge * 1000.0).to_u64() + (p.intent.top * 1000.0).to_u64() * 65537
-            let on = Furniture { seat: p.intent.seat, edge: p.intent.edge, top: p.intent.top, table: 0, back: -9.0, arm: 0.0 }
-            if p.fit_key != key {
-                p.fitting = [HipFit.new(p.body, p.neutral, on)]
-                p.fit_key = key
+            // The hips are set so that the flesh just presses the seat: worked out a step a frame, once for each seat and way of sitting, and kept.
+            let key = (p.intent.seat * 1000.0).to_u64() * 1000003 + p.intent.sit.way * 8191 + (p.intent.edge * 1000.0).to_u64() + (p.intent.top * 1000.0).to_u64() * 65537 + p.intent.table * 4194301
+            if p.fit_key != key { p.fit = FitState.new(); p.fit.fixed = !chair_slides(p.intent.table); p.fit.guess = if p.fit.fixed { 0.0 } else { be.core.clamp(p.intent.edge - 0.215, -0.1, 0.3) }; p.fit_key = key }
+            p.fit.tick(dt)
+            let furniture_now = Furniture { seat: p.intent.seat, edge: p.intent.edge, top: p.intent.top, table: if p.intent.seat > 0.6 { 0 } else { p.intent.table }, back: if p.intent.seat > 0.6 { -9.0 } else { -0.16 }, arm: if p.intent.table == 2 && p.intent.seat <= 0.6 { 0.645 } else { 0.0 } }
+            if may_fit && p.fit.done && !p.fit.hand_done { fitted = true }
+            if may_fit && p.fit.done && !p.fit.hand_done { fit_hands(mut p.fit, kit, s.m, s.limits, p.body, p.neutral, p.legs, furniture_now, p.intent.sit, p.grips) }
+            if may_fit && !p.fit.done {
+                fitted = true
+                fit_step(mut p.fit, kit, s.m, s.limits, p.body, p.neutral, p.legs, Furniture { seat: p.intent.seat, edge: p.intent.edge, top: p.intent.top, table: if p.intent.seat > 0.6 { 0 } else { p.intent.table }, back: if p.intent.seat > 0.6 { -9.0 } else { -0.16 }, arm: if p.intent.table == 2 && p.intent.seat <= 0.6 { 0.645 } else { 0.0 } }, p.intent.sit)
             }
-            // Two tries a pose: they settle in a few frames, by millimetres after the first.
-            if !p.fitting.is_empty() {
-                for _ in 0..2u64 { p.fitting[0].step(kit, s.m, s.limits, p.body, p.neutral, p.legs, on, p.intent.sit) }
-                p.fit_hip = p.fitting[0].at
-                if p.fitting[0].tries == 0 { p.fitting = [] }
-            }
-            perch_pose(kit, s.limits, p.body, p.neutral, p.legs, p.intent.seat, p.fit_hip, p.intent.sit, p.intent.edge, p.intent.top, p.grips, drink, p.intent.twist, p.intent.wave)
+            perch_fitted(kit, s.limits, p.body, p.neutral, p.legs, p.intent.seat, p.fit.now(), p.intent.sit, p.intent.edge, p.intent.top, p.grips, drink, p.intent.twist, p.intent.wave)
         } else {
             let low = chair_pose(kit, s.limits, p.body, p.neutral, p.legs, p.intent.seat, p.intent.seat_hip)
             if holding != 0 { low = drink_arm(p.body, s.limits, low, p.grips[if p.intent.held.left { 1u64 } else { 0u64 }], p.intent.held, p.intent.sip, .None) }
@@ -262,7 +266,7 @@ priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Ve
             turns = seated.rotations()
         }
         s.sk.matrices(s.m.parents, p.neutral.joints, turns, root, mut p.to)
-        return
+        return fitted
     }
     let base = if p.intent.clip != NO_CLIP {
         let lib = kit.lib
@@ -323,6 +327,7 @@ priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Ve
         let up = out_of_ground(p.soles, p.to, { q => ground(rotate_about_y(h, q).add(at)) - at.y })
         for k in 0..p.to.len() / 12 { p.to[k * 12 + 7] += up }
     }
+    fitted
 }
 
 /// The eye of the person in the world: where the eyeball is in their body, carried by the matrices, then turned and moved with them.
@@ -355,6 +360,7 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
     if c.placed { scene.objects.truncate(c.base) } else { c.base = scene.objects.len() }
     c.placed = true
     c.frame_no += 1
+    c.fit_left = FIT_PEOPLE
     let q = c.quality
     let s = c.shared
     let aspect = width.to_f32() / std.num.max(height, 1).to_f32()
@@ -481,14 +487,14 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
             c.people[i].taken = target
             if !c.people[i].have_pose {
                 c.people[i].motion = be.movement.State.new()
-                sample(s, mut c.people[i], level < 2, dt, cam, terrain, probe)
+                if sample(s, mut c.people[i], level < 2, dt, cam, terrain, probe, c.fit_left > 0) { c.fit_left -= 1 }
                 c.people[i].from = c.people[i].to.clone()
                 c.people[i].shown = c.people[i].to.clone()
                 c.people[i].have_pose = true
             } else {
                 // From where they're seen to be, and over the time it really took: frames are never all as long as this one.
                 c.people[i].from = c.people[i].shown.clone()
-                sample(s, mut c.people[i], level < 2, c.people[i].waited, cam, terrain, probe)
+                if sample(s, mut c.people[i], level < 2, c.people[i].waited, cam, terrain, probe, c.fit_left > 0) { c.fit_left -= 1 }
                 c.people[i].span = c.people[i].waited
             }
             c.people[i].waited = 0.0
