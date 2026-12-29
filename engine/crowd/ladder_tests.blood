@@ -1,0 +1,139 @@
+namespace be.crowd
+
+/// Adults of six different heights, from the shortest to the tallest of the first eighty seeds.
+priv fn climbers(m: be.human.Model) -> Vec<i64> {
+    let heights: Vec<(f32, i64)> = []
+    for seed in 1..80i64 {
+        let look = street(m, seed)
+        if look.person.age < 18 { continue }
+        heights.push((look.person.shape(m).joints[m.joint("head") ?? 0].y, seed))
+    }
+    let out: Vec<i64> = []
+    let used: Vec<f32> = []
+    for pick in 0..6u64 {
+        let want = 1.50 + 0.07 * pick.to_f32()
+        let best: i64 = 0
+        let gap: f32 = 9.0
+        for (h, seed) in heights {
+            let taken = false
+            for u in out { if u == seed { taken = true } }
+            if !taken && be.core.abs(h - want) < gap { gap = be.core.abs(h - want); best = seed }
+        }
+        out.push(best)
+    }
+    out
+}
+
+priv fn rung_gap(p: be.core.Vec3, l: be.movement.Ladder) -> f32 {
+    // Distance from the middle line of the nearest rung to a point in the ladder's frame.
+    let k = be.core.clamp(be.core.floor(p.y / l.spacing + 0.5), 1.0, l.count().to_f32())
+    std.f32.sqrt((p.y - k * l.spacing) * (p.y - k * l.spacing) + p.z * p.z)
+}
+
+test "ladder: six adults climb up and down; every frame three limbs hold, palms and balls are on rungs, nobody jumps, hips and knees are placed, speed is 0.3 to 0.5 m/s" {
+    provide { std.sys.Host } {
+        let .Some((m, kit)) = g_kit()? else { return }
+        let lim = be.ik.Limits.human()
+        let fist = kit.lib.sample(kit.lib.clip("Idle_Loop") ?? 0, 0.0, true)
+        let worst_hold: u64 = 0
+        let worst_palm: f32 = 0.0
+        let worst_ball: f32 = 0.0
+        let sink: f32 = 0.0
+        let fastest: f32 = 0.0
+        let hips_near: f32 = 9.0
+        let hips_far: f32 = 0.0
+        let knees_in: u64 = 0
+        let elbow_mean: f32 = 0.0
+        let elbow_max: f32 = 0.0
+        let lean_max: f32 = 0.0
+        let rise_low: f32 = 9.0
+        let rise_high: f32 = 0.0
+        let finger_low: f32 = 999.0
+        let frames: f32 = 0.0
+        let fast_at: f32 = 0.0
+        for seed in climbers(m) {
+            let shape = street(m, seed).person.shape(m)
+            let body = be.ik.Body.new(m, shape)?
+            let st = be.movement.Stance.of(body, shape.joints)
+            let l = be.movement.Ladder.new(be.core.Vec3.ZERO, 4.2, 0.0, 0.46)
+            let r = be.movement.Rider { s: 0.0, dir: 1.0 }
+            let prev: [be.core.Vec3; 4] = [be.core.Vec3.ZERO, be.core.Vec3.ZERO, be.core.Vec3.ZERO, be.core.Vec3.ZERO]
+            let prev_hips: f32 = 0.0
+            let first = true
+            let mid_from = be.movement.GET_ON + 1.9 * l.cycle()
+            let mid_to = l.length() - 2.0 - 1.0 * l.cycle()
+            for pass in 0..2u64 {
+                if pass == 1 { r.dir = -1.0 }
+                while r.dir != 0.0 {
+                    r.step(l, 1.0 / 60.0)
+                    let pose = r.pose(l, st, body, lim, shape.joints, fist)
+                    let fk = body.forward(pose)
+                    let o = r.origin_local(l, st)
+                    let pts = [fk.at[body.left_arm.end].add(fk.at[body.left_palm]).scale(0.5).add(o), fk.at[body.right_arm.end].add(fk.at[body.right_palm]).scale(0.5).add(o), fk.at[body.left_toe].add(o), fk.at[body.right_toe].add(o)]
+                    let hips = fk.at[body.hips].add(o)
+                    let still = [false, false, false, false]
+                    if !first {
+                        for i in 0..4u64 { let sp = pts[i].sub(prev[i]).length() * 60.0; if sp > fastest { fastest = sp; fast_at = r.s * 10.0 + i.to_f32() }; still[i] = sp < 0.03 }
+                    }
+                    first = false
+                    for i in 0..4u64 { prev[i] = pts[i] }
+                    if r.s > mid_from && r.s < mid_to {
+                        frames += 1.0
+                        let held: u64 = 0
+                        for i in 0..2u64 {
+                            let d = if pts[i].y > l.top.y + 0.05 { std.f32.sqrt((be.core.abs(pts[i].x) - l.width * 0.5) * (be.core.abs(pts[i].x) - l.width * 0.5) + pts[i].z * pts[i].z) - 0.02 } else { rung_gap(pts[i], l) - be.movement.RUNG_R }
+                            if d < 0.015 { held += 1 }
+                            if still[i] { worst_palm = be.core.max(worst_palm, d) }
+                        }
+                        for i in 2..4u64 {
+                            let k = be.core.clamp(be.core.floor(pts[i].y / l.spacing + 0.5), 1.0, l.count().to_f32())
+                            let above = pts[i].y - st.ball - (k * l.spacing + be.movement.RUNG_R)
+                            if be.core.abs(pts[i].z) < 0.02 && above < 0.01 && above > -0.005 {
+                                held += 1
+                                sink = be.core.min(sink, above)
+                                worst_ball = be.core.max(worst_ball, be.core.abs(pts[i].z))
+                            }
+                        }
+                        if held < 3 { worst_hold += 1; if worst_hold < 6 { std.sys.Stdio.eprintln("ZZ short: seed ${seed} s ${r.s} pass ${pass} held ${held} still ${still[0]} ${still[1]} ${still[2]} ${still[3]} palms ${pts[0].y} ${pts[0].z} ${pts[1].y} feet ${pts[2].y} ${pts[3].y}") } }
+                        hips_near = be.core.min(hips_near, -hips.z)
+                        hips_far = be.core.max(hips_far, -hips.z)
+                        if prev_hips > 0.0 { let v = (hips.y - prev_hips) * 60.0 * (if pass == 0 { 1.0 } else { -1.0 }); rise_low = be.core.min(rise_low, v); rise_high = be.core.max(rise_high, v) }
+                        for knee in [body.left_leg.mid, body.right_leg.mid] {
+                            let kp = fk.at[knee].add(o)
+                            if be.core.abs(kp.x) < l.width * 0.5 + 0.0 && rung_gap(kp, l) < 0.06 { knees_in += 1 }
+                        }
+                        for arm in [body.left_arm, body.right_arm] {
+                            let u = fk.at[arm.mid].sub(fk.at[arm.root]).normalize()
+                            let w = fk.at[arm.end].sub(fk.at[arm.mid]).normalize()
+                            let flex = std.f32.acos(be.core.clamp(u.dot(w), -1.0, 1.0)) * 180.0 / be.core.PI
+                            elbow_mean += flex / 2.0
+                            elbow_max = be.core.max(elbow_max, flex)
+                        }
+                        let trunk = fk.at[body.neck].sub(fk.at[body.hips]).normalize()
+                        lean_max = be.core.max(lean_max, std.f32.acos(be.core.clamp(trunk.y, -1.0, 1.0)) * 180.0 / be.core.PI)
+                        for side in ["left", "right"] {
+                            let fingers = 0u64
+                            for finger in ["index", "middle", "ring", "pinky"] {
+                                let jj = m.joint("${side}_hand_${finger}_1") ?? 0
+                                finger_low = be.core.min(finger_low, joint_bend(pose, jj))
+                            }
+                        }
+                    }
+                    prev_hips = hips.y
+                }
+                prev_hips = 0.0
+            }
+        }
+        std.sys.Stdio.eprintln("ZZ ladder: frames ${frames} fewer than three holds ${worst_hold} palm off ${worst_palm * 1000.0} mm ball off ${worst_ball * 1000.0} mm sink ${sink * 1000.0} mm fastest ${fastest} m/s at ${fast_at} hips ${hips_near * 100.0} to ${hips_far * 100.0} cm rise ${rise_low} to ${rise_high} m/s knees in ${knees_in} elbow mean ${elbow_mean / frames} max ${elbow_max} lean ${lean_max} fingers ${finger_low}")
+        assert frames > 1000.0
+        assert worst_hold == 0
+        assert worst_palm < 0.015 && worst_ball < 0.03 && sink > -0.005
+        assert fastest < 3.0
+        assert hips_near > 0.25 && hips_far < 0.40
+        assert rise_low > 0.3 && rise_high < 0.5
+        assert knees_in == 0
+        assert lean_max < 15.0
+        assert finger_low > 40.0
+        assert elbow_mean / frames < 80.0 && elbow_max < 135.0
+    }
+}

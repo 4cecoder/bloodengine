@@ -1,0 +1,372 @@
+/// Ladders as a system: one `Ladder` that blocks can be found as and built from, one user at a time with others waiting, and how
+/// someone gets on, climbs, and gets off at either end.
+///
+/// What the numbers rest on: OSHA 29 CFR 1926.1053 (rungs 25 to 36 cm apart, side rails at least 91 cm above a landing, a ladder
+/// stood off its wall by 18 cm or more behind the rungs, cages for climbs over about 6 m), and the three-point rule taught
+/// for ladders (NIOSH, OSHA "Ladder safety" cards): two hands and a foot, or two feet and a hand, always hold on. Climbing
+/// speed of 0.3 to 0.5 m/s and hips 25 to 40 cm off the rungs are the brief's figures, not measured by us: the published
+/// work (Hammer and Schmalz 1992, Dewar 1977, ergonomics of ladder angle) was not available to read here.
+namespace be.movement
+
+pub const RUNG_R: f32 = 0.015
+
+/// A fixed ladder. Its local frame: x across (the left side is +x, as everywhere here), y up from `foot`, z towards the rungs, which are at z = 0.
+pub struct Ladder {
+    /// Where the rungs' line meets the ground, the middle of it.
+    pub foot: be.core.Vec3
+    /// The top rung's middle, which is also the level of the landing.
+    pub top: be.core.Vec3
+    /// The way a climber faces, as `atan2(x, z)`.
+    pub heading: f32
+    pub width: f32 = 0.42
+    pub spacing: f32 = 0.28
+    /// How far the rails go on above the landing: 0 for none.
+    pub rails: f32 = 0.0
+    pub cage: bool = false
+    /// Who is on it (0 nobody), and who waits, in order. Ids are the user's own and never 0.
+    pub user: u64 = 0
+    pub waiting: Vec<u64>
+}
+
+/// A ladder from its foot, height, heading and width: rungs 25 to 30 cm apart that come out even, rails 1 m over the landing.
+pub fn Ladder.new(foot: be.core.Vec3, height: f32, heading: f32, width: f32) -> Ladder {
+    let n = be.core.max(2.0, be.core.floor(height / 0.28 + 0.5))
+    let waiting: Vec<u64> = []
+    Ladder { foot, top: be.core.Vec3.new(foot.x, foot.y + height, foot.z), heading, width, spacing: height / n, rails: 1.0, cage: height > 6.0, waiting }
+}
+
+pub fn Ladder.count(l: Ladder) -> u64 { (be.core.floor((l.top.y - l.foot.y) / l.spacing + 0.5)).to_u64() }
+
+/// A point of the ladder's frame in the world.
+pub fn Ladder.world(l: Ladder, local: be.core.Vec3) -> be.core.Vec3 { l.foot.add(yaw(l.heading, local)) }
+
+/// Where somebody stands to get on at the foot, and on the landing to get on from the top backwards.
+pub fn Ladder.stance(l: Ladder) -> be.core.Vec3 { l.world(be.core.Vec3.new(0.0, 0.0, -STAND)) }
+pub fn Ladder.landing(l: Ladder) -> be.core.Vec3 { l.world(be.core.Vec3.new(0.0, l.top.y - l.foot.y, LANDED)) }
+
+/// How far hips are from the rungs on the ladder, and how far past the rungs the landing's standing place is.
+priv const STAND: f32 = 0.33
+priv const LANDED: f32 = 0.55
+
+/// Takes the ladder for `who`, or puts them in the queue. True when it is theirs.
+pub fn Ladder.claim(mut l: Ladder, who: u64) -> bool {
+    if l.user == who { return true }
+    if l.user == 0 && (l.waiting.len() == 0 || l.waiting[0] == who) {
+        if l.waiting.len() > 0 {
+            let rest: Vec<u64> = []
+            for i in 1..l.waiting.len() { rest.push(l.waiting[i]) }
+            l.waiting = rest
+        }
+        l.user = who
+        return true
+    }
+    for w in l.waiting { if w == who { return false } }
+    l.waiting.push(who)
+    false
+}
+
+pub fn Ladder.release(mut l: Ladder, who: u64) {
+    if l.user == who { l.user = 0 }
+}
+
+/// The blocks of a good ladder: round metal rungs, two round rails that run a metre over the landing, brackets to the wall behind
+/// every two metres, and for a tall one cage hoops. The wall is 20 cm behind the rungs and is not built.
+pub fn Ladder.build(l: Ladder) -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    let h = l.top.y - l.foot.y
+    let turn = -l.heading
+    let half = l.width * 0.5
+    for k in 1..(l.count() + 1) {
+        let p = l.world(be.core.Vec3.new(0.0, k.to_f32() * l.spacing, 0.0))
+        let b = be.place.Block { at: be.core.Vec3.new(p.x, p.y, p.z), size: be.core.Vec3.new(l.width, 2.0 * RUNG_R, 2.0 * RUNG_R), turn, stuff: .Metal, form: .Rod }
+        b.at.y = l.foot.y + k.to_f32() * l.spacing - RUNG_R
+        out.push(b)
+    }
+    let top = h + l.rails
+    for side in [-1.0f32, 1.0] {
+        let p = l.world(be.core.Vec3.new(side * half, 0.0, 0.0))
+        out.push(be.place.Block { at: be.core.Vec3.new(p.x, l.foot.y, p.z), size: be.core.Vec3.new(0.04, top, 0.04), turn, stuff: .Metal, form: .Rod })
+        let y: f32 = 0.5
+        while y < h {
+            let q = l.world(be.core.Vec3.new(side * half, 0.0, 0.1))
+            out.push(be.place.Block { at: be.core.Vec3.new(q.x, l.foot.y + y, q.z), size: be.core.Vec3.new(0.04, 0.04, 0.2), turn, stuff: .Metal })
+            y += 2.0
+        }
+    }
+    if l.cage {
+        let y: f32 = 2.3
+        while y < h + 0.8 {
+            for side in [-1.0f32, 1.0] {
+                let q = l.world(be.core.Vec3.new(side * 0.38, 0.0, -0.3))
+                out.push(be.place.Block { at: be.core.Vec3.new(q.x, l.foot.y + y, q.z), size: be.core.Vec3.new(0.03, 0.03, 0.8), turn, stuff: .Metal, form: .Rod })
+            }
+            let q = l.world(be.core.Vec3.new(0.0, 0.0, -0.7))
+            out.push(be.place.Block { at: be.core.Vec3.new(q.x, l.foot.y + y, q.z), size: be.core.Vec3.new(0.76, 0.03, 0.03), turn, stuff: .Metal, form: .Rod })
+            y += 0.9
+        }
+        for side in [-1.0f32, 0.0, 1.0] {
+            let q = l.world(be.core.Vec3.new(side * 0.38, 0.0, -0.7))
+            out.push(be.place.Block { at: be.core.Vec3.new(q.x, l.foot.y + 2.3, q.z), size: be.core.Vec3.new(0.03, h - 1.5, 0.03), turn, stuff: .Metal, form: .Rod })
+        }
+    }
+    out
+}
+
+/// The ladder whose rungs stand in front of someone at `at` facing `heading` within 1.3 m: four or more round or thin blocks one over
+/// another with the same middle, no deeper than 18 cm, and a hand's width of rail beside them. Its foot is taken to be at `at`'s height.
+pub fn Ladder.find(blocks: [be.place.Block], at: be.core.Vec3, heading: f32) -> Option<Ladder> {
+    let forward = yaw(heading, Z)
+    let best: Option<Ladder> = .None
+    let nearest: f32 = 1.3
+    for b in blocks {
+        if b.size.y > 0.12 || b.size.z > 0.18 || b.size.x < 0.25 { continue }
+        let axes = b.axes()
+        let along = axes[0]
+        // The rung runs across the way the climber faces.
+        if be.core.abs(along.dot(forward)) > 0.2 { continue }
+        let d = b.at.sub(at)
+        let dist = d.dot(forward)
+        if dist < 0.0 || dist > nearest || be.core.abs(d.dot(along)) > b.size.x * 0.5 { continue }
+        let lo = b.at.y
+        let hi = b.at.y
+        let count: u64 = 0
+        let steps: Vec<f32> = []
+        for r in blocks {
+            let e = r.at.sub(b.at)
+            if be.core.abs(e.dot(forward)) > 0.04 || be.core.abs(e.dot(along)) > 0.04 || r.size.y > 0.12 { continue }
+            count += 1
+            lo = be.core.min(lo, r.at.y)
+            hi = be.core.max(hi, r.at.y)
+        }
+        if count < 4 { continue }
+        let spacing = (hi - lo) / (count - 1).to_f32()
+        if spacing < 0.2 || spacing > 0.4 { continue }
+        nearest = dist
+        let rung = at.add(forward.scale(dist))
+        let foot = be.core.Vec3.new(b.at.x, at.y, b.at.z)
+        let rails = 0.0f32
+        for r in blocks {
+            let e = r.at.sub(b.at)
+            if r.size.y > hi - at.y && be.core.abs(e.dot(forward)) < 0.1 && be.core.abs(be.core.abs(e.dot(along)) - b.size.x * 0.5) < 0.06 { rails = be.core.max(rails, r.at.y + r.size.y - hi) }
+        }
+        let l = Ladder.new(foot, hi - at.y, heading, b.size.x)
+        l.spacing = spacing
+        l.rails = rails
+        let _ = rung
+        best = .Some(l)
+    }
+    best
+}
+
+// ---- the way up -------------------------------------------------------------------------------------------------------------------
+
+/// What a body needs to know about its own size to be put on a ladder.
+@derive(Copy)
+pub struct Stance {
+    /// Height of the hips, and of the ball of the foot (the toe joint) above the sole, at rest.
+    pub hip: f32
+    pub ball: f32
+    pub ankle: f32
+    /// Hip joint to ankle, straight.
+    pub leg: f32
+    /// Shoulder over hips, and shoulder to wrist.
+    pub shoulder: f32
+    pub arm: f32
+}
+
+pub fn Stance.of(b: be.ik.Body, rest: [be.core.Vec3]) -> Stance {
+    Stance { hip: rest[b.hips].y, ball: rest[b.left_toe].y, ankle: rest[b.left_leg.end].y, leg: b.left_leg.upper + b.left_leg.lower, shoulder: rest[b.left_arm.root].y - rest[b.hips].y, arm: b.left_arm.upper + b.left_arm.lower }
+}
+
+/// One person on a ladder: how far along the whole way they are, in seconds of going up, and which way they go (1 up, -1 down, 0 still).
+/// The pose is a function of `s` alone, so going down is going up backwards, and getting on from the top backwards is getting off at
+/// the top in reverse.
+@derive(Copy)
+pub struct Rider {
+    pub s: f32 = 0.0
+    pub dir: f32 = 0.0
+}
+
+pub const GET_ON: f32 = 1.4
+priv const GET_OFF: f32 = 2.0
+/// Up the rungs at 0.35 m/s: a full cycle of four limb moves lifts the hips one rung.
+priv const RISE: f32 = 0.35
+
+pub fn Ladder.cycle(l: Ladder) -> f32 { l.spacing / RISE }
+
+/// Cycles of climbing between getting on and the last rung used: the feet end on the rung below the top one.
+pub fn Ladder.cycles(l: Ladder) -> f32 { be.core.max(1.0, l.count().to_f32() - 1.0) }
+
+/// Seconds from standing at the foot to standing on the landing.
+pub fn Ladder.length(l: Ladder) -> f32 { GET_ON + l.cycles() * l.cycle() + GET_OFF }
+
+/// The rider takes `dt` seconds on its way. At either end it stops, and `dir` goes to 0.
+pub fn Rider.step(mut r: Rider, l: Ladder, dt: f32) {
+    r.s = be.core.clamp(r.s + r.dir * dt, 0.0, l.length())
+    if (r.dir > 0.0 && r.s >= l.length()) || (r.dir < 0.0 && r.s <= 0.0) { r.dir = 0.0 }
+}
+
+/// A limb's rung, as a real number: the integer part is the rung it holds, and it goes to the next in its own quarter of the cycle.
+/// Order up: right hand, left foot, left hand, right foot, so exactly one limb is ever free.
+priv fn rung(base: f32, tau: f32, start: f32) -> f32 {
+    let x = tau - start
+    let k = be.core.floor(x)
+    base + k + be.ik.smooth((x - k) * 4.0, 0.0, 1.0)
+}
+
+/// 0 on the ground and in the air, up to 1 in the middle of a limb's move.
+priv fn moving(tau: f32, start: f32) -> f32 {
+    let x = tau - start
+    let u = (x - be.core.floor(x)) * 4.0
+    if u >= 1.0 { 0.0 } else { be.core.sin(be.core.PI * u) }
+}
+
+/// How far the hips are over a foot just come down on a rung, with the leg stretched to 93 percent of itself at the end of a stance
+/// (the foot ahead is 20 cm nearer the rungs than the hips) and room for the hips' ride.
+priv fn land_v(l: Ladder, st: Stance) -> f32 {
+    let far = 0.93 * st.leg
+    std.f32.sqrt(far * far - 0.04) - 0.75 * l.spacing - 0.09
+}
+
+/// Where the hips are, as a height over the foot of the ladder, for `tau` cycles of climbing: they rise a rung a cycle, with the rise eased in so
+/// that the first steps start from standing.
+priv fn hips(l: Ladder, st: Stance, tau: f32) -> f32 {
+    let sp = l.spacing
+    let v = land_v(l, st) + shift(l, st)
+    let line = v + sp * (tau + 0.5)
+    line + (0.97 * st.hip - (v + 0.5 * sp)) * (1.0 - be.core.smoothstep(0.0, 1.6, tau))
+}
+
+/// How far over the hips a hand comes down: the arm stretched to 93 percent at the top of its reach, the shoulder 26 cm from the rungs, less the 7 cm
+/// the hips may ride off their line.
+priv fn hand_up(st: Stance) -> f32 {
+    let far = 0.93 * st.arm
+    st.shoulder + std.f32.sqrt(far * far - 0.0676) + 0.03
+}
+
+/// The rung for a hand when it comes down, in the first cycle (the others are one more each).
+priv fn hand_rung(l: Ladder, st: Stance) -> f32 {
+    be.core.floor((land_v(l, st) + l.spacing * 0.75 + hand_up(st)) / l.spacing + 0.5) - 1.0
+}
+
+/// Hands can only come down on rungs, so the hips ride up to 7 cm higher or lower than the ideal to make the hands come down where they should.
+priv fn shift(l: Ladder, st: Stance) -> f32 {
+    let ideal = land_v(l, st) + l.spacing * 0.75 + hand_up(st)
+    be.core.clamp((hand_rung(l, st) + 1.0) * l.spacing - ideal, -0.07, 0.07)
+}
+
+/// All a pose needs of one moment, in the ladder's frame.
+@derive(Copy)
+struct Moment {
+    /// Where the figure's origin is (its feet at rest on the ground under its hips), the hands' hold, the feet's.
+    origin: be.core.Vec3
+    tau: f32
+    /// How much the hands are on, 0 to 1.
+    grip: f32
+    /// How far through getting off at the top, 0 to 1.
+    out: f32
+}
+
+priv fn Rider.moment(r: Rider, l: Ladder, st: Stance) -> Moment {
+    let up = l.cycles() * l.cycle()
+    let t = r.s - GET_ON
+    let tau = be.core.clamp(t / l.cycle(), 0.0, l.cycles())
+    let out = be.core.saturate((t - up) / GET_OFF)
+    let y = hips(l, st, tau) - st.hip
+    // The hips lean towards the standing foot, a little: right foot free, left foot free.
+    let sway = 0.022 * (moving(tau, 0.75) - moving(tau, 0.25))
+    let oy = be.core.lerp(y, l.top.y - l.foot.y, be.ik.smooth(out, 0.0, 1.0))
+    let oz = be.core.lerp(-STAND, LANDED, be.ik.smooth(out, 0.3, 1.0))
+    Moment { origin: be.core.Vec3.new(sway * (1.0 - out), oy, oz), tau, grip: be.ik.smooth(r.s, 0.1, GET_ON * 0.8) * (1.0 - be.ik.smooth(out, 0.55, 0.9)), out }
+}
+
+/// The figure's origin in the ladder's frame.
+pub fn Rider.origin_local(r: Rider, l: Ladder, st: Stance) -> be.core.Vec3 { r.moment(l, st).origin }
+
+/// The figure's origin in the world.
+pub fn Rider.origin(r: Rider, l: Ladder, st: Stance) -> be.core.Vec3 { l.world(r.moment(l, st).origin) }
+
+/// Which way hands and feet are, how to spread them: hands 17 cm and feet 14 cm either side of the middle.
+priv const HAND_X: f32 = 0.17
+priv const FOOT_X: f32 = 0.14
+
+/// Where the palm and the ball of the foot of each limb are meant to be, in the ladder's frame, for the checks and for the pose.
+/// Index 0 left hand, 1 right hand, 2 left foot, 3 right foot.
+pub fn Rider.holds(r: Rider, l: Ladder, st: Stance) -> [be.core.Vec3; 4] {
+    let m = r.moment(l, st)
+    let sp = l.spacing
+    let n = l.count().to_f32()
+    let h0 = hand_rung(l, st)
+    // Hands go to the rails where the rungs end: as high above the landing as the rails are, and to the top rung where they are not.
+    let cap = l.top.y - l.foot.y + (if l.rails > 0.0 { be.core.min(l.rails, 0.85) } else { 0.0 })
+    let out = [be.core.Vec3.ZERO, be.core.Vec3.ZERO, be.core.Vec3.ZERO, be.core.Vec3.ZERO]
+    // Order: right hand starts at 0, left foot 0.25, left hand 0.5, right foot 0.75.
+    let starts = [0.5f32, 0.0, 0.25, 0.75]
+    for i in 0..4u64 {
+        let hand = i < 2
+        let sign: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let base = if hand { h0 } else { 0.0 }
+        let rr = rung(base, m.tau, starts[i])
+        let lift = moving(m.tau, starts[i])
+        let y = be.core.min(rr * sp, cap) + (if hand { 0.0 } else { be.core.saturate(rr) * RUNG_R })
+        let x = (if hand { HAND_X } else { FOOT_X })
+        if hand && rr * sp > n * sp - 0.3 { x = be.core.lerp(x, l.width * 0.5, be.core.saturate((rr * sp - (n * sp - 0.3)) / 0.3)) }
+        // Feet start on the ground a stride in front of the rungs; limbs lift towards the climber to clear a rung.
+        let z = if hand { 0.0 } else { -0.2 * (1.0 - be.core.saturate(rr)) }
+        let p = be.core.Vec3.new(sign * x, y, z - 0.07 * lift)
+        out[i] = p
+    }
+    out
+}
+
+/// The pose of someone on the ladder, from the clip `base` (the walking clips hold the fingers closed, and they stay so).
+pub fn Rider.pose(r: Rider, l: Ladder, st: Stance, b: be.ik.Body, lim: be.ik.Limits, rest: [be.core.Vec3], base: be.anim.Pose) -> be.anim.Pose {
+    let m = r.moment(l, st)
+    let p = be.ik.copy(base)
+    let fk = b.forward(p)
+    let holds = r.holds(l, st)
+    let n = l.count().to_f32()
+    let top = l.top.y - l.foot.y
+    for i in 0..4u64 {
+        let hand = i < 2
+        let sign: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let aim = holds[i].sub(m.origin)
+        if hand {
+            let arm = if i == 0 { b.left_arm } else { b.right_arm }
+            let palm = if i == 0 { b.left_palm } else { b.right_palm }
+            let target = aim.add(be.core.Vec3.new(0.0, 0.0, -0.005))
+            shoulder(b, mut p, mut fk, i == 0, target, m.grip)
+            let start = fk.at[arm.end]
+            let wrist = target
+            for _ in 0..3u64 {
+                let goal = reachable(fk.at[arm.root], wrist, arm)
+                b.solve(lim, mut p, mut fk, arm, be.ik.Goal { at: start.add(goal.sub(start).scale(m.grip)), pole: .Some(be.core.Vec3.new(sign * 0.8, -0.6, -0.3)) })
+                let centre = fk.at[arm.end].add(fk.at[palm]).scale(0.5)
+                wrist = wrist.add(target.sub(centre))
+            }
+        } else {
+            let leg = if i == 2 { b.left_leg } else { b.right_leg }
+            let toe = if i == 2 { b.left_toe } else { b.right_toe }
+            let on = holds[i].y > 0.0 || m.out > 0.0
+            // After the top the feet leave the rungs for the landing, one at a time.
+            let u = be.ik.smooth(m.out, if i == 2 { 0.0 } else { 0.4 }, if i == 2 { 0.5 } else { 0.9 })
+            let land = be.core.Vec3.new(sign * 0.10, top + rest[leg.end].y, LANDED)
+            let ball = be.core.Vec3.new(aim.x, aim.y + st.ball, aim.z)
+            let want = ball.add(be.core.Vec3.new(0.0, 0.0, 0.0))
+            let ank = want.sub(rest[toe].sub(rest[leg.end]))
+            if u > 0.0 {
+                let world_land = land.sub(m.origin)
+                let lifted = be.core.Vec3.new(0.0, 0.14 * be.core.sin(be.core.PI * u), 0.0)
+                ank = ank.add(world_land.sub(ank).scale(u)).add(lifted)
+            }
+            let _ = on
+            let pole = be.core.Vec3.new(sign * 1.0, 0.0, 0.25)
+            for _ in 0..3u64 {
+                b.solve(lim, mut p, mut fk, leg, be.ik.Goal { at: ank, pole: .Some(pole), turn: .Some(be.anim.Quat.IDENTITY) })
+                ank = ank.add(want.sub(fk.at[toe]).scale(1.0 - u))
+            }
+        }
+    }
+    let _ = n
+    p
+}

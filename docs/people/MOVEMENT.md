@@ -61,6 +61,17 @@ and standing room at the destination. Four or more aligned thin blocks identify 
 stack. The solver assumes regular rung spacing and a straight continuous lip.
 It checks static blocks at entry. Moving obstacles along a climb are not swept.
 
+## Ladders
+
+`engine/movement/ladder.blood`: `Ladder` (foot, top, heading, width, rung spacing, rails above the landing, cage, one user and a queue),
+`Ladder.build` (round rungs, rails 1 m over the landing, wall brackets, cage hoops over 6 m), `Ladder.find` (from four or more rungs in blocks)
+and `Rider`, whose pose is a function of one number `s`, so going down is going up backwards and getting on from the top is getting off in reverse.
+The gait is three-point: right hand, left foot, left hand, right foot, one limb free at a time, hips rising 0.35 m/s. Sources for the numbers:
+OSHA 29 CFR 1926.1053 (rungs 25 to 36 cm, rails 91 cm over a landing, cages for tall climbs) and the three-point rule; no measured gait study was read.
+The test in `engine/crowd/ladder_tests.blood` runs six adults up and down: three holds each frame, palm and ball on rungs, no sink, limb speed under 3 m/s.
+Not done: arms are about 90 degrees bent on average (goal: nearly straight), the head does not look at the hands, the top and foot are untested for
+smoothness, and nothing here is wired into the town, the crowd, the player or NPC hops yet.
+
 ## Regaining balance
 
 A swinging door pushes, a fast collision knocks back and running into a raised step can trip.
