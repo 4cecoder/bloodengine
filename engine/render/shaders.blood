@@ -49,7 +49,7 @@ float4 on_screen(constant Frame& f, float3 world) { return f.view_proj * float4(
 // What `mirror` looks at: the last picture, the picture's depth (half size), the environment cube, and the sky map.
 struct Maps { texture2d<float> past; depth2d<float> depth; texture2d<float> cube; texture2d<float> sky; };
 
-struct Material { float4 base; float4 pbr; };   // pbr: roughness, metalness, surface
+struct Material { float4 base; float4 pbr; float4 state; };   // pbr: roughness, metalness, surface; state: what a copy of the mesh carries (a drink's fizz, wet, seed with level, clock)
 
 struct VIn { float3 pos [[attribute(0)]]; float3 nrm [[attribute(1)]]; };
 struct VOut { float4 clip [[position]]; float3 world; float3 n; float3 local; float3 ln; float4 tag; float4 tag2; float fade; };
@@ -1099,13 +1099,23 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
         float vis = shadow_term(in.world + l * 0.08, nn, 1.0, map, f, in.clip.xy);
         float3 sky = ambient_at(in.world + nn * 0.05, nn, f) * 0.7 + ambient_at(in.world - nn * 0.05, -nn, f) * 0.6;
         float3 col;
-        if (m.pbr.w < 1.5) {
+        float pw = length(fwidth(in.local.xy));
+        if (m.pbr.w < 1.5 || m.pbr.w > 2.5) {
             float back = pow(saturate(dot(-l, vd)), 2.0);
             float3 light = sky + f.sun_color.rgb * vis * (0.35 + 0.9 * back);
-            col = pow(clamp(base, 0.001, 1.0), float3(2.0 * rr * cth / 0.068)) * light;
+            // Glass of a bottle is thick whatever is in it: never thinner than a quarter of the width.
+            float path = 2.0 * rr * cth / 0.068;
+            if (m.pbr.w > 2.5) path = max(path, 0.55);
+            col = pow(clamp(base, 0.001, 1.0), float3(path)) * light;
+            col += light * 0.9 * fizz_bubbles(in.local, m.state, length(f.cam.xyz - in.world), pw);
         } else {
             float wrap = saturate((dot(nn, l) + 0.5) / 1.5);
             col = base * (sky + f.sun_color.rgb * vis * wrap * 0.6) * (1.0 + 0.2 * (1.0 - cth));
+        }
+        if (m.pbr.w > 2.5 && m.state.y > 0.01) {
+            // The bottle's own outside sweats: beads catch the light, a haze lightens the rest.
+            float3 wt = sweat(in.local, m.state, pw);
+            col = mix(col, sky * 0.9 + f.sun_color.rgb * vis * 0.2, 0.45 * wt.y) + sky * 0.8 * wt.x;
         }
         col = fog(col, in.world, f, heaven);
         if (f.refl.y > 0.5) return float4(col, 1.0);
@@ -1192,6 +1202,13 @@ fragment GlassOut fs_glass(VOut in [[stage_in]], constant Frame& f [[buffer(0)]]
     sent += ambient_at(in.world, n, f) * (0.006 + 0.03 * film) + f.sun_color.rgb * lit * film * 0.012 * (1.0 - room.w);
     // What comes through is the glass's colour to the power of the way through it, which grows as the pane is seen aslant.
     float3 through = pow(clamp(m.base.rgb, 0.02, 1.0), float3(1.0 / c)) * (1.0 - back) * (1.0 - 0.05 * film);
+    if (m.state.y > 0.01) {
+        // A cold glass in warm air: haze up to the drink's level, beads that grow and run, clear tracks where they ran.
+        float3 wt = sweat(in.local, m.state, length(fwidth(in.local.xy)));
+        float3 skyl = ambient_at(in.world, n, f);
+        sent += skyl * (0.9 * wt.x + 0.25 * wt.y);
+        through *= 1.0 - 0.4 * saturate(wt.y + wt.x);
+    }
     o.add = float4(finish(sent, in.clip.xy, f), 0.0);
     o.keep = float4(through, 1.0);
     return o;

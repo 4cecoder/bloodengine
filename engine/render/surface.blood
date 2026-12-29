@@ -881,6 +881,63 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
 
 // Finds the pattern for a place `p` with normal `ln` in the mesh's own space, and changes the colour, roughness and world normal.
 // `grooves` is left as the way the pattern's first axis goes in the world, for what has a grain to stretch highlights along.
+// A drink's state rides in the mesh's `state`: x fizz (1 just poured, 0 flat), y wet (how much the outside has sweated), z the level of the surface
+// in millimetres of the vessel's own height (0 to 140, from a 50 mm below the grip) plus a seed under 1, w a clock in seconds.
+float dk_hash(float a, float b) { return hash21(float2(a * 12.9898 + 3.1, b * 78.233 + 1.7)); }
+
+// Fine strings of bubbles rising from fixed spots on the wall, along the vessel's own up: 0.3 to 1 mm, growing as they climb at 10 to 25 cm/s,
+// fewer as it goes flat. A bubble smaller than a pixel is left out (nothing sparkles) and none show beyond 3 m.
+float fizz_bubbles(float3 p, float4 st, float dist, float pw) {
+    float fizz = st.x;
+    if (fizz < 0.02 || dist > 3.0) return 0.0;
+    float seed = fract(st.z), top = (floor(st.z) - 50.0) * 0.001;
+    float ang = atan2(p.x, p.z), rr = max(length(p.xz), 0.01);
+    float shown = 0.0;
+    for (int k = 0; k < 8; k++) {
+        if (float(k) >= fizz * 8.0 + 0.5) break;
+        float phi = 6.2831853 * dk_hash(seed * 91.0 + float(k), 1.0);
+        float v = 0.10 + 0.15 * dk_hash(seed * 91.0 + float(k), 2.0);
+        float gap = 0.006 + 0.004 * dk_hash(seed * 91.0 + float(k), 3.0);
+        float period = gap / v;
+        float y0 = -0.030;
+        float rise = (p.y - y0);
+        if (rise < 0.0 || p.y > top) continue;
+        float u = fract((st.w - rise / v) / period + dk_hash(seed * 91.0 + float(k), 4.0));
+        float along = min(u, 1.0 - u) * gap;
+        float dang = ang - phi;
+        dang = dang - 6.2831853 * round(dang / 6.2831853);
+        float sidew = dang * rr + 0.0006 * sin(rise * 400.0 + float(k));
+        float r = 0.0003 + 0.0006 * saturate(rise / 0.09);
+        float d = length(float2(sidew, along));
+        float b = smoothstep(r, r * 0.55, d) * (1.0 - smoothstep(r * 0.7, r * 2.0, pw));
+        shown = max(shown, b);
+    }
+    return shown * saturate(3.0 - dist) * smoothstep(0.02, 0.3, fizz);
+}
+
+// The outside of a cold vessel: x beads, y haze, both gone from the tracks where beads ran down. `wet` grows the haze first and then the beads; the
+// beads are 0.3 to 1.2 mm and fade out where a pixel covers more than one, leaving only the haze's mattness.
+float3 sweat(float3 p, float4 st, float pw) {
+    float wet = st.y, top = (floor(st.z) - 50.0) * 0.001;
+    if (wet < 0.01) return float3(0.0);
+    float rr = max(length(p.xz), 0.01), ang = atan2(p.x, p.z);
+    float2 q = float2(ang * rr, p.y);
+    float below = smoothstep(top + 0.004, top - 0.004, p.y);
+    // Tracks: a few columns where a bead ran, clear from the top of the haze down to where it stopped.
+    float col = floor(q.x / 0.007);
+    float hz = dk_hash(col, 5.0);
+    float stop = top - (0.02 + 0.07 * dk_hash(col, 6.0)) * saturate(wet * 1.6);
+    float along = fract(q.x / 0.007);
+    float track = step(hz, 0.16 * smoothstep(0.2, 0.7, wet)) * smoothstep(0.0, 0.2, along) * smoothstep(1.0, 0.8, along) * step(stop, p.y);
+    float2 cell = floor(q / 0.0032), f = fract(q / 0.0032);
+    float2 ctr = 0.2 + 0.6 * float2(dk_hash(cell.x, cell.y), dk_hash(cell.y, cell.x + 9.0));
+    float rad = 0.0032 * 0.5 * (0.2 + 0.8 * smoothstep(0.2, 1.0, wet)) * (0.45 + 0.55 * dk_hash(cell.x + 3.0, cell.y));
+    float bead = smoothstep(rad, rad * 0.6, length((f - ctr) * 0.0032)) * smoothstep(0.25, 0.6, wet);
+    float vis = 1.0 - smoothstep(0.0012, 0.0035, pw);
+    float haze = saturate(wet * 1.4) * below * (1.0 - track);
+    return float3(bead * vis * below * (1.0 - track), haze, track);
+}
+
 // Foam: a head of fine bubbles, worked out in the vessel's own space so that it moves with the glass. Cells of about a millimetre, bigger
 // towards the rim, a little darker where two meet; a pixel that covers many of them sees their mean, so nothing crawls or sparkles.
 float foam_hash(float3 i) { return hash21(float2(i.x + 31.7 * i.z, i.y - 17.3 * i.z)); }
