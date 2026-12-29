@@ -79,8 +79,8 @@ promenade at Windsor.
 ## Flesh and muscle
 
 `flesh.blood` gives each adult 15 pads: belly, chest, seat, front and back of the thighs, calves, front and back of the upper arms. A pad is a
-joint more in the palette (`be.render.JOINTS` is 128 for them). It goes with the bone under it on a damped spring, and the skin and any clothes over
-it share their weights with it, so a new garment needs nothing done. Hamstrings, calves and biceps also thicken as the joint they work bends.
+joint more in the palette (`be.render.JOINTS` is 128 for them) whose matrix holds only what it adds to the bones: the swing of a damped spring, and
+the bulge of a muscle. The skin and any clothes over it follow it as well as their bones, so a new garment needs nothing done. Hamstrings, calves and biceps also thicken as the joint they work bends.
 
 | | Swings a second (women, men) | Furthest, mm (women, men) | From |
 |---|---|---|---|
@@ -88,5 +88,5 @@ it share their weights with it, so a new garment needs nothing done. Hamstrings,
 | Calf | 18, 20 | 4, 4 | 7 to 40 Hz reported for the calf |
 | Belly, seat, chest, upper arm | 6, 5.5, 4, 8 to 9; 6.5, 7, 9, 11 | 7, 12, 18, 4 to 5; 6, 8, 4, 3 | Assumed: small, for people in supporting clothes |
 
-The test: weights still sum to 1; stiff pads leave the skin within 6 mm of where it was; nothing goes past its limit at a jog; all of it is under
+The test: the bones' weights still sum to 1; stiff pads leave the skin within 0.5 mm of where it was; nothing goes past its limit at a jog; all of it is under
 0.6 mm a second and a half after the last step; a bent arm's muscle stands out by 5 to 25 mm; nobody under 18 has any.

@@ -1,0 +1,285 @@
+/// Shirts and coats that hang and swing. Round the loose part of a top, from the chest down, a coarse tube of cloth (`be.cloth.Swing`) is held at the
+/// chest, lies on the trunk and swings with its own weight. The garment that is drawn follows it at 24 places, by joints that only add to
+/// where the bones put it (as flesh does): so any top cut from the body hangs, at any distance, at no cost for each vertex.
+namespace be.crowd
+
+/// Places round, and rows of them that move: halfway down and at the hem.
+priv const PLACES: u64 = 12
+priv const MOVED: u64 = 2
+/// The tube that is solved: threads round, and rows down.
+priv const THREADS: u64 = 24
+priv const DEEP: u64 = 9
+/// The most a place goes from where the bones put it, in metres.
+priv const FURTHEST: f32 = 0.09
+
+/// Where the loose part of a top is on a body: from the height of the armpits down to its hem, round a line up the middle.
+@derive(Copy)
+priv struct Loose { top: f32, hem: f32, x: f32, z: f32 }
+
+/// The loose part of garment `g`, or none for one that is tight or too short.
+priv fn Pattern.loose(p: Pattern, at: [be.core.Vec3], g: u64, chest: f32) -> Option<Loose> {
+    let (first, count) = p.parts[g];
+    let hem: f32 = 9.0
+    let x: f32 = 0.0
+    let z: f32 = 0.0
+    let n: f32 = 0.0
+    for i in first..first + count {
+        let v = p.indices[i.to_u64()].to_u64()
+        if !p.on_trunk(v) { continue }
+        hem = be.core.min(hem, at[v].y)
+        if at[v].y < chest { x += at[v].x; z += at[v].z; n += 1.0 }
+    }
+    if n < 1.0 || chest - hem < 0.10 { return .None }
+    .Some(Loose { top: chest, hem, x: x / n, z: z / n })
+}
+
+/// Lets the vertices of a loose top follow the places round it: added to what `joints` and `weights` say already. `first` is the first place's joint.
+fn Pattern.hang_on(p: Pattern, at: [be.core.Vec3], g: u64, chest: f32, bones: u64, first: u64, mut joints: Vec<u32>, mut weights: Vec<f32>) {
+    let l = p.loose(at, g, chest) ?? return
+    let done: Vec<bool> = Vec.filled(at.len(), false)
+    let (from, count) = p.parts[g];
+    for i in from..from + count {
+        let v = p.indices[i.to_u64()].to_u64()
+        if done[v] || !p.on_trunk(v) || at[v].y >= l.top { continue }
+        done[v] = true
+        let turn = (be.core.atan2(at[v].z - l.z, at[v].x - l.x) / be.core.TAU + 1.0) * PLACES.to_f32()
+        let side = turn - be.core.floor(turn)
+        let a = turn.to_u64() % PLACES
+        let u = be.core.clamp((l.top - at[v].y) / (l.top - l.hem), 0.0, 1.0) * MOVED.to_f32()
+        for row in 0..MOVED {
+            let near = be.core.max(1.0 - be.core.abs(u - (row + 1).to_f32()), 0.0)
+            for (place, share) in [(a, 1.0 - side), ((a + 1) % PLACES, side)] {
+                if near * share > 0.02 { add_influence(bones, v, (first + row * PLACES + place).to_u32(), near * share, mut joints, mut weights) }
+            }
+        }
+    }
+}
+
+/// The garment that hangs, if one does: a coat, or a top that isn't tight.
+fn Cutting.hanging(c: Cutting) -> Option<u64> { if c.coat { .Some(OUTER) } else if c.top_fit != .Tight { .Some(SHIRT) } else { .None } }
+
+/// The places' matrices for someone whose clothes don't hang: they add nothing.
+fn no_places(mut out: Vec<f32>) { for _ in 0..PLACES * MOVED * 12 { out.push(0.0) } }
+
+/// Someone's own loose top.
+struct Hanging {
+    cloth: be.cloth.Swing
+    /// The held ring at rest, and the places that the drawn garment follows: which point of the tube, and where that is at rest.
+    ring: Vec<be.core.Vec3>
+    places: Vec<(u64, be.core.Vec3)>
+    /// The bones each ring point and place would go with, 8 of each.
+    ring_joints: Vec<u32>
+    ring_weights: Vec<f32>
+    place_joints: Vec<u32>
+    place_weights: Vec<f32>
+    /// The trunk that it lies on: pairs of balls, each with the skin joint it goes with.
+    trunk: Vec<(u64, be.core.Vec3, f32)>
+    /// Seat and thighs, which push a hem out when someone strides or sits.
+    legs: Vec<(u64, be.core.Vec3, be.core.Vec3, f32)>
+    /// How far each place is from where its bones put it, the way the wearer faces.
+    off: Vec<be.core.Vec3>
+    started: bool = false
+}
+
+/// The nearest vertex's bones, to go with.
+priv fn bones_at(sk: Skeleton, vertices: [be.core.Vec3], p: be.core.Vec3, mut joints: Vec<u32>, mut weights: Vec<f32>) {
+    let best: u64 = 0
+    let least: f32 = 99.0
+    for v in 0..vertices.len() {
+        let d = vertices[v].sub(p)
+        let l = d.dot(d)
+        if l < least { least = l; best = v }
+    }
+    let count = sk.starts[best + 1] - sk.starts[best]
+    for i in 0..be.render.INFLUENCES {
+        joints.push(if i < count { sk.joint_of[sk.starts[best] + i] } else { 0 })
+        weights.push(if i < count { sk.weight_of[sk.starts[best] + i] } else { 0.0 })
+    }
+}
+
+/// `at` is the sewn garment on this person; `shape` their body.
+fn Hanging.of(p: Pattern, at: [be.core.Vec3], g: u64, m: be.human.Model, sk: Skeleton, shape: be.human.Shape) -> Option<Hanging> {
+    let l = p.loose(at, g, chest_of(m, shape)) ?? return .None
+    // How far out it is cut at each place, from its own vertices.
+    let out: Vec<f32> = Vec.filled(THREADS * DEEP, 0.0)
+    let (first, count) = p.parts[g];
+    for i in first..first + count {
+        let v = p.indices[i.to_u64()].to_u64()
+        if !p.on_trunk(v) || at[v].y > l.top + 0.02 { continue }
+        let row = (be.core.clamp((l.top - at[v].y) / (l.top - l.hem), 0.0, 1.0) * (DEEP - 1).to_f32() + 0.5).to_u64()
+        let k = ((be.core.atan2(at[v].z - l.z, at[v].x - l.x) / be.core.TAU + 1.0) * THREADS.to_f32() + 0.5).to_u64() % THREADS
+        let far = xyz(at[v].x - l.x, 0.0, at[v].z - l.z).length()
+        out[row * THREADS + k] = be.core.max(out[row * THREADS + k], far)
+    }
+    for row in 0..DEEP {
+        for k in 0..THREADS {
+            if out[row * THREADS + k] > 0.0 { continue }
+            for d in 1..THREADS / 2 {
+                let far = be.core.max(out[row * THREADS + (k + d) % THREADS], out[row * THREADS + (k + THREADS - d) % THREADS])
+                if far > 0.0 { out[row * THREADS + k] = far; break }
+            }
+        }
+    }
+    let points: Vec<be.core.Vec3> = []
+    for row in 0..DEEP {
+        let y = l.top + (l.hem - l.top) * row.to_f32() / (DEEP - 1).to_f32()
+        for k in 0..THREADS {
+            let a = be.core.TAU * k.to_f32() / THREADS.to_f32()
+            let r = out[row * THREADS + k]
+            points.push(xyz(l.x + r * be.core.cos(a), y, l.z + r * be.core.sin(a)))
+        }
+    }
+    let h = Hanging { cloth: be.cloth.Swing.tube(points, THREADS), ring: points[0..THREADS].to_vec(), places: [], ring_joints: [], ring_weights: [], place_joints: [], place_weights: [], trunk: trunk_of(m, sk, shape, l), legs: thighs_of(m, sk, shape), off: Vec.filled(PLACES * MOVED, be.core.Vec3.ZERO) }
+    for q in h.ring.clone() { bones_at(sk, shape.vertices, q, mut h.ring_joints, mut h.ring_weights) }
+    for row in 1..=MOVED {
+        for k in 0..PLACES {
+            let i = row * (DEEP - 1) / MOVED * THREADS + k * THREADS / PLACES
+            h.places.push((i, points[i]))
+            bones_at(sk, shape.vertices, points[i], mut h.place_joints, mut h.place_weights)
+        }
+    }
+    .Some(h)
+}
+
+/// The height of the armpits.
+fn chest_of(m: be.human.Model, shape: be.human.Shape) -> f32 { joint_place(m, shape, "left_arm").y - 0.13 }
+
+/// How much further out than the skin a waistband and trousers are.
+priv const TROUSER: f32 = 0.014
+
+/// The seat and thighs that a skirt has too, let out for trousers.
+priv fn thighs_of(m: be.human.Model, sk: Skeleton, shape: be.human.Shape) -> Vec<(u64, be.core.Vec3, be.core.Vec3, f32)> {
+    let out: Vec<(u64, be.core.Vec3, be.core.Vec3, f32)> = []
+    let limbs = limbs_of(m, sk, shape) catch { be.gfx.GpuError { .. } => return out }
+    for (c, r) in limbs.seat { out.push((limbs.hips, c, c, r + TROUSER)) }
+    let knee = joint_place(m, shape, "left_knee").y
+    for (skin, a, b, r) in limbs.ends { if b.y > knee + 0.05 { out.push((skin, a, b, r + TROUSER)) } }
+    out
+}
+
+/// The trunk from the chest to under the seat as two balls side by side every few centimetres, as wide and deep as it is there.
+priv fn trunk_of(m: be.human.Model, sk: Skeleton, shape: be.human.Shape, l: Loose) -> Vec<(u64, be.core.Vec3, f32)> {
+    let out: Vec<(u64, be.core.Vec3, f32)> = []
+    let bones: Vec<(f32, u64)> = []
+    for name in ["hips", "spine_1", "spine_2", "spine_3"] {
+        let j = m.joint(name) ?? continue
+        bones.push((shape.joints[j].y, sk.carrier(j) ?? continue))
+    }
+    if bones.is_empty() { return out }
+    let least = be.core.min(l.hem, joint_place(m, shape, "left_leg").y) - 0.04
+    let body = trunk_and_legs(m, sk, shape)
+    let rows = ((l.top - least) / 0.05).to_u64() + 1
+    for row in 0..=rows {
+        let y = least + (l.top - least) * row.to_f32() / rows.to_f32()
+        let wide: f32 = 0.0
+        let front: f32 = -9.0
+        let back: f32 = 9.0
+        for v in body {
+            if be.core.abs(v.y - y) > 0.02 { continue }
+            wide = be.core.max(wide, be.core.abs(v.x))
+            front = be.core.max(front, v.z)
+            back = be.core.min(back, v.z)
+        }
+        if front <= back { continue }
+        let (_, carrier) = bones[0]
+        for (at, skin) in bones { if at <= y { carrier = skin } }
+        let r = 0.5 * (front - back) + (if y < joint_place(m, shape, "hips").y + 0.10 { TROUSER } else { 0.003 })
+        for side in [1.0f32, -1.0] { out.push((carrier, xyz(side * be.core.max(wide - r, 0.0), y, 0.5 * (front + back)), r)) }
+    }
+    out
+}
+
+/// Moves the cloth and adds the places' matrices to `out`, after the bones and pads. `posed` is the bones' matrices, `at` and `heading` where the wearer
+/// is. Someone too far to be seen to swing (`near` false) keeps their clothes as they last hung.
+fn Hanging.follow(mut h: Hanging, posed: [f32], at: be.core.Vec3, heading: f32, dt: f32, near: bool, mut out: Vec<f32>) {
+    if near && dt > 0.0 {
+        let still = be.core.Vec3.ZERO
+        let held: Vec<be.core.Vec3> = []
+        for i in 0..h.ring.len() { let (p, _) = be.render.skinned(h.ring_joints, h.ring_weights, posed, i, h.ring[i], still); held.push(rotate_about_y(heading, p)) }
+        let bodies: Vec<be.cloth.Shape> = []
+        let low = still
+        for i in 0..h.trunk.len() {
+            let (joint, c, r) = h.trunk[i]
+            let p = rotate_about_y(heading, through(posed, joint, c, true))
+            bodies.push(be.cloth.Shape.sphere(p, r))
+            if i < 2 { low = low.add(p.scale(0.5)) }
+        }
+        for (joint, a, b, r) in h.legs { bodies.push(be.cloth.Shape.capsule(rotate_about_y(heading, through(posed, joint, a, true)), rotate_about_y(heading, through(posed, joint, b, true)), r)) }
+        for _ in 0..(if h.started { 1u64 } else { 30 }) { h.cloth.advance(at, held, bodies, low, xyz(0.7, 0.0, 0.4), if h.started { dt } else { 1.0 / 60.0 }) }
+        h.started = true
+        for i in 0..h.places.len() {
+            let (k, rest) = h.places[i]
+            let (p, _) = be.render.skinned(h.place_joints, h.place_weights, posed, i, rest, still)
+            let d = rotate_about_y(-heading, h.cloth.points[k]).sub(p)
+            let far = d.length()
+            h.off[i] = if far > FURTHEST { d.scale(FURTHEST / far) } else { d }
+        }
+    }
+    for d in h.off {
+        for x in [d.x, d.y, d.z] { for _ in 0..3u64 { out.push(0.0) }; out.push(x) }
+    }
+}
+
+test "a loose shirt hangs by its wearer, trails a walk, swings on, and never goes through the trunk" {
+    provide { std.sys.Host } {
+        let path = "assets/human/body.behuman"
+        if std.sys.Fs.exists(path)? {
+            let file = std.sys.Fs.read(path)?
+            let m = be.human.Model.load(file.clone())?
+            let sk = Skeleton.read(file)?
+            let shape = m.shape([])
+            let normals = m.normals(shape.vertices)
+            let cutting = Cutting { top: .Tee, bottom: .Long, top_fit: .Easy, bottom_fit: .Easy, coat: false, bra: false }
+            let idx: Vec<u32> = []
+            for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+            let pattern = cut(m, sk, shape, [], idx, cutting)
+            let at = pattern.sew(shape.vertices, normals)
+            pattern.hang(mut at, 3)
+            let h = Hanging.of(pattern, at, SHIRT, m, sk, shape) ?? fail std.NotFound {}
+            assert h.places.len() == PLACES * MOVED && h.trunk.len() >= 12
+            // Its share of the garment: whole at the hem, none at the chest, and the bones keep all of theirs.
+            let joints: Vec<u32> = []
+            let weights: Vec<f32> = []
+            let (sj, sw) = sk.influences([])
+            for v in pattern.from { for i in 0..be.render.INFLUENCES { joints.push(sj[v.to_u64() * be.render.INFLUENCES + i]); weights.push(sw[v.to_u64() * be.render.INFLUENCES + i]) } }
+            pattern.hang_on(at, SHIRT, chest_of(m, shape), sk.skins, sk.skins, mut joints, mut weights)
+            let most: f32 = 0.0
+            for v in 0..at.len() {
+                let bones: f32 = 0.0
+                let hung: f32 = 0.0
+                for i in 0..be.render.INFLUENCES { let k = v * be.render.INFLUENCES + i; if joints[k].to_u64() < sk.skins { bones += weights[k] } else { hung += weights[k] } }
+                assert be.core.abs(bones - 1.0) < 0.002
+                most = be.core.max(most, hung)
+                assert hung < 1.01
+            }
+            let posed: Vec<f32> = []
+            sk.matrices(m.parents, shape.joints, Vec.filled(m.joint_count(), be.core.Vec3.ZERO), be.core.Vec3.ZERO, mut posed)
+            let z: f32 = 0.0
+            let still = be.core.Vec3.ZERO
+            let trail = be.core.Vec3.ZERO
+            let on: f32 = -9.0
+            for t in 0..300u64 {
+                if t >= 120 && t < 240 { z += 1.6 / 60.0 }
+                let out: Vec<f32> = []
+                h.follow(posed, xyz(0.0, 0.0, z), 0.0, 1.0 / 60.0, true, mut out)
+                assert out.len() == PLACES * MOVED * 12
+                let sum = be.core.Vec3.ZERO
+                for i in PLACES..PLACES * 2 { sum = sum.add(h.off[i].scale(1.0 / PLACES.to_f32())) }
+                if t == 119 { still = sum }
+                if t >= 180 && t < 240 { trail = trail.add(sum.scale(1.0 / 60.0)) }
+                if t >= 240 { on = be.core.max(on, sum.z) }
+                // Each place is outside the trunk.
+                for i in 0..h.places.len() {
+                    let (_, rest) = h.places[i]
+                    let p = rest.add(h.off[i])
+                    for (_, c, r) in h.trunk { assert p.sub(c).length() > r - 0.012 }
+                }
+            }
+            dbg("hung share $most; still ${still.x} ${still.y} ${still.z}, trails ${trail.z - still.z}, on by ${on - still.z}")
+            assert most > 0.95
+            assert still.length() < 0.04
+            assert trail.z - still.z < -0.004
+            assert on - still.z > 0.004
+        }
+    }
+}

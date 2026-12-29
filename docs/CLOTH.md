@@ -125,7 +125,12 @@ Skirts in the town are `be.cloth.Swing`: a tube of 48 threads by 16 rows held at
 | At rest: stretch at most, on average; fastest point | 6%, 1.2%; 0.15 m/s |
 | Hem at a jog and a run (hangs at 0.6 m, waist at 1.0 m) | 0.80 m on average |
 
-Left: cloth doesn't meet itself, hands go through it, sitting isn't handled, and only skirts use it so far.
+Loose shirts and coats use it too (`engine/crowd/shirt.blood`): a coarse tube (24 by 9) held at the armpits lies on the wearer's own trunk, seat and
+thighs, and the drawn garment follows it at 24 places by joints that only add to the bones. A new top needs nothing done, at any level of
+detail, and no more is sent for each vertex. The nearest twelve within 14 m swing; the rest keep the way they last hung. A test walks one: the hem trails
+by more than 4 mm, swings on by more than 4 mm, and no place goes into the trunk.
+
+Left: cloth doesn't meet itself, hands go through it, sitting isn't tested, sleeves and trousers only follow the bones, and cloth is never wet.
 
 ## Quick panels
 
