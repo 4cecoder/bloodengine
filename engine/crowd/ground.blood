@@ -19,7 +19,7 @@ pub fn ground_way(seed: u64, lying: bool) -> u64 {
 
 /// What a pose is made with: the body, the sides (`main` is the one the way favours, `out` the sign of x on each side), and the ankle's
 /// height when the foot is flat.
-priv struct Cx { body: be.ik.Body, limits: be.ik.Limits, rest: be.ik.Fk, main: be.ik.Side, off: be.ik.Side, om: f32, oo: f32, ar: f32, seed: u64, dh: f32 }
+priv struct Cx { body: be.ik.Body, limits: be.ik.Limits, rest: be.ik.Fk, main: be.ik.Side, off: be.ik.Side, om: f32, oo: f32, ar: f32, seed: u64, dh: f32, palms: [[u64; 5]; 2] }
 
 priv fn g_out(rest: be.ik.Fk, body: be.ik.Body, side: be.ik.Side) -> f32 { if rest.at[body.leg(side).root].x > 0.0 { 1.0 } else { -1.0 } }
 
@@ -42,6 +42,38 @@ priv fn g_arm(c: Cx, mut pose: be.anim.Pose, mut fk: be.ik.Fk, side: be.ik.Side,
     c.body.solve(c.limits, mut pose, mut fk, c.body.arm(side), be.ik.Goal { at, pole: .Some(pole), turn })
 }
 
+/// Lays a hand flat on the ground: its breadth level, and tilted until the longest finger's tip is just over the ground. A hand left as the arm
+/// brings it points its fingers down into the sand.
+priv fn g_lay(c: Cx, mut pose: be.anim.Pose, mut fk: be.ik.Fk, side: be.ik.Side) {
+    let hand = c.body.arm(side).end
+    let palm = c.palms[if side == be.ik.Side.Left { 0u64 } else { 1u64 }]
+    for _ in 0..3u64 {
+        let wide = fk.at[palm[0]].sub(fk.at[palm[1]])
+        let along = fk.at[palm[2]].sub(fk.at[hand])
+        let level = g_v(wide.x, 0.0, wide.z)
+        if level.length() > 0.01 {
+            // About the hand's own length, by as much as the knuckles are out of level.
+            let axis = along.normalize()
+            let angle = be.core.atan2(wide.y, level.length())
+            if wide.cross(level).dot(axis) < 0.0 { angle = -angle }
+            g_turn(c.body, mut pose, mut fk, hand, axis, angle)
+        }
+        let to = fk.at[palm[2]].sub(fk.at[hand])
+        let flat = g_v(to.x, 0.0, to.z)
+        if flat.length() < 0.01 { return }
+        let want = be.core.asin(be.core.clamp((0.012 - fk.at[hand].y) / to.length(), -0.6, 0.6))
+        let now = be.core.atan2(to.y, flat.length())
+        g_turn(c.body, mut pose, mut fk, hand, flat.normalize().cross(be.ik.UP), want - now)
+    }
+    // The thumb lies beside it, not in the sand.
+    let thumb = fk.at[palm[4]].sub(fk.at[palm[3]])
+    let flat = g_v(thumb.x, 0.0, thumb.z)
+    if fk.at[palm[4]].y < 0.01 && flat.length() > 0.01 {
+        let want = be.core.asin(be.core.clamp((0.01 - fk.at[palm[3]].y) / thumb.length(), -0.9, 0.9))
+        g_turn(c.body, mut pose, mut fk, palm[3], flat.normalize().cross(be.ik.UP), want - be.core.atan2(thumb.y, flat.length()))
+    }
+}
+
 priv fn g_v(x: f32, y: f32, z: f32) -> be.core.Vec3 { be.core.Vec3.new(x, y, z) }
 
 /// Sitting, legs out in front and leaning back on both hands.
@@ -50,17 +82,25 @@ priv fn sit_back(c: Cx) -> be.anim.Pose {
     let fk = c.body.forward(pose)
     g_turn(c.body, mut pose, mut fk, c.body.hips, be.ik.RIGHT, -0.3)
     g_at(c.body, mut pose, mut fk, g_v(0.0, 0.035 + c.dh, 0.0))
+    // Back until the hands reach the ground: further for a long trunk and short arms.
+    for _ in 0..10u64 {
+        let arm = c.body.arm(c.main)
+        if fk.at[arm.root].y < 0.04 + 0.96 * (arm.upper + arm.lower) { break }
+        g_turn(c.body, mut pose, mut fk, c.body.hips, be.ik.RIGHT, -0.05)
+        g_at(c.body, mut pose, mut fk, g_v(0.0, 0.035 + c.dh, 0.0))
+    }
     for j in [c.body.neck, c.body.head] { g_turn(c.body, mut pose, mut fk, j, be.ik.RIGHT, 0.12) }
     for side in [be.ik.Side.Left, be.ik.Side.Right] {
         let o = g_out(c.rest, c.body, side)
         let leg = c.body.leg(side)
         let hip = fk.at[leg.root]
-        g_leg(c, mut pose, mut fk, side, g_v(hip.x + o * 0.09, c.ar - 0.03, hip.z + 0.97 * (leg.upper + leg.lower)), g_v(o * 0.2, 1.0, 0.3), .None)
+        g_leg(c, mut pose, mut fk, side, g_v(hip.x + o * 0.09, c.ar - 0.018, hip.z + 0.97 * (leg.upper + leg.lower)), g_v(o * 0.2, 1.0, 0.3), .None)
     }
     for side in [be.ik.Side.Left, be.ik.Side.Right] {
         let o = g_out(c.rest, c.body, side)
         let sh = fk.at[c.body.arm(side).root]
         g_arm(c, mut pose, mut fk, side, g_v(sh.x + o * 0.1, 0.03, sh.z - 0.1), g_v(o * 0.4, 0.0, -1.0), .Some(be.ik.about(be.ik.UP, -o * 0.5)))
+        g_lay(c, mut pose, mut fk, side)
     }
     pose
 }
@@ -116,13 +156,15 @@ priv fn lie_back_knee(c: Cx) -> be.anim.Pose {
     g_at(c.body, mut pose, mut fk, g_v(0.0, 0.12 + c.dh, 0.0))
     let l = c.body.leg(c.main).upper + c.body.leg(c.main).lower
     let hip = fk.at[c.body.leg(c.main).root]
-    g_leg(c, mut pose, mut fk, c.main, g_v(hip.x + c.om * 0.06, 0.05, 0.97 * l), g_v(0.0, 1.0, 0.0), .None)
+    g_leg(c, mut pose, mut fk, c.main, g_v(hip.x + c.om * 0.06, 0.072, 0.97 * l), g_v(0.0, 1.0, 0.0), .None)
     let hip2 = fk.at[c.body.leg(c.off).root]
     g_leg(c, mut pose, mut fk, c.off, g_v(hip2.x + c.oo * 0.03, c.ar, 0.45 * l), g_v(c.oo * 0.2, 1.0, 0.3), .Some(be.anim.Quat.IDENTITY))
     let head = fk.at[c.body.head]
     g_arm(c, mut pose, mut fk, c.main, g_v(head.x + c.om * 0.1, 0.04, head.z - 0.13), g_v(c.om * 1.0, 0.5, 0.2), .None)
+    g_lay(c, mut pose, mut fk, c.main)
     let sh = fk.at[c.body.arm(c.off).root]
     g_arm(c, mut pose, mut fk, c.off, g_v(sh.x + c.oo * 0.16, 0.035, sh.z + 0.5), g_v(c.oo * 1.0, 0.0, 0.0), .Some(be.ik.about(be.ik.UP, -c.oo * be.core.PI * 0.5)))
+    g_lay(c, mut pose, mut fk, c.off)
     pose
 }
 
@@ -170,23 +212,62 @@ priv fn lie_side(c: Cx) -> be.anim.Pose {
     c.body.turn_to(mut pose, mut fk, c.body.hips, q)
     g_at(c.body, mut pose, mut fk, g_v(0.0, 0.18 + c.dh, 0.0))
     let bx = -be.core.sin(roll)
-    // The chest comes up off the sand, the head level again.
-    for j in [c.body.spine_1, c.body.spine_2, c.body.spine_3] { g_turn(c.body, mut pose, mut fk, j, be.ik.RIGHT, 0.14) }
+    // The chest comes up off the sand, as far as the elbow under it needs, the head level again.
+    let prop = c.body.arm(c.main)
+    let elbow: f32 = 0.05
+    for _ in 0..12u64 {
+        if fk.at[prop.root].y > elbow + 0.55 * prop.upper { break }
+        for j in [c.body.spine_1, c.body.spine_2, c.body.spine_3] { g_turn(c.body, mut pose, mut fk, j, be.ik.RIGHT, 0.07) }
+    }
     for j in [c.body.neck, c.body.head] { g_turn(c.body, mut pose, mut fk, j, be.ik.RIGHT, -0.12) }
     let l = c.body.leg(c.main).upper + c.body.leg(c.main).lower
     let hm = fk.at[c.body.leg(c.main).root]
     let ho = fk.at[c.body.leg(c.off).root]
-    g_leg(c, mut pose, mut fk, c.main, g_v(hm.x + bx * 0.04, 0.05, 0.62 * l), g_v(bx * 1.0, 0.0, 0.4), .None)
+    g_leg(c, mut pose, mut fk, c.main, g_v(hm.x + bx * 0.04, 0.07, 0.62 * l), g_v(bx * 1.0, 0.0, 0.4), .None)
     g_leg(c, mut pose, mut fk, c.off, g_v(ho.x + bx * 0.2, 0.075, 0.4 * l), g_v(bx * 1.0, -0.3, 0.5), .Some(be.anim.Quat.IDENTITY))
-    let sh = fk.at[c.body.arm(c.main).root]
-    g_arm(c, mut pose, mut fk, c.main, g_v(sh.x + bx * 0.34, 0.03, sh.z + 0.05), g_v(-bx * 0.3, -1.0, 0.0), .None)
+    // The elbow on the sand, out ahead of the shoulder and towards the head; the forearm lies along the sand from it.
+    let sh = fk.at[prop.root]
+    let drop = sh.y - elbow
+    let reach = std.f32.sqrt(be.core.max(prop.upper * prop.upper - drop * drop, 0.0))
+    let down = g_v(sh.x + bx * reach * 0.8, elbow, sh.z - reach * 0.6)
+    let fore = g_v(bx * 0.95, 0.0, 0.31)
+    g_arm(c, mut pose, mut fk, c.main, down.add(fore.scale(prop.lower * 0.98)).add(g_v(0.0, -0.015, 0.0)), down.sub(sh), .None)
+    g_lay(c, mut pose, mut fk, c.main)
     // The free hand on the sand in front of the chest, steadying.
     let sh2 = fk.at[c.body.arm(c.off).root]
     g_arm(c, mut pose, mut fk, c.off, g_v(sh2.x + bx * 0.3, 0.035, sh2.z + 0.14), g_v(0.0, 1.0, -0.3), .None)
+    g_lay(c, mut pose, mut fk, c.off)
     pose
 }
 
-/// The pose of someone on the ground in `way`, with the body resting on y = 0 (the lowest vertex of the skin there): made once for a
+/// How low the skin of the trunk and thighs is in a pose: what a body rests with. A hand or a heel that is lower must not lift the whole of it.
+priv fn trunk_low(m: be.human.Model, shape: be.human.Shape, body: be.ik.Body, rest: be.ik.Fk, pose: be.anim.Pose) -> f32 {
+    let low: f32 = 9.0
+    let posed = m.pose(shape, pose.rotations(), pose.root)
+    let floor = rest.at[body.hips].y - 0.28
+    for i in 0..posed.len() {
+        let r = shape.vertices[i]
+        if r.y < floor || posed[i].y >= low { continue }
+        let arm = false
+        for side in [be.ik.Side.Left, be.ik.Side.Right] {
+            let l = body.arm(side)
+            let a = rest.at[l.root]
+            let b = rest.at[l.mid]
+            // Off the shoulder a little way along the upper arm, everything about the arm's bones is arm.
+            if be.core.abs(r.x) < be.core.abs(a.x) - 0.02 { continue }
+            let end = rest.at[l.end]
+            for (from, to) in [(a.add(b.sub(a).scale(0.2)), b), (b, end), (end, end.add(end.sub(b).normalize().scale(0.18)))] {
+                let along = to.sub(from)
+                let t = be.core.clamp(r.sub(from).dot(along) / along.dot(along), 0.0, 1.0)
+                if r.sub(from.add(along.scale(t))).length() < 0.1 { arm = true }
+            }
+        }
+        if !arm { low = posed[i].y }
+    }
+    low
+}
+
+/// The pose of someone on the ground in `way`, with the body resting on y = 0 (the lowest vertex of the trunk's skin there): made once for a
 /// person and a way. `seed` decides which side the way favours.
 pub fn ground_base(kit: be.life.Kit, m: be.human.Model, limits: be.ik.Limits, body: be.ik.Body, shape: be.human.Shape, legs: f32, way: u64, seed: u64) -> be.anim.Pose {
     let rest = body.forward(be.anim.Pose.rest(body.joint_count()))
@@ -194,11 +275,13 @@ pub fn ground_base(kit: be.life.Kit, m: be.human.Model, limits: be.ik.Limits, bo
     let main = if mir { be.ik.Side.Left } else { be.ik.Side.Right }
     let off = if mir { be.ik.Side.Right } else { be.ik.Side.Left }
     let dh: f32 = 0.0
+    let palms: [[u64; 5]; 2] = [[m.joint("left_hand_index_1") ?? 0, m.joint("left_hand_pinky_1") ?? 0, m.joint("left_hand_middle_4") ?? 0, m.joint("left_hand_thumb_1") ?? 0, m.joint("left_hand_thumb_4") ?? 0],
+        [m.joint("right_hand_index_1") ?? 0, m.joint("right_hand_pinky_1") ?? 0, m.joint("right_hand_middle_4") ?? 0, m.joint("right_hand_thumb_1") ?? 0, m.joint("right_hand_thumb_4") ?? 0]]
     let pose = be.anim.Pose.rest(body.joint_count())
     // Twice: the first with the hips where a guess puts them, to see how far the skin of the trunk is from the ground; the second with the
     // hips moved by that, so that the hands and feet, put at heights above the ground, are at the right ones.
-    for _ in 0..2u64 {
-        let c = Cx { body: body.clone(), limits: limits.clone(), rest: rest.clone(), main, off, om: g_out(rest, body, main), oo: g_out(rest, body, off), ar: rest.at[body.leg(main).end].y, seed, dh }
+    for _ in 0..3u64 {
+        let c = Cx { body: body.clone(), limits: limits.clone(), rest: rest.clone(), main, off, om: g_out(rest, body, main), oo: g_out(rest, body, off), ar: rest.at[body.leg(main).end].y, seed, dh, palms }
         pose = match way {
             0 => sit_back(c)
             1 => sit_knees(c)
@@ -208,14 +291,11 @@ pub fn ground_base(kit: be.life.Kit, m: be.human.Model, limits: be.ik.Limits, bo
             5 => lie_front(c)
             _ => lie_side(c)
         }
-        let low: f32 = 9.0
-        for v in m.pose(shape, pose.rotations(), pose.root) { low = be.core.min(low, v.y) }
+        let low = trunk_low(m, shape, body, rest, pose)
         dh = dh - low
         if be.core.abs(low) < 0.002 { break }
     }
-    let low: f32 = 9.0
-    for v in m.pose(shape, pose.rotations(), pose.root) { low = be.core.min(low, v.y) }
-    pose.root = pose.root.add(be.core.Vec3.new(0.0, -low, 0.0))
+    pose.root = pose.root.add(be.core.Vec3.new(0.0, -trunk_low(m, shape, body, rest, pose), 0.0))
     pose
 }
 
@@ -250,6 +330,29 @@ pub fn ground_life(body: be.ik.Body, limits: be.ik.Limits, base: be.anim.Pose, w
             g_turn(body, mut out, mut fk, side.root, hips, -0.07 * bump * bump)
         }
     }
+    out
+}
+
+/// Which way the ground faces at a place, over the length of somebody sitting on it.
+pub fn slope_at(at: be.core.Vec3, height: (f32, f32) -> f32) -> be.core.Vec3 {
+    let x = height(at.x - 0.6, at.z) - height(at.x + 0.6, at.z)
+    let z = height(at.x, at.z - 0.6) - height(at.x, at.z + 0.6)
+    // A step (paving, a deck) isn't a slope.
+    if be.core.abs(x) > 0.5 || be.core.abs(z) > 0.5 { return be.ik.UP }
+    be.core.Vec3.new(x, 1.2, z).normalize()
+}
+
+/// A pose made on level ground laid on ground that faces `normal`, in the body's own frame, about the place it is at.
+pub fn ground_tilt(body: be.ik.Body, pose: be.anim.Pose, normal: be.core.Vec3) -> be.anim.Pose {
+    let axis = be.ik.UP.cross(normal)
+    let sine = axis.length()
+    if sine < 0.002 { return be.ik.copy(pose) }
+    let q = be.ik.about(axis.scale(1.0 / sine), be.core.atan2(sine, normal.y))
+    let out = be.ik.copy(pose)
+    let fk = body.forward(out)
+    let hips = be.ik.rotate(q, fk.at[body.hips])
+    body.turn_to(mut out, mut fk, body.hips, be.ik.mul(q, fk.turns[body.hips]))
+    g_at(body, mut out, mut fk, hips)
     out
 }
 
