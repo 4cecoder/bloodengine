@@ -27,9 +27,7 @@ Greetings, loud noises, pain and fear have no source in the street yet, and stro
 detected from the crowd's own person and get milder annoyance (no snarl).
 
 ## What still looks wrong
-Each new face is a random sample of the face network scaled to a size, so two samples of "surprise" or "brow" can differ a lot: some
-open the mouth and show the tongue at a strength where only the brows should move; "brow" is rarely brows only. Effort and squint
-are barely visible. Annoyance can read as a grimace on some faces.
+Annoyance, effort and squint are faint from a few metres. The brows hardly rise.
 
 ## Muscles, not moods
 
@@ -39,4 +37,4 @@ one side than the other. `lips_toward` keeps a smile's lips together. The test "
 at most 1.5 mm at rest, with a raised brow, annoyed or squinting, and 2 mm in a smile or surprise.
 
 Still to do: an open mouth (laughing, panting, a dropped jaw), once the teeth and tongue sit right in one. The beard stays where it grew while the skin moves;
-it is drawn as if 8 mm nearer so that the skin doesn't cover it. Films of a feeling coming and going, with these muscles, haven't been judged yet.
+it is drawn as if 8 mm nearer so that the skin doesn't cover it.
