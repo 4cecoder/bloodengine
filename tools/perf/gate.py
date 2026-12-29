@@ -20,7 +20,7 @@ KEPT = pathlib.Path.home() / ".cache" / "bloodengine"
 COUNTS = ["draws", "triangles", "held_mb", "sent_kb"]
 WORK = ["work", "work_slow", "work_worst"]
 TIMES = ["cpu_ms", "card_ms"]
-SLACK = {"counts": 1.03, "work": 1.05, "work_slow": 1.1, "work_worst": 1.6, "times": 1.15}
+SLACK = {"counts": 1.03, "sent_kb": 1.08, "work": 1.05, "work_slow": 1.1, "work_worst": 1.6, "times": 1.15}
 GOALS = {"card_ms": 12.0, "cpu_ms": 8.0, "cpu_worst_ms": 16.7}
 
 
@@ -66,7 +66,8 @@ def judge(now, limits, before=None):
             continue
         got = now[name]
         for k in COUNTS:
-            if got[k] > limit[k] * limits["slack"]["counts"] + 1:
+            # What is sent wobbles by some per cent with what happens to be loading: the same build sent 232 and 242 at the beach.
+            if got[k] > limit[k] * limits["slack"].get(k, limits["slack"]["counts"]) + 1:
                 bad.append(f"{name}: {k} {got[k]:.0f}, limit {limit[k]:.0f}")
         for k in WORK:
             if got[k] > limit[k] * limits["slack"][k] + 0.5:

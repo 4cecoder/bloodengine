@@ -146,6 +146,68 @@ priv fn grain_tile() -> Vec<u8> {
     out
 }
 
+/// How many places a side the clouds' shade over the land is worked out at, and how far apart they are in metres.
+const SHADE_SIDE: u64 = 12
+const SHADE_GAP: f32 = 640.0
+
+/// The byte the card's noise has at a corner of its lattice (see `solid_noise` in the shader), from 0 to 1.
+priv fn corner(grain: [u8], x: i64, y: i64, z: i64) -> f32 {
+    let u = ((x + 37 * z) % 256 + 256) % 256
+    let v = ((y + 239 * z) % 256 + 256) % 256
+    grain[(v * 256 + u).to_u64() * 4].to_f32() / 255.0
+}
+
+priv fn solid(grain: [u8], x: f32, y: f32, z: f32) -> f32 {
+    let (ix, iy, iz) = (std.f32.floor(x), std.f32.floor(y), std.f32.floor(z))
+    let (fx, fy, fz) = (be.core.smoothstep(0.0, 1.0, x - ix), be.core.smoothstep(0.0, 1.0, y - iy), be.core.smoothstep(0.0, 1.0, z - iz))
+    let layers: Vec<f32> = []
+    for k in 0..2i64 {
+        let (cx, cy, cz) = (ix.to_i64(), iy.to_i64(), iz.to_i64() + k)
+        let low = be.core.lerp(corner(grain, cx, cy, cz), corner(grain, cx + 1, cy, cz), fx)
+        let high = be.core.lerp(corner(grain, cx, cy + 1, cz), corner(grain, cx + 1, cy + 1, cz), fx)
+        layers.push(be.core.lerp(low, high, fy))
+    }
+    be.core.lerp(layers[0], layers[1], fz)
+}
+
+/// How full of cloud the sky is over a place, from 0 to 1: the same as the clouds that are drawn (`heaps`), without their small shapes.
+pub fn Air.filled(a: Air, grain: [u8], x: f32, z: f32) -> f32 {
+    let (u, v) = ((x + a.drift.x) / 5200.0, (z + a.drift.y) / 5200.0)
+    let fill = solid(grain, u, v, 3.7) * 0.62 + solid(grain, u * 2.7 + 11.0, v * 2.7 + 11.0, 8.1) * 0.38
+    be.core.smoothstep(0.92 - a.cover, 1.25 - a.cover * 0.8, fill + 0.12)
+}
+
+/// The clouds' shade over the land round the eye, for the card: where the first place is, one over the gap between them, how much the shade
+/// counts, and then the places. An even sheet of cloud has dimmed the sun already (`Air.daylight`), so only heaps throw shade.
+fn Air.shade(a: Air, grain: [u8], sun: be.core.Vec3, eye: be.core.Vec3, altitude: f32) -> Vec<f32> {
+    let slide = (a.base - eye.y) / be.core.max(sun.y, 0.05)
+    // The places stay put on the clouds while the eye moves, or their edges would swim.
+    let half = SHADE_SIDE.to_f32() * 0.5
+    let x0 = (std.f32.floor((eye.x + sun.x * slide) / SHADE_GAP) - half + 1.0) * SHADE_GAP
+    let z0 = (std.f32.floor((eye.z + sun.z * slide) / SHADE_GAP) - half + 1.0) * SHADE_GAP
+    let out: Vec<f32> = [x0, z0, 1.0 / SHADE_GAP, 0.80 * (1.0 - a.sheet), a.base - altitude, 0.0, 0.0, 0.0]
+    for j in 0..SHADE_SIDE { for i in 0..SHADE_SIDE { out.push(a.filled(grain, x0 + i.to_f32() * SHADE_GAP, z0 + j.to_f32() * SHADE_GAP)) } }
+    out
+}
+
+priv fn shaded_share(grain: [u8], a: Air) -> f32 {
+    let n: f32 = 0.0
+    for i in 0..40u64 { for j in 0..40u64 { if a.filled(grain, i.to_f32() * 400.0, j.to_f32() * 400.0) > 0.35 { n += 1.0 } } }
+    n / 1600.0
+}
+
+test "clouds shade parts of the land, more of it the more of them there are, and the shade drifts with the wind" {
+    let grain = grain_tile()
+    let few = shaded_share(grain, Air { cover: 0.3 })
+    let some = shaded_share(grain, Air { cover: 0.5 })
+    let many = shaded_share(grain, Air { cover: 0.75 })
+    assert few < some && some < many
+    assert few > 0.05 && some < 0.75
+    let still = Air { cover: 0.5 }
+    let later = Air { cover: 0.5, drift: be.core.Float2.new(900.0, 0.0) }
+    assert be.core.abs(still.filled(grain, 2900.0, 700.0) - later.filled(grain, 2000.0, 700.0)) < 0.001
+}
+
 @derive(Copy)
 struct Heaven {
     /// The finished sky, the one before it, and the one being drawn, which takes their place when its last strip is done.
