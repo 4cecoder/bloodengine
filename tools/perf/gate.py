@@ -1,0 +1,131 @@
+"""The performance gate: is this build within its budgets, and no slower than the last one accepted?
+
+  gate.py BINARY [--against ACCEPTED_BINARY]   exits 1 and says why if not
+  gate.py BINARY --accept "why"                writes what it measured as the new limits
+  gate.py --test                               its own rules, on made-up numbers
+
+Counts (draws, triangles, memory, bytes sent) are the same on every run, so they are held to `slack` over the last accepted ones.
+`work` is millions of instructions a frame: unlike time, it does not change with how fast or hot the processor runs. Times (the processor's
+and the card's) are only judged against the accepted build, run in turns with this one.
+`goals` are where the numbers have to get to (60 pictures a second); missing one is said, and is not a failure until it is met once.
+"""
+import json, pathlib, re, subprocess, sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+FILE = HERE / "budgets.json"
+COUNTS = ["draws", "triangles", "held_mb", "sent_kb"]
+WORK = ["work", "work_slow", "work_worst"]
+TIMES = ["cpu_ms", "card_ms"]
+SLACK = {"counts": 1.03, "work": 1.05, "work_slow": 1.1, "work_worst": 1.25, "times": 1.15}
+GOALS = {"card_ms": 12.0, "cpu_ms": 8.0, "cpu_worst_ms": 16.7}
+
+
+def read(text):
+    """What each scene measured, from what the game said."""
+    out = {}
+    for line in re.findall(r"MEASURE (.*)", text):
+        name, *pairs = line.split()
+        out[name] = {k: float(v) if re.fullmatch(r"-?[\d.]+", v) else v for k, v in (p.split("=", 1) for p in pairs)}
+    return out
+
+
+def run(binary):
+    args = [str(pathlib.Path(binary).resolve()), "--place", "assets/world/windsor.txt", "--grounds", "assets/world/windsor_graded.txt",
+            "--script", str(HERE / "scenes.txt")]
+    done = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=300)
+    seen = read(done.stdout + done.stderr)
+    if done.returncode or not seen:
+        sys.exit("the game did not finish its scenes:\n" + (done.stdout + done.stderr)[-1500:])
+    return seen
+
+
+def best(runs):
+    """Of several runs of one build: the least of each time, as others only ever add, and the last of the counts."""
+    out = {}
+    for name in runs[0]:
+        out[name] = dict(runs[-1][name])
+        for k, v in runs[0][name].items():
+            if k.endswith("_ms") or k in WORK:
+                out[name][k] = min(r[name][k] for r in runs)
+    return out
+
+
+def judge(now, limits, before=None):
+    """What is over: a list of sentences. `before` is the accepted build measured beside this one."""
+    bad = []
+    for name, limit in limits["scenes"].items():
+        if name not in now:
+            bad.append(f"{name}: not measured")
+            continue
+        got = now[name]
+        for k in COUNTS:
+            if got[k] > limit[k] * limits["slack"]["counts"] + 1:
+                bad.append(f"{name}: {k} {got[k]:.0f}, limit {limit[k]:.0f}")
+        for k in WORK:
+            if got[k] > limit[k] * limits["slack"][k] + 0.5:
+                where = f" (in {got['worst_stage']}, frame {got['worst_frame']:.0f}; the crowd's longest job was {got.get('crowd_job', '?')})" if k == "work_worst" else ""
+                bad.append(f"{name}: {k} {got[k]:.1f}, limit {limit[k]:.1f}{where}")
+        for k in TIMES if before and name in before else []:
+            if got[k] > before[name][k] * limits["slack"]["times"] + 0.5:
+                bad.append(f"{name}: {k} {got[k]:.1f}, and {before[name][k]:.1f} for the accepted build beside it")
+    return bad
+
+
+def table(now):
+    keys = WORK + ["card_ms", "cpu_ms", "cpu_slow_ms", "cpu_worst_ms", "first_ms", "crowd_job", "crowd_job_ms", "worst_stage", "worst_frame"] + COUNTS + [k + "_ms" for k in ("simulation", "follow", "rooms", "crowd", "encoding")]
+    rows = [["", *now]] + [[k, *(str(now[n].get(k, "")) for n in now)] for k in keys]
+    wide = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    return "\n".join("  ".join(c.ljust(w) for c, w in zip(r, wide)) for r in rows)
+
+
+def test():
+    one = {"draws": 100, "triangles": 1000, "held_mb": 50, "sent_kb": 10, "work": 50, "work_slow": 60, "work_worst": 90, "cpu_ms": 5, "card_ms": 10,
+           "worst_stage": "crowd", "worst_frame": 3}
+    limits = {"slack": SLACK, "scenes": {"street": one}}
+    assert judge({"street": dict(one)}, limits, {"street": one}) == []
+    for k, v in [("draws", 110), ("triangles", 1100), ("held_mb", 60), ("sent_kb", 20), ("work", 56), ("work_slow", 70), ("work_worst", 480), ("cpu_ms", 7), ("card_ms", 13)]:
+        found = judge({"street": {**one, k: v}}, limits, {"street": one})
+        assert len(found) == 1 and f"street: {k} " in found[0], (k, found)
+    assert judge({"street": {**one, "cpu_ms": 9, "card_ms": 20}}, limits) == [], "times alone are not judged"
+    assert judge({}, limits) == ["street: not measured"]
+    assert read("3: MEASURE beach frames=60 size=1x2 cpu_ms=4.5 worst_stage=crowd\nother") == {"beach": {"frames": 60.0, "size": "1x2", "cpu_ms": 4.5, "worst_stage": "crowd"}}
+    assert best([{"a": {"cpu_ms": 3, "draws": 5}}, {"a": {"cpu_ms": 2, "draws": 6}}]) == {"a": {"cpu_ms": 2, "draws": 6}}
+    print("ok: the gate's own rules")
+
+
+def main(args):
+    if "--test" in args:
+        return test()
+    if "--accept" in args:
+        why = args[args.index("--accept") + 1]
+        now = best([run(args[0]), run(args[0])])
+        old = json.loads(FILE.read_text()) if FILE.exists() else {"why": []}
+        old["slack"] = SLACK
+        old["scenes"] = {n: {k: got[k] for k in COUNTS + WORK + TIMES} for n, got in now.items()}
+        old["why"] = (old["why"] + [why])[-20:]
+        FILE.write_text(json.dumps(old, indent=2) + "\n")
+        print(table(now))
+        return print("accepted:", why)
+    limits = json.loads(FILE.read_text())
+    before = None
+    if "--against" in args:
+        other = args[args.index("--against") + 1]
+        mine, theirs = [], []
+        for binary, into in [(other, theirs), (args[0], mine), (args[0], mine), (other, theirs)]:
+            into.append(run(binary))
+        now, before = best(mine), best(theirs)
+    else:
+        now = best([run(args[0]), run(args[0])])
+    print(table(now))
+    for name, got in now.items():
+        for k, goal in GOALS.items():
+            if got[k] > goal:
+                print(f"goal not met yet: {name} {k} {got[k]:.1f}, goal {goal}")
+    bad = judge(now, limits, before)
+    if bad:
+        sys.exit("PERFORMANCE GATE FAILED\n  " + "\n  ".join(bad))
+    print("performance gate passed")
+
+
+main(sys.argv[1:])

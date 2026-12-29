@@ -64,3 +64,24 @@ A scratch harness ran the original sampling and scoring maths. The regression te
 checks all 30 frames and the blink at zero-based frame 14. The town plays one silent
 greeting pattern per turn. Mouth shapes use whole-face expressions, so brows can move too.
 There is no audio alignment. Gaits.find now takes named clips in ClipNames.
+
+## Bodies by sex and build
+
+`tools/human/builds.py` picks people from the ANSUR II survey (US Army, 2012, public: 4,082 men and 1,986 women, 93 measures each) who are lean,
+athletic, average or heavy, and finds the most likely body of the GNM model with their mean height, shoulders, chest, waist, belly, hips, seat, neck and
+limbs. For each it also finds the six ways in which such people differ most from each other, so that what goes together in people goes together here.
+The result is `builds.blood`, and `resident()` draws from it: 38 lean, 42 athletic, 16 average and 4 heavy in a hundred adults up to 50, more
+of the last two after. Nobody goes further than 1.8 standard deviations along any of the ways.
+
+| Middle of the athletic build, mm | Men, survey | Men, model | Women, survey | Women, model |
+|---|---|---|---|---|
+| Height | 1745 | 1746 | 1634 | 1634 |
+| Shoulder to shoulder | 419 | 415 | 370 | 366 |
+| Round the chest | 994 | 1000 | 867 | 874 |
+| Round the waist | 790 | 785 | 719 | 713 |
+| Round the seat | 952 | 931 | 947 | 926 |
+| Across the hips | 323 | 340 | 326 | 344 |
+
+Assumed: soldiers stand for residents of Rio, a loose upper arm is 6% less round than a flexed one, and how far a belly hangs out (the survey doesn't
+have it). Children are still drawn as before. To see many people at once, use `who N` before each `shot` in one script.
+

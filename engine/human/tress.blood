@@ -38,7 +38,7 @@ priv struct Seedling { at:be.core.Vec3,n:be.core.Vec3,inside:f32 }
 /// The scalp's triangles that reach at least `least` metres inside the hairline, to draw roots from by area.
 priv fn bush(m:Model,s:Shape,k:Scalp,least:f32) -> Bush {
     let b=Bush {total:0.0,run:[],tris:[]}
-    for t in m.skin_triangles() {
+    for t in m.scalp {
         let ia=t[0].to_u64()
         let ib=t[1].to_u64()
         let ic=t[2].to_u64()
@@ -100,6 +100,9 @@ priv fn Scalp.clear_of(k:Scalp,at:be.core.Vec3) -> f32 {
 
 /// The height the scissors cut at, for hair hanging at `p`: a line round the shoulders, a little lower at the back.
 priv fn cut_height(k:Scalp,p:be.core.Vec3,longer:f32) -> f32 { k.e.y-0.122-0.004*be.core.smoothstep(-0.06,-0.14,p.z-k.e.z)-longer }
+
+/// In front of the eyes, from the middle between them: 31 mm either side; from the brow to under the lid, and out past the tail of the brow.
+fn over_eye(q:be.core.Vec3) -> bool { be.core.abs(q.x)<0.058 && q.y> -0.020 && q.y<0.030 && q.z> -0.010 }
 
 /// How far forward hair may hang at `p`'s height and still be clear of the eyes.
 priv fn front_limit(k:Scalp,p:be.core.Vec3) -> f32 { k.e.z-0.036+0.020*be.core.smoothstep(0.030,0.085,k.e.y-p.y) }
@@ -254,7 +257,7 @@ priv fn Tall.lit(t:Tall,p:be.core.Vec3,pile:f32) -> f32 { be.core.exp(-be.core.m
 /// The scalp painted in the hair's colour. With a `cell`, skin points that share one of that size are drawn as one, for heads far off.
 priv fn Groom.undercoat(mut g:Groom,m:Model,s:Shape,skin:[be.core.Vec3],k:Scalp,cell:f32,base:u32) {
     let own:Vec<u32>=Vec.filled(if cell>0.0 { 64*64*64 } else { s.vertices.len() },0)
-    for t in m.skin_triangles() {
+    for t in m.scalp {
         let most=be.core.max(k.inside[t[0].to_u64()],be.core.max(k.inside[t[1].to_u64()],k.inside[t[2].to_u64()]))
         if most< -0.002 { continue }
         let corner:[u32;3]=[0,0,0]
@@ -313,12 +316,17 @@ pub struct Growth {
     seed:u32
     pub lod:u64
     base:u32
+    cut:Cut
+    /// 20 and on are what every head begins with, 0 to 13 the long hair's, 30 every other cut's; 99 is done.
     stage:u64
     at:u64
     grown:u64
+    hairs:u32
+    face:be.core.Random
+    short:Vec<Short>
     skin:Vec<be.core.Vec3>
     e:be.core.Vec3
-    filling:Filling
+    filling:Vec<Filling>
     k:Vec<Scalp>
     vines:Vec<Vines>
     tall:Tall
@@ -329,20 +337,43 @@ pub struct Growth {
     rng:be.core.Random
 }
 
-/// Begins long hair for one level; `groom` already holds what else grows on the face.
-pub fn long_growth(m:Model,s:Shape,move groom:Groom,seed:u32,lod:u64,base:u32) -> Option<Growth> {
+/// Begins the hair of one level. `groom` already holds what else grows on the face, if anything does that the steps don't make.
+fn growth_of(m:Model,s:Shape,p:Resident,cut:Cut,move groom:Groom,seed:u32,lod:u64,base:u32) -> Option<Growth> {
     let .Some(le)=m.joint("left_eye") else { return .None }
     let .Some(re)=m.joint("right_eye") else { return .None }
     let e=s.joints[le].add(s.joints[re]).scale(0.5)
-    .Some(Growth {groom,seed,lod,base,stage:0,at:0,grown:0,skin:m.normals(s.vertices),e,filling:filling(s,e),k:[],vines:[],tall:Tall {h:[],lo:e},shown:[],beds:[],rng:be.core.Random.seeded(seed.to_i64()+77)})
+    .Some(Growth {groom,seed,lod,base,cut,stage:20,at:0,grown:0,hairs:0,face:be.core.Random.seeded(seed.to_i64()),short:[],skin:[],e,filling:[],k:[],vines:[],tall:Tall {h:[],lo:e},shown:[],beds:[],rng:be.core.Random.seeded(seed.to_i64()+77)})
 }
+
+/// Long hair alone, without brows or beard.
+pub fn long_growth(m:Model,s:Shape,p:Resident,move groom:Groom,seed:u32,lod:u64,base:u32) -> Option<Growth> {
+    let .Some(w)=growth_of(m,s,p,.Long,groom,seed,lod,base) else { return .None }
+    w.skin=m.normals(s.vertices)
+    w.stage=19
+    .Some(w)
+}
+
+/// The hair, once it is done.
+pub fn Growth.taken(move w:Growth) -> Groom { w.groom }
 
 /// One slice of about a millisecond; true when the hair is done.
 pub fn Growth.step(mut w:Growth,m:Model,s:Shape,p:Resident) -> bool {
     match w.stage {
-        0 => { if w.filling.step(m,s,w.skin,1200) { w.stage=1 } }
-        1 => { w.k.push(scalp_begun(w.filling.f,s,p,w.e,w.seed)); w.stage=2 }
-        2 => { if w.k[0].measure(s,500) { w.filling.f.inside=w.k[0].inside.clone(); w.stage=3 } }
+        19 => { w.filling.push(filling(s,w.e)); w.stage=0 }
+        20 => { w.skin=m.normals(s.vertices); w.next() }
+        21 => { w.groom.brows(m,s,w.skin,p,w.lod,w.base,mut w.face); w.next() }
+        22 => { w.groom.tints(m,s,w.skin,p,w.seed,w.lod,w.base); w.next() }
+        23 => {
+            if w.groom.beard(m,s,w.skin,p,w.seed,w.lod,w.base,mut w.face,mut w.at,mut w.hairs,250) {
+                w.next()
+                w.stage=if w.cut==.Bald { 99 } else if w.cut==.Long { 19 } else { 24 }
+            }
+        }
+        24 => { if short_begun(m,s,p,w.cut,w.seed) is .Some(h) { w.short.push(h); w.stage=30 } else { w.stage=99 } }
+        30 => { if w.short[0].step(mut w.groom,m,s,w.skin,w.seed,w.lod,w.base) { w.stage=99 } }
+        0 => { if w.filling[0].step(m,s,w.skin,800) { w.stage=1 } }
+        1 => { w.k.push(scalp_begun(w.filling[0].f,s,p,w.e,w.seed)); w.stage=2 }
+        2 => { if w.k[0].measure(s,220) { w.filling[0].f.inside=w.k[0].inside.clone(); w.stage=3 } }
         3 => {
             let rng=be.core.Random.seeded(w.seed.to_i64()+31)
             let b=bush(m,s,w.k[0],0.001)
@@ -351,9 +382,9 @@ pub fn Growth.step(mut w:Growth,m:Model,s:Shape,p:Resident) -> bool {
             w.vines.push(Vines {b,locks,rng,seed:w.seed,tried:0,guides:[]})
             w.stage=4
         }
-        4 => { if w.vines[0].step(s,w.skin,w.filling.f,w.k[0],8) { w.stage=5 } }
+        4 => { if w.vines[0].step(s,w.skin,w.filling[0].f,w.k[0],5) { w.stage=5 } }
         5 => {
-            w.tall=tall_of(w.vines[0].guides,w.filling.f)
+            w.tall=tall_of(w.vines[0].guides,w.filling[0].f)
             for g in w.vines[0].guides {
                 let most:f32=0.0
                 for q in 2..TRESS_POINTS { most=be.core.max(most,w.tall.lit(g.at[q],g.pile[q]+0.0011)) }
@@ -364,7 +395,7 @@ pub fn Growth.step(mut w:Growth,m:Model,s:Shape,p:Resident) -> bool {
             w.stage=6
         }
         6 => { w.groom.undercoat(m,s,w.skin,w.k[0],[0.0f32,0.007,0.013][w.lod],w.base); w.stage=7 }
-        7 => { w.cards(); w.stage=if w.lod>0 { 99 } else { 8 } }
+        7 => { if w.cards() { w.next(); if w.lod>0 { w.stage=99 } } }
         8 => { if w.strands(s) { w.next() } }
         9 => { if w.tufts(s) { w.next() } }
         10 => { if w.flyaways(s) { w.next() } }
@@ -379,15 +410,18 @@ pub fn Growth.step(mut w:Growth,m:Model,s:Shape,p:Resident) -> bool {
 priv fn Growth.next(mut w:Growth) { w.stage+=1; w.at=0; w.grown=0 }
 
 pub fn Groom.tresses(mut g:Groom,m:Model,s:Shape,p:Resident,seed:u32,lod:u64,base:u32) {
-    let .Some(w)=long_growth(m,s,g.clone(),seed,lod,base) else { return }
+    let .Some(w)=long_growth(m,s,p,g.clone(),seed,lod,base) else { return }
     while !w.step(m,s,p) {}
     g=w.groom
 }
 
-priv fn Growth.cards(mut w:Growth) {
+priv fn Growth.cards(mut w:Growth) -> bool {
     let guides=w.vines[0].guides
+    let from=w.at
+    w.at+=90
     let every:u64=if w.lod<2 { 1 } else { be.core.max(guides.len().to_f32()/60.0,1.0).to_u64() }
-    for i in 0..guides.len() {
+    for i in from..guides.len() {
+        if i>=w.at { return false }
         let c=guides[i]
         let wide=w.k[0].clear_of(c.root)>CARD_FREE
         let id=c.lock.to_u32()*65536+i.to_u32()*64+63
@@ -404,6 +438,7 @@ priv fn Growth.cards(mut w:Growth) {
             w.groom.lock(c,w.tall,0.0008,if !wide { 0.005 } else if w.lod==1 { 0.018 } else { 0.055 },if w.lod==1 { 9 } else { 5 },id,0.4*(a-0.5),w.base)
         }
     }
+    true
 }
 
 /// How much light the hair rooted at `at` ever gets: that of the nearest guide.
@@ -436,7 +471,7 @@ priv fn Growth.strands(mut w:Growth,s:Shape) -> bool {
         let over=side!=0.0 && part<0.0085 && r.inside>0.022 && w.rng.next_float()<0.55*be.core.smoothstep(0.0085,0.004,part)
         let turn=w.rng.next_float()*be.core.TAU
         let disc=0.0055*std.f32.sqrt(w.rng.next_float())
-        w.groom.tress(w.vines[0].guides,w.filling.f,k,w.tall,r,if over { -side } else { side },turn,disc,mut w.rng,w.at.to_u32()%62,w.base)
+        w.groom.tress(w.vines[0].guides,w.filling[0].f,k,w.tall,r,if over { -side } else { side },turn,disc,mut w.rng,w.at.to_u32()%62,w.base)
         w.grown+=1
     }
     false
@@ -461,10 +496,10 @@ priv fn Growth.tufts(mut w:Growth,s:Shape) -> bool {
         let across=r.n.cross(k.flow(r.at,r.n,side))
         for q in 0..9u64 {
             let off=0.0030*(w.rng.next_float()-0.5)
-            let at=w.filling.f.on_skin(r.at.add(across.scale(off)))
+            let at=w.filling[0].f.on_skin(r.at.add(across.scale(off)))
             let twist=turn+0.5*(w.rng.next_float()-0.5)
             let wide=disc+0.0012*w.rng.next_float()
-            w.groom.tress(w.vines[0].guides,w.filling.f,k,w.tall,Seedling {at,n:r.n,inside:r.inside},if over { -side } else { side },twist,wide,mut w.rng,(w.at.to_u32()*9+q.to_u32())%62,w.base)
+            w.groom.tress(w.vines[0].guides,w.filling[0].f,k,w.tall,Seedling {at,n:r.n,inside:r.inside},if over { -side } else { side },twist,wide,mut w.rng,(w.at.to_u32()*9+q.to_u32())%62,w.base)
         }
     }
     false
@@ -490,7 +525,7 @@ priv fn Growth.flyaways(mut w:Growth,s:Shape) -> bool {
             let t=q.to_f32()/4.0
             let turn=lean+curl*t
             let dir=way.scale(be.core.cos(turn)).add(across.scale(be.core.sin(turn)))
-            let at=w.filling.f.on_skin(r.at.add(dir.scale(long*t))).add(r.n.scale(0.001+pile*be.core.smoothstep(0.0,0.3,t)+long*rise*t*(1.0-0.55*t)))
+            let at=w.filling[0].f.on_skin(r.at.add(dir.scale(long*t))).add(r.n.scale(0.001+pile*be.core.smoothstep(0.0,0.3,t)+long*rise*t*(1.0-0.55*t)))
             w.groom.strip(at,be.core.Vec3.ZERO,r.n,dir,t,t,ink(2100000+w.at.to_u32(),1.0,6.0,0.00013*(1.0-0.5*t),long*(1.0+rise)+pile+0.001,w.base))
         }
     }
@@ -512,7 +547,7 @@ priv fn Growth.closing(mut w:Growth,s:Shape) -> bool {
         let dir=way.add(r.n.cross(way).scale(lean)).normalize()
         for q in 0..5u64 {
             let t=q.to_f32()/4.0
-            let at=w.filling.f.on_skin(r.at.add(dir.scale(long*t))).add(r.n.scale(0.0008+0.0055*be.core.smoothstep(0.0,0.45,t)))
+            let at=w.filling[0].f.on_skin(r.at.add(dir.scale(long*t))).add(r.n.scale(0.0008+0.0055*be.core.smoothstep(0.0,0.45,t)))
             w.groom.strip(at,be.core.Vec3.ZERO,r.n,dir,t,t,ink(2110000+w.at.to_u32(),0.8,6.0,0.00018*(1.0-0.5*t),long+0.008,w.base))
         }
     }
@@ -535,7 +570,7 @@ priv fn Growth.babies(mut w:Growth,s:Shape) -> bool {
         for q in 0..5u64 {
             let t=q.to_f32()/4.0
             let dir=way.scale(be.core.cos(bend*t)).add(across.scale(be.core.sin(bend*t)))
-            if q>0 { at=w.filling.f.on_skin(at.add(dir.scale(long*0.25))) }
+            if q>0 { at=w.filling[0].f.on_skin(at.add(dir.scale(long*0.25))) }
             w.groom.strip(at.add(r.n.scale(0.0003+0.0010*t)),be.core.Vec3.ZERO,r.n,dir,t,0.0,ink(2120000+w.at.to_u32(),0.9,6.0,0.00013*(1.0-0.7*t),long,w.base))
         }
     }
@@ -558,7 +593,7 @@ priv fn Growth.edge(mut w:Growth,s:Shape) -> bool {
         let bent=way.add(r.n.cross(way).scale(lean)).normalize()
         for q in 0..3u64 {
             let t=q.to_f32()/2.0
-            let at=w.filling.f.on_skin(r.at.add(blend(way,bent,t).scale(long*t))).add(r.n.scale(0.0002+0.0012*t))
+            let at=w.filling[0].f.on_skin(r.at.add(blend(way,bent,t).scale(long*t))).add(r.n.scale(0.0002+0.0012*t))
             w.groom.strip(at,be.core.Vec3.ZERO,r.n,bent,t,0.0,ink(2130000+w.at.to_u32(),0.8,6.0,0.00012*(1.0-0.6*t),long,w.base))
         }
     }
@@ -637,6 +672,8 @@ priv fn Groom.tress(mut g:Groom,guides:[Guide],f:SkinField,k:Scalp,tall:Tall,r:S
         piles.push(pile+up*loose)
     }
     if total<0.004 { return }
+    // One pushed back into a small head comes out through the face: it isn't grown.
+    for p in pts { if over_eye(p.sub(k.e)) { return } }
     let run:f32=0.0
     for q in 0..KNOTS.len() {
         if q>0 { run+=pts[q].sub(pts[q-1]).length() }

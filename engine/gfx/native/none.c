@@ -40,7 +40,7 @@ void bg_finish(void) { }
 int bg_png(const unsigned char *path, const void *rgba, int w, int h) { (void)path; (void)rgba; (void)w; (void)h; return 0; }
 int bg_can_steady(void) { return 0; }
 int bg_steady(int color, int depth, int motion, int out, float jx, float jy, int reset) { (void)color; (void)depth; (void)motion; (void)out; (void)jx; (void)jy; (void)reset; return 0; }
-void bg_stats(double *out) { out[0] = out[1] = 0.0; }
+void bg_stats(double *out) { for (int i = 0; i < 8; i++) out[i] = 0.0; }
 void bg_timing(int on) { (void)on; }
 void bg_label(const unsigned char *name) { (void)name; }
 int bg_report(char *out, int n) { (void)n; out[0] = 0; return 0; }
