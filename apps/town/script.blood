@@ -476,6 +476,7 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                 shown[0].self_[0].gathering[0].mob.agents[best].at = shown[0].self_[0].gathering[0].mob.agents[best].climb.position()
                 continue
             }
+            if ws[1] == "ungrip" { shown[0].self_[0].gathering[0].grip = .None; continue }
             if ws[1] == "unpin" { shown[0].self_[0].gathering[0].pins.clear(); continue }
             if ws[1] == "sipat" && ws.len() >= 5 {
                 // throng sipat N K DIST: the player goes DIST metres to the right of the Nth drinker seated at a bar (filter: `chair` or `stool` last), looking across at them, and
@@ -560,7 +561,16 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                     if !a.on || a.seat != 0 || a.cycle() != be.crowd.CYCLE_STAND { continue }
                     let d = a.at.sub(s.player.body.at)
                     d.y = 0.0
-                    if d.length() < 14.0 { found.push(i) }
+                    if d.length() >= 14.0 { continue }
+                    // Nobody else within 2.5 m of them, so that no one stands in the picture.
+                    let alone = true
+                    for j in 0..agents.len() {
+                        if j == i || !agents[j].on { continue }
+                        let e = agents[j].at.sub(a.at)
+                        e.y = 0.0
+                        if e.length() < 2.5 { alone = false }
+                    }
+                    if alone { found.push(i) }
                 }
                 let n = number(ws, 3, 0.0).to_u64()
                 if n >= found.len() { say("$line: FAILED $l: only ${found.len()} people about"); return 1 }
@@ -571,19 +581,12 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                 let lifts = [0.0f32, 0.2, 0.45, 0.75, 1.0, 0.5]
                 let lift = if vessel == be.crowd.Vessel.Phone || vessel == be.crowd.Vessel.Bag { held.carried() } else { lifts[k] }
                 shown[0].self_[0].gathering[0].grip = .Some((found[n], held, lift))
-                let h = a.heading
-                let right = be.core.Vec3.new(be.core.cos(h), 0.0, -be.core.sin(h))
-                let fwd = be.core.Vec3.new(be.core.sin(h), 0.0, be.core.cos(h))
-                let high = 1.0 + 0.35 * lift
-                let hand = a.at.add(right.scale(0.22)).add(fwd.scale(0.2 + 0.1 * lift))
-                let view = if ws.len() >= 6 { ws[5] } else { "side" }
-                let eye = if view == "front" { hand.add(fwd.scale(0.5)) } else if view == "shoulder" { a.at.add(right.scale(0.25)).sub(fwd.scale(0.3)) } else { hand.add(right.scale(0.5)) }
-                let yaw = if view == "front" { h } else if view == "shoulder" { h + 3.14159 } else { h + 1.5708 }
-                let eye_up: f32 = 1.6
-                let aim_y = if view == "shoulder" { 1.55 } else { high }
-                let flat = if view == "shoulder" { 0.45 } else { 0.5 }
-                s.player = Player.at(be.core.Vec3.new(eye.x, a.at.y - 0.2, eye.z), yaw, be.core.atan2(eye_up - 0.2 - aim_y, flat))
-                say("$line: ${ws[2]} at ${a.at.x} ${a.at.y} ${a.at.z} heading ${h} lift ${lift}")
+                shown[0].self_[0].gathering[0].grip_at = a.at
+                shown[0].self_[0].gathering[0].grip_heading = a.heading
+                shown[0].self_[0].gathering[0].grip_view = if ws.len() >= 6 && ws[5] == "back" { 2 } else if ws.len() >= 6 && ws[5] == "thumb" { 3 } else { 1 }
+                // The picture's camera follows the hand (see `shot`), so that nothing here need guess where it is; the player is put near so that the person is handed a body.
+                s.player = Player.at(be.core.Vec3.new(a.at.x + 1.0, a.at.y, a.at.z + 1.0), a.heading, 0.0)
+                say("$line: ${ws[2]} at ${a.at.x} ${a.at.y} ${a.at.z} heading ${a.heading} lift ${lift}")
                 continue
             }
             if ws[1] == "acts" {
@@ -720,7 +723,8 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
             if ws[0]=="shot" && settling && !s.town.land.is_empty() {
                 shown[0].settle(s.town.land[0],lod ?? camera.position())?
             }
-            let outside = faced || framed || ws[0] == "shot" && ws.len() > 2 && over_shoulder(s.town, mut camera, s.player, number(ws, 2, 2.6))
+            let gripping = !shown[0].self_.is_empty() && shown[0].self_[0].gathering[0].grip is .Some(_)
+            let outside = gripping || faced || framed || ws[0] == "shot" && ws.len() > 2 && over_shoulder(s.town, mut camera, s.player, number(ws, 2, 2.6))
             // Time for the body to come to where the player has got to, and into step.
             // A new face is written to each of the copies of the person's mesh that are in flight, one for each frame drawn: the last frames
             // are drawn, and the face is given then and fast, so that the picture shows it and not an older copy.
@@ -729,6 +733,19 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                 if n == 36 && ws[0] != "film" && feeling is .Some(m) && !shown[0].self_.is_empty() {
                     if (try shown[0].self_[0].crowd.show(0, be.life.Mood { mix: m.mix.clone(), into: 60.0, out: 60.0, rest: m.rest })) is .Err(_) { say("$line: FAILED $l: unknown feeling"); return 1 }
                     feeling = .None
+                }
+                if !shown[0].self_.is_empty() && shown[0].self_[0].gathering[0].grip_cam is .Some(hand) {
+                    // Looking at the hand picked by `throng grip`, 0.45 m away: from its palm side, its back, or its thumb side.
+                    let view = shown[0].self_[0].gathering[0].grip_view
+                    // The palm faces the body (a hand at the lips), so the open sides are the fingers' side (palm view, a little from the back), the back and the thumb's side.
+                    let front = hand.1.cross(hand.2)
+                    let off = if view == 1 { front.sub(hand.1.scale(0.4)) } else if view == 2 { hand.1.scale(-1.0) } else { hand.2 }
+                    let dir = off.scale(-1.0 / std.f32.max(off.length(), 1.0e-4))
+                    camera.target = hand.0
+                    camera.distance = 0.45
+                    camera.yaw = be.core.atan2(-dir.x, -dir.z)
+                    camera.pitch = be.core.asin(be.core.clamp(-dir.y, -0.99, 0.99))
+                    if n == 99 { say("hand ${hand.0.x} ${hand.0.y} ${hand.0.z} face ${hand.1.x} ${hand.1.y} ${hand.1.z} across ${hand.2.x} ${hand.2.y} ${hand.2.z} yaw ${camera.yaw} pitch ${camera.pitch} player ${s.player.body.at.x} ${s.player.body.at.y} ${s.player.body.at.z}") }
                 }
                 shown[0].embodied(mut s.town, s.player, camera, s.width, s.height, outside, DT)?
                 // The game's loose things are looked after every frame (chairs taken and pulled in); here every ninth, as often as is seen.
