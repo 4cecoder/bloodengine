@@ -158,6 +158,26 @@ pub fn Ladder.find(blocks: [be.place.Block], at: be.core.Vec3, heading: f32) -> 
     best
 }
 
+/// The nearest ladder to `at` within `reach`, whichever way it faces, for the climber to be put on (the script) or sent to (the crowd).
+pub fn Ladder.nearest(blocks: [be.place.Block], at: be.core.Vec3, reach: f32) -> Option<Ladder> {
+    let best: Option<Ladder> = .None
+    let least = reach
+    for b in blocks {
+        if b.size.y > 0.12 || b.size.z > 0.18 || b.size.x < 0.25 { continue }
+        let flat = be.core.Vec3.new(b.at.x - at.x, 0.0, b.at.z - at.z)
+        if flat.length() >= least { continue }
+        let normal = b.axes()[2]
+        if normal.dot(flat) < 0.0 { normal = normal.scale(-1.0) }
+        let heading = be.core.atan2(normal.x, normal.z)
+        let stand = be.core.Vec3.new(b.at.x - normal.x * 0.4, at.y, b.at.z - normal.z * 0.4)
+        if Ladder.find(blocks, stand, heading) is .Some(l) {
+            least = flat.length()
+            best = .Some(l)
+        }
+    }
+    best
+}
+
 // ---- the way up -------------------------------------------------------------------------------------------------------------------
 
 /// What a body needs to know about its own size to be put on a ladder.
@@ -177,6 +197,10 @@ pub struct Stance {
 pub fn Stance.of(b: be.ik.Body, rest: [be.core.Vec3]) -> Stance {
     Stance { hip: rest[b.hips].y, ball: rest[b.left_toe].y, ankle: rest[b.left_leg.end].y, leg: b.left_leg.upper + b.left_leg.lower, shoulder: rest[b.left_arm.root].y - rest[b.hips].y, arm: b.left_arm.upper + b.left_arm.lower }
 }
+
+/// A middling adult. The game places everybody by this one's origin and lets the hips make up the difference (`Rider.pose` sets the root), so
+/// the place a climber stands at does not depend on their body.
+pub const CANON: Stance = Stance { hip: 0.97, ball: 0.014, ankle: 0.083, leg: 0.9, shoulder: 0.55, arm: 0.58 }
 
 /// One person on a ladder: how far along the whole way they are, in seconds of going up, and which way they go (1 up, -1 down, 0 still).
 /// The pose is a function of `s` alone, so going down is going up backwards, and getting on from the top backwards is getting off at
@@ -284,8 +308,11 @@ priv fn Rider.moment(r: Rider, l: Ladder, st: Stance) -> Moment {
 /// The figure's origin in the ladder's frame.
 pub fn Rider.origin_local(r: Rider, l: Ladder, st: Stance) -> be.core.Vec3 { r.moment(l, st).origin }
 
-/// The figure's origin in the world.
-pub fn Rider.origin(r: Rider, l: Ladder, st: Stance) -> be.core.Vec3 { l.world(r.moment(l, st).origin) }
+/// The figure's origin in the world, as the game places it (see `CANON`).
+pub fn Rider.placed(r: Rider, l: Ladder) -> be.core.Vec3 { l.world(r.moment(l, CANON).origin) }
+
+/// The same in the ladder's frame.
+pub fn Rider.placed_local(r: Rider, l: Ladder) -> be.core.Vec3 { r.moment(l, CANON).origin }
 
 /// Which way hands and feet are, how to spread them: hands 17 cm and feet 14 cm either side of the middle.
 priv const HAND_X: f32 = 0.17
@@ -324,18 +351,20 @@ pub fn Rider.holds(r: Rider, l: Ladder, st: Stance) -> [be.core.Vec3; 4] {
 pub fn Rider.pose(r: Rider, l: Ladder, st: Stance, b: be.ik.Body, lim: be.ik.Limits, rest: [be.core.Vec3], base: be.anim.Pose) -> be.anim.Pose {
     let m = r.moment(l, st)
     let holds = r.holds(l, st)
+    let o = r.placed_local(l)
     // The eyes go to the rung the next hand will take; at the top they look ahead. Done first, as it turns the trunk.
     let next = be.core.max(holds[0].y, holds[1].y)
-    let gaze = be.core.Vec3.new(0.0, next + 0.12, 0.0).sub(m.origin)
+    let gaze = be.core.Vec3.new(0.0, next + 0.12, 0.0).sub(o)
     let look = be.ik.LookState.new()
     let p = be.ik.look_at(b, lim, base, mut look, .Some(gaze), 10.0, 1.0 - be.ik.smooth(m.out, 0.3, 0.8))
+    p.root = be.core.Vec3.new(0.0, m.origin.y - o.y, 0.0)
     let fk = b.forward(p)
     let n = l.count().to_f32()
     let top = l.top.y - l.foot.y
     for i in 0..4u64 {
         let hand = i < 2
         let sign: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
-        let aim = holds[i].sub(m.origin)
+        let aim = holds[i].sub(o)
         if hand {
             let arm = if i == 0 { b.left_arm } else { b.right_arm }
             let palm = if i == 0 { b.left_palm } else { b.right_palm }
@@ -360,7 +389,7 @@ pub fn Rider.pose(r: Rider, l: Ladder, st: Stance, b: be.ik.Body, lim: be.ik.Lim
             let want = ball.add(be.core.Vec3.new(0.0, 0.0, 0.0))
             let ank = want.sub(rest[toe].sub(rest[leg.end]))
             if u > 0.0 {
-                let world_land = land.sub(m.origin)
+                let world_land = land.sub(o)
                 let lifted = be.core.Vec3.new(0.0, 0.14 * be.core.sin(be.core.PI * u), 0.0)
                 ank = ank.add(world_land.sub(ank).scale(u)).add(lifted)
             }
