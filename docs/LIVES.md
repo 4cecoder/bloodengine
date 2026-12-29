@@ -110,7 +110,7 @@ Every row is measured by a test in `engine/steer` (stage 2) or later (stage 3). 
 | 6 | Stop and go: times speed falls under 0.2 m/s and rises again while the goal is far | 0 per person per minute outside a queue or a door | the brief | |
 | 7 | Goal reached within 2.5 times the free time | 100% of scenario people | the brief | |
 | 8 | Detour ratio: path length over straight distance | median under 1.1, p95 under 1.4 in the open | assumed | |
-| 9 | Flow through a 1.2 m door | at least 70% of the free single file rate, none stuck over 5 s | Seyfried; Daamen (assumed share) | |
+| 9 | Flow through a door, specific (people a second for each metre of width), from a queue standing at it | 1.0 to 1.4 a second a metre; everyone through | Weidmann 1993: about 1.3 for a stream at its fullest; Seyfried 2009 measures higher still (1.5 to 2) for people pressing, which is not the aim here (from memory, not re-read) | 0.9 m: 1.31; 1.2 m: 1.12; 1.8 m: 1.32; 2.4 m: 1.35 (32 of 32 through each) |
 | 10 | Flow at a crossing (90 degrees, 2 x 8) | everyone through, mean speed over 0.7 of free | Weidmann | |
 | 11 | Speed distribution of free walkers | mean 1.3, sd 0.2 to 0.4, none over 2.2 or negative | Bohannon 2011 | |
 | 12 | Speed in a stream against density | within 25% of Weidmann up to 1 per m2 | Weidmann | |
@@ -118,3 +118,19 @@ Every row is measured by a test in `engine/steer` (stage 2) or later (stage 3). 
 | 14 | Variety: neighbours within 3 m with the same act at the same phase | under 15% of pairs (stage 3) | the brief | not yet |
 | 15 | Cost for 32 near people full steering, and 500 far cheap | under 0.5 ms and under 1 ms a step on one core | frame budget (assumed) | |
 | 16 | Determinism: two runs, same bits | identical | AGENTS.md | |
+
+### Open point: the counterflow corridor with a goal cluster
+
+Not understood, left open on purpose. Two streams of 15 in a corridor 3 m wide and 20 m long, where each person's goal is a spread
+place 14 m past the other end (`goal z = len + 14 + 1.2 * (k / 5)`, `x = 0.9 * ((k % 5) - 2)`, each person stopping on arrival),
+left one pair of the 30 not arrived after 80 s on some runs (28 or 29 of 30 arrived). With the same people walking on to a goal
+25 m past the end without stopping, all 30 arrive (last at 70.8 s, detour 1.52, no overlaps). The stuck pair was not dumped far
+enough to say whether those who had arrived and stood in a cluster blocked them, or whether it is a mutual wait inside the corridor.
+To reproduce: put the old goals back in `corridor` (engine/steer/scenes.blood), set `arrive` true, run 100 s, and list who has no
+arrival time.
+
+Door flow, tried and left: widening the hard gap from 3 cm to 5 or 7 cm lifted the closest approach in the corridor (0.09 and
+0.12 m) but made the door flow swing between 0.5 and 1.5 a second a metre from one width to the next, and the corridor lose a
+person at 7 cm. A crowd pressing at a door from a block 4 m wide (`door_crowd`) is not in the test: it passes 0.8 to 1.1 a second
+a metre and leaves some people pinned against the wall for over 15 s; that is open. Without it the door is measured with a queue
+(`door_queue`), which is what the published specific flows are.
