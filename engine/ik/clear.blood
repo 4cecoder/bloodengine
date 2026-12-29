@@ -1,0 +1,432 @@
+/// Rule number one: nobody's hands or arms go into their own body or clothes. Each person has a simple body of their own, measured once from their mesh: trunk,
+/// thighs, shins, neck and head, and for each arm its upper arm, forearm, palm and fingers. This runs last on every pose, whatever made it: a hand or forearm
+/// that is inside any of it is moved out by the shortest way (the elbow swings first, the hand slides over the surface), and the arm remembers which side of
+/// the body it is on, so that it goes round the front and never through.
+namespace be.ik
+
+/// A capsule: the line from `a` to `b`, both given from joint `joint`'s own place and turned with it, swollen by `r`.
+@derive(Copy)
+pub struct Cap { pub joint: u64, pub a: be.core.Vec3, pub b: be.core.Vec3, pub r: f32 }
+
+/// A slice of the trunk, flat and elliptical: its middle `at` from joint `joint`, half as wide (across) and as deep (front to back) as `wide` and `deep`.
+@derive(Copy)
+pub struct Ring { pub joint: u64, pub at: be.core.Vec3, pub wide: f32, pub deep: f32 }
+
+/// One arm's own parts, and what it remembers between frames.
+pub struct ArmClear {
+    pub upper: Cap
+    pub fore: Cap
+    pub palm: Cap
+    pub fingers: Cap
+    /// How far the wrist and elbow were moved last time, from the clip's pose.
+    off_hand: be.core.Vec3 = be.core.Vec3.ZERO
+    off_elbow: be.core.Vec3 = be.core.Vec3.ZERO
+    /// Which side of the trunk it is on: behind the back, or not.
+    behind: bool = false
+}
+
+/// A person's simple body, and what the arms remember.
+pub struct Clear {
+    pub rings: Vec<Ring>
+    /// The thighs, then the shins (left, right), then the head and the neck: what hands may not go into.
+    pub legs: Vec<Cap>
+    pub arms: Vec<ArmClear>
+    /// How thick their clothes are over trunk and legs, in metres.
+    pub cloth: f32
+    /// Scratch for one frame: where the rings and the legs are.
+    priv cen: Vec<be.core.Vec3>
+    priv ex: Vec<be.core.Vec3>
+    priv ez: Vec<be.core.Vec3>
+    priv ea: Vec<be.core.Vec3>
+    priv eb: Vec<be.core.Vec3>
+    /// Whether the last frame had anything to do, and the metres a second a correction may change by.
+    pub speed: f32 = 3.0
+}
+
+/// The deepest an arm is let into anything, in metres, before it is moved out.
+priv const SLACK: f32 = 0.0005
+
+priv fn under(b: Body, j: u64, root: u64) -> bool {
+    let k = j
+    for _ in 0..40u64 {
+        if k == root { return true }
+        let p = b.parent[k]
+        if p == k { return false }
+        k = p
+    }
+    false
+}
+
+priv fn spot(fk: Fk, j: u64, v: be.core.Vec3) -> be.core.Vec3 { fk.at[j].add(rotate(fk.turns[j], v)) }
+
+/// Which of the joint's bones the point is nearest to, over `segs` (a joint and its parent, as a class number): the number, and the distance.
+priv fn near_bone(p: be.core.Vec3, rest: [be.core.Vec3], segs: [(u64, u64, u64)]) -> (u64, f32) {
+    let best: f32 = 9.0
+    let who: u64 = 99
+    for s in segs {
+        let a = rest[s.0]
+        let ab = rest[s.1].sub(a)
+        let t = be.core.clamp(p.sub(a).dot(ab) / std.f32.max(ab.dot(ab), 1.0e-8), 0.0, 1.0)
+        let d = p.sub(a.add(ab.scale(t))).length()
+        if d < best { best = d; who = s.2 }
+    }
+    (who, best)
+}
+
+// Classes of bone.
+priv const C_TRUNK: u64 = 0
+priv const C_NECK: u64 = 1
+priv const C_HEAD: u64 = 2
+priv const C_THIGH: u64 = 3
+priv const C_SHIN: u64 = 4
+priv const C_UPPER: u64 = 5
+priv const C_FORE: u64 = 6
+priv const C_PALM: u64 = 7
+priv const C_FINGER: u64 = 8
+priv const C_FOOT: u64 = 9
+
+/// The mean distance from the line a-b of the points (their share t along it between `lo` and `hi`).
+priv fn girth(pts: [be.core.Vec3], a: be.core.Vec3, b: be.core.Vec3, lo: f32, hi: f32, fallback: f32) -> f32 {
+    let ab = b.sub(a)
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    for p in pts {
+        let t = p.sub(a).dot(ab) / std.f32.max(ab.dot(ab), 1.0e-8)
+        if t < lo || t > hi { continue }
+        sum += p.sub(a.add(ab.scale(t))).length()
+        n += 1.0
+    }
+    if n < 4.0 { fallback } else { sum / n }
+}
+
+/// Someone's body from their model and shape: measured once. `cloth` is how thick their clothes are on trunk and legs.
+pub fn Clear.measure(m: be.human.Model, b: Body, shape: be.human.Shape, cloth: f32) -> Clear {
+    let rest = shape.joints
+    let n = b.joint_count()
+    // The bones that count, by class: each from a joint's parent to the joint.
+    let segs: Vec<(u64, u64, u64)> = []
+    for j in 1..n {
+        let p = b.parent[j]
+        let class: u64 = 99
+        if j == b.spine_1 || j == b.spine_2 || j == b.spine_3 || j == b.left_shoulder || j == b.right_shoulder || j == b.neck { class = C_TRUNK }
+        if j == b.head { class = C_NECK }
+        if j != b.head && under(b, j, b.head) { class = C_HEAD }
+        if j == b.left_leg.mid || j == b.right_leg.mid { class = C_THIGH }
+        if j == b.left_leg.end || j == b.right_leg.end { class = C_SHIN }
+        if j != b.left_leg.end && j != b.right_leg.end && (under(b, j, b.left_leg.end) || under(b, j, b.right_leg.end)) { class = C_FOOT }
+        if j == b.left_arm.mid || j == b.right_arm.mid { class = C_UPPER }
+        if j == b.left_arm.end || j == b.right_arm.end { class = C_FORE }
+        if j != b.left_arm.end && j != b.right_arm.end && (under(b, j, b.left_arm.end) || under(b, j, b.right_arm.end)) { class = if p == b.left_arm.end || p == b.right_arm.end { C_PALM } else { C_FINGER } }
+        if class != 99 { segs.push((p, j, class)) }
+    }
+    let parts: Vec<Vec<be.core.Vec3>> = []
+    for _ in 0..10u64 { parts.push([]) }
+    for v in shape.vertices {
+        let (who, d) = near_bone(v, rest, segs)
+        if who == 99 { continue }
+        // Far from every bone is hair or a stray: not a limb.
+        if d > 0.3 { continue }
+        parts[who].push(v)
+    }
+    // The trunk, as slices at the hips, the spine joints and the neck's base, and one below the hips for the seat.
+    let rings: Vec<Ring> = []
+    let heights: [(u64, f32); 6] = [(b.hips, -0.11), (b.hips, 0.0), (b.spine_1, 0.0), (b.spine_2, 0.0), (b.spine_3, 0.0), (b.neck, 0.0)]
+    let prev_wide: f32 = 0.15
+    let prev_deep: f32 = 0.1
+    for (j, dy) in heights {
+        let h = rest[j].y + dy
+        let lo_x: f32 = 9.0
+        let hi_x: f32 = -9.0
+        let lo_z: f32 = 9.0
+        let hi_z: f32 = -9.0
+        let count: u64 = 0
+        for v in parts[C_TRUNK] {
+            if be.core.abs(v.y - h) > 0.03 { continue }
+            lo_x = be.core.min(lo_x, v.x); hi_x = be.core.max(hi_x, v.x)
+            lo_z = be.core.min(lo_z, v.z); hi_z = be.core.max(hi_z, v.z)
+            count += 1
+        }
+        let at = be.core.Vec3.new(0.0, dy, 0.0)
+        let wide = prev_wide
+        let deep = prev_deep
+        if count >= 8 {
+            at = be.core.Vec3.new(0.5 * (lo_x + hi_x) - rest[j].x, dy, 0.5 * (lo_z + hi_z) - rest[j].z)
+            wide = 0.5 * (hi_x - lo_x)
+            deep = 0.5 * (hi_z - lo_z)
+        }
+        prev_wide = wide
+        prev_deep = deep
+        rings.push(Ring { joint: j, at, wide, deep })
+    }
+    // Capsules along a pair of joints, as wide as the skin is round them.
+    let legs: Vec<Cap> = []
+    for pass in 0..2u64 {
+        for side in [Side.Left, Side.Right] {
+            let l = b.leg(side)
+            let (from_, to) = if pass == 0 { (l.root, l.mid) } else { (l.mid, l.end) }
+            let r = girth(parts[if pass == 0 { C_THIGH } else { C_SHIN }], rest[from_], rest[to], 0.15, 0.9, 0.06)
+            legs.push(Cap { joint: from_, a: be.core.Vec3.ZERO, b: rest[to].sub(rest[from_]), r })
+        }
+    }
+    // The head: its box, as a capsule up the middle.
+    let lo = be.core.Vec3.new(9.0, 9.0, 9.0)
+    let hi = be.core.Vec3.new(-9.0, -9.0, -9.0)
+    for v in parts[C_HEAD] {
+        lo = be.core.Vec3.new(be.core.min(lo.x, v.x), be.core.min(lo.y, v.y), be.core.min(lo.z, v.z))
+        hi = be.core.Vec3.new(be.core.max(hi.x, v.x), be.core.max(hi.y, v.y), be.core.max(hi.z, v.z))
+    }
+    let hr = 0.25 * ((hi.x - lo.x) + (hi.z - lo.z)) * 0.97
+    let hm = hi.add(lo).scale(0.5)
+    legs.push(Cap { joint: b.head, a: be.core.Vec3.new(hm.x, lo.y + hr, hm.z).sub(rest[b.head]), b: be.core.Vec3.new(hm.x, hi.y - hr, hm.z).sub(rest[b.head]), r: hr })
+    legs.push(Cap { joint: b.neck, a: be.core.Vec3.ZERO, b: rest[b.head].sub(rest[b.neck]), r: girth(parts[C_NECK], rest[b.neck], rest[b.head], 0.1, 0.9, 0.05) })
+    let arms: Vec<ArmClear> = []
+    for side in [Side.Left, Side.Right] {
+        let l = b.arm(side)
+        let hand = l.end
+        // The middle finger's first joint, and the tip of the longest finger.
+        let far: f32 = 0.0
+        let tip = rest[hand]
+        let fj = m.joint(if side == Side.Left { "left_hand_middle_1" } else { "right_hand_middle_1" }) ?? hand
+        let mid = rest[fj]
+        for v in parts[C_FINGER] {
+            let d = v.sub(rest[hand]).length()
+            if d > far { far = d; tip = v }
+        }
+        if far < 0.05 { tip = rest[hand].add(rest[hand].sub(rest[l.mid]).scale(0.5)) }
+        let pr = girth(parts[C_PALM], rest[hand], mid, 0.0, 1.0, 0.03)
+        let fr = girth(parts[C_FINGER], mid, tip, 0.0, 0.9, 0.025)
+        arms.push(ArmClear {
+            upper: Cap { joint: l.root, a: be.core.Vec3.ZERO, b: rest[l.mid].sub(rest[l.root]), r: girth(parts[C_UPPER], rest[l.root], rest[l.mid], 0.2, 0.9, 0.04) }
+            fore: Cap { joint: l.mid, a: be.core.Vec3.ZERO, b: rest[l.end].sub(rest[l.mid]), r: girth(parts[C_FORE], rest[l.mid], rest[l.end], 0.15, 0.9, 0.035) }
+            palm: Cap { joint: hand, a: be.core.Vec3.ZERO, b: mid.sub(rest[hand]), r: pr }
+            fingers: Cap { joint: fj, a: be.core.Vec3.ZERO, b: tip.sub(rest[fj]), r: fr }
+        })
+    }
+    let cen: Vec<be.core.Vec3> = Vec.filled(rings.len(), be.core.Vec3.ZERO)
+    Clear {
+        rings, legs, arms, cloth
+        ex: cen.clone(), ez: cen.clone(), cen
+        ea: Vec.filled(legs.len(), be.core.Vec3.ZERO), eb: Vec.filled(legs.len(), be.core.Vec3.ZERO)
+    }
+}
+
+/// The shortest way out of the capsule for a ball of radius `reach` less its own: zero if it is clear.
+priv fn cap_out(a: be.core.Vec3, b: be.core.Vec3, r: f32, p: be.core.Vec3, reach: f32) -> be.core.Vec3 {
+    let ab = b.sub(a)
+    let t = be.core.clamp(p.sub(a).dot(ab) / std.f32.max(ab.dot(ab), 1.0e-8), 0.0, 1.0)
+    let d = p.sub(a.add(ab.scale(t)))
+    let n = d.length()
+    let need = r + reach
+    if n >= need { return be.core.Vec3.ZERO }
+    let dir = if n > 1.0e-5 { d.scale(1.0 / n) } else { unit(flat(FORWARD, unit(ab, UP)), RIGHT) }
+    dir.scale(need - n)
+}
+
+/// The longer of two pushes.
+priv fn longer(a: be.core.Vec3, b: be.core.Vec3) -> be.core.Vec3 { if b.dot(b) > a.dot(a) { b } else { a } }
+
+/// Puts the rings and the legs where the pose has them, once a frame.
+priv fn Clear.refresh(mut c: Clear, fk: Fk) {
+    for k in 0..c.rings.len() {
+        let r = c.rings[k]
+        c.cen[k] = spot(fk, r.joint, r.at)
+        c.ex[k] = rotate(fk.turns[r.joint], RIGHT)
+        c.ez[k] = rotate(fk.turns[r.joint], FORWARD)
+    }
+    for k in 0..c.legs.len() {
+        c.ea[k] = spot(fk, c.legs[k].joint, c.legs[k].a)
+        c.eb[k] = spot(fk, c.legs[k].joint, c.legs[k].b)
+    }
+}
+
+/// The way out of the trunk for a ball: the trunk is a stack of elliptic slices, each blended with the next. Deep inside, out goes forward (or back, for
+/// someone whose arm is behind them), and so a hand that crosses the body is carried round its front.
+priv fn Clear.trunk_out(c: Clear, p: be.core.Vec3, reach: f32, behind: bool) -> be.core.Vec3 {
+    let best: f32 = 9.0
+    let seg: u64 = 0
+    let tt: f32 = 0.0
+    let last = c.rings.len() - 1
+    for k in 0..last {
+        let a = c.cen[k]
+        let ab = c.cen[k + 1].sub(a)
+        let t = p.sub(a).dot(ab) / std.f32.max(ab.dot(ab), 1.0e-8)
+        let tc = be.core.clamp(t, 0.0, 1.0)
+        let d = p.sub(a.add(ab.scale(tc))).length()
+        if d < best { best = d; seg = k; tt = t }
+    }
+    let k = seg
+    let tc = be.core.clamp(tt, 0.0, 1.0)
+    let a = c.cen[k]
+    let ab = c.cen[k + 1].sub(a)
+    let len = std.f32.max(ab.length(), 1.0e-6)
+    let ylen = ab.scale(1.0 / len)
+    // How far past the end of the stack, along it.
+    let over = (tt - tc) * len
+    let centre = a.add(ab.scale(tc))
+    let xs = unit(c.ex[k].add(c.ex[k + 1].sub(c.ex[k]).scale(tc)), RIGHT)
+    let zs = unit(flat(c.ez[k].add(c.ez[k + 1].sub(c.ez[k]).scale(tc)), xs), FORWARD)
+    let wide = c.rings[k].wide + (c.rings[k + 1].wide - c.rings[k].wide) * tc + c.cloth
+    let deep = c.rings[k].deep + (c.rings[k + 1].deep - c.rings[k].deep) * tc + c.cloth
+    let d = p.sub(centre)
+    let u = d.dot(xs)
+    let w = d.dot(zs)
+    let kk = std.f32.sqrt(u * u / (wide * wide) + w * w / (deep * deep))
+    let gx = u / (wide * wide)
+    let gz = w / (deep * deep)
+    let gl = std.f32.max(std.f32.sqrt(gx * gx + gz * gz), 1.0e-6)
+    // The distance to the ellipse, to a first order: negative inside.
+    let sd = (kk - 1.0) * kk / gl
+    let sign: f32 = if behind { -1.0 } else { 1.0 }
+    let flatout = if kk > 1.0e-4 { xs.scale(gx / gl).add(zs.scale(gz / gl)) } else { zs.scale(sign) }
+    let share = smooth(kk, 0.15, 0.6)
+    let out = unit(flatout.scale(share).add(zs.scale(sign * (1.0 - share))), zs.scale(sign))
+    if over > 0.0 {
+        let near = std.f32.max(sd, 0.0)
+        let hyp = std.f32.sqrt(near * near + over * over)
+        if hyp >= reach { return be.core.Vec3.ZERO }
+        let dir = unit(out.scale(near).add(ylen.scale(over)), ylen)
+        return dir.scale(reach - hyp)
+    }
+    if sd >= reach { return be.core.Vec3.ZERO }
+    out.scale(reach - sd)
+}
+
+/// The way out of everything that doesn't move with this arm, for a ball of radius `r`: the legs, head and trunk. `skip` takes the head out (a drink is at the lips).
+priv fn Clear.out_of(c: Clear, p: be.core.Vec3, r: f32, behind: bool, skip: bool) -> be.core.Vec3 {
+    let best = c.trunk_out(p, r + 0.0, behind)
+    for k in 0..c.legs.len() {
+        if skip && k >= 4 { continue }
+        let cloth: f32 = if k < 4 { c.cloth } else { 0.0 }
+        best = longer(best, cap_out(c.ea[k], c.eb[k], c.legs[k].r, p, r + cloth))
+    }
+    best
+}
+
+/// The way out of the other arm for a ball.
+priv fn Clear.out_of_arm(c: Clear, fk: Fk, other: u64, p: be.core.Vec3, r: f32) -> be.core.Vec3 {
+    let o = c.arms[other]
+    let best = be.core.Vec3.ZERO
+    for cap in [o.upper, o.fore, o.palm, o.fingers] {
+        best = longer(best, cap_out(spot(fk, cap.joint, cap.a), spot(fk, cap.joint, cap.b), cap.r, p, r + 0.004))
+    }
+    best
+}
+
+/// How far the elbow and the wrist have to go to get an arm's parts out of everything: (elbow, wrist).
+priv fn Clear.arm_out(c: Clear, b: Body, fk: Fk, side: u64, skip: bool) -> (be.core.Vec3, be.core.Vec3) {
+    let me = c.arms[side]
+    let behind = me.behind
+    let de = be.core.Vec3.ZERO
+    let dw = be.core.Vec3.ZERO
+    // The upper arm near the elbow.
+    {
+        let a = spot(fk, me.upper.joint, me.upper.a)
+        let e = spot(fk, me.upper.joint, me.upper.b)
+        let p = a.add(e.sub(a).scale(0.9))
+        let q = c.out_of(p, me.upper.r * 0.9, behind, false)
+        let o = c.out_of_arm(fk, 1 - side, p, me.upper.r * 0.9)
+        de = longer(de, longer(q, o).scale(1.1))
+    }
+    // The forearm: a push at a share s of the way to the wrist is split by least squares between elbow and wrist.
+    let fa = spot(fk, me.fore.joint, me.fore.a)
+    let fb = spot(fk, me.fore.joint, me.fore.b)
+    for s in [0.25f32, 0.55, 0.85] {
+        let p = fa.add(fb.sub(fa).scale(s))
+        let q = longer(c.out_of(p, me.fore.r, behind, skip), c.out_of_arm(fk, 1 - side, p, me.fore.r))
+        let ce = 1.0 - s
+        let den = ce * ce + s * s
+        de = longer(de, q.scale(ce / den))
+        dw = longer(dw, q.scale(s / den))
+    }
+    for cap in [me.palm, me.fingers] {
+        let pa = spot(fk, cap.joint, cap.a)
+        let pb = spot(fk, cap.joint, cap.b)
+        for s in [0.0f32, 0.5, 1.0] {
+            let p = pa.add(pb.sub(pa).scale(s))
+            dw = longer(dw, longer(c.out_of(p, cap.r, behind, skip), c.out_of_arm(fk, 1 - side, p, cap.r)))
+        }
+    }
+    (de, dw)
+}
+
+/// Moves the wrist by `dw` and the elbow by `dm`, with the hand held as it was turned.
+priv fn Body.shift_arm(b: Body, limits: Limits, mut pose: be.anim.Pose, mut fk: Fk, l: Limb, wrist: be.core.Vec3, elbow: be.core.Vec3, turn: be.anim.Quat) {
+    let sh = fk.at[l.root]
+    let line = unit(wrist.sub(sh), UP)
+    let side = flat(elbow.sub(sh), line)
+    let goal = Goal { at: wrist, pole: if side.length() > 1.0e-4 { .Some(side) } else { .None }, turn: .Some(turn) }
+    b.solve(limits, mut pose, mut fk, l, goal)
+}
+
+/// Where the arm was last: for the person's left, 0, and right, 1.
+priv fn Body.side_of(b: Body, k: u64) -> Side { if k == 0 { Side.Left } else { Side.Right } }
+
+/// The last step on a pose: arms out of the body. `hold` says whose hand has a drink at the lips (1 right, 2 left: they may touch the face), `dt` the seconds since
+/// the last time this was done for this person. Needs the pose's own arms: it changes only arm joints.
+pub fn Clear.apply(mut c: Clear, b: Body, limits: Limits, mut pose: be.anim.Pose, dt: f32, hold: u64) {
+    let fk = b.forward(pose)
+    c.refresh(fk)
+    for k in 0..2u64 {
+        let l = b.arm(b.side_of(k))
+        let skip = (hold == 1 && k == 1) || (hold == 2 && k == 0)
+        let w0 = fk.at[l.end]
+        let e0 = fk.at[l.mid]
+        let turn0 = fk.turns[l.end]
+        let (de, dw) = c.arm_out(b, fk, k, skip)
+        let had = c.arms[k].off_hand.length() + c.arms[k].off_elbow.length()
+        if de.length() + dw.length() < SLACK && had < 1.0e-4 {
+            c.arms[k].off_hand = be.core.Vec3.ZERO
+            c.arms[k].off_elbow = be.core.Vec3.ZERO
+            c.remember(fk, k)
+            continue
+        }
+        // Where it needs to be to be clear, from this pose.
+        let want_w = w0.add(dw)
+        let want_e = e0.add(de)
+        for _ in 0..4u64 {
+            b.shift_arm(limits, mut pose, mut fk, l, want_w, want_e, turn0)
+            let (e2, w2) = c.arm_out(b, fk, k, skip)
+            if e2.length() + w2.length() < SLACK { break }
+            want_w = fk.at[l.end].add(w2)
+            want_e = fk.at[l.mid].add(e2)
+        }
+        // The change comes and goes at a walking pace, and never a jump: what is let go of eases back out, what is new comes in at once only as far as it must.
+        let target_w = fk.at[l.end].sub(w0)
+        let target_e = fk.at[l.mid].sub(e0)
+        let step = c.speed * std.f32.max(dt, 1.0e-4)
+        let off_w = c.arms[k].off_hand.movetowards(target_w, step)
+        let off_e = c.arms[k].off_elbow.movetowards(target_e, step)
+        if off_w.sub(target_w).length() + off_e.sub(target_e).length() > 1.0e-5 {
+            want_w = w0.add(off_w)
+            want_e = e0.add(off_e)
+            for _ in 0..4u64 {
+                b.shift_arm(limits, mut pose, mut fk, l, want_w, want_e, turn0)
+                let (e2, w2) = c.arm_out(b, fk, k, skip)
+                if e2.length() + w2.length() < SLACK { break }
+                want_w = fk.at[l.end].add(w2)
+                want_e = fk.at[l.mid].add(e2)
+            }
+        }
+        c.arms[k].off_hand = fk.at[l.end].sub(w0)
+        c.arms[k].off_elbow = fk.at[l.mid].sub(e0)
+        c.remember(fk, k)
+    }
+}
+
+/// Which side of the trunk the wrist is on now, with a margin so that it doesn't flip at the surface.
+priv fn Clear.remember(mut c: Clear, fk: Fk, k: u64) {
+    let mid = c.rings.len() / 2
+    let wrist = c.arms[k].palm.joint
+    let z = fk.at[wrist].sub(c.cen[mid]).dot(c.ez[mid])
+    if z < -c.rings[mid].deep { c.arms[k].behind = true }
+    if z > 0.0 { c.arms[k].behind = false }
+}
+
+/// Forgets where the arms were: for when someone's pose changes for good (they were moved somewhere else).
+pub fn Clear.reset(mut c: Clear) {
+    for k in 0..c.arms.len() {
+        c.arms[k].off_hand = be.core.Vec3.ZERO
+        c.arms[k].off_elbow = be.core.Vec3.ZERO
+        c.arms[k].behind = false
+    }
+}
