@@ -69,9 +69,14 @@ To look at one head: `crowd_demo.main --people 1 --who 14 --cut 12 --shoulders 0
 | time to grow | 0.16 s in about 440 slices | 0.12 s | 0.11 s |
 
 Every cut, with its brows and beard, is grown in slices, and then packed and sent to the card 6,000 points at a time (`Packing`). Measured on the Mac, the longest slice of a cut worn in the street is about 1.1 ms (the skin's normals) and the longest piece sent 0.3 ms; two tests hold the points of a slice and of a piece to 6,000. In play a frame spends 2 ms on hair (`HAIR_MS`), so a
-near head takes a second or so to fill in, showing the coarser level until then. A beard adds about 45,000 vertices: it is still the old way.
+near head takes a second or so to fill in, showing the coarser level until then. A beard adds at most 6,800 hairs near and 1,100 at the middle level, over some 3,200 and 1,500 triangles of paint.
 On the card, in the game's own picture at 1920x1080 on a busy machine (quickest tenth of 90 frames, with and without hair): 2.5 and 3.0 ms at 0.6 m,
 1.3 and 2.2 ms at 3 m. The target of 2 ms is not met close up.
+
+**Beards** (`beard.blood`): `beard_of` gives a grown man one of four kinds by age and his own number, and `Jaw.full` is one map of where a beard grows. The hairs, the
+paint of their roots and the crowd's painted bodies all read that map. Hairs lie along the skin as it turns away, whiten from the chin, and share neither the head's band of
+light nor most of its mirrored sky: with those, a black beard was pale grey to whoever stood in front of it. Shares and map are by eye, not from a survey. Not done: beards that grow
+by the day, long beards, curled whiskers for coily hair, and movement with the jaw (they are grown on the face at rest).
 
 **What made it small**, in order of worth:
 - *Strands nobody sees are not grown.* Each guide knows the light its best lit part gets under the hair above it; of 52,000 strands 22,000 never got a tenth. The rest are
