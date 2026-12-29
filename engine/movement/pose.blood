@@ -15,26 +15,69 @@ priv fn State.goal(s: State, f: Foot, rest: be.core.Vec3) -> be.ik.Goal {
     be.ik.Goal { at, turn: .Some(turn), pole: .Some(be.core.Vec3.new(0.0,-s.prone,1.0)) }
 }
 
+/// How far the clip's foot may be moved to stay where it came down, in metres, and how fast it is let go, 1/s.
+priv const HOLD: f32 = 0.22
+priv const RELEASE: f32 = 12.0
+/// The ball of the foot is on the ground when the clip has it this close to it, in metres.
+priv const DOWN: f32 = 0.028
+
+/// Keeps the ball of a foot where it came down for as long as the clip has it on the ground, and lets it go
+/// gently: turning and changing speed move the body over the foot, not the foot over the ground.
+priv fn State.hold(s: State, mut f: Foot, ball: be.core.Vec3, rest: f32) {
+    let world = s.at.add(yaw(s.yaw,ball))
+    let down = (f.planted || f.held) && ball.y-rest < DOWN
+    if down && !f.held { f.ball = world.add(f.shift) }
+    f.held = down
+    if down {
+        let to = f.ball.sub(world)
+        to.y = 0.0
+        let far = to.length()
+        f.shift = if far > HOLD { to.scale(HOLD/far) } else { to }
+    } else { f.shift = f.shift.scale(be.core.exp(-RELEASE*s.dt)) }
+}
+
 /// Apply after breathing and mood, before gaze. The caller supplies the same rest joints used to build the body.
-pub fn State.pose(s: State, b: be.ik.Body, limits: be.ik.Limits, rest: [be.core.Vec3], move p: be.anim.Pose) -> be.anim.Pose {
+/// Whoever goes forwards, upright, has the hips, feet and toes of the clip: its heel strikes, its push off the toes and
+/// the rise and fall of its hips. Creeping, crawling, standing and going sideways or back have feet that are put down by rule.
+pub fn State.pose(mut s: State, b: be.ik.Body, limits: be.ik.Limits, rest: [be.core.Vec3], move p: be.anim.Pose) -> be.anim.Pose {
+    let n = s.natural
+    let clip = p.root
+    let toes = [p.turns[b.left_toe],p.turns[b.right_toe]]
+    let own = b.forward(p)
+    if n > 0.0 {
+        s.hold(mut s.left,own.at[b.left_toe],rest[b.left_toe].y)
+        s.hold(mut s.right,own.at[b.right_toe],rest[b.right_toe].y)
+    } else { s.left.held = false; s.left.shift = be.core.Vec3.ZERO; s.right.held = false; s.right.shift = be.core.Vec3.ZERO }
     let beat = be.core.TAU*s.phase
-    let shift = be.core.cos(beat)*s.weight
-    let twist = be.core.sin(beat)*s.weight*0.095
+    let shift = be.core.cos(beat)*s.weight*(1.0-n)
+    let twist = be.core.sin(beat)*s.weight*0.095*(1.0-n)
     let inhale = be.core.sin(s.breath*be.core.TAU)
     let scale = b.left_leg.reach()
-    // Whoever stands has all but straight legs: hips 3 % lower would bend their knees by 27 degrees. Walking takes them down a little.
-    p.root = be.core.Vec3.new(0.032*shift+0.012*s.support+0.012*inhale*(1.0-s.weight),-0.003-0.02*s.weight-0.41*s.low-0.17*s.prone-0.028*shift*shift,-0.075*s.low).scale(scale)
+    // Whoever stands has all but straight legs: hips 3 % lower would bend their knees by 27 degrees. Walking by rule takes them down a little.
+    let ruled = be.core.Vec3.new(0.032*shift+0.012*s.support+0.012*inhale*(1.0-s.weight),-0.003-0.02*s.weight-0.41*s.low-0.17*s.prone-0.028*shift*shift,-0.075*s.low).scale(scale)
+    p.root = ruled.add(clip.sub(ruled).scale(n))
     add_turn(mut p,b.hips,Z,twist)
     add_turn(mut p,b.spine_2,Z,-1.8*twist)
     add_turn(mut p,b.spine_3,be.ik.UP,-inhale*(0.008+0.035*s.effort))
-    add_turn(mut p,b.hips,be.ik.UP,s.lean.z+0.38*s.low+0.98*s.prone)
+    add_turn(mut p,b.hips,be.ik.UP,s.lean.z*(1.0-0.5*n)+0.38*s.low+0.98*s.prone)
     add_turn(mut p,b.hips,X,-s.lean.x)
     add_turn(mut p,b.neck,be.ik.UP,-0.25*s.low-0.49*s.prone)
-    p.turns[b.left_toe] = be.anim.Quat.IDENTITY
-    p.turns[b.right_toe] = be.anim.Quat.IDENTITY
+    p.turns[b.left_toe] = be.anim.Quat.IDENTITY.slerp(toes[0],n)
+    p.turns[b.right_toe] = be.anim.Quat.IDENTITY.slerp(toes[1],n)
     let fk = b.forward(p)
     let goals = [s.goal(s.left,rest[b.left_leg.end]),s.goal(s.right,rest[b.right_leg.end])]
-    // Lower both hips together until each ankle lies inside its reach sphere.
+    if n > 0.0 {
+        for i in 0..2u64 {
+            let end = if i == 0 { b.left_leg.end } else { b.right_leg.end }
+            let f = if i == 0 { s.left } else { s.right }
+            let at = own.at[end].add(yaw(-s.yaw,f.shift))
+            goals[i].at = goals[i].at.add(at.sub(goals[i].at).scale(n))
+            if goals[i].turn is .Some(t) { goals[i].turn = .Some(t.slerp(own.turns[end],n)) }
+            // The clip's knees point where they did.
+            if n > 0.5 { goals[i].pole = .None }
+        }
+    }
+    // Lower both hips together until each ankle lies inside its reach sphere: hardly at all for a clip, whose legs are as long as they need to be.
     let drop: f32 = 0.0
     for i in 0..2u64 {
         let leg = if i == 0 { b.left_leg } else { b.right_leg }
@@ -42,6 +85,7 @@ pub fn State.pose(s: State, b: be.ik.Body, limits: be.ik.Limits, rest: [be.core.
         let r = leg.reach()-0.001
         drop = be.core.max(drop,d.y-std.f32.sqrt(be.core.max(0.0,r*r-d.x*d.x-d.z*d.z)))
     }
+    drop = be.core.min(drop,be.core.lerp(1.0,0.012,n))
     if drop > 0.0 {
         p.root.y -= drop
         for i in 0..fk.at.len() { fk.at[i].y -= drop }

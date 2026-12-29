@@ -52,3 +52,17 @@ python() {
 }
 python tools/anim/convert.py --check assets/human/gnm_body.npz "$out/ual.beanim" "$work/UAL1_Standard_RM.glb" "$work/2/UAL2_Standard_RM.glb"
 rm -rf "$work"
+
+# Real walks and runs from Carnegie Mellon's motion capture library, in Bruce Hahne's BVH conversion: "free for use in
+# research and commercial projects worldwide" (mocap.cs.cmu.edu). About 5 MB.
+from=https://raw.githubusercontent.com/una-dinosauria/cmu-mocap/master
+mkdir -p "$cache/cmu"
+[ -f "$cache/cmu/READMEFIRST.txt" ] || curl -fsSL -o "$cache/cmu/READMEFIRST.txt" "$from/READMEFIRST.txt"
+if ! grep -q 'CMU places no restrictions on the use of the original dataset' "$cache/cmu/READMEFIRST.txt"; then
+    echo "the terms aren't what they were: stop and look" >&2
+    exit 1
+fi
+for take in $(sed -n 's/^LOOPS = {//;/_Walk_\|_Run_/s/"[ABC]_[A-Za-z]*_[0-9]": "\([0-9_]*\)",*/\1/gp' tools/anim/mocap.py); do
+    [ -f "$cache/cmu/$take.bvh" ] || curl -fsSL --retry 3 -o "$cache/cmu/$take.bvh" "$from/data/0${take%_*}/$take.bvh"
+done
+python tools/anim/mocap.py assets/human/gnm_body.npz "$out/ual.beanim" "$cache/cmu"
