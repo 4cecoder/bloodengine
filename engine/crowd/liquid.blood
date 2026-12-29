@@ -26,7 +26,7 @@ pub fn profile_bottom(v: Vessel) -> f32 { inner(v)[0].1 }
 
 /// How high a full vessel is filled, from the grip, and the beer's head above it.
 pub fn full_level(v: Vessel) -> f32 { match v { .Beer => 0.058, .Soda => 0.066, .Can => 0.058, _ => -0.035 } }
-pub const HEAD: f32 = 0.0185;
+pub const HEAD: f32 = 0.022;
 
 /// The radius inside at a height.
 pub fn bore(v: Vessel, y: f32) -> f32 {
@@ -105,7 +105,8 @@ pub fn rim_low(v: Vessel, u: be.core.Vec3) -> f32 {
 /// How far the vessel is tipped, in radians, when the surface of `ml` millilitres (and the head on a beer) just reaches the rim at the lips: the
 /// most it is tipped, and no more, so that nothing is poured over the rim before.
 pub fn lips_tilt(v: Vessel, ml: f32) -> f32 {
-    let head: f32 = if v == .Beer { HEAD * be.core.clamp(ml / full_ml(v) * 3.0, 0.0, 1.0) } else { 0.0 }
+    // (The head allowed for here is the one the table `lips_fast` was worked out with.)
+    let head: f32 = if v == .Beer { 0.0185 * be.core.clamp(ml / full_ml(v) * 3.0, 0.0, 1.0) } else { 0.0 }
     let r = bore(v, level_for(v, ml))
     let eff = ml + be.core.PI * r * r * head * 1.0e6
     let lo: f32 = 0.0
@@ -227,23 +228,41 @@ pub fn Slosh.step(s: Slosh, dt: f32, ax: f32, az: f32, radius: f32) -> Slosh {
 /// The liquid's body in the vessel's frame, for `ml` millilitres with the world's up at `u` in that frame: the inside outline turned about the axis, every
 /// point above the level plane pressed down onto it (that makes the surface), plus the head of foam as a band on top, `foam` thick. The colours are for
 /// a beer or a cola.
-pub fn liquid_shape(v: Vessel, u: be.core.Vec3, ml: f32, foam: f32) -> VesselShape {
+pub fn liquid_shape(v: Vessel, u: be.core.Vec3, ml: f32, foam: f32) -> VesselShape { liquid_shape_of(v, u, ml, foam, false) }
+
+/// The same with the drink chosen: `juice` is cloudy orange in a cola glass, with no head.
+pub fn liquid_shape_of(v: Vessel, u: be.core.Vec3, ml: f32, foam: f32, juice: bool) -> VesselShape {
     let out = VesselShape { points: [], normals: [], indices: [], runs: [] }
     let d = plane_offset(v, u, ml)
-    let rows: Vec<(f32, f32)> = [(0.0, profile_top(v)), (bore(v, profile_top(v)), profile_top(v))]
+    let top = profile_top(v)
+    let rt = bore(v, top)
+    let rows: Vec<(f32, f32)> = [(0.0, top), (rt, top)]
     let p = inner(v)
     let i = p.len() - 1
     while i > 0 { i -= 1; rows.push((p[i].0, p[i].1)); }
-    let colour = if v == .Beer { be.render.Material.srgb(0.98, 0.72, 0.14, 0.1, 0.0) } else { be.render.Material.srgb(0.30, 0.10, 0.05, 0.1, 0.0) }
-    liquid_add(v, mut out, rows, u, d, -1.0e3, 0.0, colour)
+    let colour = if juice { be.render.Material.srgb(0.97, 0.55, 0.08, 0.55, 0.0) } else if v == .Beer { be.render.Material.srgb(0.98, 0.72, 0.14, 0.1, 0.0) } else { be.render.Material.srgb(0.30, 0.10, 0.05, 0.1, 0.0) }
+    liquid_add(v, mut out, rows, u, d, -1.0e3, 0.0, 0.0, colour)
     if foam > 0.0005 {
-        let d2 = plane_offset(v, u, ml + be.core.PI * bore(v, level_for(v, ml)) * bore(v, level_for(v, ml)) * foam * 1.0e6)
-        liquid_add(v, mut out, rows, u, d2, d, 0.004, be.render.Material.srgb(0.97, 0.94, 0.84, 0.9, 0.0))
+        let r0 = bore(v, level_for(v, ml))
+        let d2 = plane_offset(v, u, ml + be.core.PI * r0 * r0 * foam * 1.0e6)
+        // Where the head passes into the beer, 3 mm of it is half beer: a band a hair outside the body, from under the plane up to it.
+        let inside: Vec<(f32, f32)> = []
+        inside.push((rt * 1.004, top))
+        inside.push((1.004 * rows[rows.len() - 2].0, profile_bottom(v)))
+        liquid_add(v, mut out, inside, u, d, d - 0.003, 0.0, 0.0, be.render.Material.srgb(0.95, 0.82, 0.5, 0.5, 0.0))
+        // The head: a thin one is a ring at the wall with the middle open; any is uneven on top by a millimetre or two and climbs the wall a little.
+        let foam_rows: Vec<(f32, f32)> = []
+        if foam < 0.006 { foam_rows.push((0.55 * rt, top)) } else { for k in 0..4u64 { foam_rows.push((rt * k.to_f32() / 4.0, top)) } }
+        foam_rows.push((rt, top))
+        let mid = 0.5 * (top + profile_bottom(v))
+        for k in 2..rows.len() { if rows[k].0 > 0.0 { foam_rows.push(rows[k]); if rows[k].1 < mid { break } } }
+        let bump: f32 = 0.0012 + 0.0004 * be.core.min(foam / 0.01, 1.0)
+        liquid_add(v, mut out, foam_rows, u, d2, d, 0.004 * be.core.min(foam / 0.012, 1.0), bump, be.render.Material.srgb(0.93, 0.90, 0.82, 0.92, 0.0))
     }
     out
 }
 
-priv fn liquid_add(v: Vessel, mut out: VesselShape, rows: [(f32, f32)], u: be.core.Vec3, d: f32, floor_d: f32, dome: f32, material: be.render.Material) {
+priv fn liquid_add(v: Vessel, mut out: VesselShape, rows: [(f32, f32)], u: be.core.Vec3, d: f32, floor_d: f32, dome: f32, bump: f32, material: be.render.Material) {
     let (ps, ns, ix) = lathe(rows, 20)
     let first = out.indices.len().to_u32()
     let base = out.points.len().to_u32()
@@ -261,7 +280,7 @@ priv fn liquid_add(v: Vessel, mut out: VesselShape, rows: [(f32, f32)], u: be.co
                 // A foam head domes a little in the middle.
                 let r = std.f32.sqrt(q.x * q.x + q.z * q.z)
                 let wall = be.core.max(bore(v, q.y), 0.01)
-                if r < wall { q = q.add(u.scale(dome * (1.0 - (r / wall) * (r / wall)))) }
+                if r < wall { q = q.add(u.scale(dome * (1.0 - (r / wall) * (r / wall)) + bump * be.core.sin(q.x * 1300.0 + q.z * 410.0) * be.core.sin(q.z * 1100.0 - q.x * 370.0))) }
             }
         } else if s < floor_d {
             if u.y > 0.05 { q.y = be.core.clamp((floor_d - u.x * q.x - u.z * q.z) / u.y, lo, hi) } else { q = q.add(u.scale(floor_d - s)) }
@@ -291,25 +310,35 @@ pub const FILLS: u64 = 10
 pub const TILTS: u64 = 12
 pub const TILT_STEP: f32 = 0.125
 
-/// Which of a vessel's liquid meshes shows `ml` millilitres at world-up `tilt` radians off the vessel's axis.
-pub fn liquid_index(v: Vessel, ml: f32, tilt: f32) -> u64 {
+/// The thickness of a head of foam, as steps: none, a ring, a thin head and a full one (`foam` in metres, `ml` what is left).
+pub fn foam_step(v: Vessel, foam: f32, ml: f32) -> u64 {
+    if v != .Beer || ml < 0.08 * full_ml(v) { return 0 }
+    let share = foam / HEAD
+    if share > 0.66 { 3 } else if share > 0.33 { 2 } else if share > 0.04 { 1 } else { 0 }
+}
+
+/// Which of the liquid meshes shows `ml` millilitres at world-up `tilt` radians off the vessel's axis: beer in four steps of foam, then cola, then juice.
+pub fn liquid_index(v: Vessel, ml: f32, tilt: f32, foam: u64, juice: bool) -> u64 {
     let f = (be.core.clamp(ml / full_ml(v), 0.0, 1.0) * FILLS.to_f32() - 0.5).round()
     let fill = be.core.clamp(f, 0.0, FILLS.to_f32() - 1.0).to_u64()
     let tl = be.core.clamp((tilt / TILT_STEP).round(), 0.0, TILTS.to_f32() - 1.0).to_u64()
-    ((if v == .Beer { 0 } else { 1 }) * FILLS + fill) * TILTS + tl
+    let block: u64 = if juice { 5 } else if v == .Beer { foam } else { 4 }
+    (block * FILLS + fill) * TILTS + tl
 }
 
-/// All the liquid meshes: beer then cola, each by fill and tilt. The head on a beer is a share of what is left, so it shrinks as the glass empties.
+/// All the liquid meshes in the order `liquid_index` says, then the straw.
 pub fn liquid_meshes() -> Vec<be.render.Mesh> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let out: Vec<be.render.Mesh> = []
-    for v in [Vessel.Beer, Vessel.Soda] {
+    for block in 0..6u64 {
+        let v = if block <= 3 { Vessel.Beer } else { Vessel.Soda }
         for f in 0..FILLS {
             let share = (f.to_f32() + 1.0) / FILLS.to_f32()
             let ml = full_ml(v) * share * 0.97
             for t in 0..TILTS {
                 let a = TILT_STEP * t.to_f32()
                 let u = be.core.Vec3.new(be.core.sin(a), be.core.cos(a), 0.0)
-                let sh = liquid_shape(v, u, ml, if v == .Beer { HEAD * be.core.min(share * 1.4, 1.0) } else { 0.0 })
+                let thick: f32 = if block == 3 { HEAD } else if block == 2 { 0.5 * HEAD } else if block == 1 { 0.13 * HEAD } else { 0.0 }
+                let sh = liquid_shape_of(v, u, ml, thick, block == 5)
                 let parts: Vec<be.render.Part> = []
                 for (first, count, material) in sh.runs { parts.push(be.render.Part { first, count, material }) }
                 out.push(be.render.Mesh.new(sh.points, sh.normals, sh.indices, parts, false)?)
@@ -326,7 +355,7 @@ pub fn liquid_meshes() -> Vec<be.render.Mesh> needs { be.gfx.Gpu } fails { be.gf
 }
 
 /// Where the straw's mesh is among the liquid meshes.
-pub const STRAW_AT: u64 = 2 * 10 * 12
+pub const STRAW_AT: u64 = 6 * 10 * 12
 
 /// For a vessel turned by `tipped` (the turn that takes its own up to where it points): how far its axis is off true up, and the turn to give the liquid
 /// mesh so that the mesh's slope (made tilting towards +x) faces true up.
