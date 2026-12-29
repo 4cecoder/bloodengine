@@ -36,6 +36,9 @@ struct Frame {
     float4 still;       // steady pictures: how far the grain has moved on, whether a pixel is one sample, and the jitter of the view
     float4 lamp_n;      // how many lamps, and how bright they burn outdoors
     float4 lamps[18];   // three each: place and strength; its room's low corner and how much it counts; the high corner and whether it shines down, or below 0 that the box is open above and below
+    float4 cloud_at;    // where the first place of the clouds' shade is (x, z), one over the gap between places, how much it counts
+    float4 cloud_up;    // how high the clouds are
+    float4 cloud[36];   // how full of cloud the sky is at 12 by 12 places
 };
 
 // Where a place shows. It is taken from the eye before anything else: kilometres from the middle of the map the matrix's own large
@@ -271,7 +274,33 @@ constexpr sampler cmp(filter::linear, address::clamp_to_edge, compare_func::less
 // Points spread evenly over a disc (Vogel's spiral): each is the one before turned by the golden angle, further out.
 float2 golden(float2 d) { return float2(d.x * -0.7373688 - d.y * 0.6754903, d.x * 0.6754903 + d.y * -0.7373688); }
 
+float cloud_hash(float2 p) { float3 q = fract(float3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+float cloud_noise(float2 p) {
+    float2 i = floor(p), t = fract(p); t = t * t * (3.0 - 2.0 * t);
+    return mix(mix(cloud_hash(i), cloud_hash(i + float2(1, 0)), t.x), mix(cloud_hash(i + float2(0, 1)), cloud_hash(i + 1.0), t.x), t.y);
+}
+
+// How much of the sun gets past the clouds to a place: the same clouds as in the sky, followed up along the sunlight.
+float cloud_shade(float3 world, constant Frame& f) {
+    if (f.cloud_at.w <= 0.0) return 1.0;
+    float2 over = world.xz + f.sun_dir.xz * ((f.cloud_up.x - world.y) / max(f.sun_dir.y, 0.05));
+    float2 g = (over - f.cloud_at.xy) * f.cloud_at.z;
+    float rim = min(min(g.x, g.y), min(11.0 - g.x, 11.0 - g.y));
+    float2 q = clamp(g, 0.0, 10.999), i = floor(q), t = q - i;
+    int k = int(i.y) * 12 + int(i.x);
+    #define CLOUD(n) f.cloud[(n) >> 2][(n) & 3]
+    float full = mix(mix(CLOUD(k), CLOUD(k + 1), t.x), mix(CLOUD(k + 12), CLOUD(k + 13), t.x), t.y);
+    #undef CLOUD
+    // Torn edges, a few hundred metres and a few tens.
+    if (full > 0.05 && full < 0.8) full += (cloud_noise(over / 210.0) - 0.5) * 0.30 + (cloud_noise(over / 60.0) - 0.5) * 0.12;
+    return 1.0 - f.cloud_at.w * smoothstep(0.26, 0.48, full) * saturate(rim);
+}
+
+float mapped_shadow(float3 world, float3 n, float ndl, depth2d<float> map, constant Frame& f, float2 frag);
 float shadow_term(float3 world, float3 n, float ndl, depth2d<float> map, constant Frame& f, float2 frag) {
+    return cloud_shade(world, f) * mapped_shadow(world, n, ndl, map, f, frag);
+}
+float mapped_shadow(float3 world, float3 n, float ndl, depth2d<float> map, constant Frame& f, float2 frag) {
     float texel = f.params.y;
     float3 p = world + n * (texel * (1.5 + 3.0 * (1.0 - ndl)));
     float4 lp = f.light_view_proj * float4(p, 1.0);

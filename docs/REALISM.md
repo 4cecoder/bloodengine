@@ -10,7 +10,7 @@ What's left is mostly **light, air, lens and variety**.
 
 | # | Suggestion | Now | Why it matters |
 |---|---|---|---|
-| 1 | Shadows of clouds moving over the land | Missing (`SKY.md`) | An evenly lit city reads as a model. Broad patches of sun and shade give it size. |
+| 1 | Shadows of clouds moving over the land | Done: `Air.shade`, `cloud_shade`. The sea and the haze don't use it yet | An evenly lit city reads as a model. Broad patches of sun and shade give it size. |
 | 2 | Glare round lamps, sun glints and bright windows | Done: `fs_bright`, `fs_halo`, `glared`, from the finished picture with its curve undone | Real lenses and eyes scatter light. Without it, bright things look like white paint. |
 | 3 | Exposure that adapts, and white balance | Manual; metering is only proposed (`LIGHTING.md`) | Walking from a corridor into sun should overwhelm for a moment. The 17:00 room is noted as too amber. |
 | 4 | Lost relief turned into roughness | Relief fades out with distance; no replacement found | Far roads, walls and leaves go too smooth, then shine or sparkle. |

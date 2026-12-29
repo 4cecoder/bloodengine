@@ -120,6 +120,9 @@ pub struct Renderer {
     /// The picture of hair locks that hair cards are drawn from; until `give_hair_atlas`, a flat one.
     priv hair_atlas: be.gfx.Texture
     priv heaven: Heaven
+    /// The clouds' noise, and their shade over the land for this picture (see `Air.shade`).
+    priv noise: Vec<u8>
+    priv shade: Vec<f32>
     priv clouds: Overhead = Overhead {}
 }
 
@@ -512,6 +515,7 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
         shadow_posed: be.gfx.Gpu.pipeline(shadow_posed)?, lit_posed: be.gfx.Gpu.pipeline(lit_posed)?
         eye_posed: be.gfx.Gpu.pipeline(eye_posed)?, skin_posed: be.gfx.Gpu.pipeline(skin_posed)?, hair: be.gfx.Gpu.pipeline(hair)?
         heaven: heaven()?
+        noise: grain_tile(), shade: []
     }
     r.fit(width, height)?
     r
@@ -577,7 +581,7 @@ priv fn halton(index: u64, base: u64) -> f32 {
     out
 }
 
-priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, height: u32, prev_vp: be.core.Float4x4, clouds: Overhead, mirrors: Mirrors, still: Still) -> Vec<f32> {
+priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, height: u32, prev_vp: be.core.Float4x4, clouds: Overhead, mirrors: Mirrors, still: Still, shade: [f32]) -> Vec<f32> {
     let lens = camera.projection(aspect)
     // Clip x and y move by so much of w, which is minus z.
     lens.c2.x -= still.x
@@ -643,6 +647,8 @@ priv fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, h
         push_vec4(mut out, l.low, l.share)
         push_vec4(mut out, l.high, if l.open { -1.0 } else if l.down { 1.0 } else { 0.0 })
     }
+    if shade.is_empty() { for _ in 0..8 + SHADE_SIDE * SHADE_SIDE { out.push(0.0) } }
+    for v in shade { out.push(v) }
     out
 }
 
@@ -730,7 +736,7 @@ priv fn Renderer.measure(mut r: Renderer, consts: [f32], eye: be.core.Vec3) need
 
 /// What a picture would draw, the most triangles first: how many, which object, and how far its nearest side is.
 pub fn Renderer.weigh(r: Renderer, scene: Scene, camera: Camera) -> Vec<(u64, u64, f32)> {
-    let consts = frame_constants(scene, camera, r.width.to_f32() / std.num.max(r.height, 1).to_f32(), r.width, r.height, r.last_vp, r.clouds, Mirrors { on: false, past: false, cube: false }, Still {})
+    let consts = frame_constants(scene, camera, r.width.to_f32() / std.num.max(r.height, 1).to_f32(), r.width, r.height, r.last_vp, r.clouds, Mirrors { on: false, past: false, cube: false }, Still {}, r.shade)
     let out: Vec<(u64, u64, f32)> = []
     let seen = r.sift(scene, consts, camera, r.width.to_f32() / std.num.max(r.height, 1).to_f32())
     for i in 0..scene.objects.len() {
@@ -817,10 +823,12 @@ pub fn Renderer.frame(mut r: Renderer, scene: Scene, camera: Camera) needs { be.
     // to read, and make the whole environment cube.
     let cut = r.frames == 0 || at.sub(r.last_at).length() > 2.0 || dir.dot(r.last_dir) < 0.9
     let twice = cut && scene.reflections
+    r.shade.clear()
     if scene.air is .Some(a) {
         let eye = at.add(be.core.Vec3.new(0.0, scene.altitude, 0.0))
         r.heaven.draw(a, eye)?
         r.clouds = r.heaven.overhead(a, eye)
+        if scene.within is .None { r.shade = a.shade(r.noise, scene.sun.toward, eye, scene.altitude) }
     }
     if twice { r.draw(scene, camera, true, false, false)? }
     r.draw(scene, camera, cut, !cut || twice, true)?
@@ -962,7 +970,7 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
         nudge = (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
         still = Still { on: true, x: 2.0 * nudge.0 / r.width.to_f32(), y: -2.0 * nudge.1 / r.height.to_f32(), grain: (r.drawn % 64).to_f32() * 5.588238 }
     }
-    let consts = frame_constants(scene, camera, aspect, r.width, r.height, r.last_vp, r.clouds, mirrors, still)
+    let consts = frame_constants(scene, camera, aspect, r.width, r.height, r.last_vp, r.clouds, mirrors, still, r.shade)
     let writing = if r.cur == 0 { r.hist_a } else { r.hist_b }
     let from_ = viewer(camera)
     let shut = scene.within is .Some(_)
