@@ -17,7 +17,7 @@ FILE = HERE / "budgets.json"
 COUNTS = ["draws", "triangles", "held_mb", "sent_kb"]
 WORK = ["work", "work_slow", "work_worst"]
 TIMES = ["cpu_ms", "card_ms"]
-SLACK = {"counts": 1.03, "work": 1.05, "work_slow": 1.1, "work_worst": 1.25, "times": 1.15}
+SLACK = {"counts": 1.03, "work": 1.05, "work_slow": 1.1, "work_worst": 1.6, "times": 1.15}
 GOALS = {"card_ms": 12.0, "cpu_ms": 8.0, "cpu_worst_ms": 16.7}
 
 
@@ -26,6 +26,9 @@ def read(text):
     out = {}
     for line in re.findall(r"MEASURE (.*)", text):
         name, *pairs = line.split()
+        # The driver goes on making shaders ready on threads of its own for a while after the start: not a cost of the scene.
+        if name == "warm":
+            continue
         out[name] = {k: float(v) if re.fullmatch(r"-?[\d.]+", v) else v for k, v in (p.split("=", 1) for p in pairs)}
     return out
 

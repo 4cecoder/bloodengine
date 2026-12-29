@@ -39,6 +39,15 @@ struct Passersby {
     tick: u64 = 0
     /// Nobody's been put anywhere yet, so the first may start nearby.
     fresh: bool = true
+    /// If over 0, the first people are put this near the player: a crowd to try the steering on.
+    crowd: f32 = 0.0
+    /// The steering of all of them: a body each, the player's, and what else stands in the way.
+    world: be.steer.World = be.steer.World {}
+    /// Round each person: the edges of the paving, and the trees and posts.
+    edges: Vec<Vec<be.steer.Wall>> = []
+    posts: Vec<Vec<Stump>> = []
+    /// Where the player was the step before.
+    seen: be.core.Vec3 = be.core.Vec3.ZERO
 }
 
 /// How many are out at an hour of the day.
@@ -79,54 +88,116 @@ priv fn steer(l: Landscape, at: be.core.Vec3, heading: f32, things: [be.place.Bl
     .None
 }
 
+/// Trees, posts and the like that stand in people's way, as round things: where, and how wide.
+@derive(Copy)
+struct Stump { x: f32, z: f32, r: f32 }
+
 fn Passersby.step(mut s: Passersby, l: Landscape, player: Player, hour: u64, dt: f32) {
-    while s.people.len() < STROLLERS { s.people.push(Stroller {}); s.stems.push(Stems {}) }
+    while s.people.len() < STROLLERS {
+        s.people.push(Stroller {})
+        s.stems.push(Stems {})
+        s.edges.push([])
+        s.posts.push([])
+    }
+    // The steering world: one body for each place, then the player's, then (set up again every step) whatever stands about.
+    if s.world.agents.len() < STROLLERS + 1 {
+        s.world = be.steer.World {}
+        for _ in 0..STROLLERS {
+            let gone = be.steer.Agent.at(-100000.0, -100000.0, 0.0)
+            gone.cheap = true
+            gone.done = true
+            let _ = s.world.add(gone)
+        }
+        let me = be.steer.Agent.at(0.0, 0.0, 0.0)
+        me.kind = .Fixed
+        me.radius = 0.25
+        let _ = s.world.add(me)
+    }
     s.tick += 1
     let here = player.body.at
     let most = abroad(hour)
     // One empty place is filled a step; at the start, all of them.
     for _ in 0..(if s.fresh { STROLLERS * 40 } else { 1 }) { s.arrive(l, player, most) }
     s.fresh = false
-    let others: Vec<be.core.Vec3> = []
+    // The player, as someone who may stop dead: the way they went since the last step.
+    let moved = here.sub(s.seen)
+    let first = s.tick == 1
+    s.seen = here
+    s.world.agents[STROLLERS] = be.steer.Agent { kind: .Fixed, radius: 0.25, x: here.x, z: here.z, heading: if moved.lengthsq() > 0.000001 { be.core.atan2(moved.x, moved.z) } else { s.world.agents[STROLLERS].heading }, speed: if first || player.fly || dt <= 0.0 { 0.0 } else { be.core.min(moved.length() / dt, 12.0) } }
+    if player.fly { s.world.agents[STROLLERS].x = -100000.0; s.world.agents[STROLLERS].z = -100000.0 }
     for i in 0..STROLLERS {
         let w = s.people[i]
         if !w.on { continue }
         let off = w.at.sub(here)
-        if off.x * off.x + off.z * off.z > STROLL_GONE * STROLL_GONE { s.people[i] = Stroller {}; continue }
+        if off.x * off.x + off.z * off.z > STROLL_GONE * STROLL_GONE { s.leave(i); continue }
         // Where to is thought about ten times a second, by a tenth of them at a time.
         if (s.tick + i) % 6 == 0 {
-            others = []
-            for j in 0..STROLLERS {
-                if j == i || !s.people[j].on || j == w.with || s.people[j].with == i { continue }
-                if s.people[j].at.sub(w.at).lengthsq() < 9.0 { others.push(s.people[j].at) }
-            }
-            if !player.fly && off.lengthsq() < 9.0 { others.push(here) }
             let things: Vec<be.place.Block> = []
             s.stems[i].nearby(l, w.at, 3.0, mut things)
-            let want = w.aim
+            s.posts[i] = []
+            for b in things { if b.size.y > 0.3 && b.at.y < w.at.y + 1.7 && b.at.y + b.size.y > w.at.y + 0.25 { s.posts[i].push(Stump { x: b.at.x, z: b.at.z, r: be.core.min(0.5 * be.core.max(b.size.x, b.size.z), 1.2) }) } }
+            // The kerbs and edges of what is paved for feet: a short wall wherever a step to the side would leave it.
+            s.edges[i] = []
+            for k in 0..12u64 {
+                let d = way(0.5236 * k.to_f32())
+                let q = w.at.add(d.scale(0.55))
+                if !l.pavement(q.x, q.z) { s.edges[i].push(be.steer.Wall { ax: q.x - d.z * 0.4, az: q.z + d.x * 0.4, bx: q.x + d.z * 0.4, bz: q.z - d.x * 0.4 }) }
+            }
             let beside = w.with != NONE && s.people[w.with].on
-            if beside {
-                // At their friend's side, or behind where the pavement is narrow.
-                let f = s.people[w.with]
-                let d = way(f.heading)
-                let spot = f.at.add(be.core.Vec3.new(-d.z, 0.0, d.x).scale(0.68)).add(d.scale(0.1))
-                // Once behind, they stay there until there's room to spare, or they'd be in two minds at every narrow place.
-                let room: f32 = if w.tail { 1.15 } else { 0.75 }
-                let ahead = f.at.add(d.scale(1.2))
-                w.tail = !l.pavement(f.at.x - d.z * room, f.at.z + d.x * room) || !l.pavement(ahead.x - d.z * room, ahead.z + d.x * room)
-                if w.tail { spot = f.at.sub(d.scale(0.95)) }
-                let to = spot.add(d.scale(3.0)).sub(w.at)
-                want = be.core.atan2(to.x, to.z)
-                let behind = spot.sub(w.at).dot(d)
-                w.pace = be.core.clamp(f.speed + behind * 0.8, 0.0, 2.2)
-                if f.rest > 0.0 && spot.sub(w.at).length() < 0.5 { w.pace = 0.0; want = f.heading + 1.2 }
-            } else if w.rest <= 0.0 && s.dice.next_float() < 0.001 { w.rest = 4.0 + 12.0 * s.dice.next_float() }
+            // They stand about with a friend who stands about.
+            if beside && s.people[w.with].rest > 0.0 { w.rest = be.core.max(w.rest, 0.4) }
+            if !beside && w.rest <= 0.0 && s.dice.next_float() < 0.001 { w.rest = 4.0 + 12.0 * s.dice.next_float() }
             // Whoever already goes nearly that way, and can, keeps to it: nobody weighs every step anew.
-            if be.core.abs(between_turns(w.aim, want)) < (if beside { 0.12 } else { 0.05 }) && free(l, w.at, w.aim, 2.4, things, others) {}
-            else if steer(l, w.at, want, things, others) is .Some(a) { w.aim = a } else if !beside { w.rest = be.core.max(w.rest, 0.8); w.aim = w.heading + 3.0 }
+            if free(l, w.at, w.aim, 2.4, things, []) {}
+            else if steer(l, w.at, w.aim, things, []) is .Some(a) { w.aim = a } else if !beside { w.rest = be.core.max(w.rest, 0.8); w.aim = w.heading + 3.0 }
+            // Held up for long, some give it up and go the other way, which frees the narrow place for the rest.
+            if s.world.agents[i].wait > 3.0 && !beside && (i + s.tick / 60) % 3 == 0 {
+                w.aim = steer(l, w.at, w.aim + 2.6, things, []) ?? (w.aim + 3.0)
+                s.world.agents[i].wait = 0.0
+            }
+            let g = way(w.aim)
+            let ag = s.world.agents[i]
+            ag.goal_x = w.at.x + g.x * 10.0
+            ag.goal_z = w.at.z + g.z * 10.0
+            ag.pace = w.pace
+            ag.arrive = false
+            if w.rest > 0.0 && !beside { ag.pace = 0.0; ag.goal_x = w.at.x; ag.goal_z = w.at.z; ag.arrive = true }
+            ag.follow = if beside { w.with } else { be.steer.NONE }
+            ag.side = 0.7
+            ag.bias = 0.02 + 0.03 * (i % 5).to_f32() / 4.0
+            s.world.agents[i] = ag
+            s.people[i] = w
         }
+    }
+    // What stands about, and the paved edges of each, are the steering world's obstacles for this step.
+    s.world.walls = []
+    while s.world.agents.len() > STROLLERS + 1 { let _ = s.world.agents.pop() ?? be.steer.Agent.at(0.0, 0.0, 0.0) }
+    let kept: Vec<Stump> = []
+    for i in 0..STROLLERS {
+        if !s.people[i].on { continue }
+        for e in s.edges[i] { s.world.walls.push(e) }
+        for p in s.posts[i] {
+            let dup = for q in kept { if be.core.abs(q.x - p.x) < 0.05 && be.core.abs(q.z - p.z) < 0.05 { break true } } else { false }
+            if !dup && kept.len() < 60 { kept.push(p) }
+        }
+    }
+    for p in kept {
+        let post = be.steer.Agent.at(p.x, p.z, 0.0)
+        post.kind = .Fixed
+        post.radius = p.r
+        let _ = s.world.add(post)
+    }
+    for i in 0..STROLLERS { if s.people[i].on { s.world.agents[i].cheap = false } }
+    let before: Vec<be.core.Vec3> = []
+    for i in 0..STROLLERS { before.push(s.people[i].at) }
+    s.world.step(dt)
+    for i in 0..STROLLERS {
+        let w = s.people[i]
+        if !w.on { continue }
+        let ag = s.world.agents[i]
         let about: Vec<be.life.Sight> = []
         let face = be.core.Vec3.new(0.0, 1.6, 0.0)
+        let off = w.at.sub(here)
         if !player.fly && off.lengthsq() < 100.0 {
             // Whether the player looks at them: within a few degrees of the middle of the view.
             let to = off.scale(1.0 / be.core.max(off.length(), 0.01))
@@ -137,39 +208,38 @@ fn Passersby.step(mut s: Passersby, l: Landscape, player: Player, hour: u64, dt:
             if j != i && o.on && o.at.sub(w.at).lengthsq() < 100.0 { about.push(be.life.Sight { at: o.at.add(face), eyes: true, back: if o.look is .Some(q) { q.sub(w.at.add(face)).lengthsq() < 0.05 } else { false } }) }
         }
         w.look = w.mind.step(dt, w.at.add(face), w.heading, about)
-        let turn = between_turns(w.heading, w.aim)
-        // Into a turn and out of it gently.
-        w.heading += be.core.clamp(turn * be.core.min(5.0 * dt, 1.0), -2.8 * dt, 2.8 * dt)
         w.rest = be.core.max(w.rest - dt, 0.0)
-        // Nobody walks at full pace into a turn.
-        let goal = if w.rest > 0.0 { 0.0 } else { w.pace * be.core.clamp(1.3 - be.core.abs(turn), 0.1, 1.0) }
-        w.speed += be.core.clamp(goal - w.speed, -2.5 * dt, 2.0 * dt)
-        let step = way(w.heading).scale(w.speed * dt)
-        // Nobody walks into anybody: whoever is that close is passed at the shoulder, on the right as people do.
-        for j in 0..STROLLERS {
-            // Whoever leads goes on: it's the friend who makes room, or the two would wait for each other for ever.
-            if j == i || !s.people[j].on || s.people[j].with == i { continue }
-            let gap = w.at.add(step).sub(s.people[j].at)
-            gap.y = 0.0
-            if gap.lengthsq() > ELBOWS * ELBOWS { continue }
-            let from = gap.scale(1.0 / be.core.max(gap.length(), 0.01))
-            let into = step.dot(from)
-            if into >= 0.0 { continue }
-            let past = step.sub(from.scale(into))
-            let right = be.core.Vec3.new(from.z, 0.0, -from.x)
-            step = if past.length() > 0.35 * w.speed * dt { past } else { right.scale(0.5 * w.speed * dt) }
+        // Off the paving is not allowed, whatever the steering wanted: along the edge if one way is paved, else where they were.
+        let ok = l.pavement(ag.x, ag.z)
+        let slide_x = !ok && l.pavement(ag.x, before[i].z)
+        let slide_z = !ok && !slide_x && l.pavement(before[i].x, ag.z)
+        if ok || slide_x || slide_z {
+            let px = if slide_z { before[i].x } else { ag.x }
+            let pz = if slide_x { before[i].z } else { ag.z }
+            s.world.agents[i].x = px
+            s.world.agents[i].z = pz
+            w.at = be.core.Vec3.new(px, l.footing(px, pz, w.at.y), pz)
+            w.heading = ag.heading
+            w.speed = ag.speed
+        } else {
+            s.world.agents[i].x = before[i].x
+            s.world.agents[i].z = before[i].z
+            s.world.agents[i].speed = 0.0
+            s.world.agents[i].acc = 0.0
+            w.speed = 0.0
+            w.aim = w.heading + 3.0
         }
-        let next = w.at.add(step)
-        let clear = true
-        for j in 0..STROLLERS {
-            if j == i || !s.people[j].on || s.people[j].with == i { continue }
-            let gap = next.sub(s.people[j].at)
-            gap.y = 0.0
-            if gap.lengthsq() < (ELBOWS - 0.08) * (ELBOWS - 0.08) && gap.dot(step) < 0.0 { clear = false; break }
-        }
-        if clear && l.pavement(next.x, next.z) { w.at = be.core.Vec3.new(next.x, l.footing(next.x, next.z, w.at.y), next.z) } else { w.speed = be.core.max(w.speed - 6.0 * dt, 0.0) }
         s.people[i] = w
     }
+}
+
+/// Takes someone off the street: they are far, and nobody sees them go.
+priv fn Passersby.leave(mut s: Passersby, i: u64) {
+    s.people[i] = Stroller {}
+    let gone = be.steer.Agent.at(-100000.0, -100000.0, 0.0)
+    gone.cheap = true
+    gone.done = true
+    s.world.agents[i] = gone
 }
 
 /// The turn from `a` to `b`, the short way round.
@@ -183,7 +253,7 @@ priv fn Passersby.arrive(mut s: Passersby, l: Landscape, player: Player, most: u
     let slot: u64 = for i in 0..most { if !s.people[i].on { break i } } else { return }
     let here = player.body.at
     let a = s.dice.next_float() * be.core.TAU
-    let r = if s.fresh { 5.0 + 85.0 * s.dice.next_float() } else { STROLL_NEAR + (STROLL_FAR - STROLL_NEAR) * s.dice.next_float() }
+    let r = if s.fresh && s.crowd > 0.0 { 3.0 + s.crowd * s.dice.next_float() } else if s.fresh { 5.0 + 85.0 * s.dice.next_float() } else { STROLL_NEAR + (STROLL_FAR - STROLL_NEAR) * s.dice.next_float() }
     let at = here.add(way(a).scale(r))
     if !l.pavement(at.x, at.z) { return }
     let ahead = -be.core.sin(player.yaw) * way(a).x - be.core.cos(player.yaw) * way(a).z
@@ -196,6 +266,7 @@ priv fn Passersby.arrive(mut s: Passersby, l: Landscape, player: Player, most: u
     // One in three has somebody along.
     if slot % 3 == 2 && s.people[slot - 1].on && s.people[slot - 1].with == NONE && s.people[slot - 1].pace < 2.0 {
         let f = s.people[slot - 1]
+        w.pace = f.pace
         let spot = f.at.sub(way(f.heading).scale(0.9))
         let seen = -be.core.sin(player.yaw) * (spot.x - here.x) - be.core.cos(player.yaw) * (spot.z - here.z) > 0.0
         if l.pavement(spot.x, spot.z) && (s.fresh || !seen || spot.sub(here).length() > 70.0) {
@@ -206,6 +277,14 @@ priv fn Passersby.arrive(mut s: Passersby, l: Landscape, player: Player, most: u
         }
     }
     s.people[slot] = w
+    let ag = be.steer.Agent.at(w.at.x, w.at.z, w.heading)
+    ag.speed = w.speed
+    ag.pace = w.pace
+    ag.pace_now = w.pace
+    ag.goal_x = w.at.x + way(w.aim).x * 10.0
+    ag.goal_z = w.at.z + way(w.aim).z * 10.0
+    ag.arrive = false
+    s.world.agents[slot] = ag
 }
 
 fn Passersby.bodies(s: Passersby, at: be.core.Vec3, mut more: Vec<be.place.Block>) {

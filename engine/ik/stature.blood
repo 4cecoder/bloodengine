@@ -1,0 +1,102 @@
+/// Bearing: how upright people hold themselves. The clip for standing was drawn as a fighter waiting for the bell: one foot 39 cm before the other, knees bent, hips
+/// back, shoulders rolled 5 cm forward. On an ordinary person that is a stoop with the belly out.
+namespace be.ik
+
+/// How much of a clip's own mean bend of the back, neck and collarbones is kept, standing and walking. The body at rest stands straight.
+priv const STOOP: f32 = 0.12
+priv const STOOP_WALKING: f32 = 0.4
+/// How much of the standing clip's own movement is kept.
+priv const STILL: f32 = 0.2
+/// How far in front of the ankles the hips stand, and how straight the legs are, as a share of their length: 7 degrees of bend at the knee.
+/// Standing at ease, the line of the body's weight falls 4 to 6 cm in front of the ankle and close by the hip.
+priv const OVER_ANKLES: f32 = 0.045
+priv const STRAIGHT: f32 = 0.9981
+/// Ankles are this far apart and this far one before the other, and toes turned out by this many radians each: people told to stand as they like put
+/// their heels 17 cm apart and their feet 14 degrees from each other (McIlroy and Maki 1997).
+priv const APART: f32 = 0.18
+priv const STAGGER: f32 = 0.03
+priv const TOES_OUT: f32 = 0.122
+
+/// Corrects the clip people stand with, and those they walk with, once, before anyone uses them. `m` is the body the clips are for.
+pub fn hold_upright(mut lib: be.anim.Library, m: be.human.Model, standing: str, walking: [str]) fails { NoJoint } {
+    let shape = m.shape([])
+    let b = Body.new(m, shape)?
+    let legs = lib.leg_ratio(m, shape)
+    if lib.clip(standing) is .Some(k) {
+        let poses = b.upright(lib, k, STOOP, true)
+        b.on_straight_legs(mut poses, legs)
+        lib.reshape(k, poses)
+    }
+    for name in walking {
+        if lib.clip(name) is .Some(k) { lib.reshape(k, b.upright(lib, k, STOOP_WALKING, false)) }
+    }
+}
+
+/// The clip's frames with the mean bend of back, neck and collarbones brought down to `keep` of what it was. What moves in them goes on moving, and the
+/// arms hang as they did.
+priv fn Body.upright(b: Body, lib: be.anim.Library, clip: u64, keep: f32, hips: bool) -> Vec<be.anim.Pose> {
+    let n = lib.frames(clip)
+    let poses: Vec<be.anim.Pose> = []
+    for i in 0..n { poses.push(lib.frame(clip, i)) }
+    let joints: Vec<u64> = [b.spine_1, b.spine_2, b.spine_3, b.neck, b.head, b.left_shoulder, b.right_shoulder]
+    if hips { joints.push(b.hips) }
+    // Standing, the clip bobs like a boxer: breathing and shifts of weight come from `be.life`, so little of that is kept.
+    let lively: f32 = if hips { STILL } else { 1.0 }
+    let means: Vec<be.anim.Quat> = []
+    let fixes: Vec<be.anim.Quat> = []
+    let place = be.core.Vec3.ZERO
+    for p in poses { place = place.add(p.root.scale(1.0 / n.to_f32())) }
+    for j in joints {
+        let mean = poses[0].turns[j]
+        for i in 1..n { mean = mean.slerp(poses[i].turns[j], 1.0 / (i + 1).to_f32()) }
+        means.push(mean)
+        // From the mean to a part of it.
+        fixes.push(mul(inverse(mean), be.anim.Quat.IDENTITY.slerp(mean, keep)))
+    }
+    for i in 0..n {
+        let was = b.forward(poses[i])
+        for k in 0..joints.len() { poses[i].turns[joints[k]] = normal(mul(means[k].slerp(poses[i].turns[joints[k]], lively), fixes[k])) }
+        poses[i].root = place.add(poses[i].root.sub(place).scale(lively))
+        let fk = b.forward(poses[i])
+        for l in [b.left_arm, b.right_arm] { b.turn_to(mut poses[i], mut fk, l.root, was.turns[l.root]) }
+    }
+    poses
+}
+
+/// Puts the feet side by side as people have them, and the hips over them on nearly straight legs.
+priv fn Body.on_straight_legs(b: Body, mut poses: Vec<be.anim.Pose>, legs: f32) {
+    let limits = Limits.human()
+    let n = poses.len()
+    let rest = b.forward(be.anim.Pose { turns: Vec.filled(b.joint_count(), be.anim.Quat.IDENTITY), root: be.core.Vec3.ZERO })
+    let pairs: [(Limb, f32); 2] = [(b.left_leg, 1.0), (b.right_leg, -1.0)]
+    let goals: Vec<Goal> = []
+    let middle = 0.5 * (rest.at[b.left_leg.end].z + rest.at[b.right_leg.end].z)
+    for (l, side) in pairs {
+        let at = be.core.Vec3.new(side * 0.5 * APART, rest.at[l.end].y, middle + side * 0.5 * STAGGER)
+        goals.push(Goal { at, turn: .Some(about(UP, side * TOES_OUT)) })
+    }
+    let up: f32 = 1.0
+    let forward: f32 = 0.0
+    for i in 0..n {
+        let fk = b.forward(poses[i].stride(legs))
+        forward += (middle + OVER_ANKLES - 0.5 * (fk.at[b.left_leg.root].z + fk.at[b.right_leg.root].z)) / n.to_f32()
+    }
+    for i in 0..n {
+        let fk = b.forward(poses[i].stride(legs))
+        for k in 0..2u64 {
+            let l = pairs[k].0
+            let d = goals[k].at.sub(fk.at[l.root])
+            let r = (l.upper + l.lower) * STRAIGHT
+            let z = d.z - forward
+            // No higher than the leg that has the furthest to go allows, in any frame.
+            up = std.f32.min(up, std.f32.sqrt(std.f32.max(r * r - d.x * d.x - z * z, 0.0)) + d.y)
+        }
+    }
+    for i in 0..n {
+        let pose = poses[i].stride(legs)
+        pose.root = pose.root.add(be.core.Vec3.new(0.0, up, forward))
+        let fk = b.forward(pose)
+        for k in 0..2u64 { b.solve(limits, mut pose, mut fk, pairs[k].0, goals[k]) }
+        poses[i] = pose.stride(1.0 / legs)
+    }
+}

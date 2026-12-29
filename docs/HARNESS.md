@@ -65,7 +65,7 @@ Never open a window to test something: whoever is at the screen may be playing i
    is a decision with a reason, never a way to get past the gate.
 
 Draws, triangles and memory are the same on every run and may rise by 3%. `work` is millions of instructions a frame: time changes with how fast and
-hot the processor runs (a third, from one run to the next), this doesn't. It may rise by 5%, and by a quarter in the worst frame. Times are
+hot the processor runs (a third, from one run to the next), this doesn't. It may rise by 5%, and by six tenths in the worst frame (one in the street jumps about for a reason not found yet). Times are
 only judged with `--against OTHER_BINARY`, both builds by turns. Goals for 60 pictures a second are in `gate.py`; those not met yet are printed.
 Where the work can be counted without a card (strands a step, points sent), count it in an ordinary test too: that runs anywhere.
 

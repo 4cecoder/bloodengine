@@ -76,7 +76,6 @@ round trees, posts, each other and the player, stop now and then, and one in thr
 sight. Not there yet: crossing the road, shops and doors to go to, sitting, phones, carrying things, being hit by a car, the
 promenade at Windsor.
 
-<<<<<<< HEAD
 ## The throng (`engine/render/throng.blood`, `engine/crowd/{bake,mob,gather}.blood`)
 
 A crowd of hundreds, with the present people kept for those who are near. Needs `assets/human/body_throng.belod`
@@ -107,7 +106,7 @@ sitter on the beach crouches or floats); towels, parasols, sunbeds, ball games, 
 (the beach has the street's wardrobe); sitting on benches, shops and doors to go into; changing from one cycle to another is a
 cut, not a blend; the far body has no face; the half-depth shading pass does not include the throng; lying people float a
 few centimetres; the hand-over runs one person a frame and has no test (it needs the card).
-=======
+
 ## Flesh and muscle
 
 `flesh.blood` gives each adult 15 pads: belly, chest, seat, front and back of the thighs, calves, front and back of the upper arms. A pad is a
@@ -122,4 +121,11 @@ the bulge of a muscle. The skin and any clothes over it follow it as well as the
 
 The test: the bones' weights still sum to 1; stiff pads leave the skin within 0.5 mm of where it was; nothing goes past its limit at a jog; all of it is under
 0.6 mm a second and a half after the last step; a bent arm's muscle stands out by 5 to 25 mm; nobody under 18 has any.
->>>>>>> origin/main
+
+## Sweat
+
+`sweat.blood` keeps how wet each person's skin is. It rises within a minute or so with the hour's heat and damp (`be.weather`, through
+`Crowd.climate`) and with how hard they go, and takes four minutes and more to dry. Men sweat about half as much again as women, people of one sex
+differ by a third or so, and young children hardly sweat. The skin's shader spreads it as it was measured on runners (Smith and Havenith 2011,
+2012): the forehead and upper lip most, then the middle of the back and chest, little on cheeks, arms and legs. Rain can wet skin in the same way, but
+nothing sets it yet, as rain isn't drawn. Clothes don't take sweat up yet.
