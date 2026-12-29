@@ -1,0 +1,596 @@
+/// Fenced plots round the towers: the plan is baked offline (`tools/world/condos.py` into `assets/world/condos.bin`, layout in docs/CONDOS.md)
+/// and is the same for everyone. Here it is read, laid on the ground (paths, drives, bays, beds), drawn near only like `Parcel.trim`, and
+/// made solid: walls, railings, closed gates, the guardhouse and the bin shelter stop walkers; pedestrian gates stand open.
+namespace town
+
+// What the baked plan calls things.
+const CG_PED: u64 = 0
+const CG_VEHICLE: u64 = 1
+const CG_SERVICE: u64 = 2
+const CI_GUARD: u64 = 0
+const CI_BIN: u64 = 1
+const CI_PALM: u64 = 2
+const CI_SHRUB: u64 = 3
+const CI_CAR: u64 = 4
+const CI_POOL: u64 = 5
+const CI_PLAY: u64 = 6
+const CI_BENCH: u64 = 7
+const CI_LAMP: u64 = 8
+const CI_SHELTER: u64 = 9
+const CR_PATH: u64 = 0
+const CR_DRIVE: u64 = 1
+const CR_BAY: u64 = 2
+const CR_LINE: u64 = 3
+const CR_BED: u64 = 4
+const CR_DECK: u64 = 5
+const CR_WATER: u64 = 6
+const CR_SAND: u64 = 7
+/// Edge kinds.
+const CE_STREET: u64 = 0
+const CE_NEIGHBOUR: u64 = 1
+const CE_GARDEN: u64 = 2
+
+/// A gate in the fence: its middle, the way out (unit, in the place's frame) and its width.
+@derive(Copy)
+struct CGate { kind: u64, at: be.core.Vec3, out: be.core.Vec3, width: f32 }
+
+/// Something standing in the plot: the way it faces (unit) and two sizes.
+@derive(Copy)
+struct CItem { kind: u64, at: be.core.Vec3, face: be.core.Vec3, a: f32, b: f32 }
+
+/// A flat rectangle laid on the ground: `along` unit, half lengths.
+@derive(Copy)
+struct CRect { kind: u64, at: be.core.Vec3, along: be.core.Vec3, hl: f32, hw: f32 }
+
+struct Condo {
+    key: u64
+    style: u64
+    flags: u64
+    /// Which wall of the tower is the lobby's and which the garage's (indices of its ring in city.bin), and where along each.
+    front: u64
+    garage: u64
+    lobby: f32
+    mouth: f32
+    ring: Vec<be.core.Vec3> = []
+    kinds: Vec<u64> = []
+    gates: Vec<CGate> = []
+    items: Vec<CItem> = []
+    rects: Vec<CRect> = []
+    /// The box about the ring, in the place's frame.
+    lo: be.core.Vec3 = be.core.Vec3.ZERO
+    hi: be.core.Vec3 = be.core.Vec3.ZERO
+}
+
+struct Condos {
+    plots: Vec<Condo> = []
+    /// 16 m squares of the place's frame (`bucket`) to the plots whose box touches them.
+    cells: Map<u64,Vec<u64>> = Map.new()
+    /// 32 m tiles of the world (as `Landscape.plants` takes them) to the planted things that stand in them: (plot, item).
+    planted: Map<u64,Vec<(u64,u64)>> = Map.new()
+    /// A tower's key to its plot's place in `plots`, plus one.
+    index: Map<u64,u64> = Map.new()
+}
+
+priv fn signed16(b: [u8], i: u64) -> f32 {
+    let v = short_city(b, i).to_i64()
+    (if v >= 32768 { v - 65536 } else { v }).to_f32()
+}
+
+priv fn Landscape.condo_point(l: Landscape, ox: f32, oz: f32, b: [u8], i: u64) -> be.core.Vec3 {
+    let x = ox + signed16(b, i) * 0.01
+    let z = oz + signed16(b, i + 2) * 0.01
+    l.local(be.core.Vec3.new(x, 0.0, z))
+}
+
+/// Reads condos.bin. Every length is checked, so that a short or damaged file is refused and never read past its end.
+fn Landscape.condo_plan(l: Landscape, b: [u8]) -> Condos fails { be.land.BadMap } {
+    if b.len() < 12 || city_word(b, 0) != 0x31444e43 || short_city(b, 4) != 1 { fail be.land.BadMap {} }
+    let n = city_word(b, 8)
+    let out = Condos {}
+    let i: u64 = 12
+    for _ in 0..n {
+        if b.len() < i + 28 { fail be.land.BadMap {} }
+        let key = city_word(b, i)
+        let ox = metres(b, i + 4)
+        let oz = metres(b, i + 8)
+        let c = Condo { key, style: b[i + 12].to_u64(), flags: b[i + 13].to_u64(), front: b[i + 14].to_u64(), garage: b[i + 15].to_u64(),
+            lobby: short_city(b, i + 16).to_f32() * 0.01, mouth: short_city(b, i + 18).to_f32() * 0.01 }
+        let np = short_city(b, i + 20)
+        let ng = short_city(b, i + 22)
+        let ni = short_city(b, i + 24)
+        let nr = short_city(b, i + 26)
+        i += 28
+        if np < 3 || b.len() < i + 5 * np + 9 * ng + 11 * ni + 11 * nr { fail be.land.BadMap {} }
+        let lo = be.core.Vec3.new(1.0e6, 0.0, 1.0e6)
+        let hi = be.core.Vec3.new(-1.0e6, 0.0, -1.0e6)
+        for k in 0..np {
+            let q = l.condo_point(ox, oz, b, i + 4 * k)
+            lo = lo.min(q)
+            hi = hi.max(q)
+            c.ring.push(q)
+        }
+        i += 4 * np
+        for k in 0..np {
+            if b[i + k] > 2 { fail be.land.BadMap {} }
+            c.kinds.push(b[i + k].to_u64())
+        }
+        i += np
+        for _ in 0..ng {
+            let kind = b[i].to_u64()
+            if kind > 2 { fail be.land.BadMap {} }
+            c.gates.push(CGate { kind, at: l.condo_point(ox, oz, b, i + 1), out: be.shape.axis(short_city(b, i + 5).to_f32() * 0.0001 - l.turn), width: short_city(b, i + 7).to_f32() * 0.01 })
+            i += 9
+        }
+        for _ in 0..ni {
+            let kind = b[i].to_u64()
+            if kind > 9 { fail be.land.BadMap {} }
+            c.items.push(CItem { kind, at: l.condo_point(ox, oz, b, i + 1), face: be.shape.axis(short_city(b, i + 5).to_f32() * 0.0001 - l.turn), a: short_city(b, i + 7).to_f32() * 0.01, b: short_city(b, i + 9).to_f32() * 0.01 })
+            i += 11
+        }
+        for _ in 0..nr {
+            let kind = b[i].to_u64()
+            if kind > 7 { fail be.land.BadMap {} }
+            c.rects.push(CRect { kind, at: l.condo_point(ox, oz, b, i + 1), along: be.shape.axis(short_city(b, i + 5).to_f32() * 0.0001 - l.turn), hl: short_city(b, i + 7).to_f32() * 0.01, hw: short_city(b, i + 9).to_f32() * 0.01 })
+            i += 11
+        }
+        c.lo = lo
+        c.hi = hi
+        let id = out.plots.len()
+        out.index.insert(key, id + 1)
+        for bz in (lo.z / 16.0).floor().to_i32()..=(hi.z / 16.0).floor().to_i32() {
+            for bx in (lo.x / 16.0).floor().to_i32()..=(hi.x / 16.0).floor().to_i32() {
+                let cell = (bx + 4096).to_u64() * 8192 + (bz + 4096).to_u64()
+                let list = out.cells.get(cell) ?? []
+                list.push(id)
+                out.cells.insert(cell, list)
+            }
+        }
+        for k in 0..c.items.len() {
+            if c.items[k].kind != CI_PALM && c.items[k].kind != CI_SHRUB { continue }
+            let w = l.world(c.items[k].at.x, c.items[k].at.z)
+            let tile = ((w.x / 32.0).floor().to_i32() + 4096).to_u64() * 8192 + ((w.z / 32.0).floor().to_i32() + 4096).to_u64()
+            let list = out.planted.get(tile) ?? []
+            list.push((id, k))
+            out.planted.insert(tile, list)
+        }
+        out.plots.push(c)
+    }
+    if i != b.len() { fail be.land.BadMap {} }
+    out
+}
+
+/// A tower's plot, if it has one.
+fn Landscape.condo_of(l: Landscape, key: u64) -> Option<u64> {
+    let k = l.condos.index.get(key) ?? 0
+    if k == 0 { return .None }
+    .Some(k - 1)
+}
+
+/// Tells each tower that has a plot about it, so that its walls know which way the lobby and garage face.
+fn Landscape.give_plots(mut l: Landscape) {
+    for k in 0..l.city.lots.len() {
+        let c = l.condo_of(l.city.lots[k].seed) ?? continue
+        let plot = l.condos.plots[c]
+        let n = l.city.lots[k].ring.len()
+        if plot.front >= n || plot.garage >= n { continue }
+        l.city.lots[k].condo = c + 1
+        l.city.lots[k].garage = plot.garage + 1
+        l.city.lots[k].lobby = plot.lobby
+        l.city.lots[k].mouth = plot.mouth
+    }
+}
+
+/// How an edge of the plot is fenced: 0 a plastered wall 2.2 m (between neighbours), 1 steel railing on a low wall, 2 aluminium railing,
+/// 3 glass panels, 4 hedge behind a railing, 5 a plain wall with creeper.
+priv fn Condo.look(c: Condo, edge: u64) -> u64 {
+    if c.kinds[edge] == CE_NEIGHBOUR { return 0 }
+    match c.style { 0 => 1, 1 => 2, 2 => 3, 3 => 4, _ => 5 }
+}
+
+/// The runs of the edge from corner `i` to the next: walls between the gates on it, and the gates (2 pedestrian, 3 vehicle, 4 service).
+priv fn Condo.edge_runs(c: Condo, i: u64) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let a = level_at(c.ring[i], 0.0)
+    let d = level_at(c.ring[(i + 1) % c.ring.len()].sub(a), 0.0)
+    let length = d.length()
+    if length < 0.05 { return runs }
+    let axis = d.scale(1.0 / length)
+    let marks: Vec<(f32,f32,u64)> = []
+    for g in c.gates {
+        let rel = level_at(g.at.sub(a), 0.0)
+        let s = rel.dot(axis)
+        let off = be.core.abs(rel.x * axis.z - rel.z * axis.x)
+        if s < 0.0 || s > length || off > 0.4 { continue }
+        let half = g.width * 0.5
+        marks.push((be.core.max(0.0, s - half), be.core.min(length, s + half), match g.kind { 0 => 2u64, 1 => 3, _ => 4 }))
+    }
+    marks.sort_by_key({ k => (k.0 * 100.0).to_i64() })
+    let at: f32 = 0.0
+    for k in marks {
+        if k.0 > at + 0.05 { runs.push(Run { s0: at, s1: k.0, kind: 0 }) }
+        runs.push(Run { s0: k.0, s1: k.1, kind: k.2 })
+        at = k.1
+    }
+    if length > at + 0.05 { runs.push(Run { s0: at, s1: length, kind: 0 }) }
+    runs
+}
+
+/// A stretch of fence or wall, at most 3.3 m, from `s0` to `s1` along the edge that starts at `origin`.
+priv fn Parcel.condo_wall(p: Parcel, mut m: be.land.Mesh, l: Landscape, origin: be.core.Vec3, axis: be.core.Vec3, out: be.core.Vec3, s0: f32, s1: f32, look: u64, k: u64) {
+    let a = level_at(origin.add(axis.scale(s0)), 0.0)
+    let b = level_at(origin.add(axis.scale(s1)), 0.0)
+    let mid = a.add(b).scale(0.5)
+    let g = l.height(mid.x, mid.z)
+    let code = wall_code(p, 0, true)
+    let half = (s1 - s0) * 0.5
+    let ax = b.sub(a).normalize()
+    let up = be.shape.up(1.0)
+    if look == 0 || look == 5 {
+        let top = if look == 0 { 2.2 } else { 2.0 }
+        wall_top(mut m, a, b, g - 0.2, g + top, code)
+        wall_top(mut m, b, a, g - 0.2, g + top, code)
+        knob(mut m, a, ax, out, half, g + top, 0.0, s1 - s0, 0.07, 0.3, if look == 0 { 26 } else { 37 })
+        // A dark foot where the rain splashes up, on both faces.
+        for sg in [-1.0f32, 1.0] { facing(mut m, level_at(mid.add(out.scale(sg * 0.012)), g + 0.2), ax.scale(half), up.scale(0.2), out.scale(sg), 25) }
+        if look == 5 {
+            // A creeper climbing it from the street side, in patches.
+            let n = 1 + (half * 2.0 / 1.3).to_u64()
+            for j in 0..n {
+                let c = a.add(ax.scale((j.to_f32() + 0.5) * half * 2.0 / n.to_f32()))
+                let hh = 0.7 + 0.5 * ((p.seed + k + j) % 3).to_f32()
+                facing(mut m, level_at(c.add(out.scale(0.018)), g + 2.0 - hh * 0.5), ax.scale(0.35 + 0.1 * ((p.seed + j) % 2).to_f32()), up.scale(hh * 0.5), out, 36)
+            }
+        }
+        return
+    }
+    // A low plastered wall under every railing.
+    let low = match look { 1 => 0.55f32, 2 => 0.45, 3 => 0.45, _ => 0.5 }
+    wall_top(mut m, a, b, g - 0.2, g + low, code)
+    wall_top(mut m, b, a, g - 0.2, g + low, code)
+    knob(mut m, a, ax, out, half, g + low, 0.0, s1 - s0, 0.06, 0.24, 26)
+    if look == 3 {
+        // Glass in a steel frame, one pane between posts, seen from both sides.
+        for sg in [-1.0f32, 1.0] { facing(mut m, level_at(mid.add(out.scale(sg * 0.012)), g + (low + 0.1 + 1.95) * 0.5), ax.scale(half - 0.04), up.scale((1.95 - low - 0.1) * 0.5), out.scale(sg), 27) }
+        knob(mut m, a, ax, out, half, g + 1.99, 0.0, s1 - s0, 0.05, 0.06, 46)
+        knob(mut m, a, ax, out, half, g + low + 0.1, 0.0, s1 - s0, 0.04, 0.05, 46)
+        return
+    }
+    let steel = if look == 2 { 46u64 } else { 11 }
+    let top = if look == 4 { 1.55 } else { 2.0 }
+    bars(mut m, l, origin, axis, out, s0, s1, low + 0.04, top - 0.05, if look == 2 { 0.1 } else { 0.12 }, steel)
+    for y in [low + 0.12, top - 0.05] { knob(mut m, a, ax, out, half, g + y, 0.0, s1 - s0, 0.04, 0.04, steel) }
+    if look == 4 {
+        // A hedge as high as a man's reach, clipped square, close behind the bars.
+        let back = out.scale(-0.55)
+        let hc = level_at(mid.add(back), g + 1.05)
+        facing(mut m, hc, ax.scale(half), up.scale(1.05), out, 36)
+        facing(mut m, level_at(hc.add(back.scale(0.64)), g + 1.05), ax.scale(half), up.scale(1.05), out.scale(-1.0), 36)
+        facing(mut m, level_at(mid.add(back.scale(0.82)), g + 2.1), ax.scale(half), out.scale(0.36), up, 36)
+    }
+}
+
+/// A gate in a run: a pedestrian gate standing open (swung in against the fence's inside), a vehicle gate shut, or a service door shut.
+priv fn Parcel.condo_gate(p: Parcel, mut m: be.land.Mesh, l: Landscape, origin: be.core.Vec3, axis: be.core.Vec3, out: be.core.Vec3, r: Run) {
+    let a = level_at(origin.add(axis.scale(r.s0)), 0.0)
+    let b = level_at(origin.add(axis.scale(r.s1)), 0.0)
+    let mid = a.add(b).scale(0.5)
+    let g = l.height(mid.x, mid.z)
+    let ax = b.sub(a).normalize()
+    let up = be.shape.up(1.0)
+    let width = r.s1 - r.s0
+    if r.kind == 2 {
+        // Steel bars on a frame, hinged at one pier, open 90 degrees into the plot.
+        let hinge = level_at(origin.add(axis.scale(r.s0 + 0.04)), 0.0)
+        let leaf = out.scale(-1.0)
+        for y in [0.14f32, 0.9, 1.72] { knob(mut m, hinge, leaf, axis, (width - 0.1) * 0.5, g + y, 0.0, width - 0.1, 0.05, 0.04, 8) }
+        for sg in [0.0f32, 1.0] { facing(mut m, level_at(hinge.add(leaf.scale(sg * (width - 0.1))), g + 0.9), leaf.scale(0.0).add(axis.scale(0.02)), up.scale(0.9), leaf, 8) }
+        bars(mut m, l, hinge, leaf, axis, 0.04, width - 0.14, 0.16, 1.68, 0.1, 8)
+        // Intercom and plate on the pier by the gate.
+        knob(mut m, a, ax, out, -0.25, g + 1.3, 0.1, 0.12, 0.2, 0.05, 20)
+        return
+    }
+    if r.kind == 3 {
+        // A sliding gate: a solid ribbed foot, bars above, black frame; a track along the ground.
+        for y in [0.1f32, 0.62, 1.86] { knob(mut m, a, ax, out, width * 0.5, g + y, 0.0, width, 0.06, 0.07, 8) }
+        for sg in [-1.0f32, 1.0] { facing(mut m, level_at(mid.add(out.scale(sg * 0.04)), g + 0.36), ax.scale(width * 0.5 - 0.04), up.scale(0.26), out.scale(sg), 18) }
+        bars(mut m, l, origin, axis, out, r.s0 + 0.06, r.s1 - 0.06, 0.66, 1.84, 0.1, 8)
+        knob(mut m, a, ax, out, width * 0.5, g + 0.02, 0.0, width + 1.0, 0.04, 0.06, 7)
+        return
+    }
+    // A service door: a steel leaf in a frame with a handle.
+    for sg in [-1.0f32, 1.0] { facing(mut m, level_at(mid.add(out.scale(sg * 0.03)), g + 1.0), ax.scale(width * 0.5 - 0.04), up.scale(1.0), out.scale(sg), 12) }
+    for y in [0.05f32, 2.0] { knob(mut m, a, ax, out, width * 0.5, g + y, 0.0, width, 0.06, 0.08, 8) }
+    knob(mut m, a, ax, out, width - 0.18, g + 1.0, 0.04, 0.05, 0.16, 0.06, 10)
+}
+
+/// The whole fence of a plot, edge by edge, with piers at the ends of runs and between the panels of long ones.
+fn Parcel.condo_fence(p: Parcel, c: Condo, l: Landscape, mut m: be.land.Mesh) {
+    let n = c.ring.len()
+    for i in 0..n {
+        let a = level_at(c.ring[i], 0.0)
+        let b = level_at(c.ring[(i + 1) % n], 0.0)
+        let length = b.sub(a).length()
+        if length < 0.3 { continue }
+        let axis = b.sub(a).scale(1.0 / length)
+        let out = be.shape.left(axis).scale(-1.0)
+        let look = c.look(i)
+        let h = if look == 0 { 2.45 } else if look == 5 { 2.25 } else { 2.15 }
+        let first = true
+        for r in c.edge_runs(i) {
+            if r.kind == 0 {
+                let panels = 1 + ((r.s1 - r.s0) / 3.3).to_u64()
+                for k in 0..panels {
+                    let s0 = r.s0 + (r.s1 - r.s0) * k.to_f32() / panels.to_f32()
+                    let s1 = r.s0 + (r.s1 - r.s0) * (k + 1).to_f32() / panels.to_f32()
+                    p.condo_wall(mut m, l, a, axis, out, s0, s1, look, i * 16 + k)
+                    if k + 1 < panels { pier(p, mut m, l, a, axis, out, s1, h) }
+                }
+            } else { p.condo_gate(mut m, l, a, axis, out, r) }
+            if first && i == 0 { pier(p, mut m, l, a, axis, out, r.s0, if r.kind == 3 { 2.5 } else { h }) }
+            first = false
+            pier(p, mut m, l, a, axis, out, be.core.min(r.s1, length), if r.kind == 3 { 2.5 } else { h })
+        }
+    }
+}
+
+/// A plain box standing on the ground at `c`, `along` its long way: sides and top, in a palette number.
+priv fn condo_box(mut m: be.land.Mesh, l: Landscape, c: be.core.Vec3, along: be.core.Vec3, hl: f32, hw: f32, y0: f32, y1: f32, id: u64) {
+    let g = l.height(c.x, c.z)
+    let across = be.shape.left(along)
+    let mid = level_at(c, g + (y0 + y1) * 0.5)
+    let hh = (y1 - y0) * 0.5
+    facing(mut m, mid.add(across.scale(hw)), along.scale(hl), be.shape.up(hh), across, id)
+    facing(mut m, mid.sub(across.scale(hw)), along.scale(hl), be.shape.up(hh), across.scale(-1.0), id)
+    facing(mut m, mid.add(along.scale(hl)), across.scale(hw), be.shape.up(hh), along, id)
+    facing(mut m, mid.sub(along.scale(hl)), across.scale(hw), be.shape.up(hh), along.scale(-1.0), id)
+    facing(mut m, level_at(c, g + y1), along.scale(hl), across.scale(hw), be.shape.up(1.0), id)
+}
+
+/// What stands inside the fence: the guardhouse, the bin shelter and its bins, benches, the pool's coping, the swings.
+fn Parcel.condo_things(p: Parcel, c: Condo, l: Landscape, mut m: be.land.Mesh) {
+    for it in c.items {
+        let out = it.face
+        let across = be.shape.left(out)
+        match it.kind {
+            0 => {
+                // Where the fence is the guardhouse's street side: the cabin sits 1.3 m in, as the old front wall put it.
+                p.guardhouse(mut m, l, it.at.add(out.scale(1.3)), across, out, 0.0)
+            }
+            9 => {
+                // A shelter for the bins: three walls 1.35 m high, a slab roof, open to the garden.
+                let g = l.height(it.at.x, it.at.z)
+                let code = wall_code(p, 0, true)
+                let hl = it.a * 0.5
+                let hw = it.b * 0.5
+                let back = level_at(it.at.add(out.scale(hw)), 0.0)
+                let r = [level_at(it.at.add(across.scale(hl)).add(out.scale(hw)), 0.0), level_at(it.at.sub(across.scale(hl)).add(out.scale(hw)), 0.0),
+                    level_at(it.at.sub(across.scale(hl)).sub(out.scale(hw)), 0.0), level_at(it.at.add(across.scale(hl)).sub(out.scale(hw)), 0.0)]
+                for e in 0..3u64 {
+                    wall_top(mut m, r[e], r[e + 1], g - 0.1, g + 1.35, code)
+                    wall_top(mut m, r[e + 1], r[e], g - 0.1, g + 1.35, code)
+                }
+                facing(mut m, level_at(it.at, g + 1.42), across.scale(hl + 0.06), out.scale(hw + 0.06), be.shape.up(1.0), 26)
+                facing(mut m, level_at(it.at, g + 1.34), across.scale(hl), out.scale(hw), be.shape.up(-1.0), 25)
+                let _ = back
+            }
+            1 => {
+                let k = ((it.at.x * 3.0).abs() + (it.at.z * 5.0).abs()).to_u64() % 3
+                let id = if k == 0 { 12u64 } else if k == 1 { 15 } else { 13 }
+                condo_box(mut m, l, it.at, across, 0.3, 0.3, 0.0, 1.05, id)
+                condo_box(mut m, l, it.at, across, 0.32, 0.32, 1.0, 1.08, 11)
+            }
+            7 => {
+                // A bench: a slatted seat on two concrete ends.
+                for sg in [-1.0f32, 1.0] { condo_box(mut m, l, it.at.add(across.scale(sg * 0.7)), out, 0.18, 0.04, 0.0, 0.42, 22) }
+                condo_box(mut m, l, it.at, across, 0.85, 0.22, 0.42, 0.47, 24)
+            }
+            5 => {
+                // The pool's coping, 25 cm wide, round the water.
+                let hl = it.a * 0.5
+                let hw = it.b * 0.5
+                for sg in [-1.0f32, 1.0] {
+                    condo_box(mut m, l, it.at.add(out.scale(sg * (hl + 0.12))), out, 0.12, hw + 0.24, 0.0, 0.13, 26)
+                    condo_box(mut m, l, it.at.add(across.scale(sg * (hw + 0.12))), out, hl + 0.24, 0.12, 0.0, 0.13, 26)
+                }
+            }
+            6 => {
+                // A swing frame: two A-posts, a bar and two seats on chains.
+                let g = l.height(it.at.x, it.at.z)
+                for sg in [-1.0f32, 1.0] {
+                    for lean in [-1.0f32, 1.0] { condo_box(mut m, l, it.at.add(across.scale(sg * 1.5)).add(out.scale(lean * 0.35)), across, 0.04, 0.04, 0.0, 2.3, 8) }
+                }
+                condo_box(mut m, l, it.at.add(out.scale(0.0)), across, 1.58, 0.05, 2.25, 2.35, 8)
+                for sg in [-0.6f32, 0.6] {
+                    condo_box(mut m, l, it.at.add(across.scale(sg)), across, 0.2, 0.1, 0.45, 0.5, 15)
+                    for ch in [-0.17f32, 0.17] { condo_box(mut m, l, it.at.add(across.scale(sg + ch)), across, 0.01, 0.01, 0.5, 2.25, 11) }
+                }
+                let _ = g
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The plots whose box touches the 16 m square about (x, z), in the place's frame.
+priv fn Landscape.condos_near(l: Landscape, x: f32, z: f32) -> Vec<u64> {
+    l.condos.cells.get(bucket(x, z)) ?? []
+}
+
+/// Whether a tree or the like at (x, z) would stand in the way of something of a plot: on its fence, a path, drive or bay, within `r`, or
+/// in the pool.
+fn Landscape.condo_holds(l: Landscape, x: f32, z: f32, r: f32) -> bool {
+    for id in l.condos_near(x, z) {
+        let c = l.condos.plots[id]
+        if x < c.lo.x - r || x > c.hi.x + r || z < c.lo.z - r || z > c.hi.z + r { continue }
+        if off_ring(c.ring.view_of(), x, z) > 0.0 { continue }
+        // Inside the fence: the fence itself, within `r`.
+        let n = c.ring.len()
+        for i in 0..n {
+            let a = c.ring[i]
+            let d = c.ring[(i + 1) % n].sub(a)
+            let t = be.core.clamp(((x - a.x) * d.x + (z - a.z) * d.z) / be.core.max(d.x * d.x + d.z * d.z, 1.0e-6), 0.0, 1.0)
+            let u = x - a.x - d.x * t
+            let v = z - a.z - d.z * t
+            if u * u + v * v < r * r { return true }
+        }
+        for q in c.rects {
+            let rx = x - q.at.x
+            let rz = z - q.at.z
+            let along = rx * q.along.x + rz * q.along.z
+            let across = -rx * q.along.z + rz * q.along.x
+            if be.core.abs(along) < q.hl + r && be.core.abs(across) < q.hw + r { return true }
+        }
+    }
+    false
+}
+
+/// The pieces that lie on the ground: paths, drives, bays and their lines, beds, decks, water and sand.
+fn PlotSet.lay_condo(mut s: PlotSet, c: Condo) {
+    for q in c.rects {
+        let kind = match q.kind { 0 => SLAB_PALE, 1 => GRAVEL_GREY, 2 => GRAVEL_GREY, 3 => 5, 4 => 6, 5 => SLAB_WARM, 6 => 16, _ => 17 }
+        let lift: f32 = match q.kind { 0 => 0.02, 1 => 0.016, 2 => 0.018, 3 => 0.026, 4 => 0.03, 5 => 0.014, 6 => 0.07, _ => 0.03 }
+        let v = be.shape.left(q.along)
+        let a = level_at(q.at.sub(q.along.scale(q.hl)).sub(v.scale(q.hw)), 0.0)
+        let b = level_at(q.at.add(q.along.scale(q.hl)).sub(v.scale(q.hw)), 0.0)
+        let d = level_at(q.at.add(q.along.scale(q.hl)).add(v.scale(q.hw)), 0.0)
+        let e = level_at(q.at.sub(q.along.scale(q.hl)).add(v.scale(q.hw)), 0.0)
+        s.quad(kind, lift, a, b, d, e)
+    }
+}
+
+/// The plants of the plot that stand in the world tile (x, z): palms along the fence and the lobby path, shrubs in the beds.
+fn Landscape.condo_plants(l: Landscape, x: i32, z: i32, mut out: Vec<be.land.Plant>) {
+    let tile = (x + 4096).to_u64() * 8192 + (z + 4096).to_u64()
+    for (id, k) in l.condos.planted.get(tile) ?? [] {
+        let it = l.condos.plots[id].items[k]
+        let seed = be.core.hash_end(l.condos.plots[id].key * 31 + k)
+        let at = be.core.Vec3.new(it.at.x, l.height(it.at.x, it.at.z), it.at.z)
+        if it.kind == CI_PALM {
+            out.push(be.land.Plant { group: .Palm, at, turn: (seed % 628).to_f32() * 0.01, height: 9.0 + (seed / 7 % 6).to_f32() * 1.3, diameter: 0.34, seed })
+        } else {
+            out.push(be.land.Plant { group: .Shrub, at, turn: (seed % 628).to_f32() * 0.01, height: 0.9 + (seed / 7 % 5).to_f32() * 0.2, diameter: 0.0, seed })
+        }
+    }
+}
+
+/// The cars parked in the plots' bays, in the same lists as the kerbs' (`Landscape.local_yards`).
+fn Landscape.condo_cars(mut l: Landscape) {
+    for c in l.condos.plots {
+        for it in c.items {
+            if it.kind != CI_CAR { continue }
+            let w = l.world(it.at.x, it.at.z)
+            if be.core.abs(w.x) > 5990.0 || be.core.abs(w.z) > 5990.0 { continue }
+            let slot = ((w.x / 256.0).floor() + 24.0).to_u64() + 48 * ((w.z / 256.0).floor() + 24.0).to_u64()
+            let at = be.core.Vec3.new(it.at.x, l.height(it.at.x, it.at.z), it.at.z)
+            l.city.yards[slot].push(Shoot { at, angle: be.core.atan2(it.face.z, it.face.x), key: CAR_KEY + it.a.to_u64() % CAR_KINDS, size: 1.0, distance: 0.0 })
+        }
+    }
+}
+
+/// Collision: the fence between its gates, closed gates, the guardhouse and the bin shelter, as boxes for every plot near `at`.
+fn Landscape.condo_blocks(l: Landscape, at: be.core.Vec3, mut blocks: Vec<be.place.Block>) {
+    for c in l.condos.plots {
+        if at.x < c.lo.x - 60.0 || at.x > c.hi.x + 60.0 || at.z < c.lo.z - 60.0 || at.z > c.hi.z + 60.0 { continue }
+        let n = c.ring.len()
+        for i in 0..n {
+            let a = level_at(c.ring[i], 0.0)
+            let d = level_at(c.ring[(i + 1) % n].sub(a), 0.0)
+            let length = d.length()
+            if length < 0.05 { continue }
+            let axis = d.scale(1.0 / length)
+            let turn = be.core.atan2(axis.z, axis.x)
+            for r in c.edge_runs(i) {
+                // A pedestrian gate stands open.
+                if r.kind == 2 { continue }
+                let mid = a.add(axis.scale((r.s0 + r.s1) * 0.5))
+                let g = l.height(mid.x, mid.z)
+                blocks.push(be.place.block(mid.x, g - 0.3, mid.z, r.s1 - r.s0 + 0.12, 2.4, 0.16, turn, .Concrete))
+            }
+        }
+        for it in c.items {
+            if it.kind != CI_GUARD && it.kind != CI_SHELTER { continue }
+            let g = l.height(it.at.x, it.at.z)
+            let hl = if it.kind == CI_GUARD { 1.0 } else { it.a * 0.5 }
+            let hw = if it.kind == CI_GUARD { 1.0 } else { it.b * 0.5 }
+            let centre = if it.kind == CI_GUARD { it.at } else { it.at }
+            blocks.push(be.place.block(centre.x, g - 0.2, centre.z, 2.0 * hl, 2.6, 2.0 * hw, be.core.atan2(it.face.z, it.face.x) + 1.5707963, .Concrete))
+        }
+    }
+}
+
+/// Which ring edge of a tower is its service wall, with the garage: the plot's, or the one opposite the front.
+fn Parcel.service_edge(p:Parcel) -> u64 {
+    if p.garage>0 { p.garage-1 } else { p.ring.len()/2 }
+}
+
+/// Metres along the core's wall `i` that correspond to `metres` along the footprint's wall `i`: the corners move in when the wall does.
+priv fn Parcel.core_s(p:Parcel,core:[be.core.Vec3],i:u64,metres:f32) -> f32 {
+    if metres<0.0 { return -1.0 }
+    let a=level_at(p.ring[i],0.0)
+    let d=level_at(p.ring[(i+1)%p.ring.len()].sub(a),0.0)
+    let axis=d.scale(1.0/be.core.max(d.length(),0.01))
+    metres-level_at(core[i].sub(a),0.0).dot(axis)
+}
+
+/// The lobby wall or the garage wall: the usual `Parcel.band`, with the lobby's door and the garage mouth where the plot says.
+fn Parcel.condo_band(p:Parcel,mut m:be.land.Mesh,core:[be.core.Vec3],i:u64,yf:f32,ground:f32,service:bool,l:Landscape) {
+    let a=core[i]
+    let b=core[(i+1)%core.len()]
+    if level_at(b.sub(a),0.0).length()<=2.4 { return }
+    if p.condo==0 { p.band(mut m,a,b,yf,ground,service); return }
+    let q=p.clone()
+    q.lobby=if service { -1.0 } else { p.core_s(core,i,p.lobby) }
+    q.mouth=if service { p.core_s(core,i,p.mouth) } else { -1.0 }
+    q.band(mut m,a,b,yf,ground,service)
+}
+
+/// The other walls' ground storey.
+fn Parcel.condo_sides(p:Parcel,mut m:be.land.Mesh,core:[be.core.Vec3],yf:f32,l:Landscape) {
+    let se=p.service_edge()
+    for i in 1..core.len() {
+        if i==se { continue }
+        let a=core[i]
+        let b=core[(i+1)%core.len()]
+        let mid=a.add(b).scale(0.5)
+        p.side_band(mut m,a,b,yf,l.height(mid.x,mid.z),i)
+    }
+}
+
+/// The plot's fence, gates and furnishings.
+fn Parcel.condo_draw(p:Parcel,l:Landscape,mut m:be.land.Mesh) {
+    let c=l.condos.plots[p.condo-1]
+    p.condo_fence(c,l,mut m)
+    p.condo_things(c,l,mut m)
+}
+
+/// The ground storey of a footprint that could not be inset (it has an inner corner): every wall skinned 4 cm proud of the prism with
+/// the same bands as the others, so that no window runs down to the slab and the lobby and the garage are where the plot says.
+fn Parcel.condo_skin(p:Parcel,l:Landscape,mut m:be.land.Mesh) {
+    if !p.has_band() || p.levels <= 3 || p.ring.len() < 4 { return }
+    let n = p.ring.len()
+    let sill = p.top - p.levels.to_f32() * p.storey()
+    let plinth = be.core.max(p.base + 0.2, sill + 0.18)
+    let se = p.service_edge()
+    let skin: Vec<be.core.Vec3> = []
+    for i in 0..n {
+        let a = level_at(p.ring[i], 0.0)
+        let b = level_at(p.ring[(i + 1) % n], 0.0)
+        let out = be.shape.left(b.sub(a)).normalize().scale(-1.0)
+        skin.push(a.add(out.scale(0.04)))
+        skin.push(b.add(out.scale(0.04)))
+    }
+    for i in 0..n {
+        let a = skin[2 * i]
+        let b = skin[2 * i + 1]
+        let mid = a.add(b).scale(0.5)
+        let ground = l.height(mid.x, mid.z)
+        let q = p.clone()
+        if i == 0 {
+            q.lobby = p.lobby
+            q.band(mut m, a, b, plinth, ground, false)
+        } else if i == se {
+            q.mouth = p.mouth
+            q.band(mut m, a, b, plinth, ground, true)
+        } else { p.side_band(mut m, a, b, plinth, ground, i) }
+    }
+}
