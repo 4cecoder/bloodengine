@@ -1,0 +1,287 @@
+/// Beards: which kind a man wears, where it grows, how thickly, how long and which way. One map of the face serves the single hairs, the paint of
+/// their roots under them, and the bodies of the crowd. The map is ours, by eye from photographs of trimmed beards, not from a survey.
+namespace be.human
+
+@derive(Copy,Eq)
+pub enum Beard { None,Shaven,Stubble,Boxed,Goatee }
+
+/// What this person wears, the same at every distance. The shares are estimates: about half of men shave, fewer in their thirties, more past sixty.
+pub fn beard_of(p:Resident,seed:u32) -> Beard {
+    if p.feminine || p.age<19 { return .None }
+    let r=be.core.Random.seeded(seed.to_i64()+5501)
+    let u=r.next_float()
+    let age=p.age.to_f32()
+    let young=1.0-be.core.smoothstep(21.0,32.0,age)
+    let old=be.core.smoothstep(45.0,70.0,age)
+    let shaven=0.38+0.10*young+0.18*old
+    let stubble=0.26-0.10*old
+    let boxed=0.23-0.08*young-0.05*old
+    if u<shaven { .Shaven } else if u<shaven+stubble { .Stubble } else if u<shaven+stubble+boxed { .Boxed } else { .Goatee }
+}
+
+/// How long its hairs are where they are longest, in metres.
+pub fn beard_length(kind:Beard,seed:u32) -> f32 {
+    let r=be.core.Random.seeded(seed.to_i64()+5502)
+    let own=r.next_float()
+    match kind { .Stubble=>0.001+0.002*own,.Boxed=>0.008+0.007*own,.Goatee=>0.007+0.005*own,_=>0.0 }
+}
+
+/// Hairs of a beard at the two near levels, at most: a full one of a big face is sown thinner all over to keep to it, never cut short.
+pub const WHISKERS:[u64;3]=[6800,1200,0]
+
+/// The marks of a face that a beard is laid out by. Heights are below the eyes, in metres; `k` is the face's size against the usual one.
+pub struct Jaw { pub e:be.core.Vec3,pub k:f32,pub corner:f32,pub mouth:f32,pub nose:f32,pub ear:f32,pub own:f32,pub salt:f32 }
+
+pub fn jaw_of(m:Model,s:Shape,seed:u32) -> Option<Jaw> {
+    let e=s.joints[m.joint("left_eye") ?? return .None].add(s.joints[m.joint("right_eye") ?? return .None]).scale(0.5)
+    let chin=m.group("chin_region") ?? return .None
+    let nose=m.group("nose_region") ?? return .None
+    let upper=m.group("upper_lip") ?? return .None
+    let lower=m.group("lower_lip") ?? return .None
+    let ears=m.group("ears") ?? return .None
+    let r=be.core.Random.seeded(seed.to_i64()+5503)
+    let j=Jaw {e,k:1.0,corner:0.0,mouth:-0.066,nose:0.0,ear:-0.2,own:r.next_float()-0.5,salt:r.next_float()*90.0}
+    let low:f32=0.0
+    for t in m.scalp {
+        let i=t[0].to_u64()
+        let v=s.vertices[i].sub(e)
+        if m.in_group(i,chin) { low=be.core.min(low,v.y) }
+        if m.in_group(i,nose) { j.nose=be.core.min(j.nose,v.y) }
+        if m.in_group(i,ears) { j.ear=be.core.max(j.ear,v.z) }
+        if (m.in_group(i,upper) || m.in_group(i,lower)) && be.core.abs(v.x)>j.corner { j.corner=be.core.abs(v.x); j.mouth=v.y }
+    }
+    if low> -0.05 || j.corner<0.01 { return .None }
+    j.k=low/ -0.121
+    .Some(j)
+}
+
+/// A line through points, level past its ends.
+priv fn along(line:[(f32,f32)],x:f32) -> f32 {
+    let i:u64=0
+    while i+2<line.len() && line[i+1].0<x { i+=1 }
+    let (a,b)=(line[i],line[i+1])
+    be.core.lerp(a.1,b.1,be.core.saturate((x-a.0)/(b.0-a.0)))
+}
+
+/// The cheek line's height by the angle out from straight ahead, in degrees: from the corner of the moustache up to the sideburn.
+priv const CHEEK:[(f32,f32);9]=[(16.0,-0.061),(22.0,-0.064),(30.0,-0.063),(40.0,-0.056),(48.0,-0.046),(55.0,-0.034),(60.0,-0.022),(64.0,-0.012),(70.0,-0.008)]
+/// The neck line's height by how far out it is: about two fingers behind the chin, and up behind the corner of the jaw.
+priv const NECK:[(f32,f32);6]=[(0.0,-0.134),(0.020,-0.134),(0.035,-0.128),(0.050,-0.117),(0.062,-0.104),(0.072,-0.090)]
+
+/// The height of the upper edge of a full beard where `r` (from between the eyes) is, and over how many metres it thins out.
+fn Jaw.top(j:Jaw,r:be.core.Vec3) -> (f32,f32) {
+    let x=be.core.abs(r.x)
+    let a=be.core.atan2(x,r.z+0.080*j.k)*57.2958
+    let over=j.nose-0.45*be.core.max(x-0.010*j.k,0.0)
+    let side=if r.x>0.0 { 0.0f32 } else { 40.0 }
+    let cheek=j.k*(along(CHEEK,a)+0.010*j.own*be.core.smoothstep(18.0,30.0,a)*(1.0-be.core.smoothstep(48.0,60.0,a))+0.004*wander(a*0.16,j.salt+side))
+    let t=be.core.smoothstep(13.0,19.0,a)
+    (be.core.lerp(over,cheek,t),be.core.lerp(0.006,0.012,t))
+}
+
+/// How thickly a full beard grows at `p`, 0 to 1. The lips, the nose and the ears are the caller's to leave out.
+pub fn Jaw.full(j:Jaw,p:be.core.Vec3) -> f32 {
+    let r=p.sub(j.e)
+    let x=be.core.abs(r.x)
+    let (top,soft)=j.top(r)
+    let below=1.0-be.core.smoothstep(top-soft,top+0.001,r.y)
+    if below<=0.0 { return 0.0 }
+    let neck=j.k*(along(NECK,x/j.k)+0.004*wander(x*140.0,j.salt+11.0))
+    let above=be.core.smoothstep(neck-0.005,neck+0.008,r.y)
+    // In front of the ear, and under it back to the corner of the jaw.
+    let back=j.ear+0.003-0.012*be.core.smoothstep(-0.060*j.k,-0.080*j.k,r.y)
+    let front=be.core.smoothstep(back,back+0.009,r.z)
+    let d=below*above*front
+    // The bare spots under the lip's corners, either side of the tuft under its middle, and the groove under the nose.
+    let u=(x-0.78*j.corner)/(0.0085*j.k)
+    let v=(r.y-j.mouth+0.0140*j.k)/(0.0070*j.k)
+    d*=1.0-0.78*be.core.exp(-(u*u+v*v))
+    if r.y>j.mouth { d*=1.0-0.35*be.core.exp(-(x*x)/(0.0025*0.0025)) }
+    d*(0.92+0.16*wander(r.x*170.0+r.y*90.0,j.salt)+0.16*wander(r.y*210.0-r.z*120.0,j.salt+5.0))
+}
+
+/// How much of that a moustache and goatee keep: round the mouth, to a finger outside its corners.
+priv fn Jaw.ring(j:Jaw,p:be.core.Vec3) -> f32 {
+    let x=be.core.abs(p.x-j.e.x)
+    let y=p.y-j.e.y
+    let wide=j.corner+0.004*j.k-0.35*be.core.max(j.mouth-0.030*j.k-y,0.0)
+    (1.0-be.core.smoothstep(wide,wide+0.009,x))*be.core.smoothstep(-0.130*j.k,-0.120*j.k,y)*be.core.smoothstep(-0.006,0.008,p.z-j.e.z)
+}
+
+/// How thickly the hairs of `kind` stand at `p`, 0 to 1.
+pub fn Jaw.hairs(j:Jaw,kind:Beard,p:be.core.Vec3) -> f32 {
+    match kind { .None | .Shaven=>0.0,.Goatee=>{ let d=j.ring(p); if d>0.0 { d*j.full(p) } else { 0.0 } },_=>j.full(p) }
+}
+
+/// How much of the skin at `p` the roots and the mass of the hairs darken, 0 to 1: shaved skin only a little, and only under dark hair.
+pub fn Jaw.shade(j:Jaw,kind:Beard,p:be.core.Vec3,base:u32,grey:f32) -> f32 {
+    if kind==.None { return 0.0 }
+    let d=j.full(p)
+    if d<=0.0 { return 0.0 }
+    let luma=(0.3*((base>>16)&255).to_f32()+0.6*((base>>8)&255).to_f32()+0.1*(base&255).to_f32())/255.0
+    let shaved=0.17*(1.0-be.core.smoothstep(0.12,0.40,luma))*(1.0-j.white(grey,p))
+    d*match kind { .Stubble=>0.32,.Boxed=>0.68,.Goatee=>be.core.lerp(shaved,0.68,j.ring(p)),_=>shaved }
+}
+
+/// The share of white hairs at `p`: a beard greys with the head, but first and most at the chin.
+pub fn Jaw.white(j:Jaw,grey:f32,p:be.core.Vec3) -> f32 {
+    let r=p.sub(j.e)
+    let chin=(1.0-be.core.smoothstep(0.018,0.036,be.core.abs(r.x)))*(1.0-be.core.smoothstep(-0.096*j.k,-0.076*j.k,r.y))
+    be.core.min(grey*(0.8+1.7*chin),0.94)
+}
+
+/// Which way hairs grow at `p`, where the skin faces `n`: down and forward on the cheek, out from the middle over the lip, forward under the jaw.
+priv fn Jaw.way(j:Jaw,p:be.core.Vec3,n:be.core.Vec3) -> be.core.Vec3 {
+    let r=p.sub(j.e)
+    let side:f32=if r.x>0.0 { 1.0 } else { -1.0 }
+    let x=be.core.abs(r.x)
+    let out=be.core.smoothstep(0.014,0.040,x)
+    let way=v3(-0.15*side*out,-1.0,0.10+0.40*out)
+    if r.y>j.mouth && x<j.corner+0.006 { way=v3(side*1.1*be.core.smoothstep(0.0,0.008,x),-1.0,0.0) }
+    let under=be.core.smoothstep(0.35,0.80,-n.y)
+    let w=blend(way,v3(0.0,-0.3,1.0),under)
+    w.sub(n.scale(w.dot(n))).normalize()
+}
+
+/// How long they are at `p`, as a share of the longest: the chin's longest, the sideburns' and moustache's short, and tapered to every edge.
+priv fn Jaw.trim(j:Jaw,p:be.core.Vec3,dense:f32) -> f32 {
+    let r=p.sub(j.e)
+    let x=be.core.abs(r.x)
+    let low=be.core.smoothstep(-0.030*j.k,-0.105*j.k,r.y)
+    let lip=if r.y>j.mouth-0.002 && x<j.corner+0.008 { 0.55f32 } else { 1.0 }
+    be.core.lerp(0.35,1.0,low)*lip*(0.35+0.65*be.core.smoothstep(0.05,0.75,dense))
+}
+
+/// A beard while it is being made.
+pub struct Shave { j:Jaw,kind:Beard,long:f32,bare:Vec<u64>,own:Vec<u32>,painted:bool,at:u64,made:u64,mass:f32 }
+
+/// Nothing for those who have none.
+fn shave_of(m:Model,s:Shape,p:Resident,seed:u32) -> Option<Shave> {
+    let kind=beard_of(p,seed)
+    if kind==.None { return .None }
+    let j=jaw_of(m,s,seed) ?? return .None
+    .Some(Shave {j,kind,long:beard_length(kind,seed),bare:beardless(m),own:[],painted:false,at:0,made:0,mass:0.0})
+}
+
+/// The parts of a face that never have any.
+pub fn beardless(m:Model) -> Vec<u64> {
+    let out:Vec<u64>=[]
+    for name in ["upper_lip","lower_lip","nose_region","ears","mouth_sock"] { if m.group(name) is .Some(g) { out.push(g) } }
+    out
+}
+
+priv fn Shave.is_bare(w:Shave,m:Model,i:u64) -> bool { for g in w.bare { if m.in_group(i,g) { return true } }; false }
+
+/// Whether a triangle is on the lower face or the throat.
+priv fn Shave.near(w:Shave,s:Shape,t:[u32;3]) -> bool {
+    let r=s.vertices[t[0].to_u64()].sub(w.j.e)
+    r.y<0.0 && r.y> -0.16 && r.z> -0.09
+}
+
+/// Goes on with a beard, `some` hairs or a few thousand triangles at a time; true when it is done.
+fn Groom.beard(mut g:Groom,mut w:Shave,m:Model,s:Shape,skin:[be.core.Vec3],p:Resident,lod:u64,base:u32,mut rng:be.core.Random,some:u64) -> bool {
+    if !w.painted {
+        if g.whisker_roots(mut w,m,s,skin,p,lod,base) { w.painted=true; w.at=0 }
+        return false
+    }
+    if lod==2 || w.kind==.Shaven { return true }
+    let density=be.core.min(if lod==0 { 620000.0 } else { 165000.0 },0.96*WHISKERS[lod].to_f32()/be.core.max(w.mass,1.0e-6))
+    let wide=(if lod==0 { 0.00015f32 } else { 0.00038 })*(if w.kind==.Stubble { 0.8 } else { 1.0 })
+    let seen:u64=0
+    let made:u64=0
+    while w.at<m.scalp.len() {
+        if made>=some || seen>=6000 { return false }
+        let t=m.scalp[w.at]
+        w.at+=1
+        seen+=1
+        if !w.near(s,t) { continue }
+        let (ia,ib,ic)=(t[0].to_u64(),t[1].to_u64(),t[2].to_u64())
+        if w.is_bare(m,ia) || w.is_bare(m,ib) || w.is_bare(m,ic) { continue }
+        let a=s.vertices[ia]
+        let e=s.vertices[ib].sub(a)
+        let f=s.vertices[ic].sub(a)
+        let area=0.5*e.cross(f).length()
+        for _ in 0..be.core.floor(area*density+rng.next_float()).to_u64() {
+            let u=rng.next_float()
+            let v=rng.next_float()
+            if u+v>1.0 { u=1.0-u; v=1.0-v }
+            let root=a.add(e.scale(u)).add(f.scale(v))
+            let dense=w.j.hairs(w.kind,root)
+            if rng.next_float()>=dense || w.made>=WHISKERS[lod] { continue }
+            let (nb,nc)=(skin[ib].sub(skin[ia]),skin[ic].sub(skin[ia]))
+            let n=skin[ia].add(nb.scale(u)).add(nc.scale(v)).normalize()
+            let short=w.kind==.Stubble
+            let flow=w.j.way(root,n)
+            let lean=(if short { 1.1 } else { 0.75 })*(rng.next_float()-0.5)
+            let way=flow.add(n.cross(flow).scale(lean)).normalize()
+            // How fast the skin turns away under the hair, which lies down along it.
+            let (ee,ef,ff)=(e.dot(e),e.dot(f),f.dot(f))
+            let (we,wf)=(way.dot(e),way.dot(f))
+            let det=be.core.max(ee*ff-ef*ef,1.0e-14)
+            let turn=be.core.clamp(nb.scale((we*ff-wf*ef)/det).add(nc.scale((wf*ee-we*ef)/det)).dot(way),-30.0,90.0)
+            let long=be.core.max(w.long*w.j.trim(root,dense)*(0.7+0.45*rng.next_float()),0.0008)
+            let rise=if short { 0.30+0.30*rng.next_float() } else { 0.14+0.18*rng.next_float() }
+            let curl=n.cross(way).scale(0.5*(rng.next_float()-0.5))
+            let num=30000+w.made.to_u32()
+            let kind:f32=if rng.next_float()<w.j.white(p.grey,root) { 8.0 } else { 7.0 }
+            let was=root
+            for q in 0..3u64 {
+                let x=0.5*q.to_f32()
+                let gone=x*long
+                let down=be.core.min(0.5*turn*gone*gone,0.6*gone)
+                let at=root.add(way.scale(gone)).add(curl.scale(gone*x)).add(n.scale(0.0002+rise*gone*(1.0-0.3*x)-down))
+                let along_it=if q==0 { way.add(n.scale(rise)) } else { at.sub(was) }
+                g.strip(at,be.core.Vec3.ZERO,n,along_it,x,0.0,ink(num,0.35+0.5*x,kind,wide*(1.0-0.55*x),long,base))
+                was=at
+            }
+            w.made+=1
+            made+=1
+        }
+    }
+    true
+}
+
+/// The paint under the hairs: their roots, and further off the whole mass of them. At the far level points in one cell are one.
+priv fn Groom.whisker_roots(mut g:Groom,mut w:Shave,m:Model,s:Shape,skin:[be.core.Vec3],p:Resident,lod:u64,base:u32) -> bool {
+    let cell:f32=0.024
+    if w.own.is_empty() { w.own=Vec.filled(if lod==2 { 32*32*32 } else { s.vertices.len() },0) }
+    let seen:u64=0
+    while w.at<m.scalp.len() {
+        if seen>=4000 { return false }
+        let t=m.scalp[w.at]
+        w.at+=1
+        seen+=1
+        if !w.near(s,t) { continue }
+        let corner:[u32;3]=[0,0,0]
+        let most:f32=0.0
+        let share:[f32;3]=[0.0;3]
+        for q in 0..3u64 {
+            let i=t[q].to_u64()
+            share[q]=if w.is_bare(m,i) { 0.0 } else { w.j.shade(w.kind,s.vertices[i],base,p.grey) }
+            most=be.core.max(most,share[q])
+        }
+        if most<0.02 { continue }
+        let a=s.vertices[t[0].to_u64()]
+        let mid=a.add(s.vertices[t[1].to_u64()]).add(s.vertices[t[2].to_u64()]).scale(1.0/3.0)
+        w.mass+=0.5*s.vertices[t[1].to_u64()].sub(a).cross(s.vertices[t[2].to_u64()].sub(a)).length()*w.j.hairs(w.kind,mid)
+        for q in 0..3u64 {
+            let i=t[q].to_u64()
+            let v=s.vertices[i]
+            let r=v.sub(w.j.e).scale(1.0/cell)
+            let c=if lod<2 { i } else { (((r.z+16.0).to_u64()&31)*32+((r.y+24.0).to_u64()&31))*32+((r.x+16.0).to_u64()&31) }
+            if w.own[c]==0 {
+                g.vert(v.add(skin[i].scale(if lod==2 { 0.0016 } else { 0.0003 })),skin[i],v3(0.0,-1.0,0.0),0.5,0.0,0.0,ink(i.to_u32(),share[q],3.0,0.0002,w.j.white(p.grey,v),base))
+                w.own[c]=g.points.len().to_u32()
+            } else if lod==2 {
+                // A cell is as dark as its darkest point: a lip's bare one met first would leave a hole.
+                let first=(w.own[c]-1).to_u64()
+                g.fibres[first].depth=be.core.max(g.fibres[first].depth,share[q])
+            }
+            corner[q]=w.own[c]-1
+        }
+        if corner[0]==corner[1] || corner[1]==corner[2] || corner[2]==corner[0] { continue }
+        for q in corner { g.indices.push(q) }
+        g.colours.push(base)
+    }
+    true
+}
