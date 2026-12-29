@@ -144,6 +144,16 @@ priv struct Style {
     key: u64
     patterns: Vec<Pattern>
     rigs: Vec<be.render.Rig>
+    /// The full cut's garments with fewer triangles over the same points, for the middle level: its runs, after the full ones in the first rig.
+    lighter: Vec<(u32, u32)>
+}
+
+/// How far the middle level's clothes may be off the full cut, in metres: under a pixel where that level is drawn, and a fifth of the way to the
+/// skin at most, or it would show through where they are snug.
+fn lighter_give(p: Pattern, at: [be.core.Vec3], skin: [be.core.Vec3]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(at.len())
+    for v in 0..at.len() { out.push(be.core.clamp(at[v].sub(skin[p.from[v].to_u64()]).length() * 0.2, 0.0004, 0.003)) }
+    out
 }
 
 /// What can come off: the underwear never does, nor the inner clothes of a child.
@@ -156,6 +166,10 @@ priv struct Person {
     tops: Vec<Hanging> = []
     /// Their clothes as sewn, for `tops` to be made from in the next frame: both at once would hold a frame up.
     sewn: Vec<be.core.Vec3> = []
+    /// The full cut as sewn for them, waiting for the next frame to be put on the card: see `dress`.
+    seams: Vec<be.core.Vec3> = []
+    /// The same while it is being sewn, a few milliseconds a frame.
+    sewing: Vec<Sewing> = []
     /// How their flesh swings, and the matrices they're drawn with.
     sway: Swaying
     damp: Damp
@@ -254,6 +268,8 @@ pub struct Crowd {
     priv people: Vec<Person>
     priv base: u64
     priv frame_no: u64
+    /// How many people may still take a step of fitting to their seat this frame (see `FIT_PEOPLE`).
+    priv fit_left: u64
     priv face_from: u64
 }
 
@@ -296,7 +312,7 @@ priv fn sort_skin(mut indices: Vec<u32>, all: Range, cover: Cover) -> (Vec<Range
 }
 
 /// The clothes' triangles, following the joints that the skin under them does.
-priv fn cloth_rig(p: Pattern, joints: [u32], weights: [f32], points: [be.render.SkinPoint], rest: [be.core.Vec3], normals: [be.core.Vec3], hangs: bool, chest: f32, bones: u64, places: u64, shorts: Option<Knees>, cutting: Cutting) -> be.render.Rig needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+priv fn cloth_rig(p: Pattern, lighter: [u32], joints: [u32], weights: [f32], points: [be.render.SkinPoint], rest: [be.core.Vec3], normals: [be.core.Vec3], hangs: bool, chest: f32, bones: u64, places: u64, shorts: Option<Knees>, cutting: Cutting) -> be.render.Rig needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let j: Vec<u32> = []
     let w: Vec<f32> = []
     let q: Vec<be.render.SkinPoint> = []
@@ -317,7 +333,9 @@ priv fn cloth_rig(p: Pattern, joints: [u32], weights: [f32], points: [be.render.
         let m = made[v]
         q[v] = be.render.SkinPoint { shape: be.render.Shape { curve: m[0], thick: m[1], open: m[2] }, finger: m[3], lip: m[4], across: m[5], moist: m[6], along: m[7] }
     }
-    be.render.Rig.new(p.indices, j, w, q)?
+    let every = p.indices.clone()
+    for i in lighter { every.push(i) }
+    be.render.Rig.new(every, j, w, q)?
 }
 
 /// Each vertex's normal, from the triangles round it: bigger ones count for more.
@@ -409,7 +427,7 @@ pub fn Crowd.new(body: [u8], levels: [u8], move kit: be.life.Kit, capacity: u32)
     Crowd {
         quality: Quality.standard()
         stats: Stats { people: 0, drawn: [0, 0, 0], shadows_only: 0, culled: 0, posed: 0, faces: 0, triangles: 0, longest: Longest {} }
-        shared, people: [], base: 0, frame_no: 0, face_from: 0
+        shared, people: [], base: 0, frame_no: 0, fit_left: 0, face_from: 0
     }
 }
 
@@ -484,7 +502,7 @@ pub fn Crowd.become(mut c: Crowd, i: u64, seed: i64) needs { be.gfx.Gpu } fails 
     c.people.swap(i, end)
     let old = c.people.pop() ?? return
     for level in 0..LEVELS {
-        if old.have[level] { old.meshes[level].free(); old.clothes[level].free() }
+        if old.have[level] { undress(mut old, level, c.shared.nothing); old.meshes[level].free() }
         if old.combed[level] { old.hair[level].free() }
     }
     if !old.drapes.is_empty() { old.drapes[0].mesh.free() }
@@ -499,15 +517,26 @@ pub fn Crowd.style_for(mut c: Crowd, cutting: Cutting) -> u64 needs { be.gfx.Gpu
     let s = c.shared
     let patterns: Vec<Pattern> = []
     let rigs: Vec<be.render.Rig> = []
+    let lighter: Vec<(u32, u32)> = []
     for level in 0..LEVELS {
         let keep: Vec<u32> = if level == 0 { [] } else { s.levels[level - 1].keep.clone() }
         let pattern = cut(s.m, s.sk, s.average, keep, s.indices[level], cutting)
         let rest: Vec<be.core.Vec3> = []
         if keep.is_empty() { rest = s.average.vertices.clone() } else { for k in keep { rest.push(s.average.vertices[k.to_u64()]) } }
-        rigs.push(cloth_rig(pattern, s.influence[level].0, s.influence[level].1, s.level_points[level], rest, vertex_normals(rest, s.indices[level]), cutting.hanging() is .Some(_), chest_of(s.m, s.average), s.sk.skins, s.sk.skins + s.flesh.pads.len(), s.knees.clone(), cutting)?)
+        let fewer: Vec<u32> = []
+        if level == 0 {
+            let at = pattern.sew(rest, vertex_normals(rest, s.indices[0]))
+            let give = lighter_give(pattern, at, rest)
+            for (first, count) in pattern.parts {
+                let run = be.render.simplify(at, pattern.indices.slice(first.to_u64(), (first + count).to_u64()), give)
+                lighter.push(((pattern.indices.len() + fewer.len()).to_u32(), run.len().to_u32()))
+                for i in run { fewer.push(i) }
+            }
+        }
+        rigs.push(cloth_rig(pattern, fewer, s.influence[level].0, s.influence[level].1, s.level_points[level], rest, vertex_normals(rest, s.indices[level]), cutting.hanging() is .Some(_), chest_of(s.m, s.average), s.sk.skins, s.sk.skins + s.flesh.pads.len(), s.knees.clone(), cutting)?)
         patterns.push(pattern)
     }
-    c.shared.styles.push(Style { key, patterns, rigs })
+    c.shared.styles.push(Style { key, patterns, rigs, lighter })
     c.shared.styles.len() - 1
 }
 
