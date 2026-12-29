@@ -1,0 +1,255 @@
+/// Cloth that hangs from someone who moves: skirts, dresses, the loose part of anything. Fast enough for many people at once.
+///
+/// Points are kept along the world's axes, measured from a place that goes with the wearer. So the cloth has its own speed over the
+/// ground: it is left behind when they set off, swings on when they stop, and flares when they turn, which nothing solved in
+/// the frame of the hips can do. Small steps with one pass of constraints each (Macklin et al., XPBD 2016 and Small Steps 2019).
+namespace be.cloth
+
+/// Seconds a small step is, at most, and how many there may be in one call.
+priv const SMALL: f32 = 0.0042
+priv const MOST: u64 = 8
+/// Half the air's density times the drag of a sheet facing it, over what a square metre of skirt cotton weighs: 0.5 * 1.2 * 1.2 / 0.25 = 2.9.
+/// The air close to someone goes along with them, so that cloth on them meets about 0.4 of their speed: a sixth of that.
+priv const DRAG: f32 = 0.46
+/// The part of its speed that cloth loses to its own creasing in a second.
+priv const CREASE: f32 = 1.6
+/// How much of its slide over skin a point loses in a small step.
+priv const GRIP: f32 = 0.25
+/// How far from the skin it stays, in metres.
+pub const CLEAR: f32 = 0.007
+/// How far a point that a limb has got past is brought round it in a small step, in metres.
+priv const BRING: f32 = 0.04
+/// How far from the middle of the wearer every thread stays on its own side, in metres.
+priv const SIDE: f32 = 0.03
+/// Further than this in one call is a jump, not a stride: the cloth goes along.
+priv const JUMP: f32 = 1.2
+
+@derive(Copy)
+priv struct Thread { a: u32, b: u32, rest: f32, give: f32 }
+
+pub struct Swing {
+    /// Where the cloth is, from `origin`, along the world's axes.
+    pub points: Vec<be.core.Vec3>
+    pub velocity: Vec<be.core.Vec3>
+    pub faces: Vec<u32>
+    /// The points held by the wearer: the first ones of `points`.
+    pub held: u64
+    /// Where the wearer was.
+    pub origin: be.core.Vec3 = be.core.Vec3.ZERO
+    priv before: Vec<be.core.Vec3>
+    priv threads: Vec<Thread>
+    /// For each point, the held one it hangs from, and how far from it the cloth lets it go.
+    priv hangs: Vec<(u32, f32)>
+    priv bodies: Vec<Shape> = []
+    priv started: bool = false
+}
+
+/// A tube of cloth: `rings` rings of `around` points, cut to lie flat as `points` are. The first ring is held.
+pub fn Swing.tube(points: [be.core.Vec3], around: u64) -> Swing {
+    let rings = points.len() / around
+    let threads: Vec<Thread> = []
+    let faces: Vec<u32> = []
+    let hangs: Vec<(u32, f32)> = []
+    let long: Vec<f32> = Vec.filled(around, 0.0)
+    for r in 0..rings {
+        for i in 0..around {
+            let k = r * around + i
+            let next = r * around + (i + 1) % around
+            if r > 0 {
+                long[i] += len(sub(points[k], points[k - around]))
+                threads.push(thread(points, k - around, k, 0.0))
+                let up_next = next - around
+                // The weave gives on the bias, and hardly along its threads.
+                threads.push(thread(points, k - around, next, 4.0e-7))
+                threads.push(thread(points, up_next, k, 4.0e-7))
+                for v in [k - around, up_next, k, up_next, next, k] { faces.push(v.to_u32()) }
+            }
+            if r > 0 { threads.push(thread(points, k, next, 0.0)) }
+            // Creases: over two threads, down and round.
+            if r > 1 { threads.push(thread(points, k - 2 * around, k, 6.0e-4)) }
+            if r > 0 { threads.push(thread(points, k, r * around + (i + 2) % around, 2.0e-3)) }
+            hangs.push((i.to_u32(), long[i] * 1.01))
+        }
+    }
+    Swing { points: points.to_vec(), velocity: Vec.filled(points.len(), ZERO), faces, held: around, before: points.to_vec(), threads, hangs }
+}
+
+priv fn thread(p: [be.core.Vec3], a: u64, b: u64, give: f32) -> Thread { Thread { a: a.to_u32(), b: b.to_u32(), rest: len(sub(p[a], p[b])), give } }
+
+/// Moves the cloth on by `dt` seconds. `origin` is where the wearer is in the world; `held` where the held points are now and
+/// `bodies` the wearer's limbs, both from there along the world's axes. `low` is a place between their knees: the front of a skirt
+/// never gets behind the line from the waist to it, nor the back in front of it. `wind` is the air's speed over the ground.
+pub fn Swing.advance(mut s: Swing, origin: be.core.Vec3, held: [be.core.Vec3], bodies: [Shape], low: be.core.Vec3, wind: be.core.Vec3, dt: f32) {
+    if dt <= 0.0 { return }
+    let gone = sub(origin, s.origin)
+    s.origin = origin
+    if !s.started || len(gone) > JUMP || s.bodies.len() != bodies.len() {
+        // Put on, or carried off: it goes along as it hangs.
+        let shift = sub(held[0], s.points[0])
+        for i in 0..s.points.len() { s.points[i] = add(s.points[i], shift); s.velocity[i] = ZERO }
+        s.bodies = bodies.to_vec()
+        s.started = true
+    } else {
+        for i in 0..s.points.len() { s.points[i] = sub(s.points[i], gone) }
+        for i in 0..s.bodies.len() { s.bodies[i].a = sub(s.bodies[i].a, gone); s.bodies[i].b = sub(s.bodies[i].b, gone) }
+    }
+    let time = lo(dt, SMALL * MOST.to_f32())
+    let steps = (time / SMALL).ceil().to_u64()
+    let h = time / steps.to_f32()
+    let from: Vec<be.core.Vec3> = s.points[0..s.held].to_vec()
+    s.blow(wind, time)
+    let keep = 1.0 - CREASE * h
+    let middle = ZERO
+    for p in held { middle = add(middle, p) }
+    middle = mul(middle, 1.0 / s.held.to_f32())
+    // The way out for each thread round the waist.
+    let ways: Vec<be.core.Vec3> = []
+    for p in held { let d = sub(p, middle); ways.push(mul(d, 1.0 / hi(len(d), 1.0e-6))) }
+    for step in 0..steps {
+        let t = (step + 1).to_f32() / steps.to_f32()
+        for i in 0..s.points.len() {
+            let p = s.points[i]
+            s.before[i] = p
+            if i < s.held { s.points[i] = mad(from[i], sub(held[i], from[i]), t); continue }
+            let v = mul(s.velocity[i], keep)
+            v.y -= 9.81 * h
+            s.points[i] = mad(p, v, h)
+        }
+        s.pull(h)
+        s.hang()
+        s.sides(ways, middle, low)
+        s.clear(bodies, ways, t, 1.0 / steps.to_f32())
+        for i in 0..s.points.len() { s.velocity[i] = mul(sub(s.points[i], s.before[i]), 1.0 / h) }
+    }
+    s.bodies = bodies.to_vec()
+}
+
+/// The air: each piece is pushed along the way it faces, by how fast the air meets it.
+priv fn Swing.blow(mut s: Swing, wind: be.core.Vec3, time: f32) {
+    for f in 0..s.faces.len() / 3 {
+        let a = s.faces[f * 3].to_u64()
+        let b = s.faces[f * 3 + 1].to_u64()
+        let c = s.faces[f * 3 + 2].to_u64()
+        let n = sub(s.points[b], s.points[a]).cross(sub(s.points[c], s.points[a]))
+        let l = len(n)
+        if l < 1.0e-9 { continue }
+        let v = mul(add(add(s.velocity[a], s.velocity[b]), s.velocity[c]), 1.0 / 3.0)
+        let meets = dot(sub(wind, v), n) / l
+        // As if the air slowed it over the whole call, so that a gust can't throw it back faster than it blows. A point is in six pieces.
+        let push = meets * (1.0 - 1.0 / (1.0 + DRAG * meets.abs() * time)) / (l * 6.0)
+        for k in [a, b, c] { if k >= s.held { s.velocity[k] = mad(s.velocity[k], n, push) } }
+    }
+}
+
+priv fn Swing.pull(mut s: Swing, h: f32) {
+    let stiff = 1.0 / (h * h)
+    for t in s.threads {
+        let a = t.a.to_u64()
+        let b = t.b.to_u64()
+        let wa: f32 = if a < s.held { 0.0 } else { 1.0 }
+        let wb: f32 = if b < s.held { 0.0 } else { 1.0 }
+        let d = sub(s.points[b], s.points[a])
+        let l = len(d)
+        if l < 1.0e-7 || wa + wb == 0.0 { continue }
+        let dp = mul(d, (l - t.rest) / ((wa + wb + t.give * stiff) * l))
+        s.points[a] = mad(s.points[a], dp, wa)
+        s.points[b] = mad(s.points[b], dp, -wb)
+    }
+}
+
+/// Nothing hangs further from the waist than the cloth is long.
+priv fn Swing.hang(mut s: Swing) {
+    for i in s.held..s.points.len() {
+        let (k, far) = s.hangs[i]
+        let top = s.points[k.to_u64()]
+        let d = sub(s.points[i], top)
+        let l2 = len_sq(d)
+        if l2 > far * far { s.points[i] = mad(top, d, far / sqrt(l2)) }
+    }
+}
+
+/// Each thread of the tube stays on its own side of the wearer.
+priv fn Swing.sides(mut s: Swing, ways: [be.core.Vec3], middle: be.core.Vec3, low: be.core.Vec3) {
+    let axis = sub(low, middle)
+    let l2 = hi(len_sq(axis), 1.0e-6)
+    for i in s.held..s.points.len() {
+        let out = ways[i % s.held]
+        let p = s.points[i]
+        let on = mad(middle, axis, clamp(dot(sub(p, middle), axis) / l2, 0.0, 1.3))
+        let far = dot(sub(p, on), out)
+        if far < SIDE { s.points[i] = mad(p, out, SIDE - far) }
+    }
+}
+
+/// How far along `out` a point has to go to be past a limb: nothing or less if it is past it, or the limb isn't in its way.
+priv fn behind(p: be.core.Vec3, out: be.core.Vec3, a: be.core.Vec3, b: be.core.Vec3, r: f32) -> f32 {
+    let axis = sub(b, a)
+    let d = sub(p, a)
+    let up = dot(axis, out)
+    let deep = dot(d, out)
+    let across = mad(axis, out, -up)
+    let off = mad(d, out, -deep)
+    let u = clamp(dot(off, across) / hi(len_sq(across), 1.0e-9), 0.0, 1.0)
+    let left = r * r - len_sq(mad(off, across, -u))
+    if left <= 0.0 { return 0.0 }
+    hi(u * up - deep + sqrt(left), 0.0)
+}
+
+/// Out of the wearer, on the thread's own side of them, and dragged along a little by what it lies on.
+priv fn Swing.clear(mut s: Swing, bodies: [Shape], ways: [be.core.Vec3], t: f32, part: f32) {
+    for k in 0..bodies.len() {
+        let was = s.bodies[k]
+        let go_a = sub(bodies[k].a, was.a)
+        let go_b = sub(bodies[k].b, was.b)
+        let a = mad(was.a, go_a, t)
+        let b = mad(was.b, go_b, t)
+        let r = bodies[k].radius + CLEAR
+        let axis = sub(b, a)
+        let l2 = len_sq(axis)
+        let low = lo(a.y, b.y) - r
+        let high = hi(a.y, b.y) + r
+        for i in s.held..s.points.len() {
+            let p = s.points[i]
+            if p.y < low || p.y > high { continue }
+            let out = ways[i % s.held]
+            let more = behind(p, out, a, b, r)
+            if more <= 0.0 { continue }
+            let u = if l2 > 0.0 { clamp(dot(sub(p, a), axis) / l2, 0.0, 1.0) } else { 0.0 }
+            let q = mad(a, axis, u)
+            let v = sub(p, q)
+            let d2 = len_sq(v)
+            let d = sqrt(d2)
+            // How far the limb itself went there in this small step.
+            let carried = mul(add(mul(go_a, 1.0 - u), mul(go_b, u)), part)
+            if d2 < r * r && dot(v, out) > 0.3 * d && d > 1.0e-6 {
+                // Lying on it: the shortest way out.
+                let n = mul(v, 1.0 / d)
+                let on = mad(q, n, r)
+                let slide = sub(sub(on, s.before[i]), carried)
+                s.points[i] = mad(on, sub(slide, mul(n, dot(slide, n))), -GRIP)
+            } else {
+                // The limb has got past it: it is brought round, and goes on as fast as the limb does, not as fast as it was brought.
+                let limb = dot(carried, out)
+                let to = mad(p, out, lo(more, BRING))
+                let had = dot(sub(p, s.before[i]), out)
+                s.points[i] = to
+                s.before[i] = mad(s.before[i], out, dot(sub(to, s.before[i]), out) - hi(had, limb))
+            }
+        }
+    }
+}
+
+/// How much longer than it was cut the cloth's threads are, down and round: the most, and on average.
+pub fn Swing.stretch(s: Swing) -> (f32, f32) {
+    let most: f32 = 0.0
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    for t in s.threads {
+        if t.give > 0.0 { continue }
+        let over = hi(len(sub(s.points[t.a.to_u64()], s.points[t.b.to_u64()])) / t.rest - 1.0, 0.0)
+        most = hi(most, over)
+        sum += over
+        n += 1.0
+    }
+    (most, sum / n)
+}

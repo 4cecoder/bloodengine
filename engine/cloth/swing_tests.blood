@@ -1,0 +1,198 @@
+/// What a skirt has to do to look like cloth, each measured.
+namespace be.cloth
+
+priv const ROUND: u64 = 48
+priv const DOWN: u64 = 15
+priv const KNEES: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: 0.5, z: 0.0 }
+
+/// A flared skirt, 45 cm long, cut as a cone 32 degrees wide of the vertical.
+priv fn flared() -> Swing {
+    let p: Vec<be.core.Vec3> = []
+    for r in 0..DOWN + 1 {
+        let u = 0.45 * r.to_f32() / DOWN.to_f32()
+        for i in 0..ROUND {
+            let a = be.core.TAU * i.to_f32() / ROUND.to_f32()
+            let out = 0.13 + 0.53 * u
+            p.push(v3(out * be.core.cos(a), 1.0 - 0.848 * u, out * 0.85 * be.core.sin(a)))
+        }
+    }
+    Swing.tube(p, ROUND)
+}
+
+/// How far round their swing the legs are after `z` metres, as metres of a walk: people take strides of 1.4 m walking and 2.2 m at a jog.
+priv fn paced(z: f32, speed: f32) -> f32 { z * 1.4 / (0.8 + 0.44 * speed) }
+
+/// Legs that walk or jog, 26 degrees each way (a jogger's thigh goes some 50 in all): thighs and shins as they swing at `speed`, `walked` metres on.
+priv fn legs_at(walked: f32, much: f32) -> Vec<Shape> {
+    let out: Vec<Shape> = [Shape.sphere(v3(0.05, 0.92, 0.0), 0.10), Shape.sphere(v3(-0.05, 0.92, 0.0), 0.10)]
+    for side in [1.0f32, -1.0] {
+        let a = 0.45 * much * be.core.sin(be.core.TAU * walked / 1.4 + (if side > 0.0 { 0.0 } else { be.core.PI }))
+        let hip = v3(0.085 * side, 0.88, 0.0)
+        let knee = add(hip, v3(0.0, -0.42 * be.core.cos(a), 0.42 * be.core.sin(a)))
+        out.push(Shape.capsule(hip, knee, 0.07))
+        out.push(Shape.capsule(knee, add(knee, v3(0.0, -0.4, -0.08)), 0.05))
+    }
+    out
+}
+
+priv fn hem(s: Swing) -> be.core.Vec3 {
+    let sum = ZERO
+    for i in 0..ROUND { sum = add(sum, s.points[DOWN * ROUND + i]) }
+    mul(sum, 1.0 / ROUND.to_f32())
+}
+
+priv fn waist(s: Swing, z: f32) -> Vec<be.core.Vec3> {
+    let first = flared()
+    first.points[0..ROUND].to_vec()
+}
+
+priv fn inside(s: Swing, body: [Shape]) -> f32 {
+    let worst: f32 = 0.0
+    for p in s.points[ROUND..] { for b in body { worst = hi(worst, b.radius - len(sub(p, mad(b.a, sub(b.b, b.a), b.along(p))))) } }
+    worst
+}
+
+/// How far the wearer shows in front of the cloth: the most that any point is behind a limb, seen from outside.
+priv fn shows(s: Swing, body: [Shape]) -> f32 {
+    let worst: f32 = 0.0
+    for i in ROUND..s.points.len() {
+        let a = be.core.TAU * (i % ROUND).to_f32() / ROUND.to_f32()
+        for b in body { worst = hi(worst, behind(s.points[i], v3(be.core.cos(a), 0.0, be.core.sin(a)), b.a, b.b, b.radius)) }
+    }
+    worst
+}
+
+test "no leg shows in front of a skirt, walking or running" {
+    for speed in [1.4f32, 1.75, 3.2] {
+        let s = flared()
+        let pins = waist(s, 0.0)
+        for _ in 0..60u64 { s.advance(ZERO, pins, legs_at(0.0, 0.0), KNEES, ZERO, 1.0 / 60.0) }
+        let z: f32 = 0.0
+        let most: f32 = 0.0
+        for _ in 0..150u64 {
+            z += speed / 60.0
+            let legs = legs_at(paced(z, speed), 1.0)
+            s.advance(v3(0.0, 0.0, z), pins, legs, KNEES, ZERO, 1.0 / 60.0)
+            most = hi(most, shows(s, legs))
+        }
+        dbg("at $speed a limb shows by $most")
+        assert most < 0.006
+    }
+}
+
+test "a flared skirt hangs in folds and comes to rest" {
+    let s = flared()
+    let pins = waist(s, 0.0)
+    for _ in 0..240u64 { s.advance(ZERO, pins, legs_at(0.0, 0.0), KNEES, ZERO, 1.0 / 60.0) }
+    // The hem is not a circle: it goes in and out.
+    let turns: u64 = 0
+    let last: f32 = 0.0
+    let least: f32 = 9.0
+    let most: f32 = 0.0
+    for i in 0..ROUND {
+        let p = s.points[DOWN * ROUND + i]
+        let r = sqrt(p.x * p.x + p.z * p.z / 0.72)
+        let q = s.points[DOWN * ROUND + (i + 1) % ROUND]
+        let d = sqrt(q.x * q.x + q.z * q.z / 0.72) - r
+        if d * last < 0.0 { turns += 1 }
+        last = d
+        least = lo(least, r)
+        most = hi(most, r)
+    }
+    let quick: f32 = 0.0
+    for v in s.velocity { quick = hi(quick, len(v)) }
+    let (stretch, mean) = s.stretch()
+    dbg("folds $turns from $least to $most, speed $quick, stretch $stretch mean $mean, hem ${hem(s).y}")
+    assert turns >= 6 && most - least > 0.03
+    assert quick < 0.15 && stretch < 0.06 && mean < 0.012
+}
+
+test "a skirt trails who walks, swings on when they stop, and no leg comes through it" {
+    let s = flared()
+    let pins = waist(s, 0.0)
+    for _ in 0..120u64 { s.advance(ZERO, pins, legs_at(0.0, 0.0), KNEES, ZERO, 1.0 / 60.0) }
+    let still = hem(s).z
+    let z: f32 = 0.0
+    let trail: f32 = 0.0
+    let through: f32 = 0.0
+    let wave: f32 = 0.0
+    let low: f32 = 9.0
+    let high: f32 = -9.0
+    for n in 0..240u64 {
+        z += 1.5 / 60.0
+        let legs = legs_at(z, 1.0)
+        s.advance(v3(0.0, 0.0, z), pins, legs, KNEES, ZERO, 1.0 / 60.0)
+        if n >= 120 {
+            trail += (hem(s).z - still) / 120.0
+            through = hi(through, inside(s, legs))
+            // One point of the hem, at the front.
+            let y = s.points[DOWN * ROUND + ROUND / 4].z
+            low = lo(low, y)
+            high = hi(high, y)
+        }
+    }
+    wave = high - low
+    let ahead: f32 = 0.0
+    for _ in 0..40u64 { s.advance(v3(0.0, 0.0, z), pins, legs_at(z, 0.0), KNEES, ZERO, 1.0 / 60.0); ahead = hi(ahead, hem(s).z - still) }
+    let (stretch, mean) = s.stretch()
+    dbg("trails $trail, on by $ahead, front moves $wave, through $through, stretch $stretch mean $mean")
+    assert trail < -0.015
+    assert ahead > 0.012
+    assert wave > 0.05
+    assert through < 0.004
+}
+
+test "at a run a skirt still covers its wearer, front and back" {
+    for speed in [1.75f32, 3.2, 5.5] {
+        let s = flared()
+        let pins = waist(s, 0.0)
+        for _ in 0..60u64 { s.advance(ZERO, pins, legs_at(0.0, 0.0), KNEES, ZERO, 1.0 / 60.0) }
+        let z: f32 = 0.0
+        let front: f32 = 9.0
+        let height: f32 = 0.0
+        let usual: f32 = 0.0
+        for n in 0..180u64 {
+            z += speed / 60.0
+            s.advance(v3(0.0, 0.0, z), pins, legs_at(paced(z, speed), 1.0), KNEES, ZERO, 1.0 / 60.0)
+            if n < 60 { continue }
+            for r in 1..DOWN + 1 { front = lo(front, s.points[r * ROUND + ROUND / 4].z) }
+            height = hi(height, hem(s).y)
+            usual += hem(s).y / 120.0
+        }
+        dbg("at $speed: front no further back than $front, hem at $usual, up to $height")
+        assert front > 0.0
+        // The hem hangs at 0.6 and the waist is at 1.0: it streams, but is never level with the waist.
+        assert usual < 0.80 && height < 0.92
+    }
+}
+
+test "a skirt flares when its wearer spins" {
+    let s = flared()
+    let pins = waist(s, 0.0)
+    for _ in 0..120u64 { s.advance(ZERO, pins, legs_at(0.0, 0.0), KNEES, ZERO, 1.0 / 60.0) }
+    let hangs = hem(s).y
+    for n in 0..90u64 {
+        let a = 7.0 * n.to_f32() / 60.0
+        let turned: Vec<be.core.Vec3> = []
+        for p in pins { turned.push(v3(p.x * be.core.cos(a) + p.z * be.core.sin(a), p.y, p.z * be.core.cos(a) - p.x * be.core.sin(a))) }
+        s.advance(ZERO, turned, legs_at(0.0, 0.0), KNEES, ZERO, 1.0 / 60.0)
+    }
+    dbg("hem $hangs up to ${hem(s).y}")
+    assert hem(s).y > hangs + 0.04
+}
+
+test "the same strides move it the same way, and a long frame doesn't break it" {
+    let a = flared()
+    let b = flared()
+    let pins = waist(a, 0.0)
+    for n in 0..60u64 {
+        let z = n.to_f32() * 0.05
+        for dt in [0.5f32, 0.016] {
+            a.advance(v3(0.0, 0.0, z), pins, legs_at(z, 1.0), KNEES, v3(3.0, 0.0, 0.0), dt)
+            b.advance(v3(0.0, 0.0, z), pins, legs_at(z, 1.0), KNEES, v3(3.0, 0.0, 0.0), dt)
+        }
+    }
+    for i in 0..a.points.len() { assert a.points[i] == b.points[i] && len(a.points[i]) < 2.0 }
+    a.advance(v3(500.0, 0.0, 0.0), pins, legs_at(0.0, 0.0), KNEES, ZERO, 0.016)
+    assert len(sub(hem(a), v3(0.0, 0.6, 0.0))) < 0.5
+}

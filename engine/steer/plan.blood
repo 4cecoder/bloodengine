@@ -1,0 +1,211 @@
+/// Deciding which way and how fast to go: sample the velocities this body can reach, price each by how far it is from the one
+/// wanted and by the interaction energy of every neighbour's time to collision (Karamouzas, Skinner and Guy 2014, Physical Review
+/// Letters 113, 238701: E = k / t^2 * exp(-t / t0)), and keep the cheapest.
+namespace be.steer
+
+/// How far ahead anybody matters, the energy's scale, its reach, and the shortest time it counts (reaction time).
+priv const HORIZON: f32 = 4.0
+priv const ENERGY: f32 = 4.0
+priv const REACH: f32 = 3.0
+priv const REACTION: f32 = 0.25
+/// Each decision looks this far ahead for what the body can do.
+priv const LOOK: f32 = 0.6
+/// Gap wanted between shoulders: strangers, a stranger standing, a wall.
+priv const GAP_PASS: f32 = 0.3
+priv const GAP_FIXED: f32 = 0.45
+priv const GAP_WALL: f32 = 0.18
+/// Cost of a heading change and of leaning to the left.
+priv const W_TURN: f32 = 0.2
+/// An overlap in the making: cost per second under one.
+priv const W_HARD: f32 = 40.0
+
+/// What was decided: where to head, how fast, and whom the eyes go to.
+@derive(Copy)
+pub struct Plan {
+    pub heading: f32
+    pub speed: f32
+    pub look: u64
+}
+
+@derive(Copy)
+struct Near {
+    px: f32
+    pz: f32
+    vx: f32
+    vz: f32
+    hard: f32
+    soft: f32
+    weight: f32
+    who: u64
+}
+
+priv fn energy(tau: f32) -> f32 {
+    if tau >= HORIZON { return 0.0 }
+    let t = be.core.max(tau, REACTION)
+    ENERGY / (t * t) * be.core.exp(-t / REACH) * be.core.saturate((HORIZON - tau) * 0.5)
+}
+
+/// The neighbours who count: not behind, not far, and each with the gap they want kept.
+priv fn nearby(w: World, i: u64, crowd: f32) -> Vec<Near> {
+    let a = w.agents[i]
+    let out: Vec<Near> = []
+    let fx = dir_x(a.heading)
+    let fz = dir_z(a.heading)
+    for j in 0..w.agents.len() {
+        if j == i { continue }
+        let o = w.agents[j]
+        let px = o.x - a.x
+        let pz = o.z - a.z
+        let d2 = px * px + pz * pz
+        if d2 > 100.0 { continue }
+        let ahead = px * fx + pz * fz
+        // Whoever is behind is the one who sees; except at elbow's length.
+        if ahead < -0.3 * std.f32.sqrt(d2) && d2 > 1.5 { continue }
+        let hard = a.radius + o.radius + 0.03
+        let mate = a.follow == j || o.follow == i || (a.follow != NONE && o.follow == a.follow)
+        let soft = hard + (if mate { 0.0 } else if o.kind == .Fixed { GAP_FIXED * be.core.min(crowd * 1.5, 1.0) } else { GAP_PASS * crowd })
+        out.push(Near { px, pz, vx: dir_x(o.heading) * o.speed, vz: dir_z(o.heading) * o.speed, hard, soft, weight: if mate { 0.4 } else { 1.0 }, who: j })
+    }
+    out
+}
+
+/// The cost of walking at `(vx, vz)` among these neighbours and walls.
+priv fn price(a: Agent, near: Vec<Near>, walls: Vec<Wall>, vx: f32, vz: f32) -> f32 {
+    let total: f32 = 0.0
+    for n in near {
+        // Already within the wanted gap: don't get closer than now, which is all that can be asked.
+        let d = std.f32.sqrt(n.px * n.px + n.pz * n.pz)
+        let r = if d < n.soft { be.core.max(n.hard, d - 0.02) } else { n.soft }
+        let tau = hit_disc(n.px, n.pz, vx - n.vx, vz - n.vz, r)
+        total += n.weight * energy(tau)
+        if tau < FAR && d >= n.hard {
+            let th = hit_disc(n.px, n.pz, vx - n.vx, vz - n.vz, n.hard)
+            if th < 1.0 { total += W_HARD * (1.0 - th) * (1.0 - th) * n.weight }
+        }
+    }
+    for wl in walls {
+        let tau = hit_wall(wl, a.x, a.z, vx, vz, a.radius + GAP_WALL)
+        total += 1.5 * energy(tau)
+        let th = hit_wall(wl, a.x, a.z, vx, vz, a.radius + 0.02)
+        if th < 1.0 { total += W_HARD * (1.0 - th) * (1.0 - th) }
+    }
+    total
+}
+
+/// How far there is to a wall on each side of a person, up to 2.5 m: (left, right).
+pub fn room(w: World, x: f32, z: f32, h: f32) -> (f32, f32) {
+    // The way across the heading to the right.
+    let rx = -dir_z(h)
+    let rz = dir_x(h)
+    let right: f32 = 2.5
+    let left: f32 = 2.5
+    for wl in w.walls {
+        for k in 1..=4 {
+            let at = 0.8 * k.to_f32()
+            let g = segment_gap(wl, x + dir_x(h) * at, z + dir_z(h) * at)
+            if g.0 < 2.5 {
+                // The wall is on the right when we are to its left.
+                if g.1 * rx + g.2 * rz < 0.0 { right = be.core.min(right, g.0) } else { left = be.core.min(left, g.0) }
+            }
+        }
+    }
+    (right, left)
+}
+
+/// Decide for person `i`. A person who has done, or is fixed, wants nothing.
+pub fn World.plan(w: World, i: u64) -> Plan {
+    let a = w.agents[i]
+    let gx = a.goal_x - a.x
+    let gz = a.goal_z - a.z
+    let waiting = a.hold != NONE
+    if waiting {
+        // Whoever waits for a gate waits to its side, not in the way of those coming out: a place on their own side, by turns.
+        let g = w.gates[a.hold]
+        let side: f32 = if (a.x - g.x) * g.ax + (a.z - g.z) * g.az < 0.0 { -1.0 } else { 1.0 }
+        let lat: f32 = if -(a.x - g.x) * g.az + (a.z - g.z) * g.ax < 0.0 { -1.0 } else { 1.0 }
+        let slot = (i % 4).to_f32()
+        let out = g.width * 0.5 + 0.9 + 0.55 * slot
+        let back = 1.8 + 0.7 * ((i / 4) % 3).to_f32()
+        gx = g.x + g.ax * side * back - g.az * lat * out - a.x
+        gz = g.z + g.az * side * back + g.ax * lat * out - a.z
+    }
+    let gd = std.f32.sqrt(gx * gx + gz * gz)
+    let gh = if gd > 0.01 { be.core.atan2(gx, gz) } else { a.heading }
+    let top = if (a.arrive && !a.then) || waiting { be.core.min(a.pace_now, 0.9 * gd) } else { a.pace_now }
+    if a.done { return Plan { heading: a.heading, speed: 0.0, look: NONE } }
+    if a.cheap { return Plan { heading: gh, speed: top, look: NONE } }
+    // In a crowd, shoulders are let nearer.
+    let count: f32 = 0.0
+    for j in 0..w.agents.len() {
+        if j != i && (w.agents[j].x - a.x) * (w.agents[j].x - a.x) + (w.agents[j].z - a.z) * (w.agents[j].z - a.z) < 9.0 { count += 1.0 }
+    }
+    let patience = be.core.clamp(1.0 - a.wait / 4.0, 0.3, 1.0)
+    let near = nearby(w, i, be.core.clamp(1.0 - (count - 2.0) * 0.12, 0.45, 1.0) * patience)
+    let walls: Vec<Wall> = []
+    for wl in w.walls { if segment_gap(wl, a.x, a.z).0 < 6.0 { walls.push(wl) } }
+    if a.hold != NONE {
+        // The line where whoever waits for a gate stands: 1.1 m out on their side.
+        let g = w.gates[a.hold]
+        let side: f32 = if (a.x - g.x) * g.ax + (a.z - g.z) * g.az < 0.0 { -1.0 } else { 1.0 }
+        let cx = g.x + g.ax * 1.1 * side
+        let cz = g.z + g.az * 1.1 * side
+        let half = g.width * 0.5 + 2.5
+        walls.push(Wall { ax: cx - g.az * half, az: cz + g.ax * half, bx: cx + g.az * half, bz: cz - g.ax * half })
+    }
+    // Where the pavement is narrow and walled both sides, people keep to the right lane, which sorts two streams out.
+    let lane_want: f32 = 0.0
+    let lane_on = false
+    let rm = room(w, a.x, a.z, a.heading)
+    if rm.0 < 2.4 && rm.1 < 2.4 && rm.0 + rm.1 < 4.5 {
+        lane_on = true
+        lane_want = be.core.clamp((rm.0 - 0.25 * (rm.0 + rm.1)) * 0.6, -0.5, 0.5)
+    }
+    let wantx = dir_x(gh) * top
+    let wantz = dir_z(gh) * top
+    let lo = be.core.max(a.speed - BRAKE * LOOK, 0.0)
+    let hi = a.speed + ACCEL * LOOK
+    let best = Plan { heading: a.heading, speed: 0.0, look: NONE }
+    let best_cost: f32 = 1000000.0
+    // A body about to move off may turn right round; one at pace, by what it can do in the time.
+    let reach = if a.speed < 0.3 { 1.6 } else { TURN_MAX * LOOK * 0.9 }
+    let turn_to = be.core.clamp(be.core.deltaangle(a.heading, gh), -reach, reach)
+    for k in 0..14 {
+        let off = if k == 13 { turn_to } else { (k.to_f32() - 6.0) * 0.2618 }
+        if k < 13 && be.core.abs(off) > reach { continue }
+        let h = a.heading + off
+        for f in [1.0f32, 0.75, 0.5, 0.25, 0.0] {
+            let s = be.core.clamp(top * f, lo, hi)
+            let vx = dir_x(h) * s
+            let vz = dir_z(h) * s
+            let c = price(a, near, walls, vx, vz)
+            let dx = vx - wantx
+            let dz = vz - wantz
+            c += dx * dx + dz * dz
+            c += W_TURN * off * off
+            if lane_on {
+                // Sideways speed towards the right wall (right of the way they face is (-cos, sin)).
+                let side = vx * -dir_z(a.heading) + vz * dir_x(a.heading)
+                c += 0.5 * (side - lane_want) * (side - lane_want)
+            }
+            // Standing in the way gets tiresome: after a while, any way round is better.
+            if a.wait > 1.0 { c += 0.35 * (a.wait - 1.0) * be.core.saturate(1.0 - s / 0.5) }
+            // Whoever stands still turns to face where they want to go.
+            if s < 0.1 { let face = be.core.deltaangle(h, gh); c += 0.5 * face * face }
+            // A nudge to the right of the way to the goal, as people keep right.
+            let across = be.core.deltaangle(gh, h)
+            c += if across > 0.0 { a.bias * across } else { 0.0 }
+            if c < best_cost { best_cost = c; best = Plan { heading: h, speed: s, look: NONE } }
+        }
+    }
+    // Eyes go to whoever would be met soonest, if soon.
+    let soon: f32 = 3.0
+    let vx = dir_x(best.heading) * best.speed
+    let vz = dir_z(best.heading) * best.speed
+    for n in near {
+        if n.weight < 1.0 { continue }
+        let t = hit_disc(n.px, n.pz, vx - n.vx, vz - n.vz, n.soft + 0.3)
+        let d = std.f32.sqrt(n.px * n.px + n.pz * n.pz)
+        if t < soon { soon = t; best.look = n.who } else if best.look == NONE && d < 2.0 { best.look = n.who }
+    }
+    best
+}
