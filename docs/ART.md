@@ -46,7 +46,7 @@ the sheet after it. `docs/REALISM.md` has the methods.
 
 | View | Worst thing now |
 |---|---|
-| Street, afternoon | A bare lawn fills the middle; nothing happens on it |
+| Street, afternoon | Calçada, beds, benches, a bus stop and a snack stand now fill the lawn (`apps/town/hotelstreet.blood`); the hotel's own front is still plain and the beds are thin |
 | Street, night | Black grass, evenly lit walls; no pools of light |
 | Face | Smooth balloon shirt, blank look |
 | Person | Same, and stands like a doll |
