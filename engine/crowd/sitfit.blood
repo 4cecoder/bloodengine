@@ -216,9 +216,9 @@ pub fn seat_low(zone: [u8], mesh: [be.core.Vec3]) -> (f32, f32) {
 /// What is fitted to a person at a seat: the hip joint's height over it, how far chair and person are pulled towards the table (negative:
 /// out), how much further the knees are spread and the feet drawn back (negative: put forward) than their way of sitting has them.
 @derive(Copy)
-pub struct SitFit { pub hip: f32, pub pull: f32, pub spread: f32, pub draw: f32 }
+pub struct SitFit { pub hip: f32, pub pull: f32, pub spread: f32, pub draw: f32, pub hand: f32 }
 
-pub fn SitFit.at(hip: f32) -> SitFit { SitFit { hip, pull: 0.0, spread: 0.0, draw: 0.0 } }
+pub fn SitFit.at(hip: f32) -> SitFit { SitFit { hip, pull: 0.0, spread: 0.0, draw: 0.0, hand: 0.0 } }
 
 /// The ways of sitting that are tried, in the order of how little they change the way someone sits: the pull, the knee spread and the draw.
 priv const PULLS: [f32; 7] = [0.0, -0.03, 0.03, -0.06, -0.09, -0.13, -0.18]
@@ -253,6 +253,11 @@ pub struct FitState {
     pub chosen: SitFit
     /// The pull that would put the belly 7.5 cm from the table's edge, from the probe: the candidates' pulls are round it.
     pub base: f32
+    /// The hand vertices to measure, and how far the palm's goal on the table is moved so that the skin lies on it: found in a few steps once the rest is fitted.
+    pub hverts: Vec<u64>
+    pub hand: f32
+    pub hand_steps: u64
+    pub hand_done: bool
     /// The pull that was guessed before the fit was made, and how far the move from it to the fit's has gone, 0 to 1.
     pub guess: f32
     pub blend: f32
@@ -264,14 +269,14 @@ pub struct FitState {
 }
 
 pub fn FitState.new() -> FitState {
-    FitState { zone: [], parts: [], classes: [], floor: 0.0, fit: SitFit.at(0.1), try_hip: 0.1, best: 9.0, at: 0.1, k: 0, cost: 1.0e9, chosen: SitFit.at(0.1), base: 0.0, guess: 0.0, blend: 0.0, phase: 0, scan: 0, step: 0, done: false }
+    FitState { zone: [], parts: [], classes: [], floor: 0.0, fit: SitFit.at(0.1), try_hip: 0.1, best: 9.0, at: 0.1, k: 0, cost: 1.0e9, chosen: SitFit.at(0.1), base: 0.0, hverts: [], hand: 0.0, hand_steps: 0, hand_done: false, guess: 0.0, blend: 0.0, phase: 0, scan: 0, step: 0, done: false }
 }
 
 /// The fit as it stands (the best hips' height so far, and the candidate chosen once there is one).
 pub fn FitState.now(st: FitState) -> SitFit {
-    if !st.done { return SitFit { hip: st.at, pull: st.guess, spread: 0.0, draw: 0.0 } }
+    if !st.done { return SitFit { hip: st.at, pull: st.guess, spread: 0.0, draw: 0.0, hand: 0.0 } }
     let t = be.core.smoothstep(0.0, 1.0, st.blend)
-    SitFit { hip: st.at, pull: st.guess + (st.chosen.pull - st.guess) * t, spread: st.chosen.spread * t, draw: st.chosen.draw * t }
+    SitFit { hip: st.at, pull: st.guess + (st.chosen.pull - st.guess) * t, spread: st.chosen.spread * t, draw: st.chosen.draw * t, hand: st.hand * t }
 }
 
 /// Lets the move from the guess to the fit take half a second once the fit is done.
@@ -303,6 +308,9 @@ pub fn fit_step(mut st: FitState, kit: be.life.Kit, m: be.human.Model, limits: b
                 let c = skin_class(m, segs, hands, shape, i)
                 if c >= 1 && c <= 3 { st.parts.push(i); st.classes.push(c) }
             }
+            if i % 3 == 0 && m.in_group(i, hands[0]) || i % 3 == 0 && m.in_group(i, hands[1]) {
+                st.hverts.push(i)
+            }
         }
         st.scan += 1
         if st.scan == 16 {
@@ -310,7 +318,7 @@ pub fn fit_step(mut st: FitState, kit: be.life.Kit, m: be.human.Model, limits: b
         }
         return
     }
-    let cur = if st.phase == 3 { SitFit { hip: st.try_hip, pull: st.chosen.pull, spread: st.chosen.spread, draw: st.chosen.draw } } else { SitFit { hip: st.try_hip, pull: st.guess, spread: 0.0, draw: 0.0 } }
+    let cur = if st.phase == 3 { SitFit { hip: st.try_hip, pull: st.chosen.pull, spread: st.chosen.spread, draw: st.chosen.draw, hand: 0.0 } } else { SitFit { hip: st.try_hip, pull: st.guess, spread: 0.0, draw: 0.0, hand: 0.0 } }
     if st.phase == 2 {
         // Candidate k: pull, spread and draw by its place in the list.
         let np = PULLS.len()
@@ -333,7 +341,7 @@ pub fn fit_step(mut st: FitState, kit: be.life.Kit, m: be.human.Model, limits: b
             return
         }
         let j = st.k - 1
-        let c = SitFit { hip: st.at, pull: st.base + PULLS[j % np], spread: SPREADS[(j / np) % ns], draw: DRAWS[j / (np * ns)] }
+        let c = SitFit { hip: st.at, pull: st.base + PULLS[j % np], spread: SPREADS[(j / np) % ns], draw: DRAWS[j / (np * ns)], hand: 0.0 }
         // Tables that are not there (a counter) are only pulled.
         if f.table == 0 && (c.spread != 0.0 || c.draw != 0.0) { st.k += 1; return }
         let pose = perch_fitted(kit, limits, body, shape, legs, f.seat, c, sit, f.edge, f.top, [], .None, 0.0, be.core.Vec3.ZERO)
@@ -386,4 +394,31 @@ pub fn fit_hip(kit: be.life.Kit, m: be.human.Model, limits: be.ik.Limits, body: 
     }
     while st.phase == 1 { fit_step(mut st, kit, m, limits, body, shape, legs, g, sit) }
     st.at
+}
+
+/// Whether a point (relative to the hips, with the table's edge `edge` ahead of them) is over the table's top or the counter.
+priv fn over_table(f: Furniture, edge: f32, p: be.core.Vec3, floor: f32) -> bool {
+    if f.table == 0 { return p.z > edge }
+    let g = f
+    g.edge = edge
+    g.under(p.x, p.z, floor) is .Some(_)
+}
+
+/// A step towards the hands resting on the table: the lowest hand skin over the table is to be 2 mm above its top. The palm's goal is
+/// moved by the miss, three times at most. Only for ways of sitting that rest a hand on the table and when a hand is over it.
+pub fn fit_hands(mut st: FitState, kit: be.life.Kit, m: be.human.Model, limits: be.ik.Limits, body: be.ik.Body, shape: be.human.Shape, legs: f32, f: Furniture, sit: Sit, grips: [Grip]) {
+    if st.hand_done { return }
+    if grips.len() < 2 || (sit.hands != 1 && sit.hands != 2 && sit.hands != 3) || st.hverts.is_empty() { st.hand_done = true; return }
+    let fit = st.now()
+    fit.hand = st.hand
+    let pose = perch_fitted(kit, limits, body, shape, legs, f.seat, fit, sit, f.edge, f.top, grips, .None, 0.0, be.core.Vec3.ZERO)
+    let mesh = m.pose_some(shape, pose.rotations(), pose.root, st.hverts)
+    let hips = body.forward(pose).at[body.hips]
+    let low: f32 = 9.0
+    for p in mesh { if over_table(f, f.edge - fit.pull, p.sub(hips), st.floor) { low = be.core.min(low, p.y) } }
+    st.hand_steps += 1
+    if low > 8.0 { st.hand_done = true; return }
+    let miss = (st.floor + f.top + 0.002) - low
+    st.hand += miss
+    if be.core.abs(miss) < 0.0007 || st.hand_steps >= 8 { st.hand_done = true }
 }
