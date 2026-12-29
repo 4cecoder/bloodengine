@@ -85,8 +85,22 @@ priv fn sweeps(b:Bush,s:Shape,skin:[be.core.Vec3],k:Scalp,mut rng:be.core.Random
     out
 }
 
+/// How near its hairline or parting a root may be and still carry a card: nearer, a flat picture of hair shows its edge.
+priv const CARD_FREE:f32=0.0155
+
+/// How far a root is from where scalp shows: the hairline or the parting.
+priv fn Scalp.clear_of(k:Scalp,at:be.core.Vec3) -> f32 {
+    let least:f32=9.0
+    for q in k.line { let d=q.sub(at); least=be.core.min(least,d.dot(d)) }
+    least=std.f32.sqrt(least)
+    if k.side_of(at)==0.0 { least } else { be.core.min(least,be.core.abs(k.from_part(at))) }
+}
+
 /// The height the scissors cut at, for hair hanging at `p`: a line round the shoulders, a little lower at the back.
 priv fn cut_height(k:Scalp,p:be.core.Vec3,longer:f32) -> f32 { k.e.y-0.122-0.004*be.core.smoothstep(-0.06,-0.14,p.z-k.e.z)-longer }
+
+/// How far forward hair may hang at `p`'s height and still be clear of the eyes.
+priv fn front_limit(k:Scalp,p:be.core.Vec3) -> f32 { k.e.z-0.036+0.020*be.core.smoothstep(0.030,0.085,k.e.y-p.y) }
 
 priv fn walk(f:SkinField,k:Scalp,r:Seedling,own:Sweep,lock:u64,longer:f32,bump:f32) -> Guide {
     let side=k.side_of(r.at)
@@ -114,18 +128,19 @@ priv fn walk(f:SkinField,k:Scalp,r:Seedling,own:Sweep,lock:u64,longer:f32,bump:f
         let away=if across.length()>0.01 { across.normalize() } else { be.core.Vec3.ZERO }
         t=t.add(away.scale(own.turn*be.core.cos(own.phase+gone*13.0)*be.core.smoothstep(0.02,0.09,gone)))
         let low=k.e.y-at.y
-        let round=0.42*be.core.smoothstep(0.035,0.095,low)+0.10*be.core.smoothstep(0.0,-0.03,low)-0.16*be.core.smoothstep(-0.03,0.0,low)*be.core.smoothstep(0.05,0.02,low)
-        t=t.add(be.core.Vec3.new(0.0,0.0,frame*round)).normalize()
+        // It passes behind the tail of the brow, and only comes forward again below the cheekbone.
+        let past=be.core.saturate((at.z-front_limit(k,at))/0.007)*be.core.smoothstep(-0.085,-0.055,low)
+        t=t.add(be.core.Vec3.new(0.0,0.0,frame*0.30*be.core.smoothstep(0.035,0.095,low)*(1.0-past)-1.0*past)).normalize()
         v=blend(v,t,if scalp { 0.35 } else { 0.42 }).normalize()
         at=at.add(v.scale(STEP))
         gone+=STEP
         near=f.at(at)
         if scalp { crossed+=STEP } else { left+=STEP }
         let clothes=0.010*be.core.smoothstep(k.e.y-0.110,k.e.y-0.135,at.y)
-        let pile=PILE*crossed+bump*be.core.smoothstep(0.0,0.03,gone)+own.rise*be.core.smoothstep(0.02,0.08,gone)
+        let pile=PILE*crossed+bump*be.core.smoothstep(0.0,0.03,gone)+own.rise*be.core.smoothstep(0.02,0.08,gone)*be.core.smoothstep(-0.05,0.40,near.out.y)
         // Past the hairline hair lies loosely on the skin: a flat lock would cut into a round cheek.
         // On the slope above the temples hair stands off, bridging from the top of the head to its widest part instead of following the skull in.
-        let slope=0.0085*be.core.smoothstep(0.004,0.040,r.inside)*be.core.smoothstep(0.02,0.35,near.out.y)*be.core.smoothstep(0.95,0.60,near.out.y)*be.core.smoothstep(0.0,0.05,gone)
+        let slope=0.0110*be.core.smoothstep(0.004,0.040,r.inside)*be.core.smoothstep(0.08,0.45,near.out.y)*be.core.smoothstep(0.95,0.60,near.out.y)*be.core.smoothstep(0.0,0.05,gone)
         let h=0.0012+slope+0.0045*be.core.smoothstep(0.0,0.03,left)+pile+lift*(1.0-be.core.exp(-gone/0.012))*(0.25+0.75*be.core.smoothstep(-0.05,0.45,near.out.y))+clothes
         if near.d<h {
             at=at.add(near.out.scale(h-near.d))
@@ -169,7 +184,7 @@ priv fn walk(f:SkinField,k:Scalp,r:Seedling,own:Sweep,lock:u64,longer:f32,bump:f
 priv fn v3_down(near:Near) -> be.core.Vec3 {
     let down=be.core.Vec3.new(0.0,-1.0,0.0)
     // Hair under the ears closes in on the neck.
-    if near.d>0.012 { return down.sub(near.out.scale(if near.d<0.029 { 0.06 } else { 0.03 })).normalize() }
+    if near.d>0.012 { return down.sub(near.out.scale(if near.d<0.018 { 0.10 } else { 0.30 })).normalize() }
     let t=down.sub(near.out.scale(be.core.min(down.dot(near.out),0.0)))
     if t.length()>0.05 { t.normalize() } else { near.out }
 }
@@ -277,11 +292,14 @@ pub fn Groom.tresses(mut g:Groom,m:Model,s:Shape,p:Resident,seed:u32,lod:u64,bas
         let every:u64=if lod==1 { 1 } else { be.core.max(guides.len().to_f32()/60.0,1.0).to_u64() }
         for i in 0..guides.len() {
             let roll=0.4*(rng.next_float()-0.5)
-            if i%every==0 { g.lock(guides[i],tall,0.0008,if lod==1 { 0.018 } else { 0.055 },if lod==1 { 9 } else { 5 },guides[i].lock.to_u32()*65536+i.to_u32()*64+63,roll,base) }
+            // Near the hairline and the parting only a tuft's width.
+            let wide=k.clear_of(guides[i].root)>CARD_FREE
+            if i%every==0 || lod==1 && !wide { g.lock(guides[i],tall,0.0008,if !wide { 0.005 } else if lod==1 { 0.018 } else { 0.055 },if lod==1 { 9 } else { 5 },guides[i].lock.to_u32()*65536+i.to_u32()*64+63,roll,base) }
         }
         return
     }
     for i in 0..guides.len() {
+        if k.clear_of(guides[i].root)<CARD_FREE { continue }
         g.lock(guides[i],tall,0.0008,0.013*(0.75+0.5*rng.next_float()),TRESS_POINTS,guides[i].lock.to_u32()*65536+i.to_u32()*64+63,0.5*(rng.next_float()-0.5),base)
         // A wider one under it closes the gaps between locks with more hair, not with paint.
         g.lock(guides[i],tall,0.0022,0.021,TRESS_POINTS/2,guides[i].lock.to_u32()*65536+i.to_u32()*64+62,0.2*(rng.next_float()-0.5),base)
@@ -296,7 +314,31 @@ pub fn Groom.tresses(mut g:Groom,m:Model,s:Shape,p:Resident,seed:u32,lod:u64,bas
         let ragged=r.inside+0.005*wander(r.at.x*260.0+r.at.z*190.0,r.at.y*230.0)
         let dense=be.core.smoothstep(-0.003,0.014,ragged)*(if side!=0.0 && part<0.0008 { 0.4 } else { 1.0 })
         if chance>dense { continue }
-        g.tress(guides,f,k,tall,r,side,mut rng,i.to_u32()%62,base)
+        // Beside the parting hair falls to either side, so that the two close over it; not at the very front, where it would fall over the brow.
+        let over=side!=0.0 && part<0.0085 && r.inside>0.022 && rng.next_float()<0.55*be.core.smoothstep(0.0085,0.004,part)
+        let turn=rng.next_float()*be.core.TAU
+        let disc=0.0055*std.f32.sqrt(rng.next_float())
+        g.tress(guides,f,k,tall,r,if over { -side } else { side },turn,disc,mut rng,i.to_u32()%62,base)
+    }
+    // Where no card is: tufts of single strands, 2 to 4 mm across, thinning out towards the edge.
+    let strip:u64=0
+    for i in 0..60000u64 {
+        if strip>=2600 { break }
+        let r=b.root(s,skin,k,mut rng)
+        let chance=rng.next_float()
+        let part=be.core.abs(k.from_part(r.at))
+        let side=k.side_of(r.at)
+        if r.inside>0.020 && (side==0.0 || part>0.018) || chance>be.core.smoothstep(0.0005,0.009,r.inside+0.004*wander(r.at.x*260.0+r.at.z*190.0,r.at.y*230.0)) { continue }
+        strip+=1
+        let over=side!=0.0 && part<0.0085 && r.inside>0.022 && rng.next_float()<0.5
+        let turn=rng.next_float()*be.core.TAU
+        let disc=0.0055*std.f32.sqrt(rng.next_float())
+        let across=r.n.cross(k.flow(r.at,r.n,side))
+        for q in 0..9u64 {
+            let off=0.0030*(rng.next_float()-0.5)
+            let at=f.on_skin(r.at.add(across.scale(off)))
+            g.tress(guides,f,k,tall,Seedling {at,n:r.n,inside:r.inside},if over { -side } else { side },turn+0.5*(rng.next_float()-0.5),disc+0.0012*rng.next_float(),mut rng,(i.to_u32()*9+q.to_u32())%62,base)
+        }
     }
     let edge=bush(m,s,k,-0.005)
     // Short hairs that stand off the crown and the parting: broken ones, and new ones growing in.
@@ -373,7 +415,7 @@ pub fn Groom.tresses(mut g:Groom,m:Model,s:Shape,p:Resident,seed:u32,lod:u64,bas
 priv fn loose_at(t:f32) -> f32 { be.core.smoothstep(0.0,0.12,t) }
 
 /// One strand: between the three nearest guides on its own side of the parting, drawn towards its lock's guide on the way down.
-priv fn Groom.tress(mut g:Groom,guides:[Guide],f:SkinField,k:Scalp,tall:Tall,r:Seedling,side:f32,mut rng:be.core.Random,id:u32,base:u32) {
+priv fn Groom.tress(mut g:Groom,guides:[Guide],f:SkinField,k:Scalp,tall:Tall,r:Seedling,side:f32,turn:f32,disc:f32,mut rng:be.core.Random,id:u32,base:u32) {
     let near:[u64;3]=[0,0,0]
     let gap:[f32;3]=[9.0,9.0,9.0]
     for i in 0..guides.len() {
@@ -390,13 +432,12 @@ priv fn Groom.tress(mut g:Groom,guides:[Guide],f:SkinField,k:Scalp,tall:Tall,r:S
     for c in 0..3u64 { w[c]=if gap[c]<0.0006 && guides[near[c]].lock==guides[near[0]].lock { 1.0/(gap[c]+0.000002) } else { 0.0 }; sum+=w[c] }
     if sum<=0.0 { return }
     let own=near[0]
-    let stray=rng.next_float()<0.12
-    let turn=rng.next_float()*be.core.TAU
-    let disc=0.0055*std.f32.sqrt(rng.next_float())
+    // None strays from the front: it would hang alone before the cheek.
+    let stray=rng.next_float()<0.12*be.core.smoothstep(0.012,0.030,r.inside)
     let up=0.0022*rng.next_float()
     // 1 a centimetre inside the hairline, 0 at it: hairs there are finer and shorter.
     let grown=be.core.smoothstep(-0.001,0.010,r.inside)
-    let short=(if stray { 0.70+0.34*rng.next_float() } else { 1.0-0.13*rng.next_float()*rng.next_float() })*be.core.lerp(0.30+0.70*rng.next_float(),1.0,grown)
+    let short=(if stray { 0.82+0.20*rng.next_float() } else { 1.0-0.10*rng.next_float()*rng.next_float() })*be.core.lerp(0.80+0.20*rng.next_float(),1.0,grown)
     let sway=0.002+0.007*rng.next_float()
     let phase=rng.next_float()*be.core.TAU
     let pull=if stray { 0.0f32 } else { 0.30+0.50*rng.next_float() }
@@ -429,9 +470,12 @@ priv fn Groom.tress(mut g:Groom,guides:[Guide],f:SkinField,k:Scalp,tall:Tall,r:S
         let loose=loose_at(t)
         at=at.add(o.scale(up*loose))
         if stray { at=at.add(across.scale(sway*t*be.core.sin(phase+t*4.0))).add(o.scale(sway*0.6*t*be.core.abs(be.core.sin(phase*1.7+t*3.0)))) }
+        // A strand rooted before its guide, or spread off it, keeps clear of the eyes as the guide does.
+        let ahead=be.core.max(at.z-front_limit(k,at)-0.010,0.0)*be.core.smoothstep(0.075,0.040,at.y-k.e.y)*be.core.smoothstep(0.0,0.25,t)
+        at=at.add(be.core.Vec3.new(0.0,0.0,-ahead))
         let skin=f.at(at)
         let least=if q==0 { 0.0 } else { 0.0009f32 }
-        if q>0 && skin.d<least { at=at.add(skin.out.scale(least-skin.d)) }
+        for _ in 0..3u64 { if q>0 && skin.d<least { at=at.add(skin.out.scale(least-skin.d)); skin=f.at(at) } }
         if q>0 { total+=at.sub(pts[q-1]).length() }
         pts.push(at)
         outs.push(o)
@@ -442,7 +486,7 @@ priv fn Groom.tress(mut g:Groom,guides:[Guide],f:SkinField,k:Scalp,tall:Tall,r:S
     for q in 0..TRESS_POINTS {
         if q>0 { run+=pts[q].sub(pts[q-1]).length() }
         let t=run/total
-        let ahead=if q+1<TRESS_POINTS { pts[q+1].sub(pts[be.core.max(q.to_f32()-1.0,0.0).to_u64()]) } else { pts[q].sub(pts[q-1]) }
-        g.strip(pts[q],be.core.Vec3.ZERO,outs[q],ahead,t,t,ink(guides[own].lock.to_u32()*65536+own.to_u32()*64+id,tall.lit(pts[q],piles[q])*be.core.lerp(1.0,be.core.lerp(0.22,1.0,up/0.0022),loose_at(t)),6.0,(if stray { 0.00016 } else { 0.00032 })*be.core.lerp(0.40,1.0,grown)*(1.0-0.45*t*t*t),total,base))
+        let onward=if q+1<TRESS_POINTS { pts[q+1].sub(pts[be.core.max(q.to_f32()-1.0,0.0).to_u64()]) } else { pts[q].sub(pts[q-1]) }
+        g.strip(pts[q],be.core.Vec3.ZERO,outs[q],onward,t,t,ink(guides[own].lock.to_u32()*65536+own.to_u32()*64+id,tall.lit(pts[q],piles[q])*be.core.lerp(1.0,be.core.lerp(0.22,1.0,up/0.0022),loose_at(t)),6.0,(if stray { 0.00016 } else { 0.00032 })*be.core.lerp(0.55,1.0,grown)*(1.0-0.45*t*t*t),total,base))
     }
 }
