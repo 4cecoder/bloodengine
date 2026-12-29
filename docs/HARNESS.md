@@ -64,9 +64,9 @@ Never open a window to test something: whoever is at the screen may be playing i
 3. **Keep it.** `gate.py BINARY --accept "why"` writes the new limits, and the reason goes into the file and the commit. Raising a limit
    is a decision with a reason, never a way to get past the gate.
 
-Draws, triangles and memory are the same on every run and may rise by 3%. Processor times are what the thread really worked, so waiting and other
-programs don't count; they may rise by 15%, the worst frame by half. The card is shared with the rest of the screen, so its time is only
-judged with `--against OTHER_BINARY`, both builds by turns. Goals for 60 pictures a second are in `gate.py`; those not met yet are printed.
+Draws, triangles and memory are the same on every run and may rise by 3%. `work` is millions of instructions a frame: time changes with how fast and
+hot the processor runs (a third, from one run to the next), this doesn't. It may rise by 5%, and by a quarter in the worst frame. Times are
+only judged with `--against OTHER_BINARY`, both builds by turns. Goals for 60 pictures a second are in `gate.py`; those not met yet are printed.
 Where the work can be counted without a card (strands a step, points sent), count it in an ordinary test too: that runs anywhere.
 
 ## Changing things while it runs

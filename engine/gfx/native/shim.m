@@ -7,6 +7,7 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <string.h>
+#include <libproc.h>
 
 #define FRAMES 3
 
@@ -616,4 +617,7 @@ void bg_stats(double *out) {
     out[0] = gpu_ms_last; out[1] = wait_ms_total;
     out[2] = tally_draws; out[3] = tally_triangles; out[4] = tally_sent; out[5] = tally_held;
     out[6] = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) / 1.0e6;
+    struct rusage_info_v4 use = {0};
+    proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&use);
+    out[7] = use.ri_instructions / 1.0e6;
 }
