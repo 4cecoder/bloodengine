@@ -4,6 +4,12 @@ namespace be.crowd
 priv const AROUND: u64 = 48
 priv const RINGS: u64 = 16
 
+/// How far above the hips' joint its waistband is.
+const WAISTBAND: f32 = 0.085
+
+/// What a skirt leaves for the top tucked into it.
+priv const TUCKED: f32 = 0.008
+
 /// How a skirt is cut: how long from the waist, in metres, and how far it opens, in radians from hanging straight.
 @derive(Copy)
 priv struct SkirtCut { long: f32, open: f32 }
@@ -146,7 +152,7 @@ priv fn limbs_of(m: be.human.Model, sk: Skeleton, shape: be.human.Shape) -> Limb
 /// Where the limbs are with the joints as `posed` and the wearer heading `h`, and the place between their knees.
 priv fn Limbs.shapes(l: Limbs, posed: [f32], h: f32) -> (Vec<be.cloth.Shape>, be.core.Vec3) {
     let out: Vec<be.cloth.Shape> = []
-    for (c, r) in l.seat { out.push(be.cloth.Shape.sphere(rotate_about_y(h, through(posed, l.hips, c, true)), r)) }
+    for (c, r) in l.seat { out.push(be.cloth.Shape.sphere(rotate_about_y(h, through(posed, l.hips, c, true)), r + TUCKED)) }
     for (skin, a, b, r) in l.ends { out.push(be.cloth.Shape.capsule(rotate_about_y(h, through(posed, skin, a, true)), rotate_about_y(h, through(posed, skin, b, true)), r)) }
     let low = be.core.Vec3.ZERO
     for (skin, k) in l.knees { low = low.add(rotate_about_y(h, through(posed, skin, k, true)).scale(0.5)) }
@@ -156,7 +162,7 @@ priv fn Limbs.shapes(l: Limbs, posed: [f32], h: f32) -> (Vec<be.cloth.Shape>, be
 /// The cloth of a skirt for someone's own shape, as it is cut.
 priv fn cut_skirt(m: be.human.Model, sk: Skeleton, shape: be.human.Shape, cut: SkirtCut) -> Vec<be.core.Vec3> {
     let hip = shape.joints[m.joint("hips") ?? 0]
-    let top = hip.y + 0.085
+    let top = hip.y + WAISTBAND
     let body = trunk_and_legs(m, sk, shape)
     let round = girth(body, top, hip.z)
     let seat = girth(body, hip.y - 0.06, hip.z)
@@ -167,8 +173,8 @@ priv fn cut_skirt(m: be.human.Model, sk: Skeleton, shape: be.human.Shape, cut: S
         let over = be.core.saturate(down / 0.145)
         for i in 0..AROUND {
             let a = be.core.TAU * i.to_f32() / AROUND.to_f32()
-            let fits = round[i] + (be.core.max(seat[i], round[i]) - round[i]) * over * (2.0 - over) + be.cloth.CLEAR
-            let wide = be.core.max(fits, round[i] + be.cloth.CLEAR + down * be.core.sin(cut.open)) + be.core.max(down - 0.145, 0.0) * be.core.sin(cut.open) * 0.35
+            let fits = TUCKED + round[i] + (be.core.max(seat[i], round[i]) - round[i]) * over * (2.0 - over) + be.cloth.CLEAR
+            let wide = be.core.max(fits, TUCKED + round[i] + be.cloth.CLEAR + down * be.core.sin(cut.open)) + be.core.max(down - 0.145, 0.0) * be.core.sin(cut.open) * 0.35
             // Cut a little unevenly, so that it folds somewhere, and not everywhere alike.
             let fold = 1.0 + 0.02 * (down / cut.long) * be.core.sin(9.0 * a + cut.open * 40.0)
             out.push(xyz(hip.x + wide * fold * be.core.cos(a), top - down * be.core.cos(cut.open), hip.z + wide * fold * be.core.sin(a)))
@@ -269,6 +275,48 @@ test "the limbs that cloth lies on are where the legs are drawn, in mid stride" 
                 dbg("turned $much: flesh stands out by $worst at ${at.x} ${at.y} ${at.z}")
                 assert worst < 0.010
             }
+        }
+    }
+}
+
+test "a top is tucked into the skirt: none of it stands out through the skirt below the waistband" {
+    provide { std.sys.Host } {
+        let path = "assets/human/body.behuman"
+        if std.sys.Fs.exists(path)? {
+            let m = be.human.Model.load(std.sys.Fs.read(path)?)?
+            let sk = Skeleton.read(std.sys.Fs.read(path)?)?
+            let average = m.shape([])
+            let idx: Vec<u32> = []
+            for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+            let seen: u64 = 0
+            for seed in 100..160i64 {
+                let look = street(m, seed)
+                if !look.skirt || look.cutting.top == .Crop || seen >= 4 { continue }
+                seen += 1
+                let shape = look.person.shape(m)
+                let pattern = cut(m, sk, average, [], idx, look.cutting)
+                let at = pattern.sew(shape.vertices, m.normals(shape.vertices))
+                look.hang(pattern, mut at, shape.joints[m.joint("hips") ?? 0])
+                let points = cut_skirt(m, sk, shape, skirt_cut(look.seed, look.dress))
+                let hip = shape.joints[m.joint("hips") ?? 0]
+                let (first, count) = pattern.parts[SHIRT];
+                let out: u64 = 0
+                let under: u64 = 0
+                let worst: f32 = 0.0
+                for i in first..first + count {
+                    let v = at[pattern.indices[i.to_u64()].to_u64()]
+                    if v.y > points[0].y - 0.004 { continue }
+                    under += 1
+                    let k = ((be.core.atan2(v.z - hip.z, v.x - hip.x) / be.core.TAU + 1.0) * AROUND.to_f32() + 0.5).to_u64() % AROUND
+                    let ring = 0u64
+                    for r in 0..RINGS - 1 { if points[r * AROUND + k].y >= v.y { ring = r } }
+                    let q = points[ring * AROUND + k]
+                    let far = std.f32.sqrt((v.x - hip.x) * (v.x - hip.x) + (v.z - hip.z) * (v.z - hip.z)) - std.f32.sqrt((q.x - hip.x) * (q.x - hip.x) + (q.z - hip.z) * (q.z - hip.z))
+                    if far > 0.0 { out += 1; worst = be.core.max(worst, far) }
+                }
+                assert under > 50 && out == 0
+            }
+            assert seen == 4
         }
     }
 }
