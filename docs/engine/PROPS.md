@@ -47,3 +47,21 @@ up to 14 records (1,060 bytes including header at worst). Pose and flags cost 33
 bytes, motion adds 24 and fragment dimensions, material and fill add 17.
 Receive validates a complete ordered set before applying it. These pages carry
 object state only. They omit solver caches and still need transport integration.
+
+## Bars and kiosks
+
+The kiosks' and the terrace's chairs, stools, light tables, glasses, cans, bottles and napkin holders are loose objects, not
+scenery (`apps/town/bars.blood`). Their true sizes, masses and compound boxes (posts, seat, back slats, a glass's eight thin
+wall boxes, a can as an octagon) are in `engine/props/bar.blood` and nowhere else: a wooden bar chair 4.85 kg, a tumbler 0.24 kg,
+a full can 0.36 kg. Drawing a new look for them changes nothing there; `bar_model` in bars.blood only calls the drawing
+functions of stalls.blood and hotelstreet.blood.
+
+- They sleep outside the solver. `Room.walk` makes the player a kinematic capsule in the same solver while they are near
+  something loose and moving, so a chair is pushed by contact: low and slow it slides, high or fast it tips. A table bumped
+  at a walk topples a bottle; at a jog glasses leave the top and break on the deck.
+- `Room.use_(id, true)` makes a seat or glass static. The town does it every 2 s for the places the crowd has taken (the same
+  `seats_taken_at` and `table_taken` that seat people).
+- `Room.digest()` hashes every pose and speed; two runs with the same inputs give the same digest.
+- Not done: NPCs do not steer round a moved chair (the crowd's steering keeps its own list of fixed solids and would need a
+  query of the room), the terrace tables stay fixed (pedestal tables), and the player is not stopped by a chair, only pushes it.
+- Items beyond 90 m are not drawn (they were baked into the kiosk before); each near item is its own scene object, not batched.

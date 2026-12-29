@@ -18,6 +18,10 @@ pub struct Item {
     slot: u64 = NONE
     sent: bool = false
     next: u64 = NONE
+    /// A variant the drawing knows (which wood, which colour); the solver does not look at it.
+    pub style: u64 = 0
+    /// Somebody sits on it or holds it: then it is part of the scene and does not move.
+    pub used: bool = false
 }
 
 pub struct Room {
@@ -32,6 +36,17 @@ pub struct Room {
     changed: Vec<u64> = []
     received: bool = false
     dirty: bool = false
+    /// The first shape of each body, for `surface`: a body can have many shapes.
+    first: Vec<u64> = []
+    pending: Vec<(u64,be.core.Vec3,be.core.Vec3)> = []
+    walking: bool = false
+    walk_at: be.core.Vec3 = be.core.Vec3.ZERO
+    walk_v: be.core.Vec3 = be.core.Vec3.ZERO
+    walk_r: f32 = 0.22
+    walk_low: f32 = 0.0
+    walk_high: f32 = 1.7
+    walk_body: u64 = NONE
+    engaged: bool = false
 }
 
 pub fn Room.new() -> Room {
@@ -106,14 +121,14 @@ fn Room.wake(mut r: Room,id: u64) {
 }
 
 pub fn Room.push(mut r: Room,id: u64, impulse: be.core.Vec3) {
-    if id >= r.items.len() || r.items[id].broken || r.held == id { return }
+    if id >= r.items.len() || r.items[id].broken || r.held == id || r.items[id].used { return }
     let dv = impulse.scale(1.0/r.items[id].spec.mass())
     r.items[id].v = r.items[id].v.add(dv.scale(be.core.min(1.0,15.0/be.core.max(0.001,dv.length()))))
     r.wake(id)
 }
 
 pub fn Room.lift(mut r: Room,id: u64) -> bool {
-    if r.held != NONE || id >= r.items.len() || r.items[id].broken || r.items[id].spec.mass() > 18.0 || r.items[id].spec.wheels { return false }
+    if r.held != NONE || id >= r.items.len() || r.items[id].broken || r.items[id].used || r.items[id].spec.mass() > 18.0 || r.items[id].spec.wheels { return false }
     r.mark(id)
     r.held = id
     r.unlink(id)
@@ -137,6 +152,42 @@ pub fn Room.lift(mut r: Room,id: u64) -> bool {
 pub fn Room.carry(mut r: Room, at: be.core.Vec3) {
     if r.held != NONE { r.items[r.held].at = at }
 }
+
+/// A seat with somebody on it, or a glass in somebody's hand, is not loose: it stays where it is until they let go.
+pub fn Room.use_(mut r: Room, id: u64, used: bool) {
+    if id >= r.items.len() || r.items[id].used == used { return }
+    r.items[id].used = used
+    r.items[id].v = be.core.Vec3.ZERO
+    r.items[id].spin = be.core.Vec3.ZERO
+    if used {
+        r.items[id].awake = false
+        let left: Vec<u64> = []
+        for i in r.live { if i != id { left.push(i) } }
+        r.live = left
+    }
+    r.mark(id)
+    r.dirty = true
+}
+
+/// A push at a point of the item, in newtons seconds: it turns the body about its centre of mass as well as moving it.
+pub fn Room.impulse(mut r: Room, id: u64, impulse: be.core.Vec3, point: be.core.Vec3) {
+    if id >= r.items.len() || r.items[id].broken || r.held == id || r.items[id].used { return }
+    r.pending.push((id,impulse,point))
+    r.wake(id)
+}
+
+/// The walker: a person as a capsule from `low` to `high` above their feet at `at`, going at `v`. It pushes what it meets, as a
+/// kinematic body in the same solver, so that contact heights and friction decide whether a chair slides or tips.
+pub fn Room.walk(mut r: Room, at: be.core.Vec3, v: be.core.Vec3, radius: f32, low: f32, high: f32) {
+    r.walking = true
+    r.walk_at = at
+    r.walk_v = v
+    r.walk_r = radius
+    r.walk_low = low
+    r.walk_high = high
+}
+
+pub fn Room.walk_off(mut r: Room) { r.walking = false }
 
 pub fn Room.drop(mut r: Room, velocity: be.core.Vec3) {
     let id = r.held
@@ -168,63 +219,117 @@ priv fn Room.load(mut r: Room, id: u64) {
     let k = r.items[id].kind
     let s = r.items[id].spec
     let at = r.items[id].at
-    let body = r.solver.create_body(be.physics.BodyDef { kind: be.physics.BODY_DYNAMIC, position:at, rotation:r.items[id].q, linear_velocity:r.items[id].v, angular_velocity:r.items[id].spin, angular_damping:0.8, linear_damping:0.06, lock_flags:if s.wheels { be.physics.LOCK_ANGULAR_X | be.physics.LOCK_ANGULAR_Z } else { 0 } })
+    let fixed = r.items[id].used
+    let bar = compound(k)
+    let body = r.solver.create_body(be.physics.BodyDef { kind:if fixed { be.physics.BODY_STATIC } else { be.physics.BODY_DYNAMIC }, position:at, rotation:r.items[id].q, linear_velocity:r.items[id].v, angular_velocity:r.items[id].spin, angular_damping:if bar { 0.25 } else { 0.8 }, linear_damping:0.06, lock_flags:if s.wheels { be.physics.LOCK_ANGULAR_X | be.physics.LOCK_ANGULAR_Z } else { 0 } })
     let h = s.size.scale(0.5)
     let density = be.place.properties(s.stuff).density*s.fill
-    if k == .Ball {
-        let _ = r.solver.add_sphere(body,be.physics.ShapeDef { density:density*6.0/be.core.PI,rolling_resistance:0.025 },be.physics.Sphere { radius:h.x })
+    r.first.push(r.solver.surface.len())
+    if bar {
+        for p in parts(k) {
+            let box = be.physics.Hull.box_at(p.half.x,p.half.y,p.half.z,be.physics.Transform { p:p.at,q:be.core.Quat.axis_angle(UP,p.turn) })
+            let _ = r.solver.add_hull(body,be.physics.ShapeDef { density:be.place.properties(p.stuff).density*p.fill },box)
+            r.solver.surface.push(material(p.stuff))
+        }
     } else {
-        let _ = r.solver.add_hull(body,be.physics.ShapeDef { density },be.physics.Hull.box(h.x,h.y,h.z))
+        if k == .Ball {
+            let _ = r.solver.add_sphere(body,be.physics.ShapeDef { density:density*6.0/be.core.PI,rolling_resistance:0.025 },be.physics.Sphere { radius:h.x })
+        } else {
+            let _ = r.solver.add_hull(body,be.physics.ShapeDef { density },be.physics.Hull.box(h.x,h.y,h.z))
+        }
+        r.solver.surface.push(if s.wheels { be.place.STUFFS.len() } else { material(s.stuff) })
     }
-    r.solver.surface.push(if s.wheels { be.place.STUFFS.len() } else { material(s.stuff) })
     r.items[id].slot = body
     r.items[id].anchor = at
     r.loaded.push(id)
-    if !r.items[id].awake { r.solver.set_awake(body,false) }
+    if !fixed && !r.items[id].awake { r.solver.set_awake(body,false) }
+}
+
+/// What the solver needs round `p`: the loose things near it, as sleepers unless they are live, and the fixed blocks under and about them.
+priv fn Room.gather(mut r: Room, g: be.place.Ground, p: be.core.Vec3, mut blocks: Vec<be.place.Block>) {
+    for i in r.near(p,4.0) { r.load(i) }
+    let floor_here = false
+    for b in g.nearby(p,4.0) {
+        if b.at.y > p.y+3.0 || b.top(p) < p.y-4.0 || b.size.x < 0.005 || b.size.y < 0.005 || b.size.z < 0.005 { continue }
+        if b.top(p) <= p.y+0.02 && b.holds(be.core.Vec3.new(p.x,b.at.y+b.size.y*0.5,p.z)) { floor_here = true }
+        let seen = for prev in blocks { if prev.at == b.at && prev.size == b.size && prev.turn == b.turn { break true } } else { false }
+        if !seen { blocks.push(b) }
+    }
+    if !floor_here {
+        let y = g.grade.height(p.x,p.z)
+        if y <= p.y && p.y-y < 4.0 { blocks.push(be.place.block(p.x,y-0.2,p.z,8.0,0.2,8.0,0.0,.Grass)) }
+    }
 }
 
 priv fn Room.rebuild(mut r: Room, g: be.place.Ground) {
     for i in r.loaded { r.items[i].slot = NONE }
     r.loaded = []
+    r.first = []
+    r.walk_body = NONE
     r.solver = be.physics.World.new(be.physics.WorldDef { gravity:UP.scale(-9.81) })
     configure(mut r.solver)
     let blocks: Vec<be.place.Block> = []
     for n in 0..r.live.len() {
         let id = r.live[n]
-        let p = r.items[id].at
         r.load(id)
-        for i in r.near(p,4.0) { r.load(i) }
-        let floor_here = false
-        for b in g.nearby(p,4.0) {
-            if b.at.y > p.y+3.0 || b.top(p) < p.y-4.0 || b.size.x < 0.005 || b.size.y < 0.005 || b.size.z < 0.005 { continue }
-            if b.top(p) <= p.y+0.02 && b.holds(be.core.Vec3.new(p.x,b.at.y+b.size.y*0.5,p.z)) { floor_here = true }
-            let seen = for prev in blocks { if prev.at == b.at && prev.size == b.size && prev.turn == b.turn { break true } } else { false }
-            if !seen { blocks.push(b) }
-        }
-        if !floor_here {
-            let y = g.grade.height(p.x,p.z)
-            if y <= p.y && p.y-y < 4.0 { blocks.push(be.place.block(p.x,y-0.2,p.z,8.0,0.2,8.0,0.0,.Grass)) }
-        }
+        r.gather(g,r.items[id].at,mut blocks)
+    }
+    if r.engaged { r.gather(g,r.walk_at,mut blocks) }
+    if r.engaged {
+        // A person, from the knee up: the feet are not what knocks a chair over, and a foot would be in the floor.
+        let body = r.solver.create_body(be.physics.BodyDef { kind:be.physics.BODY_KINEMATIC, position:r.walk_at })
+        r.first.push(r.solver.surface.len())
+        let _ = r.solver.add_capsule(body,be.physics.ShapeDef {},be.physics.Capsule { center1:be.core.Vec3.new(0.0,r.walk_low+r.walk_r,0.0), center2:be.core.Vec3.new(0.0,r.walk_high-r.walk_r,0.0), radius:r.walk_r })
+        r.solver.surface.push(material(.Cloth))
+        r.walk_body = body
     }
     for b in blocks {
         let h = b.size.scale(0.5)
         let body = r.solver.create_body(be.physics.BodyDef { position:b.at.add(UP.scale(h.y)),rotation:be.core.Quat.axis_angle(UP,-b.turn) })
+        r.first.push(r.solver.surface.len())
         let _ = r.solver.add_hull(body,be.physics.ShapeDef {},be.physics.Hull.box(h.x,h.y,h.z))
         r.solver.surface.push(material(b.stuff))
     }
     r.dirty = false
 }
 
+/// Whether the walker is close enough to something loose to need the solver.
+priv fn Room.touching(r: Room) -> bool {
+    if !r.walking { return false }
+    if r.walk_v.lengthsq() < 0.0004 && r.live.is_empty() { return false }
+    for i in r.near(r.walk_at,1.8) {
+        let item = r.items[i]
+        if !item.broken && !item.used && be.core.abs(item.at.y-r.walk_at.y) < 1.5 { return true }
+    }
+    false
+}
+
 pub fn Room.step(mut r: Room,g: be.place.Ground) {
     r.tick += 1
     if !r.events.is_empty() { r.events = [] }
-    if r.live.is_empty() { return }
+    let near = r.touching()
+    if near != r.engaged { r.engaged = near; r.dirty = true }
+    if r.live.is_empty() && !r.engaged { return }
+    if r.engaged {
+        for i in r.near(r.walk_at,1.8) { if r.items[i].slot == NONE && !r.items[i].broken { r.dirty = true } }
+    }
     if r.dirty { r.rebuild(g) }
+    if r.engaged && r.walk_body != NONE {
+        // Follow the person's feet: their speed, and a pull towards where they are so that the two never drift apart.
+        let off = r.walk_at.sub(r.solver.body_position(r.walk_body))
+        let v = r.walk_v.add(off.scale(8.0))
+        r.solver.set_linear_velocity(r.walk_body,if v.length() > 6.0 { v.normalize().scale(6.0) } else { v })
+    }
+    for (id,j,point) in r.pending {
+        if id < r.items.len() && r.items[id].slot != NONE { r.solver.apply_linear_impulse(r.items[id].slot,j,point,true) }
+    }
+    r.pending = []
     r.solver.step(DT,4)
     let impacts = r.hits()
     let next: Vec<u64> = []
     for n in 0..r.loaded.len() {
         let id = r.loaded[n]
+        if r.items[id].used { continue }
         let awake = r.solver.is_awake(n)
         if !awake && !r.items[id].awake { continue }
         r.mark(id)
@@ -248,4 +353,15 @@ pub fn Room.step(mut r: Room,g: be.place.Ground) {
         let broke = r.items.len() > before
         r.report(hit,broke)
     }
+}
+
+/// A number that tells two runs apart: every pose and speed of every item, bit for bit.
+pub fn Room.digest(r: Room) -> u64 {
+    let h: u64 = 0
+    for item in r.items {
+        for x in [item.at.x,item.at.y,item.at.z,item.q.x,item.q.y,item.q.z,item.q.w,item.v.x,item.v.y,item.v.z,item.spin.x,item.spin.y,item.spin.z] {
+            h = be.core.hash_word(h,x.to_bits().to_u64())
+        }
+    }
+    be.core.hash_end(h)
 }
