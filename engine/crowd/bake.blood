@@ -1,7 +1,7 @@
 /// Bodies for the throng, baked: a person of the street at two levels of detail (a body and a simpler one for far off) in their own
 /// shape and clothes, as one mesh with a joint list and a part number for each vertex, and a few cycles of poses (stand, walk, run,
 /// sit, talk, lie, dance) sampled from the same code that moves people near, into matrices. The clothes are the ones the near people
-/// wear, cut by the same `cut` for the coarser levels of `body_throng.belod`; shoes are painted on the foot, since a lofted
+/// wear, cut by the same `cut` for the coarser levels of `body_throng.belod`; far off, shoes are painted on the foot, since a lofted
 /// shoe costs more triangles than a whole far person. Nothing here needs the card.
 namespace be.crowd
 
@@ -91,15 +91,9 @@ priv fn Baker.pattern(mut b: Baker, level: u64, cutting: Cutting) -> Pattern {
     p
 }
 
-/// What part a skin vertex is: hair on the crown (and at the back, for long hair), a shoe on a foot that wears a closed one, skin otherwise.
-priv fn skin_part(b: Baker, level: u64, v: u64, at: be.core.Vec3, shape: be.human.Shape, cutting: Cutting, haircut: be.human.Cut) -> u32 {
-    let eye = shape.joints[b.m.joint("left_eye") ?? 0]
-    if b.covers[level].head[v] && haircut != .Bald {
-        let short = haircut == .Buzz || haircut == .Fade || haircut == .Textured
-        if short {
-            if at.y > eye.y + 0.095 { return be.render.PART_HAIR }
-        } else if at.y > eye.y + 0.07 || at.y > eye.y - 0.07 && at.z < eye.z - 0.045 { return be.render.PART_HAIR }
-    }
+/// What part a skin vertex is: hair where it grows, a shoe on a foot that wears a closed one, skin otherwise.
+priv fn skin_part(b: Baker, level: u64, v: u64, at: be.core.Vec3, skull: Skull, cutting: Cutting, haircut: be.human.Cut) -> u32 {
+    if b.covers[level].head[v] && haircut != .Bald && skull.grows(at) { return be.render.PART_HAIR }
     if cutting.shoe == .Trainer && b.covers[level].mask[v] & SHOE_BIT != 0 { return be.render.PART_SHOES }
     be.render.PART_SKIN
 }
@@ -110,6 +104,9 @@ priv fn Baker.bearded(b: Baker, jaw: be.human.Jaw, v: u64, at: be.core.Vec3, loo
     jaw.shade(look.beard, at, look.hair, look.person.grey)
 }
 
+/// Which of the two lasts a point is of.
+priv fn last_of(lasts: [Last], p: be.core.Vec3) -> u64 { if p.x * lasts[0].ankle.x > 0.0 { 0 } else { 1 } }
+
 /// The body of `shape` in its clothes at `level`.
 priv fn Baker.dress(mut b: Baker, level: u64, shape: be.human.Shape, look: Street) -> Making {
     let l = b.levels[level]
@@ -119,13 +116,23 @@ priv fn Baker.dress(mut b: Baker, level: u64, shape: be.human.Shape, look: Stree
     let worn = look.cutting.worn_bits(true)
     let closed = look.cutting.shoe == .Trainer
     let out = Making { bits: [], indices: [] }
+    let skull = skull_of(b.m, shape)
     let none: u32 = 0xffffffff
+    let lasts: Vec<Last> = if closed && level == NEAR_LEVEL { lasts_of(b.m, shape) } else { [] }
     let map: Vec<u32> = Vec.filled(l.vertices, none)
     let triangles: Vec<u32> = []
     for k in 0..b.skins[level].len() {
         let lot = b.skins[level][k]
         if k >= 2 && !bare_in(b.groups[level][k - 2], worn, closed) { continue }
-        for i in 0..lot.count.to_u64() { triangles.push(b.indices[level][lot.first.to_u64() + i]) }
+        for i in 0..lot.count.to_u64() / 3 {
+            let from = lot.first.to_u64() + 3 * i
+            let hidden = lasts.len() > 0
+            for q in 0..3u64 {
+                let k = b.indices[level][from + q].to_u64()
+                if hidden && !(b.covers[level].mask[k] & SHOE_BIT != 0 && lasts[last_of(lasts, skin[k])].holds(skin[k])) { hidden = false }
+            }
+            if !hidden { for q in 0..3u64 { triangles.push(b.indices[level][from + q]) } }
+        }
     }
     // The eyes' outsides, dark, so that the face has no holes.
     let dark: Vec<u32> = []
@@ -139,12 +146,33 @@ priv fn Baker.dress(mut b: Baker, level: u64, shape: be.human.Shape, look: Stree
             if map[k] == none {
                 map[k] = out.bits.len().to_u32()
                 let (j, w) = strongest(inf.0, inf.1, k)
-                let part = if pass == 1 { be.render.PART_WHITE } else { skin_part(b, level, k, skin[k], shape, look.cutting, look.cut) }
+                let part = if pass == 1 { be.render.PART_WHITE } else { skin_part(b, level, k, skin[k], skull, look.cutting, look.cut) }
                 let beard = match jaw { .Some(a) => if part == be.render.PART_SKIN && b.covers[level].head[k] { b.bearded(a, l.keep[k].to_u64(), skin[k], look) } else { 0.0 }, .None => 0.0 }
-                out.bits.push(Bit { at: skin[k], part, normal: normals[k], joints: j, weights: w, beard })
+                if part == be.render.PART_SHOES && lasts.len() > 0 { part = be.render.PART_SKIN }
+                // Under a hat it lies flat.
+                let off = if part != be.render.PART_HAIR { 0.0 } else if look.cap || look.hat { 0.004 } else { skull.lift(look.cut, skin[k]) }
+                out.bits.push(Bit { at: skin[k].add(normals[k].scale(off)), part, normal: normals[k], joints: j, weights: w, beard })
             }
             out.indices.push(map[k])
         }
+    }
+    for shoe in lasts {
+        let (at, sole, ix) = shoe.shell()
+        let ns = vertex_normals(at, ix)
+        let base = out.bits.len().to_u32()
+        for i in 0..at.len() {
+            // It moves as the skin of the foot nearest to it does.
+            let best: f32 = 99.0
+            let from: u64 = 0
+            for k in 0..skin.len() {
+                if skin[k].y > shoe.floor + shoe.unit { continue }
+                let d = skin[k].sub(at[i]).length()
+                if d < best { best = d; from = k }
+            }
+            let (j, w) = strongest(inf.0, inf.1, from)
+            out.bits.push(Bit { at: at[i], part: if sole[i] { be.render.PART_SOLES } else { be.render.PART_SHOES }, normal: ns[i], joints: j, weights: w })
+        }
+        for i in ix { out.indices.push(base + i) }
     }
     // The clothes: the shirt, the trousers and a coat, sewn for this body.
     let pattern = b.pattern(level, look.cutting)
@@ -181,8 +209,6 @@ priv fn Baker.dress(mut b: Baker, level: u64, shape: be.human.Shape, look: Stree
     out
 }
 
-priv const HAIR_CARDS: bool = false
-
 /// Hair with some volume, a cap or a hat, and sunglasses: bound to the head.
 priv fn Baker.headwear(mut b: Baker, mut out: Making, shape: be.human.Shape, look: Street, inf: (Vec<u32>, Vec<f32>)) {
     let head = b.sk.skin_of(b.m.joint("head") ?? 0) ?? 0
@@ -190,21 +216,13 @@ priv fn Baker.headwear(mut b: Baker, mut out: Making, shape: be.human.Shape, loo
     let w1: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
     let eye = shape.joints[b.m.joint("left_eye") ?? 0]
     let skull = shape.joints[b.m.joint("head") ?? 0]
-    // Hair with volume (cards from the groom) is not switched on: its flat strips look like fins from the side.
-    if HAIR_CARDS && look.cut != .Bald {
-        let g = be.human.groom_coloured(b.m, shape, look.person, look.cut, 2, look.seed, 0x808080)
-        let base = out.bits.len().to_u32()
-        for i in 0..g.points.len() { out.bits.push(Bit { at: g.points[i], part: be.render.PART_HAIR, normal: g.normals[i], joints: bound, weights: w1 }) }
-        for i in g.indices { out.indices.push(base + i) }
-    }
-    // The skull as the hair sees it.
-    let centre = be.core.Vec3.new(skull.x, eye.y - 0.006, eye.z - 0.076)
-    let height: f32 = 0.09
-    let wide: f32 = 0.077
-    for v in 0..shape.vertices.len() {
-        let q = shape.vertices[v]
-        if q.y > eye.y + 0.006 && q.y < eye.y + 0.2 && be.core.abs(q.z - centre.z) < 0.13 { wide = be.core.max(wide, be.core.abs(q.x - centre.x)); height = be.core.max(height, q.y - centre.y) }
-    }
+    let k = skull_of(b.m, shape)
+    let (falls, order) = k.falls(look.cut)
+    let from = out.bits.len().to_u32()
+    // Lit as the head is: out from the line down its middle.
+    for q in falls { out.bits.push(Bit { at: q, part: be.render.PART_HAIR, normal: be.core.Vec3.new(q.x - k.centre.x, 0.02, q.z - k.centre.z).normalize(), joints: bound, weights: w1 }) }
+    for i in order { out.indices.push(from + i) }
+    let (centre, wide, height) = (k.centre, k.wide, k.height)
     if look.cap || look.hat {
         let part = be.render.PART_COAT
         let rings: u64 = 5
