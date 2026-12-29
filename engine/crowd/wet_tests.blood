@@ -1,0 +1,158 @@
+/// Wet cloth (`wet.blood`): what the numbers must do. Run with `-k wet`.
+namespace be.crowd
+
+priv fn wet_soaked(f: Fabric) -> Wet { Wet { water: f.holds, line: 1.4, dry_grams: 200.0 } }
+
+test "wet: soaked cotton is heavier, swings slower, dies down sooner and flutters less than dry; swim knit hardly changes" {
+    for k in [FAB_COTTON_JERSEY, FAB_LINEN, FAB_DENIM] {
+        let f = fabric_of(k)
+        let e = wet_soaked(f).effect(f)
+        assert e.mass > 1.9
+        // The frequency of a swing goes as the square root of the stiffness over the mass: lower.
+        assert std.f32.sqrt(e.stiffness / e.mass) < 0.85
+        // The damping ratio goes as the damping over the square root of stiffness times mass: higher.
+        assert e.damping / std.f32.sqrt(e.stiffness * e.mass) > 1.2
+        assert e.drag < 0.45
+        assert e.cling > 0.6
+    }
+    let f = fabric_of(FAB_SWIM_KNIT)
+    let e = wet_soaked(f).effect(f)
+    // Within a few percent of dry in how it moves: the frequency and the damping ratio.
+    let freq = std.f32.sqrt(e.stiffness / e.mass)
+    let ratio = e.damping / std.f32.sqrt(e.stiffness * e.mass)
+    assert freq > 0.80
+    assert ratio < 1.25
+}
+
+test "wet: water never comes without a source, drying is monotone, and a soaked garment dries to nothing" {
+    for k in 0..5u64 {
+        let f = fabric_of(k)
+        let w = wet_soaked(f)
+        let last = w.water
+        let none = Source { rain: 0.0, water_line: -1.0, soaked: false }
+        for _ in 0..30000u64 {
+            let before = w.water
+            let gone = w.step(f, none, 1.4, 1.0)
+            assert w.water <= before
+            assert gone >= 0.0
+            assert w.water <= last + 0.0000001
+            last = w.water
+        }
+        assert w.water < 0.01 * f.holds
+        // And a dry garment with no source stays dry.
+        let d = Wet { water: 0.0, line: -1.0, dry_grams: 200.0 }
+        for _ in 0..100u64 { d.step(f, none, 1.4, 0.016) }
+        assert d.water == 0.0
+    }
+}
+
+test "wet: a wading garment is wet to the water line and dry above it; rain wets from the shoulders down and never past what it holds" {
+    let f = fabric_of(FAB_COTTON_JERSEY)
+    let w = Wet { water: 0.0, line: -1.0, dry_grams: 200.0 }
+    for _ in 0..600u64 { w.step(f, Source { rain: 0.0, water_line: 0.5, soaked: false }, 1.4, 0.1) }
+    assert w.at(f, 0.4) > 0.9
+    assert w.at(f, 0.9) == 0.0
+    let r = Wet { water: 0.0, line: -1.0, dry_grams: 200.0 }
+    for _ in 0..6000u64 { r.step(f, Source { rain: 1.0, water_line: -1.0, soaked: false }, 1.4, 0.1) }
+    assert r.water <= f.holds
+    assert r.at(f, 1.3) > 0.5
+}
+
+test "wet: drips come only near the eye, a few at most, fall off as it empties, and the water lost is the water dripped plus the water dried" {
+    let f = fabric_of(FAB_COTTON_JERSEY)
+    let w = wet_soaked(f)
+    let hem = [be.core.Vec3.new(0.0, 0.8, 0.0), be.core.Vec3.new(0.2, 0.8, 0.0), be.core.Vec3.new(-0.2, 0.8, 0.0)]
+    let none = Source { rain: 0.0, water_line: -1.0, soaked: false }
+    let start = w.water
+    let dried: f32 = 0.0
+    let dripped: f32 = 0.0
+    let first: u64 = 0
+    let last: u64 = 0
+    for tick in 0..6000u64 {
+        let d = w.drips(f, hem, be.core.Vec3.new(0.0, 1.6, 3.0), 12.0, 3, 0.1, tick)
+        assert d.len() <= 3
+        for x in d { dripped += x.grams / w.dry_grams }
+        if tick < 1000 { first += d.len() } else if tick >= 5000 { last += d.len() }
+        dried += w.step(f, none, 1.4, 0.1)
+    }
+    assert first > last
+    assert be.core.abs(start - w.water - dried - dripped) < 0.0005
+    // Far from the eye: nothing is drawn, and nothing is taken.
+    let far = wet_soaked(f)
+    let none_seen = far.drips(f, hem, be.core.Vec3.new(0.0, 1.6, 90.0), 12.0, 3, 0.1, 7)
+    assert none_seen.len() == 0
+    assert far.water == f.holds
+}
+
+priv fn wet_cloth() -> be.cloth.Swing {
+    let p: Vec<be.core.Vec3> = []
+    for r in 0..4u64 { for i in 0..8u64 {
+        let a = be.core.TAU * i.to_f32() / 8.0
+        p.push(be.core.Vec3.new(0.15 * be.core.cos(a), 1.0 - 0.1 * r.to_f32(), 0.15 * be.core.sin(a)))
+    } }
+    be.cloth.Swing.tube(p, 8)
+}
+
+test "wet: rain wets a worn garment, wading wets it up to the water and a little over, swimming soaks it, and it dries back to dry, giving drips on the way" {
+    let rain = Source.here(0.8, -1000.0, 0.0, 1.4)
+    assert rain.rain == 0.8 && rain.water_line < 0.0 && !rain.soaked
+    let wade = Source.here(0.0, 0.5, 0.0, 1.4)
+    assert wade.water_line > 0.49 && !wade.soaked
+    assert Source.here(0.0, 2.0, 0.0, 1.4).soaked
+    assert Source.here(0.0, 0.0, 0.3, 1.4).water_line < 0.0
+    let cloth = wet_cloth()
+    let w = Wet { water: 0.0, line: -1.0, dry_grams: 200.0 }
+    let drips: Vec<Drip> = []
+    let low = [be.core.Vec3.new(0.1, 0.7, 0.0)]
+    let eye = be.core.Vec3.new(0.0, 1.5, 2.0)
+    // Dry and no source: nothing changes.
+    w.wear(FAB_COTTON_JERSEY, Source { rain: 0.0, water_line: -1.0, soaked: false }, 1.4, mut cloth, low, eye, 0, 1.0 / 60.0, mut drips)
+    assert w.water == 0.0 && drips.is_empty()
+    // Swimming: soaked within a minute at 30 frames a second; the cloth is heavier, and drips come.
+    let before = 0.0f32
+    let grams: f32 = 0.0
+    for t in 0..1800u64 { w.wear(FAB_COTTON_JERSEY, Source { rain: 0.0, water_line: 1.5, soaked: true }, 1.4, mut cloth, low, eye, t, 1.0 / 30.0, mut drips) }
+    assert w.wetness(fabric_of(FAB_COTTON_JERSEY)) > 0.9
+    // Out of the water: the water that goes is what dries and what drips.
+    let start = w.water * w.dry_grams
+    let dripped: f32 = 0.0
+    let dried: f32 = 0.0
+    let none = Source { rain: 0.0, water_line: -1.0, soaked: false }
+    let f = fabric_of(FAB_COTTON_JERSEY)
+    drips.clear()
+    for t in 0..20000u64 {
+        let was = w.water
+        let n = drips.len()
+        w.wear(FAB_COTTON_JERSEY, none, 1.4, mut cloth, low, eye, t, 1.0, mut drips)
+        assert w.water <= was
+        for k in n..drips.len() { dripped += drips[k].grams }
+    }
+    let left = w.water * w.dry_grams
+    dbg("start $start g, dripped $dripped g, left $left g")
+    assert dripped > 0.0
+    assert left < 0.01 * start
+    // Back to dry: the solver's numbers are the dry ones again.
+    let e = w.effect(f)
+    assert e.mass < 1.001 && e.damping < 1.001
+}
+
+test "wet: soaked cloth is drawn darker and a little glossier by the fabric's table, dry cloth as it was, and the colour never goes lighter or negative" {
+    for k in 0..5u64 {
+        let f = fabric_of(k)
+        let base = be.core.Vec3.new(0.8, 0.5, 0.2)
+        let dry = Wet { water: 0.0, line: -1.0, dry_grams: 200.0 }
+        let (b0, r0) = dry.shade(f, base, 0.7)
+        assert b0.x == 0.8 && r0 == 0.7
+        let wet = wet_soaked(f)
+        let (b1, r1) = wet.shade(f, base, 0.7)
+        assert b1.x < 0.8 && b1.y < 0.5 && b1.z < 0.2 && b1.z > 0.0
+        assert r1 < 0.7 && r1 > 0.4
+        // Cotton darkens by a third or more, synthetics by under a fifth.
+        if k == FAB_COTTON_JERSEY { assert b1.x < 0.8 * 0.7 }
+        if k == FAB_POLYESTER || k == FAB_SWIM_KNIT { assert b1.x > 0.8 * 0.8 }
+        // Half wet is half way.
+        let half = Wet { water: f.holds * 0.5, line: 1.4, dry_grams: 200.0 }
+        let (bh, _) = half.shade(f, base, 0.7)
+        assert bh.x < 0.8 && bh.x > b1.x
+    }
+}

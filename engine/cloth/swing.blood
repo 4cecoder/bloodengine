@@ -42,6 +42,26 @@ pub struct Swing {
     priv hangs: Vec<(u32, f32)>
     priv bodies: Vec<Shape> = []
     priv started: bool = false
+    /// Wet cloth (`Swing.wetten`), as multiples of the dry numbers: mass, stiffness, damping, how much of the air's push it still feels, and cling (0 to 1).
+    priv heavy: f32 = 1.0
+    priv stiff: f32 = 1.0
+    priv damped: f32 = 1.0
+    priv air: f32 = 1.0
+    priv clings: f32 = 0.0
+}
+
+/// How far cling brings the cloth in towards the skin at most, in metres, and the least it ever stands off: it is never pushed into it.
+priv const CLING: f32 = 0.004
+priv const LEAST: f32 = 0.003
+
+/// Wet or dry: the numbers of `be.crowd.Wet.effect`. Heavier cloth is pushed less by the air for the same push, loses its speed sooner, hangs more
+/// stiffly, grips what it lies on, and stands up to 4 mm nearer the skin (never nearer than 3 mm).
+pub fn Swing.wetten(mut s: Swing, mass: f32, stiffness: f32, damping: f32, air: f32, cling: f32) {
+    s.heavy = mass
+    s.stiff = stiffness
+    s.damped = damping
+    s.air = air
+    s.clings = cling
 }
 
 /// A tube of cloth: `rings` rings of `around` points, cut to lie flat as `points` are. The first ring is held.
@@ -98,7 +118,8 @@ pub fn Swing.advance(mut s: Swing, origin: be.core.Vec3, held: [be.core.Vec3], b
     let h = time / steps.to_f32()
     let from: Vec<be.core.Vec3> = s.points[0..s.held].to_vec()
     s.blow(wind, time)
-    let keep = 1.0 - CREASE * h
+    let keep = hi(0.0, 1.0 - CREASE * s.damped * h)
+    let clear = hi(LEAST, CLEAR - CLING * s.clings)
     let middle = ZERO
     for p in held { middle = add(middle, p) }
     middle = mul(middle, 1.0 / s.held.to_f32())
@@ -116,9 +137,10 @@ pub fn Swing.advance(mut s: Swing, origin: be.core.Vec3, held: [be.core.Vec3], b
             s.points[i] = mad(p, v, h)
         }
         s.pull(h)
+        s.stiffen(h)
         s.hang()
         s.sides(ways, middle, low)
-        s.clear(bodies, ways, t, 1.0 / steps.to_f32())
+        s.clear(bodies, ways, t, 1.0 / steps.to_f32(), clear)
         for i in 0..s.points.len() { s.velocity[i] = mul(sub(s.points[i], s.before[i]), 1.0 / h) }
     }
     s.bodies = bodies.to_vec()
@@ -136,7 +158,7 @@ priv fn Swing.blow(mut s: Swing, wind: be.core.Vec3, time: f32) {
         let v = mul(add(add(s.velocity[a], s.velocity[b]), s.velocity[c]), 1.0 / 3.0)
         let meets = dot(sub(wind, v), n) / l
         // As if the air slowed it over the whole call, so that a gust can't throw it back faster than it blows. A point is in six pieces.
-        let push = meets * (1.0 - 1.0 / (1.0 + DRAG * meets.abs() * time)) / (l * 6.0)
+        let push = meets * (1.0 - 1.0 / (1.0 + DRAG * meets.abs() * time)) * s.air / (l * 6.0)
         for k in [a, b, c] { if k >= s.held { s.velocity[k] = mad(s.velocity[k], n, push) } }
     }
 }
@@ -155,6 +177,13 @@ priv fn Swing.pull(mut s: Swing, h: f32) {
         s.points[a] = mad(s.points[a], dp, wa)
         s.points[b] = mad(s.points[b], dp, -wb)
     }
+}
+
+/// Stiffer cloth (wet) holds the creases it hangs in: the points are drawn a little to where the threads below them put them, so that it swings less.
+priv fn Swing.stiffen(mut s: Swing, h: f32) {
+    if s.stiff <= 1.0 { return }
+    let more = be.core.saturate((s.stiff - 1.0) * 4.0 * h)
+    for i in s.held..s.points.len() { s.points[i] = mad(s.points[i], sub(s.before[i], s.points[i]), more) }
 }
 
 /// Nothing hangs further from the waist than the cloth is long.
@@ -196,14 +225,14 @@ priv fn behind(p: be.core.Vec3, out: be.core.Vec3, a: be.core.Vec3, b: be.core.V
 }
 
 /// Out of the wearer, on the thread's own side of them, and dragged along a little by what it lies on.
-priv fn Swing.clear(mut s: Swing, bodies: [Shape], ways: [be.core.Vec3], t: f32, part: f32) {
+priv fn Swing.clear(mut s: Swing, bodies: [Shape], ways: [be.core.Vec3], t: f32, part: f32, stand: f32) {
     for k in 0..bodies.len() {
         let was = s.bodies[k]
         let go_a = sub(bodies[k].a, was.a)
         let go_b = sub(bodies[k].b, was.b)
         let a = mad(was.a, go_a, t)
         let b = mad(was.b, go_b, t)
-        let r = bodies[k].radius + CLEAR
+        let r = bodies[k].radius + stand
         let axis = sub(b, a)
         let l2 = len_sq(axis)
         let low = lo(a.y, b.y) - r

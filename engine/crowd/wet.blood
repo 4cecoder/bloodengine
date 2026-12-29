@@ -1,0 +1,142 @@
+/// Wet cloth: how much water a garment holds, how it gets there and leaves, and what it does to the cloth's mass, stiffness, damping, air drag and cling.
+/// The rain state is `Climate.rain` (sweat.blood, which also wets the skin); this is the garment's own number, `water`, in grams of water for each gram of
+/// dry cloth. It changes the numbers the existing cloth solver is given (`Wet.effect`); it does not add a solver. Connected: `Wet.wear` is called each frame for the loose top and the skirt (frame.blood), `Swing.wetten` takes the numbers, `Crowd.drips` collects the drips.
+namespace be.crowd
+
+/// Fabrics, by number.
+pub const FAB_COTTON_JERSEY: u64 = 0
+pub const FAB_DENIM: u64 = 1
+pub const FAB_LINEN: u64 = 2
+pub const FAB_POLYESTER: u64 = 3
+pub const FAB_SWIM_KNIT: u64 = 4
+
+/// What a fabric does with water. Sources, and which numbers are estimates:
+///  - `holds`: grams of water per gram of dry cloth when soaked and dripping. Moisture regain at 65 percent humidity is textbook (Morton and Hearle, Physical
+///    Properties of Textile Fibres: cotton 8, nylon 4 to 4.5, polyester 0.4 percent), but what a soaked cloth holds in its weave is much more; the values are
+///    ESTIMATES from the usual wet pick-up of padded fabrics (cotton 60 to 100 percent after a mangle, about twice that dripping), and from nylon and
+///    polyester knits shedding most of it. Swim knit is kept at half a share, as the founder's brief says: it holds little.
+///  - `dries`: seconds for a soaked garment to lose most of its water in warm air (about 30 degrees, a breeze). ESTIMATES, ordered as the textile drying
+///    literature orders them (thick cotton and denim slowest, synthetics fastest).
+///  - `dark`, `gloss`: how much darker (share of the colour's light lost) and how much less rough (share of the roughness lost) it looks soaked. Wet cotton and denim lose a third or more of their
+///    lightness (the textbook darkening of a wet fabric, as water fills the weave and light is trapped in it), synthetics little. ESTIMATES; never see-through, the cloth stays opaque.
+///  - `stiff`, `damp`, `drag`, `cling`: how the solver's numbers change from dry to soaked. ESTIMATES chosen to give what the founder asked for (heavier, slower to swing,
+///    dies down sooner, less flutter, closer to the body), not measured.
+@derive(Copy)
+pub struct Fabric { pub holds: f32, pub dries: f32, pub stiff: f32, pub damp: f32, pub drag: f32, pub cling: f32, pub dark: f32, pub gloss: f32 }
+
+pub fn fabric_of(k: u64) -> Fabric {
+    match k {
+        0 => Fabric { holds: 1.4, dries: 2400.0, stiff: 0.15, damp: 2.2, drag: 0.55, cling: 1.0, dark: 0.35, gloss: 0.25 }
+        1 => Fabric { holds: 1.0, dries: 5400.0, stiff: 0.25, damp: 1.6, drag: 0.60, cling: 0.7, dark: 0.40, gloss: 0.15 }
+        2 => Fabric { holds: 1.2, dries: 1500.0, stiff: 0.10, damp: 2.0, drag: 0.50, cling: 1.0, dark: 0.30, gloss: 0.20 }
+        3 => Fabric { holds: 0.35, dries: 600.0, stiff: 0.05, damp: 0.8, drag: 0.80, cling: 0.5, dark: 0.15, gloss: 0.30 }
+        _ => Fabric { holds: 0.5, dries: 700.0, stiff: 0.02, damp: 0.25, drag: 0.93, cling: 0.4, dark: 0.12, gloss: 0.30 }
+    }
+}
+
+/// A garment's water: grams per gram of dry cloth, and the height (metres) up to which it is wet; above it the cloth is dry. `dry_grams` is its dry mass.
+@derive(Copy)
+pub struct Wet { pub water: f32, pub line: f32, pub dry_grams: f32 }
+
+/// What is wetting it this step: rain from 0 to 1 (`Climate.rain`), and the water line in metres if it is in water (-1 if not), with `soaked` when swimming.
+@derive(Copy)
+pub struct Source { pub rain: f32, pub water_line: f32, pub soaked: bool }
+
+/// One millilitre of drip, in a drop of about 0.05 ml (ESTIMATE).
+pub const DROP_GRAMS: f32 = 0.05
+
+/// How wet it is, 0 dry to 1 soaked.
+pub fn Wet.wetness(w: Wet, f: Fabric) -> f32 { be.core.saturate(w.water / f.holds) }
+
+/// The numbers the cloth solver is given, as multiples of its dry ones: mass, bending stiffness, damping, air drag, and cling (a pull towards the skin or the layer
+/// below, within a few millimetres, letting go above `CLING_PULL`; it never pushes in). The drag is the dry drag per unit of mass, so that heavier cloth
+/// flutters less.
+@derive(Copy)
+pub struct Effect { pub mass: f32, pub stiffness: f32, pub damping: f32, pub drag: f32, pub cling: f32 }
+
+pub fn Wet.effect(w: Wet, f: Fabric) -> Effect {
+    let s = w.wetness(f)
+    let mass = 1.0 + w.water
+    Effect { mass, stiffness: 1.0 + f.stiff * s, damping: 1.0 + f.damp * s, drag: (1.0 - (1.0 - f.drag) * s) / mass, cling: f.cling * s }
+}
+
+/// What a soaked garment's colour and roughness are as drawn: darker and a little glossier by the fabric's table, in proportion to how wet it is. Never lighter, never
+/// see-through (only the colour and the roughness change).
+pub fn Wet.shade(w: Wet, f: Fabric, base: be.core.Vec3, roughness: f32) -> (be.core.Vec3, f32) {
+    let s = w.wetness(f)
+    (base.scale(1.0 - f.dark * s), roughness * (1.0 - f.gloss * s))
+}
+
+/// A place's wetness: the garment's, up to its line, nothing above.
+pub fn Wet.at(w: Wet, f: Fabric, height: f32) -> f32 { if height <= w.line { w.wetness(f) } else { 0.0 } }
+
+/// Moves it on by `dt` seconds and says how much water left by drying (grams a gram of dry cloth). Water only comes from a source: rain (from the shoulders down, `top` metres), a
+/// water line (up to it, then wicking a little higher), or soaking (everything). It dries with the fabric's time, and from the top down: the line comes down.
+pub fn Wet.step(mut w: Wet, f: Fabric, s: Source, top: f32, dt: f32) -> f32 {
+    let before = w.water
+    let want: f32 = 0.0
+    let reach: f32 = -1.0
+    if s.soaked { want = f.holds; reach = top }
+    else if s.water_line >= 0.0 { want = f.holds; reach = be.core.min(top, s.water_line + 0.03) }
+    else if s.rain > 0.0 { want = f.holds * 0.8 * be.core.saturate(s.rain); reach = top }
+    // It takes in water at a pace of a few seconds, never past what it holds.
+    if want > w.water { w.water = be.core.min(want, w.water + (want - w.water) * (1.0 - std.f32.exp(-dt / 6.0))); w.line = be.core.max(w.line, reach) }
+    let gone: f32 = 0.0
+    if want <= w.water || reach < 0.0 {
+        // Drying, only of what the source does not hold up. Thin cloth first: each fabric has its own time.
+        let kept = if reach >= 0.0 { want } else { 0.0 }
+        let out = (w.water - kept) * (1.0 - std.f32.exp(-dt / f.dries))
+        w.water -= out
+        gone = out
+        // The top dries first.
+        if reach < 0.0 && w.water < before { w.line = be.core.max(0.0, w.line - dt * 0.0004 * (top / 1.0)) }
+    }
+    if w.water < 0.0001 { w.water = 0.0; w.line = -1.0 }
+    gone
+}
+
+/// The fabric of a garment worn: a skirt linen, trousers denim, anything else cotton jersey.
+pub fn fabric_worn(skirt: bool, trousers: bool) -> u64 {
+    if skirt { FAB_LINEN } else if trousers { FAB_DENIM } else { FAB_COTTON_JERSEY }
+}
+
+/// What wets someone: the rain, and the sea if their ground is below its surface (they wade up to it, and swim, soaked, if it is over `top` metres).
+pub fn Source.here(rain: f32, sea: f32, ground: f32, top: f32) -> Source {
+    let line = sea - ground
+    Source { rain, water_line: if line > 0.0 { line } else { -1.0 }, soaked: line > top }
+}
+
+/// One step of a worn garment: takes in or loses water, gives its cloth the numbers, and says the drips of this step from the cloth's lowest points
+/// (`low`, in the world) if the eye is near. The drips come back; drawing them is the drip system's.
+pub fn Wet.wear(mut w: Wet, fab: u64, src: Source, top: f32, mut cloth: be.cloth.Swing, low: [be.core.Vec3], eye: be.core.Vec3, tick: u64, dt: f32, mut drips: Vec<Drip>) {
+    let f = fabric_of(fab)
+    if w.water <= 0.0 && src.rain <= 0.0 && src.water_line < 0.0 && !src.soaked { return }
+    let _ = w.step(f, src, top, dt)
+    let e = w.effect(f)
+    cloth.wetten(e.mass, e.stiffness, e.damping, e.drag, e.cling)
+    for d in w.drips(f, low, eye, 8.0, 2, dt, tick) { drips.push(d) }
+}
+
+/// One drip for the engine's drip system: where, how fast it leaves (m/s, downwards), and its size (grams).
+@derive(Copy)
+pub struct Drip { pub at: be.core.Vec3, pub speed: f32, pub grams: f32 }
+
+/// The drips of this step: at most `few`, from the lowest points given (a soaked hem, a sleeve end, a corner of a canga), only when the eye is within
+/// `near` metres. The rate falls as the water runs out, and the water of each drop is taken out of the garment, so that it dries by what it drips.
+/// Returns the drips; `w` has lost `grams / dry_grams` for each. Nothing drips below a third of the garment's holding.
+pub fn Wet.drips(mut w: Wet, f: Fabric, lowest: [be.core.Vec3], eye: be.core.Vec3, near: f32, few: u64, dt: f32, tick: u64) -> Vec<Drip> {
+    let out: Vec<Drip> = []
+    if lowest.is_empty() || w.water <= f.holds / 3.0 { return out }
+    // Drops a second, about a drop each three seconds from every point at full wetness, fewer as it empties.
+    let rate = ((w.water - f.holds / 3.0) / (f.holds * 2.0 / 3.0)) / 3.0
+    let owed = rate * dt * lowest.len().to_f32()
+    let n = be.core.floor(owed + 0.5 * be.core.sin(tick.to_f32() * 12.9898) + 0.5).to_u64()
+    for i in 0..be.core.min(n.to_f32(), few.to_f32()).to_u64() {
+        let at = lowest[(tick + i) % lowest.len()]
+        if at.sub(eye).length() > near { continue }
+        if w.water * w.dry_grams < DROP_GRAMS { break }
+        w.water -= DROP_GRAMS / w.dry_grams
+        out.push(Drip { at, speed: 0.4, grams: DROP_GRAMS })
+    }
+    out
+}
