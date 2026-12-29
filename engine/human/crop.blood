@@ -4,17 +4,45 @@ namespace be.human
 /// Hairs of a cropped head: a fifth of the real ones, and twice as wide.
 priv const CROPPED:u64=26000
 
-/// How long a cropped hair is, in metres: one length all over in a buzz cut, and in a fade from nothing at the ears and nape to the top.
-fn crop_length(cut:Cut,seed:u32,up:f32) -> f32 {
+/// The width by which the shader knows the paint of cut hair, and breaks it up into single roots.
+priv const CLIPPED:f32=0.00030
+
+/// Hair shaved to the skin: what the clippers leave.
+priv const SHAVED:f32=0.0003
+
+/// How long hair is at a place on the head: one length all over in a buzz cut, and in a fade from nothing over the ears and at the nape to the top.
+fn hair_length(k:Scalp,cut:Cut,seed:u32,p:be.core.Vec3) -> f32 {
     let own=((seed/13)%5).to_f32()/4.0
+    let up=clipped_up(p.sub(k.e))
     if snip_of(cut,seed) is .Some(c) { return c.length(up) }
-    if cut==.Buzz { 0.0030+0.0035*own } else { be.core.lerp(0.0004,0.0070+0.0060*own,faded(seed,up)) }
+    if cut==.Buzz { return 0.0030+0.0035*own }
+    // Low, middle and high fades begin at the ear, or up to 2.5 cm over it.
+    faded(SHAVED,0.0070+0.0060*own,(up+0.012-0.0125*((seed/17)%3).to_f32())/0.075)
 }
 
-/// How far up its fade a place is, `up` metres above the eyes: 0 shaved, 1 the top. Low, middle and high fades begin at the ear, or up to 2.5 cm over it.
-priv fn faded(seed:u32,up:f32) -> f32 {
-    let from= -0.012+0.0125*((seed/17)%3).to_f32()
-    be.core.smoothstep(from,from+0.055,up)
+/// Clippers go up by guards that are each longer than the last by the same share, not by the same length: it is this that shows no line.
+fn faded(least:f32,most:f32,t:f32) -> f32 { least*be.core.exp(be.core.log(most/least)*be.core.saturate(t)) }
+
+/// Metres above the eyes, as a fade counts them: it begins 4.5 cm lower behind, under the bulge of the skull, and its rings are not quite level.
+fn clipped_up(r:be.core.Vec3) -> f32 { r.y+0.045*be.core.smoothstep(-0.100,-0.130,r.z)+0.005*wander(r.x*45.0+r.z*38.0,3.0) }
+
+/// How much of the scalp hair of a length hides, by its roots: each doubling hides as much more.
+fn covered(long:f32) -> f32 { 0.04+0.93*be.core.pow(be.core.saturate(be.core.log(be.core.max(long,SHAVED)/SHAVED)/be.core.log(0.0055/SHAVED)),1.3) }
+
+/// How far in from the hairline cut hair is at its thickest: a centimetre and a half, and more at the corners of the forehead, where it is finest. Tied hair is
+/// drawn back from a closer edge.
+fn soft_edge(k:Scalp,cut:Cut,p:be.core.Vec3) -> f32 {
+    if tied(cut) { return 0.012 }
+    let r=p.sub(k.e)
+    0.014+0.013*be.core.smoothstep(0.028,0.046,be.core.abs(r.x))*be.core.smoothstep(-0.090,-0.060,r.z)*be.core.smoothstep(-0.010,0.025,r.y)
+}
+
+fn tied(cut:Cut) -> bool { cut==.Ponytail || cut==.Bun }
+
+/// The chance that a hair grows at a place `inside` the hairline: uneven, and with a few single ones before it.
+fn rooted(k:Scalp,cut:Cut,p:be.core.Vec3,inside:f32) -> f32 {
+    if tied(cut) { return be.core.smoothstep(-0.005,0.004,inside) }
+    be.core.smoothstep(-0.005,0.8*soft_edge(k,cut,p),inside+0.005*wander(p.x*260.0+p.z*190.0,p.y*230.0))
 }
 
 /// Paints the roots under cropped hair from triangle `at` on, `some` at a time; true when all is painted. Further off, points within a cell of each
@@ -29,6 +57,8 @@ fn Groom.roots(mut g:Groom,m:Model,s:Shape,skin:[be.core.Vec3],k:Scalp,cut:Cut,s
         let t=m.scalp[at]
         at+=1
         if be.core.max(k.inside[t[0].to_u64()],be.core.max(k.inside[t[1].to_u64()],k.inside[t[2].to_u64()]))< -0.002 { continue }
+        // The far level throws everyone's shadow, as if it were solid: over shaved skin it would turn that a dark orange.
+        if lod==2 && hair_length(k,cut,seed,s.vertices[t[0].to_u64()].add(s.vertices[t[1].to_u64()]).add(s.vertices[t[2].to_u64()]).scale(1.0/3.0))<0.0008 { continue }
         let corner:[u32;3]=[0,0,0]
         for q in 0..3u64 {
             let i=t[q].to_u64()
@@ -39,11 +69,11 @@ fn Groom.roots(mut g:Groom,m:Model,s:Shape,skin:[be.core.Vec3],k:Scalp,cut:Cut,s
                 c=((be.core.clamp(r.z+40.0,0.0,63.0).to_u64()*64)+be.core.clamp(r.y+30.0,0.0,63.0).to_u64())*64+be.core.clamp(r.x+32.0,0.0,63.0).to_u64()
             }
             if own[c]==0 {
-                let long=crop_length(cut,seed,v.y-k.e.y)
-                let dark=be.core.lerp(0.14,0.97,be.core.smoothstep(0.0002,0.0030,long))*k.left(v)
+                let long=hair_length(k,cut,seed,v)
+                let dark=(if cut==.Buzz { 0.97 } else { covered(long) })*k.left(v)
                 // The far levels have few hairs or none over the paint, so it stands at their height; the wider its triangles, the further from the skin.
-                let under=match snip_of(cut,seed) { .Some(c) => long*c.stand*c.under*be.core.smoothstep(0.0,0.020,k.inside[i])*(if lod==0 { 1.0 } else { 1.7 }), .None => 0.5*long*(if lod==0 { 0.2 } else { 1.0 }) }
-                g.vert(v.add(skin[i].scale(0.0004+under+0.16*cell)),skin[i],be.core.Vec3.new(0.0,-1.0,0.0),be.core.clamp(1.0-k.inside[i]/0.012,0.0,1.3),0.0,0.0,ink(i.to_u32(),dark,1.0,0.00035,0.0,base))
+                let under=match snip_of(cut,seed) { .Some(c) => long*c.stand*c.under*be.core.smoothstep(0.0,0.020,k.inside[i])*(if lod==0 { 1.0 } else { 1.7 }), .None => long*(if lod==0 { 0.12 } else { 0.5 })*be.core.smoothstep(0.0,0.015,k.inside[i]) }
+                g.vert(v.add(skin[i].scale(0.0004+under+0.16*cell)),skin[i],be.core.Vec3.new(0.0,-1.0,0.0),be.core.clamp(1.0-k.inside[i]/soft_edge(k,cut,v),0.0,1.3),0.0,0.0,ink(i.to_u32(),dark,1.0,if tied(cut) { 0.00035 } else { CLIPPED },0.0,base))
                 own[c]=g.points.len().to_u32()
             }
             corner[q]=own[c]-1
@@ -65,11 +95,10 @@ fn Groom.cropped(mut g:Groom,s:Shape,skin:[be.core.Vec3],k:Scalp,bed:Bush,cut:Cu
         at+=1
         let r=bed.root(s,skin,k,mut rng)
         let chance=rng.next_float()
-        let long=crop_length(cut,seed,r.at.y-k.e.y)*(0.8+0.35*rng.next_float())
+        let long=hair_length(k,cut,seed,r.at)*(0.8+0.35*rng.next_float())*be.core.lerp(0.5,1.0,be.core.smoothstep(0.0,soft_edge(k,cut,r.at),r.inside))
         let lean=1.1*(rng.next_float()-0.5)
         let stand=0.45+0.5*rng.next_float()
-        // They thin out over the last half a centimetre before the skin is bare.
-        if chance>be.core.smoothstep(-0.005,0.005,r.inside)*k.left(r.at) || long<0.0007 { continue }
+        if chance>rooted(k,cut,r.at,r.inside)*k.left(r.at) || long<0.0005 { continue }
         let flow=k.flow(r.at,r.n,0.0)
         let way=flow.add(r.n.cross(flow).scale(lean)).add(r.n.scale(stand)).normalize()
         // It bends down to the head by its end.
