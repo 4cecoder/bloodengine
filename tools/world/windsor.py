@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lays out the hotel on Windsor Tower's site in Barra da Tijuca, level by level, and writes assets/world/windsor.txt.
 
-What is known and what is guessed is in docs/WINDSOR.md. From someone who has been there: it stands in the second row, behind the hotel
+What is known and what is guessed is in docs/game/WINDSOR.md. From someone who has been there: it stands in the second row, behind the hotel
 on the avenue, and is entered from the side; its levels are -3 to 18, with a 0; the three below are for maintenance; two lift systems
 stand in the centre, and only the back one goes down there; 18 is the rooftop, with a bar, a gym and a pool, part of it indoors and the
 rest a deck all the way round. Public: 378 rooms on 16 floors, which are 2 to 17 here. The place is invented in the game: "Torre
@@ -617,7 +617,7 @@ def write(path, levels, joined):
         p = lambda *a: print(*a, file=f)
         e, n = world(0, 0)
         p('# Made by tools/world/windsor.py: the hotel "Torre Alvorada" on the site of Windsor Tower, Barra da Tijuca. A plan of our own;')
-        p('# the shape of the plot and its neighbours are from OpenStreetMap, (c) OpenStreetMap contributors, ODbL 1.0. See docs/WINDSOR.md.')
+        p('# the shape of the plot and its neighbours are from OpenStreetMap, (c) OpenStreetMap contributors, ODbL 1.0. See docs/game/WINDSOR.md.')
         p(f'# Metres. This file\'s (x, y) are the map\'s: east = {EAST0} + x cos(T) - y sin(T), north = {NORTH0} - x sin(T) - y cos(T), T = 11.1 degrees;')
         p('# the world\'s x is east and its z is minus north. +x is from the side street, +y towards the sea.')
         p('place Torre Alvorada Hotel')

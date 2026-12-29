@@ -15,7 +15,7 @@ else
 fi
 # What the town reads, without the sources that the human files were made from.
 rsync -a --exclude '*.npz' --exclude '*.obj' --exclude '.DS_Store' assets "$app/Contents/Resources/"
-cp -R licenses LICENSE docs/RELEASES.md "$app/Contents/Resources/"
+cp -R licenses LICENSE docs/project/RELEASES.md "$app/Contents/Resources/"
 sed -n '/^## Licence/,$p' README.md > "$app/Contents/Resources/CREDITS.md"
 cat > "$app/Contents/MacOS/start" <<'S'
 #!/bin/sh

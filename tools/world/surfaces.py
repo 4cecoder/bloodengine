@@ -91,7 +91,7 @@ def regions(g,xy):
         yellow.extend(y)
         white.extend(w)
     print(counts,flush=True)
-    Path("docs/street-lengths.md").write_text("# Surveyed ways by section\n\nForward + backward + shared centre. Single shared lanes count in both travel directions. Includes border tails before clipping. © OpenStreetMap contributors, ODbL 1.0.\n\n| Class and surface | km |\n|---|---:|\n"+"".join(f"| {k} | {v:.3f} |\n" for k,v in sorted(km.items())))
+    Path("docs/game/street-lengths.md").write_text("# Surveyed ways by section\n\nForward + backward + shared centre. Single shared lanes count in both travel directions. Includes border tails before clipping. © OpenStreetMap contributors, ODbL 1.0.\n\n| Class and surface | km |\n|---|---:|\n"+"".join(f"| {k} | {v:.3f} |\n" for k,v in sorted(km.items())))
     return [sh.STRtree(a) for a in (road,walk,dirt,trail,yellow,white,trim,bars,ruts,grass)]
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plays the game and puts each saved change into it while it runs (docs/LIVE.md).
+"""Plays the game and puts each saved change into it while it runs (docs/start/LIVE.md).
 
     tools/live/live.py [flags for town.main, such as --place assets/world/windsor.txt --grounds assets/world/windsor_graded.txt]
 """

@@ -6,7 +6,7 @@ room, a plot with its fence, gates, guardhouse, drive, parking bays, beds and tr
 fence set back from the pavement, walls between neighbours, a pedestrian gate on the line of the lobby door and a vehicle gate with a
 drive to the garage. Everything is worked out from the data alone, with no random numbers: the same files give the same bytes.
 
-File layout, little-endian, metres in centimetres (see docs/CONDOS.md):
+File layout, little-endian, metres in centimetres (see docs/game/CONDOS.md):
 
     header   "CND1", u16 version (1), u16 0, u32 plots
     plot     u32 key (the tower's key in city.bin), i32 ox, i32 oz (the plot's origin, world cm),

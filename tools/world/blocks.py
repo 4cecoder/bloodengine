@@ -103,7 +103,7 @@ def draw():
                     d.line((u,y-15,u,y+22),fill="#69482d",width=3)
             x+=w
         d.line((16,y+32,1090,y+32),fill="#344650")
-    im.save("docs/sections.png")
+    im.save("docs/game/pictures/sections.png")
 
 
 if __name__=="__main__":

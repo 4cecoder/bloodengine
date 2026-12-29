@@ -12,13 +12,13 @@ same simulation from the same inputs, so a game only has to send inputs. It pred
 person.
 
 **Status: early.** Parts work and parts are only planned. There is no release yet, so nothing to download. Pictures draw on macOS
-with Metal today. [docs/PORTING.md](docs/PORTING.md) says what works in the netcode, and [docs/ROADMAP.md](docs/ROADMAP.md) what comes next.
+with Metal today. [docs/project/PORTING.md](docs/project/PORTING.md) says what works in the netcode, and [docs/project/ROADMAP.md](docs/project/ROADMAP.md) what comes next.
 
 If this sounds useful, [star it on GitHub](https://github.com/4cecoder/bloodengine) so others can find it.
 
 ## Quick start
 
-New to this? Read [Your first 10 minutes](docs/GETTING_STARTED.md). It explains each step. In short:
+New to this? Read [Your first 10 minutes](docs/start/GETTING_STARTED.md). It explains each step. In short:
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh   # Installs Blood, the language: see https://github.com/anomalyco/blood
@@ -40,13 +40,15 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 
 ## Docs
 
-- [Your first 10 minutes](docs/GETTING_STARTED.md)
-- [FAQ and good first things to try](docs/FAQ.md)
+- [Your first 10 minutes](docs/start/GETTING_STARTED.md)
+- [FAQ and good first things to try](docs/start/FAQ.md)
 - [All docs, by topic](docs/README.md), also on the [website](https://4cecoder.github.io/bloodengine/)
-- [Roadmap](docs/ROADMAP.md) and [releases](docs/RELEASES.md)
+- [Roadmap](docs/project/ROADMAP.md) and [releases](docs/project/RELEASES.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## What is in the folders
+
+The whole repository is mapped in [CONTRIBUTING.md](CONTRIBUTING.md#where-things-are). Here are the engine packages.
 
 ### Netcode and engine core
 
@@ -55,47 +57,47 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `engine/core` | Hashes, random numbers, deterministic math, entity keys: what machines must agree on |
 | `engine/net` | Addresses, wire formats, the loopback network |
 | `engine/state` | Pages of game state, and deltas that send only what changed |
-| `engine/physics` | Rigid bodies, exactly as Box3D moves them, with joints, sleep and ray casts: see [docs/PHYSICS.md](docs/PHYSICS.md) |
-| `engine/raster` | Draws triangles without a graphics card, the same on every machine: see [docs/RASTER.md](docs/RASTER.md) |
+| `engine/physics` | Rigid bodies, exactly as Box3D moves them, with joints, sleep and ray casts: see [docs/engine/PHYSICS.md](docs/engine/PHYSICS.md) |
+| `engine/raster` | Draws triangles without a graphics card, the same on every machine: see [docs/engine/RASTER.md](docs/engine/RASTER.md) |
 
 ### People
 
 | Folder | What it holds |
 |---|---|
-| `engine/human` | People of any shape, face and pose: see [docs/HUMAN.md](docs/HUMAN.md) |
-| `engine/anim` | Animation clips, blended and layered: see [docs/ANIMATION.md](docs/ANIMATION.md) |
-| `engine/ik` | Feet on any ground, eyes and head that follow, hands that reach: see [docs/ANIMATION.md](docs/ANIMATION.md) |
-| `engine/cloth` | Cloth that can't pass through a body or itself; on the processor so far, so a reference and not yet fast: see [docs/CLOTH.md](docs/CLOTH.md) |
+| `engine/human` | People of any shape, face and pose: see [docs/people/HUMAN.md](docs/people/HUMAN.md) |
+| `engine/anim` | Animation clips, blended and layered: see [docs/people/ANIMATION.md](docs/people/ANIMATION.md) |
+| `engine/ik` | Feet on any ground, eyes and head that follow, hands that reach: see [docs/people/ANIMATION.md](docs/people/ANIMATION.md) |
+| `engine/cloth` | Cloth that can't pass through a body or itself; on the processor so far, so a reference and not yet fast: see [docs/people/CLOTH.md](docs/people/CLOTH.md) |
 | `engine/life` | What makes people seem alive: moods, blinks, breathing, small eye movements, walk to sprint |
-| `engine/mind` | What people know, want, decide and say, alone and in teams; partly done: see [docs/MIND.md](docs/MIND.md) |
-| `engine/crowd` | Many people at once, skinned on the graphics card; partly done: see [docs/CROWD.md](docs/CROWD.md) |
-| `engine/sound` | Footsteps made from numbers for eight kinds of floor, a mixer and room echo: see [docs/SOUND.md](docs/SOUND.md) |
-| `engine/people` | People on foot: ways through a whole building, doors, lifts, queues and crowds: see [docs/PEOPLE.md](docs/PEOPLE.md) |
+| `engine/mind` | What people know, want, decide and say, alone and in teams; partly done: see [docs/people/MIND.md](docs/people/MIND.md) |
+| `engine/crowd` | Many people at once, skinned on the graphics card; partly done: see [docs/people/CROWD.md](docs/people/CROWD.md) |
+| `engine/sound` | Footsteps made from numbers for eight kinds of floor, a mixer and room echo: see [docs/engine/SOUND.md](docs/engine/SOUND.md) |
+| `engine/people` | People on foot: ways through a whole building, doors, lifts, queues and crowds: see [docs/people/PEOPLE.md](docs/people/PEOPLE.md) |
 
 ### Drawing
 
 | Folder | What it holds |
 |---|---|
-| `engine/light` | Sun, sky and lamps in real units, light that bounces through a building's rooms, and a path tracer to check them by: see [docs/LIGHTING.md](docs/LIGHTING.md) |
-| `engine/gfx` | A window and the graphics card, on Metal so far: see [docs/RENDERING.md](docs/RENDERING.md) |
+| `engine/light` | Sun, sky and lamps in real units, light that bounces through a building's rooms, and a path tracer to check them by: see [docs/engine/LIGHTING.md](docs/engine/LIGHTING.md) |
+| `engine/gfx` | A window and the graphics card, on Metal so far: see [docs/engine/RENDERING.md](docs/engine/RENDERING.md) |
 | `engine/render` | Meshes, materials, eyes, skin that sweats, sun, soft shadows and sky, on top of `gfx` |
 
 ### Land, plants and buildings
 
 | Folder | What it holds |
 |---|---|
-| `engine/place` | Buildings in 3D from a text file, storey on storey, with [doors, windows, blinds and lifts of many kinds](docs/BUILDING.md), and walking about in them |
-| `engine/shape` | An architect's kit: curved walls, arches, vaults, shells, stairs and ramps, and 15 kinds of building from Rio grown from a seed: see [docs/SHAPES.md](docs/SHAPES.md) |
-| `assets/world/mall.txt` | A big shopping mall on the real outline of BarraShopping: five storeys, 150 shops, a food court and a car park; made by `tools/world/mall.py`, see [docs/MALL.md](docs/MALL.md) |
-| `engine/land` | The real land of Barra da Tijuca: heights, rock, forest, streams, bridges and water pipes: see [docs/LAND.md](docs/LAND.md) |
-| `engine/trees` | 406 kinds of tree, grown from a seed exactly as TreeGen grows them: see [docs/TREES.md](docs/TREES.md) |
-| `engine/plants` | 21 plants of Rio de Janeiro (palms, trees, ferns, bromeliads, bamboo), four levels of detail each, with scatter by habitat and a wind reference: see [docs/PLANTS.md](docs/PLANTS.md) |
+| `engine/place` | Buildings in 3D from a text file, storey on storey, with [doors, windows, blinds and lifts of many kinds](docs/engine/BUILDING.md), and walking about in them |
+| `engine/shape` | An architect's kit: curved walls, arches, vaults, shells, stairs and ramps, and 15 kinds of building from Rio grown from a seed: see [docs/engine/SHAPES.md](docs/engine/SHAPES.md) |
+| `assets/world/mall.txt` | A big shopping mall on the real outline of BarraShopping: five storeys, 150 shops, a food court and a car park; made by `tools/world/mall.py`, see [docs/game/MALL.md](docs/game/MALL.md) |
+| `engine/land` | The real land of Barra da Tijuca: heights, rock, forest, streams, bridges and water pipes: see [docs/game/LAND.md](docs/game/LAND.md) |
+| `engine/trees` | 406 kinds of tree, grown from a seed exactly as TreeGen grows them: see [docs/engine/TREES.md](docs/engine/TREES.md) |
+| `engine/plants` | 21 plants of Rio de Janeiro (palms, trees, ferns, bromeliads, bamboo), four levels of detail each, with scatter by habitat and a wind reference: see [docs/game/PLANTS.md](docs/game/PLANTS.md) |
 
 ### Vehicles
 
 | Folder | What it holds |
 |---|---|
-| `engine/drive`, `engine/traffic` | Cars, buses, bikes and boats with tyres, springs and hulls, and thousands of commuters on Rio's own roads: see [docs/DRIVING.md](docs/DRIVING.md) |
+| `engine/drive`, `engine/traffic` | Cars, buses, bikes and boats with tyres, springs and hulls, and thousands of commuters on Rio's own roads: see [docs/game/DRIVING.md](docs/game/DRIVING.md) |
 
 ### Apps and tools
 
@@ -107,11 +109,11 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `tools/human` | Builds the human models from Google's weights, and the tests from Google's code |
 | `tools/anim` | Fits Quaternius's CC0 clips and Carnegie Mellon's recorded walks and runs to the body |
 | `tools/life` | Makes the test data for `engine/life`, and draws its pictures |
-| `apps/town` | The hospital and its campus, to walk about in, with a script to play it by: see [docs/HARNESS.md](docs/HARNESS.md) |
-| `tools/live` | Plays the game and puts each saved change into it while it runs: see [docs/LIVE.md](docs/LIVE.md) |
+| `apps/town` | The hospital and its campus, to walk about in, with a script to play it by: see [docs/start/HARNESS.md](docs/start/HARNESS.md) |
+| `tools/live` | Plays the game and puts each saved change into it while it runs: see [docs/start/LIVE.md](docs/start/LIVE.md) |
 | `tools/world` | Lays out the hospital, all 13 levels of it, checks that every room can be reached, and lays out the roads, garages, lots and buildings round it |
 
-Versions and what is in each: [docs/RELEASES.md](docs/RELEASES.md).
+Versions and what is in each: [docs/project/RELEASES.md](docs/project/RELEASES.md).
 
 ## Licence
 
@@ -137,7 +139,7 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | [Bloodshot](https://github.com/anomalyco/bloodshot) | Building profile offsets, extrusion and tree wind | [MIT](licenses/Bloodshot-MIT.txt) |
 | OpenStreetMap | Directed roads and commuter routes in `assets/world/traffic.bin` | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
 | OpenStreetMap | Building footprints, infill and street surfaces in `assets/world/city.bin`, `assets/world/streets.bin`, `assets/world/clearance.bin` and `assets/world/yards.bin` (adapted database) | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
-| OpenStreetMap | Building footprints, infill and street surfaces in `assets/world/city.bin`, `assets/world/streets.bin`, `assets/world/clearance.bin`, `streets.grade` and the [street CSVs](docs/STREETS.md) (adapted database) | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
-| Copernicus WorldDEM-30 | Rio's heights, adapted, in `assets/world/land.bin` | [GLO-30 licence](licenses/Copernicus-GLO-30.pdf) and [required notices](docs/LAND.md#sources) |
+| OpenStreetMap | Building footprints, infill and street surfaces in `assets/world/city.bin`, `assets/world/streets.bin`, `assets/world/clearance.bin`, `streets.grade` and the [street CSVs](docs/game/STREETS.md) (adapted database) | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
+| Copernicus WorldDEM-30 | Rio's heights, adapted, in `assets/world/land.bin` | [GLO-30 licence](licenses/Copernicus-GLO-30.pdf) and [required notices](docs/game/LAND.md#sources) |
 | Khronos PBR Neutral | The tone curve in `engine/light` | [Apache 2.0](licenses/Khronos-ToneMapping-Apache-2.0.txt) |
 | Anton, Open Mono | The fonts of the website in `site/`, copied from the [Blood project](https://github.com/anomalyco/blood)'s site files (Open Mono is built on Iosevka by Renzhi Li) | [SIL OFL 1.1](site/vendor/landing-base/public/fonts/anton-OFL.txt), [Open Mono notes](site/vendor/landing-base/public/fonts/OpenMono-OFL.txt) |

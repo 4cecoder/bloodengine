@@ -85,4 +85,4 @@ if __name__=="__main__":
             page.paste(render(j,*u).resize((320,180)),(x,z+30))
             draw.text((x+6,z+8),WINDOWS[j][0])
         draw.text((650,865),"Town CPU mesh   /   driver height 1.35 m\n© OpenStreetMap contributors\nRelief Copernicus GLO-30")
-        page.save("docs/drivers.png")
+        page.save("docs/game/pictures/drivers.png")

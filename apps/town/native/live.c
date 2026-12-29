@@ -1,4 +1,4 @@
-// Loads a new version of the game's code into the running program (docs/LIVE.md).
+// Loads a new version of the game's code into the running program (docs/start/LIVE.md).
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
