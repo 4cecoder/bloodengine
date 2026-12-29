@@ -8,6 +8,10 @@ priv const SWING: f32 = 7.0
 priv const DAMPED: f32 = 0.45
 /// The furthest it swings from hanging straight down, as a slope.
 priv const SWUNG: f32 = 0.55
+/// The slope wind holds hair at, for each metre a second times itself: about 9 degrees at 3 m/s and 22 at 5, which is a fresh breeze.
+priv const BLOWN: f32 = 0.016
+/// The length at whose end the slope is reached in full: the roots hardly move, the ends trail.
+priv const ENDS: f32 = 0.22
 
 /// A part of the body that hair lies on: between two joints, set off from each, with its radius at rest.
 @derive(Copy)
@@ -26,6 +30,11 @@ struct Fall {
     priv was: be.core.Vec3
     priv went: be.core.Vec3
     priv begun: bool
+    /// Seconds, and how far the ends of single locks wave, in metres.
+    priv time: f32 = 0.0
+    priv wave: f32 = 0.0
+    /// What the card was given for the picture before.
+    before: Vec<f32> = []
 }
 
 /// The radius of the body about the line from `a` to `b`: what nine tenths of the skin round the middle of it is outside of.
@@ -73,7 +82,8 @@ fn Fall.of(m: be.human.Model, shape: be.human.Shape, cut: be.human.Cut) -> Optio
 }
 
 /// Moves the hair on by `dt`, for a head whose place in the world is `head`.
-fn Fall.swing(mut f: Fall, head: be.core.Float4x4, middle: be.core.Vec3, dt: f32) {
+/// `wind` is the air's speed over the ground.
+fn Fall.swing(mut f: Fall, head: be.core.Float4x4, middle: be.core.Vec3, wind: be.core.Vec3, dt: f32) {
     let at = head.transform(middle)
     if !f.begun || at.sub(f.was).length() > 1.0 || dt <= 0.0 { f.begun = true; f.was = at; f.went = be.core.Vec3.ZERO; f.lag = be.core.Vec3.ZERO; f.speed = be.core.Vec3.ZERO; return }
     let went = at.sub(f.was).scale(1.0 / dt)
@@ -85,16 +95,25 @@ fn Fall.swing(mut f: Fall, head: be.core.Float4x4, middle: be.core.Vec3, dt: f32
     f.was = at
     f.went = went
     f.speed = f.speed.sub(gain.scale(1.0 / 0.2))
+    f.time += dt
+    if f.time > 1000.0 { f.time -= 1000.0 }
+    // The air that meets it, in gusts, is what holds it off the straight.
+    let gust = 0.75 + 0.35 * be.core.sin(f.time * 1.1 + at.x * 0.3) + 0.2 * be.core.sin(f.time * 2.7 + at.z * 0.4)
+    let air = wind.scale(gust).sub(went)
+    air.y = 0.0
+    let blows = be.core.min(air.length(), 6.0)
+    let held = if air.length() > 0.01 { air.normalize().scale(BLOWN * blows * blows) } else { be.core.Vec3.ZERO }
     // In steps short enough for the spring to stay calm at any frame rate.
     let left = be.core.min(dt, 0.1)
     while left > 0.0 {
         let h = be.core.min(left, 1.0 / 120.0)
-        f.speed = f.speed.add(f.lag.scale(-SWING * SWING * h)).scale(1.0 / (1.0 + 2.0 * DAMPED * SWING * h))
+        f.speed = f.speed.add(f.lag.sub(held).scale(-SWING * SWING * h)).scale(1.0 / (1.0 + 2.0 * DAMPED * SWING * h))
         f.lag = f.lag.add(f.speed.scale(h))
         left -= h
     }
     let far = f.lag.length()
     if far > SWUNG { f.lag = f.lag.scale(SWUNG / far) }
+    f.wave = 0.0015 + 0.010 * be.core.smoothstep(0.5, 6.0, blows) + be.core.min(0.012 * f.speed.length(), 0.008)
 }
 
 /// What the card needs to bend the hair (`Fall` in shaders.blood), in the head's own rest place: `posed` holds the skin joints' matrices, `head` the
@@ -108,7 +127,7 @@ fn Fall.constants(f: Fall, sk: Skeleton, rest: [be.core.Vec3], posed: [f32], hea
     // As the body has it: up along the hair, from its foot to its head; ahead as the head looks.
     let (s, c) = (be.core.sin(heading), be.core.cos(heading))
     let lag = be.core.Vec3.new(f.lag.x * c - f.lag.z * s, 0.0, f.lag.x * s + f.lag.z * c)
-    let up = be.core.Vec3.new(-lag.x, 1.0, -lag.z).normalize()
+    let up = be.core.Vec3.new(0.0, 1.0, 0.0)
     let side = ax.sub(up.scale(ax.dot(up)))
     side = if side.length() < 0.2 { be.core.Vec3.new(1.0, 0.0, 0.0) } else { side.normalize() }
     let ahead = side.cross(up)
@@ -117,22 +136,26 @@ fn Fall.constants(f: Fall, sk: Skeleton, rest: [be.core.Vec3], posed: [f32], hea
     let last = [f.hinge, f.blend, f.behind]
     let axes = [ax, ay, az]
     for r in 0..3u64 { for x in [axes[r].dot(side), axes[r].dot(up), axes[r].dot(ahead), last[r]] { out.push(x) } }
-    for p in f.props {
-        for (j, off) in [(p.a, p.off_a), (p.b, p.off_b)] {
+    let trail = [lag.dot(ax), lag.dot(ay), lag.dot(az)]
+    for i in 0..f.props.len() {
+        let p = f.props[i]
+        for (j, off, last) in [(p.a, p.off_a, p.r + 0.004), (p.b, p.off_b, trail[i])] {
             let q = through(posed, sk.carrier(j) ?? 0, rest[j].add(off), true).sub(origin)
-            for x in [q.dot(ax), q.dot(ay), q.dot(az), p.r + 0.004] { out.push(x) }
+            for x in [q.dot(ax), q.dot(ay), q.dot(az), last] { out.push(x) }
         }
     }
+    for x in [f.time, f.wave, ENDS, 0.0] { out.push(x) }
     out
 }
 
-/// What the card does with a point of hair, here for tests: the same as `fallen` in shaders.blood.
+/// What the card does with a point of hair, here for tests: the same as `fallen` in shaders.blood, but for the waving of single locks.
 fn fallen(p: be.core.Vec3, f: [f32]) -> be.core.Vec3 {
     let w = be.core.smoothstep(0.0, f[7], f[3] - p.y) * (1.0 - be.core.smoothstep(f[11] - 0.012, f[11] + 0.012, p.z))
     if w <= 0.0 { return p }
     let d = be.core.Vec3.new(0.0, p.y - f[3], 0.0)
+    let bow = d.y * d.y / f[38]
     let q = be.core.Vec3.new(p.x + f[0] * d.x + f[1] * d.y + f[2] * d.z, f[3] + f[4] * d.x + f[5] * d.y + f[6] * d.z, p.z + f[8] * d.x + f[9] * d.y + f[10] * d.z)
-    q = p.lerp(q, be.core.Vec3.splat(w))
+    q = p.lerp(q.add(be.core.Vec3.new(f[19], f[27], f[35]).scale(bow)), be.core.Vec3.splat(w))
     for i in 0..3u64 {
         let k = 12 + i * 8
         let a = be.core.Vec3.new(f[k], f[k + 1], f[k + 2])
