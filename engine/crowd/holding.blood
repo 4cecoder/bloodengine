@@ -1,0 +1,87 @@
+/// Hands that take hold of things: a rail, a rung, a bag's handle, a phone. Someone's `Intent.hold` names the object and how far along the take is; the crowd
+/// solves the fingers on it (`Fingers.solve`), closes them with `closure`, and keeps the solve warm while it is held. Whoever puts the hand in place (a climb, a
+/// lean on a rail, an arm swing) only has to say what is held.
+namespace be.crowd
+
+/// What a hand is taking hold of, and how far the taking is. `object` is in the body's frame (the frame `Intent.at` and `heading` turn into the world) or, if `local`,
+/// in the hand's own rest frame (a bag or a phone, which go where the hand goes). `reach` is how far along the way to it the hand is, 0 to 1; `since` the seconds since it
+/// arrived; `until` the seconds until it lets go, or below 0 while it holds on. `grasp` overrides the grasp type chosen from the shape.
+pub struct HoldOn {
+    pub object: Field
+    pub local: bool = false
+    pub left: bool = false
+    pub reach: f32 = 1.0
+    pub since: f32 = 1.0
+    pub until: f32 = -1.0
+    pub grasp: Option<GraspKind> = .None
+}
+
+/// A rung, a rail, an armrest or a chair's back as a hold: a bar from `a` to `b` in the body's frame, `radius` thick. One call is all a climb needs: set
+/// `intent.hold = .Some(rung_hold(a, b, 0.016, left, reach, since, until))` while a hand is on or going to the rung; it is `.None` otherwise. The hand's
+/// own place is the caller's (the hand's palm should be at the bar when `reach` is 1); the fingers are ours.
+pub fn rung_hold(a: be.core.Vec3, b: be.core.Vec3, radius: f32, left: bool, reach: f32, since: f32, until: f32) -> HoldOn {
+    HoldOn { object: Field { prims: [capsule(a, b, radius)], evals: 0, open: true }, local: false, left, reach, since, until, grasp: .None }
+}
+
+/// A table's edge or a thin plate by its side as a hold: a long box's near edge as a bar with the edge's rounding.
+pub fn edge_hold(a: be.core.Vec3, b: be.core.Vec3, left: bool, reach: f32, since: f32, until: f32) -> HoldOn {
+    HoldOn { object: Field { prims: [capsule(a, b, 0.012)], evals: 0, open: true }, local: false, left, reach, since, until, grasp: .None }
+}
+
+/// A bag's handle hung from the hand: a bar across the fingers, `length` long (the handle's grip) and 8 mm thick, in the hand's own frame, hooked by the four fingers.
+pub fn bag_hold(g: Grip, length: f32) -> HoldOn {
+    let c = g.off.add(g.face.scale(g.pad + 0.008)).add(g.front.scale(0.0))
+    let u = g.line()
+    HoldOn { object: Field { prims: [capsule(c.sub(u.scale(0.5 * length)), c.add(u.scale(0.5 * length)), 0.008)], evals: 0, open: true }, local: true, left: g.left, reach: 1.0, since: 1.0, until: -1.0, grasp: .Some(GraspKind.Hook) }
+}
+
+/// A phone held by its edge, between the thumb and the side of the index finger (a lateral pinch), in the hand's own frame: a 9 mm bar along the palm's side.
+pub fn phone_hold(g: Grip) -> HoldOn {
+    let c = g.off.add(g.face.scale(g.pad + 0.01)).add(g.side().scale(0.03))
+    let u = g.line()
+    HoldOn { object: Field { prims: [capsule(c.sub(u.scale(0.04)), c.add(u.scale(0.04)), 0.0045)], evals: 0, open: false }, local: true, left: g.left, reach: 1.0, since: 1.0, until: -1.0, grasp: .Some(GraspKind.Lateral) }
+}
+
+/// An object in the body's frame as it is seen from a hand at rest: each point carried back by what the hand has turned and moved from its rest joint.
+pub fn Field.in_hand(f: Field, rest: be.core.Vec3, at: be.core.Vec3, q: be.anim.Quat) -> Field {
+    let back = be.ik.inverse(q)
+    let prims: Vec<Prim> = []
+    for p in f.prims {
+        let a = rest.add(be.ik.rotate(back, p.a.sub(at)))
+        let b = rest.add(be.ik.rotate(back, p.b.sub(at)))
+        // A box keeps its axes in the world, which a turned hand cannot: its longest side becomes a bar with its thickness.
+        if p.kind == 2 {
+            let h = p.h
+            let long: u64 = if h.x >= h.y && h.x >= h.z { 0 } else if h.y >= h.z { 1 } else { 2 }
+            let axis = if long == 0 { be.core.Vec3.new(1.0, 0.0, 0.0) } else if long == 1 { be.core.Vec3.new(0.0, 1.0, 0.0) } else { be.core.Vec3.new(0.0, 0.0, 1.0) }
+            let len = if long == 0 { h.x } else if long == 1 { h.y } else { h.z }
+            let thick = std.f32.min(h.x, std.f32.min(h.y, h.z)) + p.r
+            prims.push(capsule(rest.add(be.ik.rotate(back, p.a.sub(at).sub(axis.scale(len)))), rest.add(be.ik.rotate(back, p.a.sub(at).add(axis.scale(len)))), thick))
+        } else {
+            prims.push(Prim { kind: p.kind, a, b: if p.kind == 4 { be.ik.rotate(back, p.b) } else { b }, r: p.r, r2: p.r2, h: p.h })
+        }
+    }
+    Field { prims, evals: 0, open: f.open }
+}
+
+/// Puts the fingers of one hand on what it takes: `pose`'s finger joints turn to the solved shares of the fist `fist`, scaled by `closure` of the take. `s` is what
+/// was solved before, kept while the object is fixed in the hand; it is solved again while the hand is still going to it. Returns the grip's margin against slipping for a
+/// 0.3 kg thing.
+pub fn take_hold(m: be.human.Model, neutral: be.human.Shape, body: be.ik.Body, g: Grip, fi: Fingers, fk: be.ik.Fk, on: HoldOn, fist: be.anim.Pose, mut s: Vec<Solved>, mut pose: be.anim.Pose) -> f32 {
+    let field = if on.local { on.object } else { on.object.in_hand(neutral.joints[g.hand], fk.at[g.hand], fk.turns[g.hand]) }
+    let kind = on.grasp ?? choose_grasp(field, false)
+    if s.is_empty() || s[0].kind != kind || on.reach < 1.0 {
+        let solved = fi.solve(mut field, kind)
+        if s.is_empty() { s.push(solved) } else { s[0] = solved }
+    } else {
+        fi.warm(mut field, mut s[0])
+    }
+    let c = closure(on.reach, on.since, on.until)
+    let grip = g.with_contact(fi, s[0])
+    let joints = finger_joints(m, g.left)
+    if joints.len() != 15 { return 0.0 }
+    for q in 0..15u64 { pose.turns[joints[q]] = be.anim.Quat.IDENTITY.slerp(fist.turns[joints[q]], grip.wrap[q] * c) }
+    let swing = grip.thumb
+    if swing.length() > 1.0e-6 { pose.turns[joints[0]] = be.ik.mul(be.ik.about(swing.scale(1.0 / swing.length()), swing.length() * c), pose.turns[joints[0]]) }
+    hold_margin(kind, 0.6, 0.3)
+}
