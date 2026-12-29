@@ -28,3 +28,4 @@ python tools/human/convert.py $out/gnm_body.npz $out/body.behuman $out/base.obj
 python tools/human/convert.py $out/gnm_head.npz $out/head.behuman $out/head_sparse_68.txt
 python tools/human/nets.py $out
 python tools/human/transfer.py "$out"
+python tools/human/lod.py $out/gnm_body.npz $out/base.obj $out/body_throng.belod --levels=620,125
