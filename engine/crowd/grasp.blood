@@ -169,13 +169,39 @@ priv fn finger_depth(m: be.human.Model, shape: be.human.Shape, g: Grip, joints: 
 /// person's own: each hand vertex goes with the finger segment nearest it) touches the vessel's outline, and stops there; the next joint
 /// closes the same way. A vessel too wide for the fingers to meet leaves them spread on it, each as far as it reaches.
 pub fn Grip.wrapped(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, fist: be.anim.Pose) -> Grip {
+    let w = g.wrapping(m, shape, h, fist)
+    while w.step < WRAP_STEPS { w.on(m, shape) }
+    w.out
+}
+
+/// A hand half closed round a vessel: the whole takes some ten milliseconds, too long for one frame, so it can be done a step at a time.
+struct Wrapping {
+    g: Grip
+    out: Grip
+    vessel: u64
+    joints: Vec<u64> = []
+    all: Vec<be.core.Vec3> = []
+    centre: be.core.Vec3 = be.core.Vec3.ZERO
+    outline: Vec<(f32, f32)> = []
+    skin: Vec<Vec<(u64, u64)>> = []
+    local: be.core.Vec3 = be.core.Vec3.ZERO
+    best_tip: f32 = 99.0
+    spread: be.core.Vec3 = be.core.Vec3.ZERO
+    best: Vec<f32> = [0.0, 0.0, 0.0]
+    step: u64 = 0
+}
+
+/// The thumb's nine swings, its closing, and the four fingers.
+const WRAP_STEPS: u64 = 14
+
+fn Grip.wrapping(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, fist: be.anim.Pose) -> Wrapping {
     let out = g
     out.wrap = NO_WRAP
     out.wrapped = 0
-    if !h.round() { return out }
+    if !h.round() { return Wrapping { g, out, vessel: 0, step: WRAP_STEPS } }
     let joints = finger_joints(m, g.left)
-    if joints.len() != 15 { return out }
-    let group = m.group(if g.left { "left_hand" } else { "right_hand" }) ?? return out
+    if joints.len() != 15 { return Wrapping { g, out, vessel: 0, step: WRAP_STEPS } }
+    let group = m.group(if g.left { "left_hand" } else { "right_hand" }) ?? return Wrapping { g, out, vessel: 0, step: WRAP_STEPS }
     let all = fist.rotations()
     let palm = shape.joints[g.hand].add(g.off)
     // The axis stands as near the palm as it can without any palm skin (not the thumb's mound or the fingers) in it: the vessel is round,
@@ -220,64 +246,56 @@ pub fn Grip.wrapped(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, 
         if at < 15 { skin[at / 3].push((i, at % 3)) }
     }
     // The thumb first swings away from the fingers' side, about the palm's normal, just far enough to clear the vessel.
-    let spread = be.core.Vec3.ZERO
     let swing = be.ik.unit(g.face, be.core.Vec3.ZERO)
     if g.face.cross(g.across).dot(g.front) > 0.0 { swing = swing.scale(-1.0) }
     let local = in_joint_frame(m, shape, joints[0], swing)
-    for finger in 0..5u64 {
-        let shares: Vec<f32> = [0.0, 0.0, 0.0]
-        if finger == 0 {
-            // The thumb has no one way to close: try its swing and each joint's bend over a coarse grid, keep the one whose tip comes
-            // nearest the surface without any skin in it, then close each joint on from there until it touches.
-            let best_tip: f32 = 99.0
-            let best_spread = be.core.Vec3.ZERO
-            let best: Vec<f32> = [0.0, 0.0, 0.0]
-            for st in 0..9u64 {
-                let sp = local.scale(0.3 * st.to_f32())
-                for a in 0..3u64 {
-                    for b in 0..4u64 {
-                        for c in 0..3u64 {
-                            shares[0] = 0.4 * a.to_f32()
-                            shares[1] = 0.4 * b.to_f32()
-                            shares[2] = 0.5 * c.to_f32()
-                            let (pen, tip) = finger_depth(m, shape, g, joints, all, 0, shares, sp, 0, skin[0], centre, outline)
-                            let score = if pen <= SHORT_OF { tip } else { 10.0 + pen }
-                            if score < best_tip { best_tip = score; best_spread = sp; for q in 0..3u64 { best[q] = shares[q] } }
-                        }
-                    }
-                }
+    Wrapping { g, out, vessel: h.vessel.index() + 1, joints, all, centre, outline, skin, local }
+}
+
+fn Wrapping.on(mut w: Wrapping, m: be.human.Model, shape: be.human.Shape) {
+    let shares: Vec<f32> = [0.0, 0.0, 0.0]
+    if w.step < 9 {
+        // The thumb has no one way to close: try its swing and each joint's bend over a coarse grid, keep the one whose tip comes
+        // nearest the surface without any skin in it, then close each joint on from there until it touches.
+        let sp = w.local.scale(0.3 * w.step.to_f32())
+        for a in 0..3u64 { for b in 0..4u64 { for c in 0..3u64 {
+            shares[0] = 0.4 * a.to_f32()
+            shares[1] = 0.4 * b.to_f32()
+            shares[2] = 0.5 * c.to_f32()
+            let (pen, tip) = finger_depth(m, shape, w.g, w.joints, w.all, 0, shares, sp, 0, w.skin[0], w.centre, w.outline)
+            let score = if pen <= SHORT_OF { tip } else { 10.0 + pen }
+            if score < w.best_tip { w.best_tip = score; w.spread = sp; for q in 0..3u64 { w.best[q] = shares[q] } }
+        } } }
+    } else if w.step == 9 {
+        for q in 0..3u64 { shares[q] = w.best[q] }
+        for q in [2u64, 1, 0] {
+            let lo = shares[q]
+            let hi = MOST_CLOSED
+            for _ in 0..10 {
+                let mid = 0.5 * (lo + hi)
+                shares[q] = mid
+                if finger_depth(m, shape, w.g, w.joints, w.all, 0, shares, w.spread, 0, w.skin[0], w.centre, w.outline).0 > SHORT_OF { hi = mid } else { lo = mid }
             }
-            spread = best_spread
-            for q in 0..3u64 { shares[q] = best[q] }
-            for q in [2u64, 1, 0] {
-                let lo = shares[q]
-                let hi = MOST_CLOSED
-                for _ in 0..10 {
-                    let mid = 0.5 * (lo + hi)
-                    shares[q] = mid
-                    if finger_depth(m, shape, g, joints, all, 0, shares, spread, 0, skin[0], centre, outline).0 > SHORT_OF { hi = mid } else { lo = mid }
-                }
-                shares[q] = lo
-            }
-            out.thumb = spread
-            for q in 0..3u64 { out.wrap[q] = shares[q] }
-            continue
+            shares[q] = lo
         }
+        w.out.thumb = w.spread
+        for q in 0..3u64 { w.out.wrap[q] = shares[q] }
+    } else {
+        let finger = w.step - 9
         for q in 0..3u64 {
             shares[q] = MOST_CLOSED
-            if finger_depth(m, shape, g, joints, all, finger, shares, spread, q, skin[finger], centre, outline).0 > SHORT_OF {
+            if finger_depth(m, shape, w.g, w.joints, w.all, finger, shares, w.spread, q, w.skin[finger], w.centre, w.outline).0 > SHORT_OF {
                 let lo: f32 = 0.0
                 let hi = MOST_CLOSED
                 for _ in 0..12 {
                     let mid = 0.5 * (lo + hi)
                     shares[q] = mid
-                    if finger_depth(m, shape, g, joints, all, finger, shares, spread, q, skin[finger], centre, outline).0 > SHORT_OF { hi = mid } else { lo = mid }
+                    if finger_depth(m, shape, w.g, w.joints, w.all, finger, shares, w.spread, q, w.skin[finger], w.centre, w.outline).0 > SHORT_OF { hi = mid } else { lo = mid }
                 }
                 shares[q] = lo
             }
-            out.wrap[finger * 3 + q] = shares[q]
+            w.out.wrap[finger * 3 + q] = shares[q]
         }
     }
-    out.wrapped = h.vessel.index() + 1
-    out
+    w.step += 1
 }
