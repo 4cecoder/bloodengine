@@ -355,3 +355,9 @@ In this order, once the picture and the frame rate are where they should be:
 1. Bodies that meet the world: feet, hands and wheels that touch what's really there (kerbs, steps, sand that gives, slopes), calibrated against
    measured walking; weight that shows in the ankles, the knees and the hips; no foot that slides or sinks.
 2. A behaviour engine: people with somewhere to go and a reason to, who notice, remember, wait, give way, talk, shop, work and go home.
+
+## Bodies in the heat (for the simulation of people)
+
+People in this Rio eat well and move a lot, so being fit is the rule and being heavy the exception. They sweat as a matter of course: most
+of what they drink leaves as sweat, in the sun and when exercising above all, and little as urine, so they stop for water, coconuts and
+shade often, and for a toilet seldom. Skin and sports clothes show it (a light sheen, darker patches); nobody remarks on it.
