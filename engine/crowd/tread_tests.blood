@@ -1,0 +1,58 @@
+namespace be.crowd
+
+/// Walks someone for some steps and gives how far apart their heels come down, in metres, and how far their toes point out, left and right.
+priv fn walked(m: be.human.Model, kit: be.life.Kit, seed: i64, style: u64, speed: f32, own: bool) -> (f32, f32, f32) {
+    let look = street(m, seed)
+    let shape = look.person.shape(m)
+    let body = be.ik.Body.new(m, shape) catch { be.ik.NoJoint { name: _ } => return (0.0, 0.0, 0.0) }
+    let legs = kit.lib.leg_ratio(m, shape)
+    let g = kit.styles[style]
+    let tread = if own { be.movement.Tread.own(look.seed, look.person.feminine, legs) } else { be.movement.Tread {} }
+    let limits = be.ik.Limits.human()
+    let s = be.movement.State.new()
+    let at = be.core.Vec3.ZERO
+    let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let count: [f32; 2] = [0.0, 0.0]
+    for k in 0..420u64 {
+        at.z += speed / 60.0
+        s.advance(be.movement.Input { stride: s.stride(g, legs), at, heading: 0.0, dt: 1.0 / 60.0, legs, tread })
+        let p = s.pose(body, limits, shape.joints, s.base(g, kit.lib, legs))
+        if k < 300 { continue }
+        let fk = body.forward(p)
+        for i in 0..2u64 {
+            // Near the middle of the foot's time on the ground.
+            let off = be.core.frac(s.phase - 0.5 * i.to_f32() + 0.5) - 0.5
+            if be.core.abs(off) > 0.05 { continue }
+            let (end, toe) = if i == 0 { (body.left_leg.end, body.left_toe) } else { (body.right_leg.end, body.right_toe) }
+            let d = fk.at[toe].sub(fk.at[end])
+            let side: f32 = if i == 0 { 1.0 } else { -1.0 }
+            sum[i] += side * fk.at[end].x
+            sum[i + 2] += side * be.core.atan2(d.x, d.z)
+            count[i] += 1.0
+        }
+    }
+    if count[0] < 1.0 || count[1] < 1.0 { return (0.0, 0.0, 0.0) }
+    (sum[0] / count[0] + sum[1] / count[1], sum[2] / count[0], sum[3] / count[1])
+}
+
+test "nobody walks as if on a rope: heels come down 5 to 14 cm apart at every walking speed, and no foot is turned in" {
+    provide { std.sys.Host } {
+        let .Some((m, kit)) = g_kit()? else { return }
+        let bad: u64 = 0
+        let least: f32 = 9.0
+        for seed in [21i64, 24, 27, 32] {
+            for style in 0..be.life.STYLES {
+                for speed in [0.7f32, 1.1, 1.35, 1.6, 1.9] {
+                    least = be.core.min(least, walked(m, kit, seed, style, speed, false).1)
+                    let (width, left, right) = walked(m, kit, seed, style, speed, true)
+                    if width < 0.05 || width > 0.14 || left < 0.02 || right < 0.02 || left > 0.23 || right > 0.23 {
+                        bad += 1
+                        std.sys.Stdio.eprintln("tread: seed $seed style $style at $speed m/s: ${width * 1000.0} mm apart, toes out $left $right")
+                    }
+                }
+            }
+        }
+        // The clips alone turn one style's left foot in by 6 degrees and more.
+        assert bad == 0 && least < -0.1
+    }
+}
