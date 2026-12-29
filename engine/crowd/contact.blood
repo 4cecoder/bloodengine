@@ -81,6 +81,18 @@ pub fn Field.dist(mut f: Field, p: be.core.Vec3) -> f32 {
     best
 }
 
+/// The way a long object runs (a vessel, a rung): a unit vector along its first bar or cone, or zero for a ball, a box or a ring.
+pub fn Field.axis(f: Field) -> be.core.Vec3 {
+    for q in f.prims {
+        if q.kind == 1 || q.kind == 3 {
+            let d = q.b.sub(q.a)
+            let l = d.length()
+            if l > 1.0e-6 { return d.scale(1.0 / l) }
+        }
+    }
+    be.core.Vec3.ZERO
+}
+
 /// The thinnest the object is anywhere, in metres across (what the fingers have to span), and the longest it goes.
 pub fn Field.width(f: Field) -> f32 {
     let w: f32 = 9.0
@@ -277,9 +289,10 @@ priv const CLOSED: f32 = 1.3
 
 /// The share of joint `which` (0 first, 1 middle, 2 last beyond its coupling) at which the finger's skin from segment `from` on touches the object, the other shares as
 /// given: the Illinois form of the secant method on the gap, which falls as the finger closes; at most 6 gaps.
-priv fn Chain.close_one(c: Chain, mut f: Field, s0: f32, s1: f32, which: u64, from: u64, swing: be.core.Vec3, psi: f32) -> f32 {
+priv fn Chain.close_one(c: Chain, mut f: Field, s0: f32, s1: f32, which: u64, from: u64, swing: be.core.Vec3, psi: f32, top: f32) -> f32 {
     let lo: f32 = 0.0
-    let hi = if which == 3 { 1.0 } else if which == 2 { 0.9 } else { CLOSED }
+    let hi = top
+    if hi <= 0.0005 { return 0.0 }
     let flo = c.gap_at(mut f, s0, s1, lo, which, from, swing, psi)
     if flo <= AIM { return lo }
     let fhi = c.gap_at(mut f, s0, s1, hi, which, from, swing, psi)
@@ -335,69 +348,73 @@ pub fn Fingers.solve(fi: Fingers, mut f: Field, kind: GraspKind) -> Solved {
     // Fingers first: the thumb opposes where they end.
     let tips = be.core.Vec3.ZERO
     let n: f32 = 0.0
-    // A few whole-hand closing lines, from the clips' fist to a wide open grip (root, middle joint, as shares of the fist; the end joint follows the middle by two thirds):
-    // the one whose fingertips end nearest the surface, with none in it, is the grasp. Each finger goes along it until its flesh meets the surface.
-    let lines = [[1.07f32, 1.3], [0.7, 1.1], [0.45, 0.9]]
-    let best_cost: f32 = 99.0
-    let found: Vec<f32> = Vec.filled(15, 0.0)
-    for ci in 0..3u64 {
-        let mine: Vec<f32> = Vec.filled(15, 0.0)
-        let cost: f32 = 0.0
-        let linec: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0]
-        for k in 1..5u64 {
-            if !on[k] { continue }
-            let c = fi.chains[k].with_line(lines[ci])
-            linec[k] = c.close_one(mut f, 0.0, 0.0, 3, 0, be.core.Vec3.ZERO, 0.0)
-        }
-        // Neighbours curl alike: none more than 0.08 of the line (about 20 degrees of bend in all) beyond the one beside it; the one that goes further is opened to
-        // that, leaving a small gap and not pushing through.
-        for _ in 0..4u64 {
-            for k in 1..4u64 {
-                if !on[k] || !on[k + 1] { continue }
-                if linec[k] > linec[k + 1] + 0.08 { linec[k] = linec[k + 1] + 0.08 }
-                if linec[k + 1] > linec[k] + 0.08 { linec[k + 1] = linec[k] + 0.08 }
-            }
-        }
-        for k in 1..5u64 {
-            if !on[k] { continue }
-            mine[k * 3] = lines[ci][0] * linec[k]
-            mine[k * 3 + 1] = lines[ci][1] * linec[k]
-            let tg = fi.chains[k].tip_gap(mut f, mine[k * 3], mine[k * 3 + 1], 0.0, be.core.Vec3.ZERO, 0.0)
-            cost += std.f32.max(tg, -0.001) + (if tg < -0.002 { 10.0 * (-tg) } else { 0.0 })
-        }
-        if cost < best_cost { best_cost = cost; found = mine; out.line_no = ci }
-    }
+    // Each finger wraps as a real one does: the root joint closes until the first segment meets the object, the middle joint on from there until the second does, then the
+    // end joint, which is tied loosely to the middle one (its bend between a third and all of the middle's: it follows by two thirds and may go a third more). Every joint stays in
+    // its range: root 82 degrees, middle 98, end 70.
     for k in 1..5u64 {
         if !on[k] { out.shares[k * 3] = kind.resting(); out.shares[k * 3 + 1] = kind.resting(); continue }
-        out.shares[k * 3] = found[k * 3]
-        out.shares[k * 3 + 1] = found[k * 3 + 1]
-        tips = tips.add(fi.chains[k].pose(found[k * 3], found[k * 3 + 1], 0.0, be.core.Vec3.ZERO, 0.0)[4])
+        let c = fi.chains[k]
+        let s0 = c.close_one(mut f, 0.0, 0.0, 0, 0, be.core.Vec3.ZERO, 0.0, 1.15)
+        let s1 = c.close_one(mut f, s0, 0.0, 1, 1, be.core.Vec3.ZERO, 0.0, 1.3)
+        let room = std.f32.min(0.333 * s1, 1.19 / c.turn[2] - 0.667 * s1)
+        let s2 = c.close_one(mut f, s0, s1, 2, 2, be.core.Vec3.ZERO, 0.0, std.f32.max(room, 0.0))
+        out.shares[k * 3] = s0
+        out.shares[k * 3 + 1] = s1
+        out.shares[k * 3 + 2] = s2
+    }
+    // Neighbours bend alike: none more than 25 degrees of bend in all beyond the one beside it; the one that goes further is opened to that, leaving a small gap.
+    for _ in 0..8u64 {
+        for k in 1..4u64 {
+            if !on[k] || !on[k + 1] { continue }
+            let a = out.bend(fi, k)
+            let b = out.bend(fi, k + 1)
+            if a > b + 0.42 { out.scale_finger(k, (b + 0.42) / a) }
+            if b > a + 0.42 { out.scale_finger(k + 1, (a + 0.42) / b) }
+        }
+    }
+    for k in 1..5u64 {
+        if !on[k] { continue }
+        tips = tips.add(fi.chains[k].pose(out.shares[k * 3], out.shares[k * 3 + 1], out.shares[k * 3 + 2], be.core.Vec3.ZERO, 0.0)[4])
         n += 1.0
     }
     if on[0] {
         let c = fi.chains[0]
         // The thumb's swing, a direct solve: the least angle about the palm's normal that takes it clear of the object by 1.5 mm (its mound is not all in its capsules) with the joints open (the same secant step
         // on the swing as on the joints), and at least the angle towards the middle of the fingers' tips, so that it comes round the other side.
+        // Opposition: the thumb swings about the palm's normal until it lies across the object's axis, pointing the way the fingers do, and it goes round the other side from
+        // there; no less than it takes to clear the object.
         let psi: f32 = 0.0
-        let g0 = c.gap_at(mut f, 0.0, 0.0, 0.0, 0, 0, fi.swing, 0.0)
-        if g0 < 0.0015 {
-            let lo: f32 = 0.0
+        let axis = f.axis()
+        if axis.length() > 0.5 {
+            let along = c.p[2].sub(c.p[0])
+            let ahead = fi.chains[2].p[3].sub(fi.chains[2].p[0])
+            let best: f32 = 99.0
+            for st in 0..14u64 {
+                let ang = 0.1 * st.to_f32() - 0.3
+                let d = be.ik.unit(be.ik.rotate(be.ik.about(fi.swing, ang), along), be.core.Vec3.ZERO)
+                let cost = be.core.abs(d.dot(axis)) - 0.3 * d.dot(be.ik.unit(ahead, be.core.Vec3.ZERO))
+                if cost < best { best = cost; psi = ang }
+            }
+        }
+        let g0 = c.gap_at(mut f, 0.0, 0.0, 0.0, 0, 0, fi.swing, psi)
+        if g0 < -0.003 {
+            let lo: f32 = psi
             let hi: f32 = 2.2
             let glo = g0
             let ghi = c.gap_at(mut f, 0.0, 0.0, 0.0, 0, 0, fi.swing, hi)
             for _ in 0..6u64 {
-                if ghi <= 0.0015 { break }
-                let x = lo + (hi - lo) * (0.0015 - glo) / std.f32.max(ghi - glo, 1.0e-5)
+                if ghi <= -0.003 { break }
+                let x = lo + (hi - lo) * (-0.003 - glo) / std.f32.max(ghi - glo, 1.0e-5)
                 let gx = c.gap_at(mut f, 0.0, 0.0, 0.0, 0, 0, fi.swing, x)
-                if gx < 0.0015 { lo = x; glo = gx } else { hi = x; ghi = gx }
+                if gx < -0.003 { lo = x; glo = gx } else { hi = x; ghi = gx }
             }
             psi = hi
         }
         out.swing = psi
-        let line = c.close_one(mut f, 0.0, 0.0, 3, 0, fi.swing, psi)
-        let s0 = c.line[0] * line
-        let s1 = c.line[1] * line
-        let s2: f32 = 0.0
+        // The thumb closes last, its saddle joint first, then the next, then its tip.
+        let s0 = c.close_one(mut f, 0.0, 0.0, 0, 0, fi.swing, psi, 1.3)
+        let s1 = c.close_one(mut f, s0, 0.0, 1, 1, fi.swing, psi, 1.3)
+        let s2 = c.close_one(mut f, s0, s1, 2, 2, fi.swing, psi, std.f32.max(0.0, 0.333 * s1))
         out.shares[0] = s0
         out.shares[1] = s1
         out.shares[2] = s2
@@ -412,6 +429,18 @@ pub fn Fingers.solve(fi: Fingers, mut f: Field, kind: GraspKind) -> Solved {
 /// The same chain closing along another line.
 pub fn Chain.with_line(c: Chain, line: [f32; 2]) -> Chain {
     Chain { p: c.p, axis: c.axis, turn: c.turn, r: c.r, joint: c.joint, line, extra: c.extra.clone() }
+}
+
+/// The whole bend of a finger in radians (its three joints added) at what was solved.
+priv fn Solved.bend(s: Solved, fi: Fingers, k: u64) -> f32 {
+    let c = fi.chains[k]
+    s.shares[k * 3] * c.turn[0] + s.shares[k * 3 + 1] * c.turn[1] + (0.667 * s.shares[k * 3 + 1] + s.shares[k * 3 + 2]) * c.turn[2]
+}
+
+priv fn Solved.scale_finger(mut s: Solved, k: u64, by: f32) {
+    s.shares[k * 3] = s.shares[k * 3] * by
+    s.shares[k * 3 + 1] = s.shares[k * 3 + 1] * by
+    s.shares[k * 3 + 2] = s.shares[k * 3 + 2] * by
 }
 
 /// How far a finger's tip skin is from the object, at these shares: one field evaluation.
@@ -432,11 +461,9 @@ pub fn Fingers.warm(fi: Fingers, mut f: Field, mut s: Solved) -> u64 {
         let psi = if k == 0 { s.swing } else { 0.0 }
         let d = c.tip_gap(mut f, s.shares[k * 3], s.shares[k * 3 + 1], s.shares[k * 3 + 2], sw, psi)
         if be.core.abs(d - s.tip[k]) <= 0.002 { continue }
-        let cl = if k == 0 { c } else { c.with_line([[1.07f32, 1.3], [0.7, 1.1], [0.45, 0.9]][s.line_no]) }
-        let line = cl.close_one(mut f, 0.0, 0.0, 3, 0, sw, psi)
-        let a = cl.line[0] * line
-        let b = cl.line[1] * line
-        let e: f32 = 0.0
+        let a = c.close_one(mut f, 0.0, 0.0, 0, 0, sw, psi, 1.15)
+        let b = c.close_one(mut f, a, 0.0, 1, 1, sw, psi, 1.3)
+        let e = c.close_one(mut f, a, b, 2, 2, sw, psi, std.f32.max(0.0, std.f32.min(0.333 * b, 1.19 / c.turn[2] - 0.667 * b)))
         s.shares[k * 3] = a
         s.shares[k * 3 + 1] = b
         s.shares[k * 3 + 2] = e
