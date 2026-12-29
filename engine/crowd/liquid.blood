@@ -259,3 +259,48 @@ priv fn liquid_add(mut out: VesselShape, rows: [(f32, f32)], u: be.core.Vec3, d:
     for q in ix { out.indices.push(base + q) }
     out.runs.push((first, out.indices.len().to_u32() - first, material))
 }
+
+/// `lips_tilt` read from a table worked out with it (tenths of a full glass, 0 to 10), so that a frame costs a lookup and not a search.
+pub fn lips_fast(v: Vessel, ml: f32) -> f32 {
+    let t: [f32] = match v {
+        .Beer => [1.449, 1.345, 1.227, 1.120, 1.044, 0.967, 0.872, 0.755, 0.609, 0.430, 0.221]
+        _ => [1.449, 1.389, 1.293, 1.210, 1.132, 1.055, 0.965, 0.850, 0.699, 0.499, 0.249]
+    }
+    let x = be.core.clamp((ml - 3.0) / full_ml(v), 0.0, 1.0) * 10.0
+    let k = be.core.min(x.floor(), 9.0)
+    let i = k.to_u64()
+    t[i] + (t[i + 1] - t[i]) * (x - k)
+}
+
+/// How many fill steps and tilt steps the liquid meshes come in (the surface is made for each, and the nearest is drawn).
+pub const FILLS: u64 = 10
+pub const TILTS: u64 = 12
+pub const TILT_STEP: f32 = 0.125
+
+/// Which of a vessel's liquid meshes shows `ml` millilitres at world-up `tilt` radians off the vessel's axis.
+pub fn liquid_index(v: Vessel, ml: f32, tilt: f32) -> u64 {
+    let f = (be.core.clamp(ml / full_ml(v), 0.0, 1.0) * FILLS.to_f32() - 0.5).round()
+    let fill = be.core.clamp(f, 0.0, FILLS.to_f32() - 1.0).to_u64()
+    let tl = be.core.clamp((tilt / TILT_STEP).round(), 0.0, TILTS.to_f32() - 1.0).to_u64()
+    ((if v == .Beer { 0 } else { 1 }) * FILLS + fill) * TILTS + tl
+}
+
+/// All the liquid meshes: beer then cola, each by fill and tilt. The head on a beer is a share of what is left, so it shrinks as the glass empties.
+pub fn liquid_meshes() -> Vec<be.render.Mesh> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let out: Vec<be.render.Mesh> = []
+    for v in [Vessel.Beer, Vessel.Soda] {
+        for f in 0..FILLS {
+            let share = (f.to_f32() + 1.0) / FILLS.to_f32()
+            let ml = full_ml(v) * share * 0.97
+            for t in 0..TILTS {
+                let a = TILT_STEP * t.to_f32()
+                let u = be.core.Vec3.new(be.core.sin(a), be.core.cos(a), 0.0)
+                let sh = liquid_shape(v, u, ml, if v == .Beer { HEAD * be.core.min(share * 1.4, 1.0) } else { 0.0 })
+                let parts: Vec<be.render.Part> = []
+                for (first, count, material) in sh.runs { parts.push(be.render.Part { first, count, material }) }
+                out.push(be.render.Mesh.new(sh.points, sh.normals, sh.indices, parts, false)?)
+            }
+        }
+    }
+    out
+}
