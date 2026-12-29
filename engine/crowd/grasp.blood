@@ -81,44 +81,88 @@ pub fn girth_at(outline: [(f32, f32)], y: f32) -> f32 {
 /// Whether a hand closes round this: a glass, a can or a coconut. A phone lies on the hand and a bag hangs from it.
 pub fn Held.round(h: Held) -> bool { match h.vessel { .Beer => true, .Soda => true, .Can => true, .Coconut => true, _ => false } }
 
-/// How far from the palm point the vessel's axis stands, along the palm's face: the palm's skin, then the vessel's radius, less what its
-/// curve falls away over the palm (found with the fingers, in `Grip.wrapped`; until then, the palm's highest point).
-pub fn Held.stand(h: Held, g: Grip) -> f32 { if !h.round() { 0.0 } else if g.wrapped == h.vessel.index() + 1 { g.stood } else { g.pad + h.radius() } }
+/// How far the vessel's axis is turned from the hand's knuckle line, in the palm's plane, towards the finger tips' side of it: a hand
+/// whose forearm slopes down to the table holds a glass upright with its wrist straight enough, as hands do.
+priv const TILT: f32 = 0.45
+
+/// The vessel's axis in the hand's own frame at rest, and the line across it in the palm's plane, towards the fingers.
+pub fn Grip.line(g: Grip) -> be.core.Vec3 { g.across.scale(be.core.cos(TILT)).sub(g.front.scale(be.core.sin(TILT))) }
+pub fn Grip.side(g: Grip) -> be.core.Vec3 { g.front.scale(be.core.cos(TILT)).add(g.across.scale(be.core.sin(TILT))) }
+
+/// Where the vessel's middle is from the palm point, in the hand's own frame at rest: out of the palm's skin by its radius (less the curve
+/// that falls away over the palm), ahead over the finger roots, and down the vessel by what puts the heel of the hand no lower than its base.
+/// Found with the fingers, in `Grip.wrapped`; before that, straight out of the palm's highest point.
+pub fn Held.hold(h: Held, g: Grip) -> be.core.Vec3 {
+    if !h.round() { return be.core.Vec3.ZERO }
+    if g.wrapped == h.vessel.index() + 1 { return g.face.scale(g.stood).add(g.side().scale(g.ahead)).sub(g.line().scale(g.slid)) }
+    g.face.scale(g.pad + h.radius())
+}
+
+/// The same, in the world, for a hand turned by `q`.
+pub fn Grip.holds(g: Grip, h: Held, q: be.anim.Quat) -> be.core.Vec3 { be.ik.rotate(q, h.hold(g)) }
 
 /// The way from the palm to the vessel's axis, in the body's frame: towards the middle of the body, so a right hand is on the right of
 /// what it holds. It is square to every axis a drink takes, which tips in the plane of the body's middle.
 pub fn Grip.towards(g: Grip) -> be.core.Vec3 { be.core.Vec3.new(if g.left { -1.0 } else { 1.0 }, 0.0, 0.0) }
 
 /// How the hand turns, in the world, to hold a vessel along `axis`: its knuckle line along it, little finger to index finger up, and its
-/// palm facing the vessel. The fingers' side follows from the hand: they point ahead for a right or left hand alike.
-pub fn Grip.turn(g: Grip, axis: be.core.Vec3) -> be.anim.Quat {
-    let first = be.ik.swing(g.across, axis)
+/// palm facing the vessel, which is `psi` radians round the vessel from straight to the middle of the body. The fingers' side follows from
+/// the hand: they point ahead for a right or left hand alike.
+pub fn Grip.turn(g: Grip, axis: be.core.Vec3, psi: f32) -> be.anim.Quat {
+    let first = be.ik.swing(g.line(), axis)
     let face = be.ik.rotate(first, g.face)
-    let to = g.towards()
+    let to = be.ik.rotate(be.ik.about(axis, psi), g.towards())
     let angle = be.core.atan2(axis.dot(face.cross(to)), face.dot(to))
     be.ik.normal(be.ik.mul(be.ik.about(axis, angle), first))
 }
 
+/// How far a wrist is bent beyond what a wrist does, in radians (0 when it is within): 70 degrees to the palm's side, 60 back, 20 towards
+/// the thumb and 35 towards the little finger, the forearm taken from the elbow to the wrist.
+pub fn wrist_excess(body: be.ik.Body, fk: be.ik.Fk, side: be.ik.Side, g: Grip) -> f32 {
+    let (flex, dev) = wrist_angles(body, fk, side, g)
+    let d = be.core.PI / 180.0
+    be.core.max(be.core.max(flex - 70.0 * d, -flex - 60.0 * d), be.core.max(dev - 20.0 * d, -dev - 35.0 * d))
+}
+
+/// The wrist's bend to the palm's side and towards the thumb's, in radians (negative: back, and towards the little finger).
+pub fn wrist_angles(body: be.ik.Body, fk: be.ik.Fk, side: be.ik.Side, g: Grip) -> (f32, f32) {
+    let arm = body.arm(side)
+    let a = be.ik.unit(fk.at[arm.end].sub(fk.at[arm.mid]), be.core.Vec3.new(0.0, 0.0, 1.0))
+    let q = fk.turns[g.hand]
+    let n = be.ik.rotate(q, g.face)
+    let c = be.ik.rotate(q, g.across)
+    let f = be.ik.rotate(q, g.front)
+    let flex = be.core.atan2(-a.dot(n), a.dot(f))
+    let dev = be.core.atan2(-a.dot(c), a.dot(f))
+    (flex, dev)
+}
+
 /// How deep the skin of one finger, from joint `from` on, is in the vessel, when its three joints are closed by `shares` of the fist: the
 /// most, in metres, that any of its skin is inside (negative when it is clear of it).
-priv fn finger_depth(m: be.human.Model, shape: be.human.Shape, g: Grip, joints: [u64], all: [be.core.Vec3], finger: u64, shares: [f32], spread: be.core.Vec3, from: u64, skin: [(u64, u64)], centre: be.core.Vec3, outline: [(f32, f32)]) -> f32 {
+priv fn finger_depth(m: be.human.Model, shape: be.human.Shape, g: Grip, joints: [u64], all: [be.core.Vec3], finger: u64, shares: [f32], spread: be.core.Vec3, from: u64, skin: [(u64, u64)], centre: be.core.Vec3, outline: [(f32, f32)]) -> (f32, f32) {
     let turns: Vec<be.core.Vec3> = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
     for q in 0..3u64 { turns[joints[finger * 3 + q]] = all[joints[finger * 3 + q]].scale(shares[q]) }
     if finger == 0 { turns[joints[0]] = then_turn(spread, turns[joints[0]]) }
     let bones = m.bones(shape, turns, be.core.Vec3.ZERO)
     let deep: f32 = -9.0
+    let tip: f32 = 9.0
     for s in skin {
         if s.1 < from { continue }
         let j = joints[finger * 3 + s.1]
         let at = bones[j].turn.mul_vec(shape.vertices[s.0].sub(shape.joints[j])).add(bones[j].at)
         let o = at.sub(centre)
-        let y = o.dot(g.across)
+        let y = o.dot(g.line())
         let w = girth_at(outline, y)
-        if w < 0.0 { continue }
-        let r = o.sub(g.across.scale(y)).length()
+        if w < 0.0 {
+            // A tip off the end of the vessel counts as far, the further the more.
+            if s.1 == 2 { tip = be.core.min(tip, 0.05 + be.core.max(y - outline[0].1, outline[outline.len() - 1].1 - y)) }
+            continue
+        }
+        let r = o.sub(g.line().scale(y)).length()
         deep = be.core.max(deep, w - r)
+        if s.1 == 2 { tip = be.core.min(tip, r - w) }
     }
-    deep
+    (deep, tip)
 }
 
 /// The grip with its fingers closed on a vessel `h`: each finger closes joint by joint from open, the first first, until its skin (the
@@ -138,16 +182,23 @@ pub fn Grip.wrapped(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, 
     // so skin off to the side of the palm's middle can be higher than the middle.
     let r = h.radius()
     let stood: f32 = 0.0
+    // The vessel sits over the finger roots, a share of the way from the palm point to the knuckles, so that the fingers wrap its near side.
+    out.ahead = 0.6 * shape.joints[joints[6]].sub(palm).dot(g.side())
+    let ext: f32 = 0.0
     for i in 0..shape.vertices.len() {
         if !m.in_group(i, group) { continue }
         let o = shape.vertices[i].sub(palm)
         if o.length() > 0.23 { continue }
         let f = o.dot(g.front)
-        if o.dot(g.across) > 0.012 || o.dot(g.across) < -0.04 || f < -0.045 || f > 0.03 || be.core.abs(f) >= r { continue }
-        stood = be.core.max(stood, o.dot(g.face) + std.f32.sqrt(r * r - f * f))
+        if o.dot(g.across) < 0.0 && be.core.abs(f) < 0.045 { ext = be.core.max(ext, -o.dot(g.line())) }
+        let fa = o.dot(g.side()) - out.ahead
+        if o.dot(g.across) > 0.012 || o.dot(g.across) < -0.04 || f < -0.045 || f > 0.03 || be.core.abs(fa) >= r { continue }
+        stood = be.core.max(stood, o.dot(g.face) + std.f32.sqrt(r * r - fa * fa))
     }
     out.stood = stood - 0.001
-    let centre = palm.add(g.face.scale(out.stood))
+    out.slid = be.core.max(0.0, ext - h.base() + 0.004)
+    out.wrapped = h.vessel.index() + 1
+    let centre = palm.add(h.hold(out))
     let outline = h.outline()
     // Which finger segment each hand vertex goes with: the nearest of the fifteen, no further than 2.2 cm from it and not behind its start.
     let skin: Vec<Vec<(u64, u64)>> = [[], [], [], [], []]
@@ -176,21 +227,51 @@ pub fn Grip.wrapped(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, 
     for finger in 0..5u64 {
         let shares: Vec<f32> = [0.0, 0.0, 0.0]
         if finger == 0 {
-            for step in 0..25u64 {
-                spread = local.scale(0.1 * step.to_f32())
-                if finger_depth(m, shape, g, joints, all, 0, shares, spread, 0, skin[0], centre, outline) <= SHORT_OF { break }
+            // The thumb has no one way to close: try its swing and each joint's bend over a coarse grid, keep the one whose tip comes
+            // nearest the surface without any skin in it, then close each joint on from there until it touches.
+            let best_tip: f32 = 99.0
+            let best_spread = be.core.Vec3.ZERO
+            let best: Vec<f32> = [0.0, 0.0, 0.0]
+            for st in 0..9u64 {
+                let sp = local.scale(0.3 * st.to_f32())
+                for a in 0..3u64 {
+                    for b in 0..4u64 {
+                        for c in 0..3u64 {
+                            shares[0] = 0.4 * a.to_f32()
+                            shares[1] = 0.4 * b.to_f32()
+                            shares[2] = 0.5 * c.to_f32()
+                            let (pen, tip) = finger_depth(m, shape, g, joints, all, 0, shares, sp, 0, skin[0], centre, outline)
+                            let score = if pen <= SHORT_OF { tip } else { 10.0 + pen }
+                            if score < best_tip { best_tip = score; best_spread = sp; for q in 0..3u64 { best[q] = shares[q] } }
+                        }
+                    }
+                }
+            }
+            spread = best_spread
+            for q in 0..3u64 { shares[q] = best[q] }
+            for q in [2u64, 1, 0] {
+                let lo = shares[q]
+                let hi = MOST_CLOSED
+                for _ in 0..10 {
+                    let mid = 0.5 * (lo + hi)
+                    shares[q] = mid
+                    if finger_depth(m, shape, g, joints, all, 0, shares, spread, 0, skin[0], centre, outline).0 > SHORT_OF { hi = mid } else { lo = mid }
+                }
+                shares[q] = lo
             }
             out.thumb = spread
+            for q in 0..3u64 { out.wrap[q] = shares[q] }
+            continue
         }
         for q in 0..3u64 {
             shares[q] = MOST_CLOSED
-            if finger_depth(m, shape, g, joints, all, finger, shares, spread, q, skin[finger], centre, outline) > SHORT_OF {
+            if finger_depth(m, shape, g, joints, all, finger, shares, spread, q, skin[finger], centre, outline).0 > SHORT_OF {
                 let lo: f32 = 0.0
                 let hi = MOST_CLOSED
                 for _ in 0..12 {
                     let mid = 0.5 * (lo + hi)
                     shares[q] = mid
-                    if finger_depth(m, shape, g, joints, all, finger, shares, spread, q, skin[finger], centre, outline) > SHORT_OF { hi = mid } else { lo = mid }
+                    if finger_depth(m, shape, g, joints, all, finger, shares, spread, q, skin[finger], centre, outline).0 > SHORT_OF { hi = mid } else { lo = mid }
                 }
                 shares[q] = lo
             }
