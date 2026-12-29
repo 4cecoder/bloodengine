@@ -134,3 +134,14 @@ Door flow, tried and left: widening the hard gap from 3 cm to 5 or 7 cm lifted t
 person at 7 cm. A crowd pressing at a door from a block 4 m wide (`door_crowd`) is not in the test: it passes 0.8 to 1.1 a second
 a metre and leaves some people pinned against the wall for over 15 s; that is open. Without it the door is measured with a queue
 (`door_queue`), which is what the published specific flows are.
+
+## Asked for next
+
+- **Beachwear.** On the sand and the promenade adults wear what they do in Rio: bikinis, one-pieces, sungas, board shorts, a canga or an open
+  shirt over them, flip-flops, hats, sunglasses, some wet hair. Ordinary coverage; never in the street far from the beach. Children wear ordinary
+  full clothes. `styles.blood` describes the outfits already; `kinds.blood` leaves the bikini, the one-piece and the sundress out.
+- **Drinking and more to do.** The kiosk bar on the sand stood empty at 14:00. People there order, sit, hold a glass, a can or a green coconut and
+  sip from it, share a table, pay and leave; on the sand they lie, read, play football and altinha, swim, buy from a vendor, put on sun cream; in
+  the street they look at a phone, wait, carry bags, lean, walk a dog, eat. What someone does follows from their needs, the hour and the place.
+- **Done when**, over 20 seeds: at 14:00 on a dry day a third or more of the kiosk's seats are taken; at least 8 different doings can be seen
+  within 60 m; under 15% of neighbours do the same at the same phase; a held drink stays in the hand and reaches the mouth within 2 cm.
