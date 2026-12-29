@@ -112,6 +112,14 @@ priv fn dress(s: Shared, p: Person, level: u64) -> be.render.Mesh needs { be.gfx
     be.render.Mesh.posed(s.styles[p.style].rigs[level], at, vertex_normals(at, w.indices), cloth_parts(w, p), s.palette, 0, false)?
 }
 
+/// The longest single thing done in a frame, to know what a stutter was.
+pub struct Longest { pub what: str = "nothing", pub ms: f32 = 0.0 }
+
+fn Longest.took(mut l: Longest, what: str, began: u64) {
+    let ms = (std.perf.now_ns() - began).to_f32() / 1.0e6
+    if ms > l.ms { l.ms = ms; l.what = what.clone() }
+}
+
 /// Nobody further than this has a top that swings, in metres.
 priv const TOPS_BELOW: f32 = 14.0
 
@@ -238,7 +246,8 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
     let focal = 0.5 * height.to_f32() / be.core.tan(camera.fov_y * 0.5)
     let sun = scene.sun.toward
     let slant = std.f32.sqrt(sun.x * sun.x + sun.z * sun.z) / std.f32.max(sun.y, 0.05)
-    c.stats = Stats { people: c.people.len(), drawn: [0, 0, 0], shadows_only: 0, culled: 0, posed: 0, faces: 0, triangles: 0 }
+    let longest = Longest {}
+    c.stats = Stats { people: c.people.len(), drawn: [0, 0, 0], shadows_only: 0, culled: 0, posed: 0, faces: 0, triangles: 0, longest: Longest {} }
     let n = c.people.len()
     let distances: Vec<f32> = []
     for p in c.people {
@@ -290,8 +299,12 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
             c.people[i].level = level
         } else { c.stats.shadows_only += 1 }
         if !c.people[i].have[level] {
+            let began_body = std.perf.now_ns()
             c.people[i].meshes[level] = make_mesh(s, q, mut c.people[i], level)?
+            longest.took("body", began_body)
+            let began_clothes = std.perf.now_ns()
             c.people[i].clothes[level] = dress(s, c.people[i], level)?
+            longest.took("clothes", began_clothes)
             c.people[i].have[level] = true
         }
         if level == 0 { c.people[i].far_for = 0.0 } else if c.people[i].have[0] {
@@ -371,7 +384,9 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
         // Someone posed on every frame is near enough for their flesh to be seen to move.
         c.people[i].sway.follow(s.flesh, c.people[i].shown, at, c.people[i].intent.heading, dt, every == 1)
         let swings = for id in swinging { if id == i { break every == 1 } } else { false }
+        let began_top = std.perf.now_ns()
         if swings && !made_top && c.people[i].tops.is_empty() { make_top(s, mut c.people[i]); made_top = true }
+        longest.took("top", began_top)
         if c.people[i].tops.is_empty() { no_places(mut c.people[i].sway.now) } else { c.people[i].tops[0].follow(c.people[i].shown, at, c.people[i].intent.heading, dt, swings, mut c.people[i].sway.now) }
         // Someone new wasn't in the picture before.
         if c.people[i].sway.before.len() != c.people[i].sway.now.len() { c.people[i].sway.before = c.people[i].sway.now.clone() }
@@ -415,14 +430,18 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
         scene.objects.push(be.render.Object { mesh: worn, model, casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view, shadow: worn_shadow })
         if c.people[i].look.skirt {
             let active = for id in moving { if id == i { break true } } else { false }
+            let began_skirt = std.perf.now_ns()
             let (skirt, hip) = drape(s, mut c.people[i], dt, active)?
+            longest.took("skirt", began_skirt)
             scene.objects.push(be.render.Object { mesh: skirt, model: hip, casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view })
         }
         let all = for id in combed { if id == i { break true } } else { false }
         let shade: Option<be.render.Mesh> = .None
         // Its shadow is a soft one, for which a few wide cards do.
+        let began_hair = std.perf.now_ns()
         if in_range { shade = .Some(c.hair_at(i, 2, until)?) }
         let hair = if !in_view || mine { c.hair_at(i, 2, until)? } else { c.hair_at(i, if level == 0 && !all { 1 } else { level }, until)? }
+        longest.took("hair", began_hair)
         let head = model.mul(joint_matrix(c.people[i].shown, s.head_skin))
         scene.objects.push(be.render.Object { mesh: hair, model: head, casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view && !mine, shadow: shade })
         if in_view {
@@ -430,6 +449,7 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
             c.stats.triangles += s.indices[level].len() / 3
         }
     }
+    c.stats.longest = longest
 }
 
 

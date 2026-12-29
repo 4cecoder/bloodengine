@@ -170,6 +170,8 @@ void bg_poll(float *st, unsigned char *keys) {
 void bg_close(void) { hold(0); if (win) { [win orderOut:nil]; win = nil; } }
 
 // ---- resources ----
+// What has been asked of the card since the start (`bg_stats`).
+static double tally_draws, tally_triangles, tally_sent, tally_held;
 int bg_buffer(int size, int dynamic) {
     if (!bg_init() || size <= 0) { fail(@"bad buffer size"); return 0; }
     NSMutableArray *a = [NSMutableArray new];
@@ -178,6 +180,7 @@ int bg_buffer(int size, int dynamic) {
         if (!b) { fail(@"out of memory for buffer"); return 0; }
         [a addObject:b];
     }
+    tally_held += (double)size * (dynamic ? FRAMES : 1);
     BgBuf *o = [BgBuf new]; o.slots = a; o.dynamic = dynamic; o.born = (long)frame_no;
     return add(bufs, o);
 }
@@ -191,6 +194,7 @@ int bg_buffer_write(int ix, int offset, const void *data, int n) {
     BgBuf *b = getbuf(ix);
     if (!b) { fail(@"write to a missing buffer"); return 0; }
     if (offset < 0 || n < 0 || (size_t)offset + n > b.slots[0].length) { fail(@"write past the end of a buffer"); return 0; }
+    tally_sent += n;
     // What's written in the frame a buffer is made in is there in all frames after it.
     if (b.dynamic && b.born == (long)frame_no) { for (id<MTLBuffer> one in b.slots) memcpy((char *)one.contents + offset, data, n); return 1; }
     memcpy((char *)slot(ix).contents + offset, data, n);
@@ -368,6 +372,7 @@ int bg_mipmaps(int ix) {
 
 void bg_free(int kind, int ix) {
     NSMutableArray *t = kind == 0 ? bufs : kind == 1 ? texs : pipes;
+    if (kind == 0 && getbuf(ix)) { BgBuf *b = getbuf(ix); tally_held -= (double)b.slots[0].length * b.slots.count; }
     if (ix > 0 && ix < (int)t.count) t[ix] = [NSNull null];
 }
 
@@ -505,11 +510,13 @@ void bg_set_viewport(int x, int y, int w, int h) {
 // index buffer 0 draws `count` vertices without indices.
 void bg_instances(int index, int count, int copies) {
     if (!enc || !getbuf(index) || copies <= 0 || count <= 0) return;
+    tally_draws++; tally_triangles += (double)count / 3 * copies;
     [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32
                    indexBuffer:slot(index) indexBufferOffset:0 instanceCount:copies];
 }
 void bg_draw(int index, int first, int count) {
     if (!enc) return;
+    tally_draws++; tally_triangles += (double)count / 3;
     if (index) [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32 indexBuffer:slot(index) indexBufferOffset:first * 4];
     else [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count];
 }
@@ -605,4 +612,8 @@ int bg_heat(void) {
     return t < 1 && p.lowPowerModeEnabled ? 1 : t;
 }
 
-void bg_stats(double *out) { out[0] = gpu_ms_last; out[1] = wait_ms_total; }
+void bg_stats(double *out) {
+    out[0] = gpu_ms_last; out[1] = wait_ms_total;
+    out[2] = tally_draws; out[3] = tally_triangles; out[4] = tally_sent; out[5] = tally_held;
+    out[6] = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) / 1.0e6;
+}

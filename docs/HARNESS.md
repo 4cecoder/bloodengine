@@ -46,10 +46,28 @@ everything held and 1 if not.
 | `shot FILE face D` | A picture of the player from D metres ahead, looking back at them |
 | `shot FILE body DIST TURN HEIGHT PITCH` | A picture of the player from DIST metres, TURN degrees round (0 behind, 90 their right, 180 in front), looking at HEIGHT metres up their body, PITCH degrees down (default 0) |
 | `time N` | The graphics card's time for a frame here, over N frames |
+| `time all NAME N` | Walks N frames as in play and prints one `MEASURE` line: draws, triangles, kilobytes sent a frame, megabytes held, the card's time, the thread's own processor time by stage, the worst frame, its stage and the crowd's longest job in it |
+| `time all NAME N passes` | The same, and what each drawing pass costs as it goes |
+| `lasting 1` first | Without it, scripts draw the whole sky anew for each picture, which play doesn't |
 
 `--size WxH` sets the size of pictures. In a test, use `Script.act` and `Town.step` directly: see `apps/town/town_tests.blood`.
 
 Never open a window to test something: whoever is at the screen may be playing in theirs.
+
+## The performance gate
+
+`python3 tools/perf/gate.py BINARY` walks through the scenes in `tools/perf/scenes.txt` twice and fails if anything is over
+`tools/perf/budgets.json`. It takes under a minute, needs a Mac and opens no window. Making something faster, or adding something that costs:
+
+1. **Red.** Lower the limit in `budgets.json` to what it should be, or add a scene that shows the trouble, and see the gate fail for that reason.
+2. **Green.** Change the code until it passes. The `MEASURE` line names the stage, the frame and the job to look at.
+3. **Keep it.** `gate.py BINARY --accept "why"` writes the new limits, and the reason goes into the file and the commit. Raising a limit
+   is a decision with a reason, never a way to get past the gate.
+
+Draws, triangles and memory are the same on every run and may rise by 3%. Processor times are what the thread really worked, so waiting and other
+programs don't count; they may rise by 15%, the worst frame by half. The card is shared with the rest of the screen, so its time is only
+judged with `--against OTHER_BINARY`, both builds by turns. Goals for 60 pictures a second are in `gate.py`; those not met yet are printed.
+Where the work can be counted without a card (strands a step, points sent), count it in an ordinary test too: that runs anywhere.
 
 ## Changing things while it runs
 
