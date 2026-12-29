@@ -13,10 +13,10 @@ export function Header() {
           <span>Blood Engine</span>
         </Link>
         <nav aria-label="Main" className="nav">
-          <Link href="/docs/getting-started/">start</Link>
-          <Link href="/docs/">docs</Link>
-          <Link href="/docs/faq/">faq</Link>
-          <a href={REPO}>github</a>
+          <Link href="/docs/getting-started/">Get started</Link>
+          <Link href="/docs/">Docs</Link>
+          <Link href="/docs/faq/">FAQ</Link>
+          <a href={REPO}>GitHub</a>
         </nav>
       </div>
     </header>
