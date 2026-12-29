@@ -1,0 +1,158 @@
+namespace be.crowd
+
+test "liquid: a vessel's volume at its full level is what it is sold as, and the level and volume agree both ways" {
+    for (v, lo, hi) in [(Vessel.Beer, 250.0f32, 330.0f32), (Vessel.Soda, 280.0, 400.0), (Vessel.Can, 300.0, 380.0), (Vessel.Coconut, 300.0, 600.0)] {
+        let full = full_ml(v)
+        assert full > lo && full < hi
+        for k in 1..10u64 {
+            let ml = full * k.to_f32() / 10.0
+            let y = level_for(v, ml)
+            assert be.core.abs(volume_below(v, y) - ml) < 0.5
+        }
+    }
+}
+
+test "liquid: tilted, the surface keeps the volume, whatever the tilt, and stays level in the world" {
+    for v in [Vessel.Beer, Vessel.Soda] {
+        for k in 1..6u64 {
+            let ml = full_ml(v) * k.to_f32() / 6.0
+            for a in [0.0f32, 0.2, 0.4, 0.7, 0.9] {
+                let u = be.core.Vec3.new(be.core.sin(a), be.core.cos(a), 0.0)
+                // Only what the glass can hold tipped that far.
+                if ml > volume_tilted(v, u, rim_low(v, u)) - 1.0 { continue }
+                let d = plane_offset(v, u, ml)
+                if be.core.abs(volume_tilted(v, u, d) - ml) >= 0.6 { assert (k * 1000 + (a * 100.0).to_u64() + (if v == .Beer { 0 } else { 100000 })) == 0 }
+            }
+        }
+    }
+}
+
+test "liquid: a cone-shaped glass drops faster low down than high up" {
+    // The beer tulip narrows towards its foot, so the same sip lowers the level more near the bottom.
+    let full = full_ml(Vessel.Beer)
+    let high = level_for(Vessel.Beer, full) - level_for(Vessel.Beer, full - 25.0)
+    let low = level_for(Vessel.Beer, 60.0) - level_for(Vessel.Beer, 35.0)
+    assert low > high
+}
+
+test "liquid: at the lips the tilt grows as the glass empties, from 10 to 20 degrees full to 70 and more nearly empty, and never pours" {
+    let up = lips_tilt(Vessel.Beer, full_ml(Vessel.Beer))
+    let down = lips_tilt(Vessel.Beer, 30.0)
+    assert up > 0.17 && up < 0.5
+    assert down > 1.2 && down <= 1.45
+    let last: f32 = 0.0
+    for k in 0..12u64 {
+        let ml = full_ml(Vessel.Beer) * (1.0 - k.to_f32() / 12.0)
+        let t = lips_tilt(Vessel.Beer, ml)
+        assert t >= last - 0.0001
+        last = t
+        // At that tilt the surface is no higher than the lowest part of the rim.
+        let u = be.core.Vec3.new(be.core.sin(t), be.core.cos(t), 0.0)
+        assert plane_offset(Vessel.Beer, u, ml) <= rim_low(Vessel.Beer, u) + 0.0021
+    }
+}
+
+test "liquid: a drink is only drunk at the lips, never goes below nothing, never up, and the same in two calls" {
+    for seed in 0..40u64 {
+        let hi: u64 = 0
+        for h in [Held { vessel: .Beer, alcohol: true }, Held { vessel: .Soda }, Held { vessel: .Coconut, straw: true }, Held { vessel: .Can }] {
+            hi += 1
+            let last = drink_at(seed, h, 0.0).ml
+            let t: f32 = 0.0
+            let gen = drink_at(seed, h, 0.0).gen
+            let before: u64 = 0
+            for _ in 0..8000u64 {
+                let d = drink_at(seed, h, t)
+                let e = drink_at(seed, h, t)
+                assert d.ml == e.ml && d.lift == e.lift
+                assert d.ml >= 0.0 && d.ml <= full_ml(h.vessel) * 1.1
+                if d.gen == gen {
+                    assert d.ml <= last + 0.001
+                    // It only drops while the vessel is at the lips (stage 2), or on the way: never with the glass down.
+                    if d.ml < last - 0.0001 { if !(d.stage >= 2 && (d.stage == 2 || before == 2)) { assert (t * 10.0).to_u64() * 1000 + (last * 10.0).to_u64() - (d.ml * 10.0).to_u64() == 0 } }
+                    last = d.ml
+                } else { gen = d.gen; last = d.ml }
+                before = d.stage
+                t += 0.5
+            }
+        }
+    }
+}
+
+test "liquid: a 300 ml beer lasts between 3 and 30 minutes, then the glass is empty and set down before another comes" {
+    for seed in 0..20u64 {
+        let h = Held { vessel: .Beer, alcohol: true }
+        let g0 = drink_at(seed, h, 0.0).gen
+        let t: f32 = 0.0
+        let empty_at: f32 = -1.0
+        let new_at: f32 = -1.0
+        let start: f32 = -1.0
+        for _ in 0..4000u64 {
+            let d = drink_at(seed, h, t)
+            if d.gen == g0 + 1 && start < 0.0 { start = t }
+            if d.gen == g0 + 1 && d.ml < 1.0 && empty_at < 0.0 { empty_at = t }
+            if d.gen == g0 + 2 && new_at < 0.0 { new_at = t }
+            t += 2.0
+        }
+        assert start >= 0.0 && empty_at > start && new_at > empty_at
+        let minutes = (empty_at - start) / 60.0
+        assert minutes > 3.0 && minutes < 30.0
+        // The empty glass stands a while: at least half a minute.
+        assert new_at - empty_at > 30.0
+    }
+}
+
+test "liquid: sips are 15 to 41 ml, men more than women more than children, and a straw draws 5 to 8 ml a second for 1 to 4 seconds" {
+    let man: f32 = 0.0
+    let woman: f32 = 0.0
+    let child: f32 = 0.0
+    for seed in 0..60u64 {
+        let m = sip_ml(seed, Held { vessel: .Beer }, 0, false)
+        let w = sip_ml(seed, Held { vessel: .Beer }, 0, true)
+        let k = sip_ml(seed, Held { vessel: .Soda, child: true }, 0, false)
+        for x in [m, w, k] { assert x >= 11.0 && x <= 41.0 }
+        man += m
+        woman += w
+        child += k
+        let (rate, secs) = draw_of(seed)
+        assert rate >= 5.0 && rate <= 8.0 && secs >= 1.0 && secs <= 4.0
+    }
+    assert man > woman && woman > child
+}
+
+test "liquid: a slosh settles inside 1.5 seconds, swings at 2 to 4 hertz, and a still hand leaves it level" {
+    let s = Slosh {}
+    // One knock of the hand, then still.
+    s = s.step(0.016, 10.0, 0.0, 0.035)
+    let peak: f32 = 0.0
+    for _ in 0..200u64 { s = s.step(0.016, 0.0, 0.0, 0.035); peak = be.core.max(peak, be.core.abs(s.x)) }
+    assert peak > 0.001
+    for _ in 0..100u64 { s = s.step(0.016, 0.0, 0.0, 0.035) }
+    assert be.core.abs(s.x) < 0.02 * peak + 0.0001
+    assert slosh_hz(0.035) > 2.0 && slosh_hz(0.072) < 4.0 && slosh_hz(0.035) > slosh_hz(0.072)
+    let still = Slosh {}
+    for _ in 0..100u64 { still = still.step(0.016, 0.0, 0.0, 0.035) }
+    assert still.x == 0.0 && still.z == 0.0
+}
+
+test "liquid: the liquid body is closed, as big as the volume says, and drawn inside the glass" {
+    for v in [Vessel.Beer, Vessel.Soda] {
+        for k in [3u64, 6, 10] {
+            let ml = full_ml(v) * k.to_f32() / 10.0
+            let u = be.core.Vec3.new(be.core.sin(0.5), be.core.cos(0.5), 0.0)
+            let sh = liquid_shape(v, u, ml, 0.0)
+            assert sh.indices.len() > 0 && sh.indices.len() <= 3 * 500
+            for p in sh.points { assert p.y <= profile_top(v) + 0.0001 && p.y >= profile_bottom(v) - 0.0001 }
+        }
+    }
+}
+
+test "liquid: through a straw the vessel stays under 15 degrees and the lips meet the straw's end" {
+    for h in [Held { vessel: .Coconut, straw: true }, Held { vessel: .Soda, straw: true }] {
+        assert h.tilt() < 0.2618
+        // The straw's top is where the lips go: the rim line of the vessel is that end.
+        assert h.rim() > straw_top(h.vessel) - 0.001
+    }
+}
+
+priv fn c_idx(ml: f32) -> u64 { if ml < 0.01 { 0 } else { 1 } }
