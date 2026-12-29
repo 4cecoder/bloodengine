@@ -23,13 +23,39 @@ struct HairVOut { float4 clip [[position]]; float3 world; float3 n; float3 t; fl
 struct HairMat { float4 base; float4 look; };   // look: shine, grey, curl, seed
 struct HairOut { float4 colour [[color(0)]]; uint mask [[sample_mask]]; };
 
-HairVOut hair_place(HairIn v, constant Frame& f, constant HairPlace& h) {
+// A beard's skin: points of it at rest (w: whether they count), each followed by how far the pose and the expression have moved it, as the head sees it. See follow.blood.
+struct BeardSkin { float4 p[56]; };
+float3 on_skin(float3 p, constant BeardSkin& s) {
+    if (s.p[0].w == 0.0) return p;
+    float3 sum = float3(0.0);
+    float all = 1e-9, near = 1.0;
+    for (int i = 0; i < 28; i++) {
+        float3 o = p - s.p[2 * i].xyz;
+        float l = dot(o, o) + 4e-6, w = 1.0 / (l * l);
+        near = min(near, l);
+        sum += s.p[2 * i + 1].xyz * w;
+        all += w;
+    }
+    // (Brows are hair of the same kind, and nowhere near.)
+    return p + sum / all * (1.0 - smoothstep(0.02, 0.035, sqrt(near)));
+}
+
+// A beard and brows go with the face; only the hair of the head hangs and swings.
+bool grows_on_face(float kind) { return kind > 6.5 || kind == 3.0 || (kind > 4.5 && kind < 5.5); }
+float3 hair_at(HairIn v, constant Fall& fall, constant BeardSkin& skin) {
+    if (v.info.w > 6.5 || v.info.w == 3.0) return on_skin(v.pos, skin);
+    return grows_on_face(v.info.w) ? v.pos : fallen(v.pos, fall);
+}
+
+HairVOut hair_place(HairIn v, constant Frame& f, constant HairPlace& h, constant BeardSkin& skin) {
     HairVOut o;
     constant float4x4& model = h.model;
-    v.nrm = fallen_way(v.nrm, v.pos, h.fall);
-    v.dir.xyz = fallen_way(v.dir.xyz, v.pos, h.fall);
     float3 rest = v.pos;
-    v.pos = fallen(v.pos, h.fall);
+    if (!grows_on_face(v.info.w)) {
+        v.nrm = fallen_way(v.nrm, v.pos, h.fall);
+        v.dir.xyz = fallen_way(v.dir.xyz, v.pos, h.fall);
+    }
+    v.pos = hair_at(v, h.fall, skin);
     float4 w = model * float4(v.pos, 1.0);
     o.world = w.xyz;
     o.n = (model * float4(v.nrm, 0.0)).xyz;
@@ -55,7 +81,7 @@ HairVOut hair_place(HairIn v, constant Frame& f, constant HairPlace& h) {
         o.size.z = min(1.0, v.size.x / (2.0 * half_w));
     }
     o.clip = on_screen(f, w.xyz);
-    // A smile pushes the skin out by up to 8 mm at the corners of the mouth, and a beard stays where it grew: it is drawn as if that much nearer, so the skin never covers it.
+    // A beard goes with its skin to within 7 mm at the worst (see `on_skin`), and is drawn as if 8 mm nearer, so the skin never covers it.
     if (v.info.w > 6.5 || v.info.w == 3.0) {
         float4 nearer = on_screen(f, w.xyz + normalize(f.cam.xyz - w.xyz) * 0.008);
         o.clip.z = nearer.z / nearer.w * o.clip.w;
@@ -63,15 +89,15 @@ HairVOut hair_place(HairIn v, constant Frame& f, constant HairPlace& h) {
     return o;
 }
 
-vertex HairVOut vs_hair(HairRaw r [[stage_in]], constant Frame& f [[buffer(4)]], constant HairPlace& h [[buffer(5)]]) { return hair_place(hair_open(r), f, h); }
+vertex HairVOut vs_hair(HairRaw r [[stage_in]], constant Frame& f [[buffer(4)]], constant HairPlace& h [[buffer(5)]], constant BeardSkin& skin [[buffer(7)]]) { return hair_place(hair_open(r), f, h, skin); }
 
 struct HairMoved { Moved moved; Fall was; };
 // How far hair has moved since the last picture: placed as it is drawn, or its strands, which are lines until then, would be left out and smear.
-vertex MovedOut vs_moved_hair(HairRaw r [[stage_in]], constant Frame& f [[buffer(4)]], constant HairPlace& h [[buffer(5)]], constant HairMoved& m [[buffer(6)]]) {
+vertex MovedOut vs_moved_hair(HairRaw r [[stage_in]], constant Frame& f [[buffer(4)]], constant HairPlace& h [[buffer(5)]], constant HairMoved& m [[buffer(6)]], constant BeardSkin& skin [[buffer(7)]]) {
     HairIn v = hair_open(r);
-    HairVOut o = hair_place(v, f, h);
-    float3 wider = o.world - (h.model * float4(fallen(v.pos, h.fall), 1.0)).xyz;
-    return moved(float4(o.world, 1.0), float4((m.moved.model * float4(fallen(v.pos, m.was), 1.0)).xyz + wider, 1.0), f, m.moved);
+    HairVOut o = hair_place(v, f, h, skin);
+    float3 wider = o.world - (h.model * float4(hair_at(v, h.fall, skin), 1.0)).xyz;
+    return moved(float4(o.world, 1.0), float4((m.moved.model * float4(hair_at(v, m.was, skin), 1.0)).xyz + wider, 1.0), f, m.moved);
 }
 
 float hair_g(float x, float a, float b) { float d = x - a; return exp(-d * d / (2.0 * b * b)) / (b * 2.5066283); }
