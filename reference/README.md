@@ -5,7 +5,7 @@ copies aren't in git.
 
 | Folder | Project | Licence | We port |
 |---|---|---|---|
-| `cheetah/` | [PurrNet Cheetah](https://github.com/PurrNet/Cheetah) | MIT | All of the netcode, to `engine/core` and `engine/net`: see [PORTING.md](../docs/PORTING.md) |
+| `cheetah/` | [PurrNet Cheetah](https://github.com/PurrNet/Cheetah) | MIT | All of the netcode, to `engine/core` and `engine/net`: see [PORTING.md](../docs/project/PORTING.md) |
 | `gnm/` | [Google GNM](https://github.com/google/GNM) | Apache 2.0, code and model weights | The head and body models, to `engine/human` |
 | `cheetah/packages/box3d` | [Box3D](https://github.com/erincatto/box3d) 0.1, with Cheetah's changes | MIT | The core of the physics, to `engine/physics` |
 | `jolt/` | [Jolt Physics](https://github.com/jrouwe/JoltPhysics) 5.7.0 | MIT | What Box3D lacks, on the same solver: ragdolls first, then characters and vehicles |

@@ -1,5 +1,5 @@
 """Offline layout in metres. All footprints face +x before rotation.
-Sources and exceptions are in docs/HOSPITAL.md.
+Sources and exceptions are in docs/game/HOSPITAL.md.
 """
 from math import hypot
 from collections import deque

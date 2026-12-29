@@ -1,4 +1,4 @@
-"""North-up inspection sheets. See docs/LAND.md for relief and OSM notices."""
+"""North-up inspection sheets. See docs/game/LAND.md for relief and OSM notices."""
 from PIL import Image,ImageDraw
 from network import survey,city,np,sh,Counter
 
@@ -40,9 +40,9 @@ def sheet(rows,name,colors=None):
         d.rectangle((u,v,u+148,v+16),"#14202c")
         d.text((u+4,v+2),label)
     d.text((733,553),name+"  /  500 m\n© OpenStreetMap contributors\nRelief Copernicus GLO-30")
-    page.save("docs/"+name+".png")
+    page.save("docs/game/pictures/"+name+".png")
     if name=="survey":
-        view(0,0,11997,900).save("docs/rio-network.png")
+        view(0,0,11997,900).save("docs/game/pictures/rio-network.png")
 
 
 if __name__=="__main__":
@@ -63,7 +63,7 @@ def baked():
     lots=[sh.Polygon(p) for _,_,_,p,_ in records()]
     tree=sh.STRtree(lots)
     page=Image.new("RGB",(1000,6*250),"#182331")
-    raw=Image.open("docs/survey.png")
+    raw=Image.open("docs/game/pictures/survey.png")
     palette=["#41454a","#b4ae9e","#946d48","#835a37","#ffd337","#fffcf6","#684632","#738248"]
     for j,(name,x,z) in enumerate(WINDOWS):
         im=Image.new("RGB",(1500,1500),"#859d76")
@@ -81,7 +81,7 @@ def baked():
         page.paste(raw.crop((a,b,a+238,b+238)),(u,v))
         page.paste(im.resize((238,238),Image.Resampling.LANCZOS),(u+240,v))
     ImageDraw.Draw(page).text((520,1340),"Survey  /  baked surfaces    500 m\n© OpenStreetMap contributors\nRelief Copernicus GLO-30")
-    page.save("docs/paving.png")
+    page.save("docs/game/pictures/paving.png")
 
 
 if __name__=="__main__":

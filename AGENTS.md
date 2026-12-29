@@ -1,7 +1,7 @@
 # Working on Blood Engine
 
 A multiplayer-first 3D engine in [Blood](https://github.com/anomalyco/blood), and the game it's for: an ordinary-looking city where
-you can't tell who is a player. No HUD, no hand-holding, no fast travel. Read [docs/ROADMAP.md](docs/ROADMAP.md) before choosing work.
+you can't tell who is a player. No HUD, no hand-holding, no fast travel. Read [docs/project/ROADMAP.md](docs/project/ROADMAP.md) before choosing work.
 One permanent map: Rio around Barra da Tijuca, with a hospital on the mountain (`assets/world/hospital.txt`) as the showpiece and
 Windsor Tower second and the BarraShopping mall third. The seed varies people and situations, never the map.
 
@@ -37,7 +37,7 @@ west of the origin (`assets/world/mall.txt`, `tools/world/mall.py`).
 - Papers may be implemented from their formulas; name the paper beside the formula.
 - Drawing is Metal, so it's drawn and judged on a Mac. Elsewhere `engine/gfx/native/none.c` stands in and those tests pass over; a new
   `bg_` function goes in both.
-- Try things in the town with a script, never by opening a window: [docs/HARNESS.md](docs/HARNESS.md).
+- Try things in the town with a script, never by opening a window: [docs/start/HARNESS.md](docs/start/HARNESS.md).
 - Comments say what a reader can't see from the code. Documents are short, and say what doesn't work.
 - No names, emails, home folders or keys in anything committed. The hospital and the hotel get invented names in the game.
 - Characters' clothes come off in layers down to underwear, which stays.

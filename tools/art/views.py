@@ -1,4 +1,4 @@
-"""The fixed views as one sheet: views.py BINARY OUT_FOLDER. Judge a change by the sheet before it beside the sheet after it (docs/ART.md)."""
+"""The fixed views as one sheet: views.py BINARY OUT_FOLDER. Judge a change by the sheet before it beside the sheet after it (docs/art/ART.md)."""
 import pathlib, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent

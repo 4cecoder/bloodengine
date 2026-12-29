@@ -80,4 +80,4 @@ if __name__=='__main__':
             eye=[target+(.8 if d==1 else .94)*d,1.6,.54+(.6 if d==1 else .341)*d]
             for j,c in enumerate([day,dusk]):
                 sheet.paste(view(p,c,eye,aim,j),(480*i,270*j))
-        sheet.save('docs/alley-'+site.name+'.jpg',quality=92)
+        sheet.save('docs/game/pictures/alley-'+site.name+'.jpg',quality=92)

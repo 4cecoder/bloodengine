@@ -591,7 +591,7 @@ class Site:
             self.access()
         self.solve()
         rows = [
-            "# © OpenStreetMap contributors, ODbL. Heights and notices in docs/LAND.md.",
+            "# © OpenStreetMap contributors, ODbL. Heights and notices in docs/game/LAND.md.",
             f"grade {self.x0} {self.z0} {PITCH} {self.h.shape[1]} {self.h.shape[0]} {self.floor}",
         ]
         rows += ["row " + " ".join(map(str, row)) for row in np.rint(self.h * 1000).astype(int)]

@@ -1,4 +1,4 @@
-"""Bake Barra. Usage and provenance in docs/LAND.md."""
+"""Bake Barra. Usage and provenance in docs/game/LAND.md."""
 
 import heapq
 import hashlib

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lays out the mall "Shopping Cajueiro" on the site of BarraShopping, Barra da Tijuca, Rio de Janeiro, and writes assets/world/mall.txt.
 
-What is real and what is guessed is in docs/MALL.md. In short: the outline of the building is OpenStreetMap's (relation 15800919, snapped
+What is real and what is guessed is in docs/game/MALL.md. In short: the outline of the building is OpenStreetMap's (relation 15800919, snapped
 to a 6 m grid, so slanting faces are stepped); the storeys' names and order, the entrances' letters, the medical centre, the underground
 parking and the stores' character come from public pages; every wall, shop, gallery and fitting inside is our own plan.
 
@@ -1052,7 +1052,7 @@ def write(path, levels, joined, info):
     with open(path, 'w') as f:
         p = lambda *a: print(*a, file=f)
         p('# Made by tools/world/mall.py: the mall "Shopping Cajueiro" on the site of BarraShopping, Barra da Tijuca. A plan of our own inside;')
-        p('# the outline is OpenStreetMap\'s (relation 15800919, (c) OpenStreetMap contributors, ODbL 1.0), snapped to a 6 m grid. See docs/MALL.md.')
+        p('# the outline is OpenStreetMap\'s (relation 15800919, (c) OpenStreetMap contributors, ODbL 1.0), snapped to a 6 m grid. See docs/game/MALL.md.')
         p(f'# Metres. This file\'s (x, y) are the map\'s: world x = {g(WORLD0[0])} + x, world z = {g(WORLD0[1])} + y (east +x, south +z; the map\'s origin is 23.0116 S, 43.3219 W).')
         p('place Shopping Cajueiro')
         for l in levels:
