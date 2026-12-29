@@ -39,6 +39,6 @@ With the pilotis flag, and a convex footprint with walls of 11 m or more, the gr
 
 ## Not done
 
-The whole map is not generated (beasty, parks from the OSM file, which `--parks` takes but nothing yet loads). Plots beside the sea front and
+The whole map is not generated (parks from the OSM file, which `--parks` takes but nothing yet loads). Plots beside the sea front and
 the hospital are untested. Alleys are kept off as points, not as lanes. Pilotis are rare, because few footprints take them. The hedge is a flat
 green. The old invented-tower front walls remain for towers that have no plot.
