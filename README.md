@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="docs/pictures/kiosk.jpg" alt="A beach kiosk in the engine: people at the bar and tables, a woman and a man walking past on a mosaic pavement, the sea behind" width="860">
+  <img src="docs/pictures/hero.jpg" alt="Two men at a wooden table on a beach deck, one drinking from a red cup, with the beach and towers of Barra da Tijuca behind them, drawn by the engine" width="860">
 </p>
 
 # Blood Engine
 
-[![MIT licence](https://img.shields.io/badge/licence-MIT-5ee0e8)](LICENSE)
+[![MIT licence](https://img.shields.io/badge/licence-MIT-dc1f3a)](LICENSE)
 
 **An open source, multiplayer-first 3D game engine, written in [Blood](https://github.com/anomalyco/blood).** Every machine runs the
 same simulation from the same inputs, so a game only has to send inputs. It predicts ahead and rolls back when it guessed wrong
@@ -140,3 +140,4 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | OpenStreetMap | Building footprints, infill and street surfaces in `assets/world/city.bin`, `assets/world/streets.bin`, `assets/world/clearance.bin`, `streets.grade` and the [street CSVs](docs/STREETS.md) (adapted database) | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
 | Copernicus WorldDEM-30 | Rio's heights, adapted, in `assets/world/land.bin` | [GLO-30 licence](licenses/Copernicus-GLO-30.pdf) and [required notices](docs/LAND.md#sources) |
 | Khronos PBR Neutral | The tone curve in `engine/light` | [Apache 2.0](licenses/Khronos-ToneMapping-Apache-2.0.txt) |
+| Anton, Open Mono | The fonts of the website in `site/`, copied from the [Blood project](https://github.com/anomalyco/blood)'s site files (Open Mono is built on Iosevka by Renzhi Li) | [SIL OFL 1.1](site/vendor/landing-base/public/fonts/anton-OFL.txt), [Open Mono notes](site/vendor/landing-base/public/fonts/OpenMono-OFL.txt) |
