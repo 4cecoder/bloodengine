@@ -1,0 +1,98 @@
+/// Loose hands. The clips hold every finger in a fist (72 to 77 degrees at each joint); a hand that has nothing to do hangs half open, a little
+/// more closed towards the little finger, and closes as its owner speeds up.
+namespace be.crowd
+
+/// How far each joint of a loose finger is bent, as a share of the clips' fist: the knuckle, the middle joint and the last, for the thumb
+/// and the four fingers. In degrees that is about 22 to 34, 34 to 45 and 11 to 18: a resting hand, by eye against photographs (assumed).
+priv const LOOSE_HAND: [[f32; 3]; 5] = [[0.50, 0.55, 0.22], [0.31, 0.44, 0.15], [0.37, 0.49, 0.18], [0.42, 0.54, 0.21], [0.47, 0.58, 0.24]]
+
+/// One finger joint: which, on which finger, and how far along it.
+@derive(Copy)
+struct Knuckle { joint: u64, finger: u64, along: u64, left: bool }
+
+fn knuckles(m: be.human.Model) -> Vec<Knuckle> {
+    let out: Vec<Knuckle> = []
+    for side in ["left", "right"] {
+        let finger: u64 = 0
+        for name in ["thumb", "index", "middle", "ring", "pinky"] {
+            for k in 0..3u64 { if m.joint("${side}_hand_${name}_${k + 1}") is .Some(j) { out.push(Knuckle { joint: j, finger, along: k, left: side == "left" }) } }
+            finger += 1
+        }
+    }
+    out
+}
+
+/// Opens the hands of `pose`. `speed` is how fast they go, in metres a second; `seed` makes hands, and the two of one person, differ.
+fn loosen(ks: [Knuckle], mut pose: be.anim.Pose, speed: f32, seed: u32) {
+    // From a jog on the hands are half closed.
+    let run = 0.30 * be.core.smoothstep(1.8, 3.6, speed)
+    for k in ks {
+        let own = 0.85 + 0.30 * (seed / (1 + k.finger.to_u32() * 7 + (if k.left { 40u32 } else { 0 })) % 97).to_f32() / 96.0
+        let share = be.core.min(LOOSE_HAND[k.finger][k.along] * own + run, 1.0)
+        pose.turns[k.joint] = be.anim.Quat.IDENTITY.slerp(pose.turns[k.joint], share)
+    }
+}
+
+priv fn joint_bend(p: be.anim.Pose, j: u64) -> f32 { p.turns[j].to_axis_angle().length() * 180.0 / be.core.PI }
+
+/// How far from the middle someone's wrists hang: beside their hips and the clothes on them, with room for the hand.
+fn wrist_width(m: be.human.Model, sk: Skeleton, shape: be.human.Shape) -> f32 {
+    let hips = joint_place(m, shape, "hips")
+    let widest: f32 = 0.0
+    for v in trunk_and_legs(m, sk, shape) { if be.core.abs(v.y - hips.y + 0.07) < 0.05 { widest = be.core.max(widest, be.core.abs(v.x)) } }
+    widest + 0.052
+}
+
+test "arms hang beside the hips of slim and broad alike, and not through them" {
+    provide { std.sys.Host } {
+        let path = "assets/human/body.behuman"
+        if std.sys.Fs.exists(path)? {
+            let file = std.sys.Fs.read(path)?
+            let m = be.human.Model.load(file.clone())?
+            let sk = Skeleton.read(file)?
+            let lib = be.anim.Library.load(std.sys.Fs.read("assets/anim/ual.beanim")?)?
+            for seed in [21i64, 24, 27, 32] {
+                let shape = street(m, seed).person.shape(m)
+                let body = be.ik.Body.new(m, shape)?
+                let wide = wrist_width(m, sk, shape)
+                let pose = lib.sample(lib.clip("Idle_Loop") ?? 0, 0.0, true)
+                be.ik.hang_arms(body, mut pose, wide, 1.0)
+                let fk = body.forward(pose)
+                for l in [body.left_arm, body.right_arm] {
+                    let gap = be.core.abs(fk.at[l.end].x - fk.at[body.hips].x) - (wide - 0.052)
+                    // The wrist's middle: 3 cm for the wrist itself, and no more than a hand's width of air.
+                    assert gap > 0.03 && gap < 0.10
+                }
+            }
+        }
+    }
+}
+
+test "a hand with nothing to do hangs half open, more closed towards the little finger, and closes on a run" {
+    provide { std.sys.Host } {
+        let m = be.human.Model.load(std.sys.Fs.read("engine/human/fixtures/body.behuman")?)?
+        let ks = knuckles(m)
+        assert ks.len() == 30
+        let lib = be.anim.Library.load(std.sys.Fs.read("assets/anim/ual.beanim")?)?
+        let clip = lib.clip("Idle_Loop") ?? 0
+        for seed in 0..20u32 {
+            let still = lib.sample(clip, 0.0, true)
+            let fast = lib.sample(clip, 0.0, true)
+            loosen(ks, mut still, 0.0, seed)
+            loosen(ks, mut fast, 4.0, seed)
+            let index: f32 = 0.0
+            let little: f32 = 0.0
+            for k in ks {
+                let a = joint_bend(still, k.joint)
+                if k.finger > 0 {
+                    // A fist has 72 and more at each.
+                    assert (if k.along == 2 { a > 8.0 && a < 24.0 } else { a > 16.0 && a < 55.0 })
+                    if k.finger == 1 { index += a }
+                    if k.finger == 4 { little += a }
+                }
+                assert joint_bend(fast, k.joint) > a && joint_bend(fast, k.joint) < 80.0
+            }
+            assert little > index
+        }
+    }
+}
