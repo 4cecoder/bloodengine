@@ -108,6 +108,15 @@ What this asks of the structure: the field, the cut and the clump areas are sepa
 textured top, women's long layered waves, curls, coils, tied back; the old cuts go as theirs come. Open for long hair: the change from the middle to the near level is a jump, not a
 blend; the far level is a flat grey patch from behind at 8 m; every other cut is still made in one go, which holds up a frame.
 
+**Men's short hair** (`crop.blood`, `short.blood`; tests in `fade_tests.blood`):
+- *A fade goes by shares, not by lengths.* Each guard of the clippers is longer than the last by the same share, and the paint follows the logarithm of the length. Straight
+  steps in length hid the skin within a centimetre and drew a line round the head. Largest step in darkness a centimetre: 0.38 to 0.43 before, 0.25 at most now.
+- *It begins 4.5 cm lower behind than at the sides*, under the bulge of the skull.
+- *The far level throws the shadow of every level, as if solid.* Over shaved skin it turned that dark orange, so it has no paint there.
+- *Edges thin out over 1.4 cm, and 2.7 at the corners of the forehead*, unevenly.
+- *Who wears what* (`cut_for` in be.crowd): a crop with 3 to 5 cm on top for about a quarter of men, the young more often, nobody with a bare crown or tight curls. The shares are estimates.
+- Open: a buzz cut keeps the shape of its corners; skin at the back of the head is still a little darker and warmer than the neck; the crop's front is thin seen from below; no fringe.
+
 ## 5. Physics: later, but the shape is ready for it
 
 Chosen: position based, *follow the leader* with the velocity correction of Mueller, Kim and Chentanez [r] 7 (the authors: it hides the uneven masses at the
