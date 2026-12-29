@@ -49,6 +49,11 @@ pub struct Renderer {
     priv shades: be.gfx.Texture
     priv shade_pass: be.gfx.Pipeline
     priv smooth_pass: be.gfx.Pipeline
+    /// How far one could see in the last picture the card has told of, and the ones it has still to (hidden.blood).
+    priv tiles: be.gfx.Texture
+    priv tiles_pass: be.gfx.Pipeline
+    priv known: Option<Tiles> = .None
+    priv awaited: Vec<Awaited> = []
     /// The picture each frame resolves into, two taking turns: the one not being drawn is what reflections read. `cur` is the next to draw.
     priv hist_a: be.gfx.Texture
     priv hist_b: be.gfx.Texture
@@ -351,6 +356,8 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
     shade_pass.color = .Some(.Rgba16f)
     let smooth_pass = be.gfx.PipelineDesc.new("$MSL$SHADE_MSL", "vs_sky", "fs_shade_smooth")
     smooth_pass.color = .Some(.Rgba16f)
+    let tiles_pass = be.gfx.PipelineDesc.new("$MSL$TILES_MSL", "vs_sky", "fs_tiles")
+    tiles_pass.color = .Some(.R32f)
     let moved = be.gfx.PipelineDesc.new(MSL, "vs_moved", "fs_moved")
     moved.color = .Some(.Rg16f)
     moved.depth_format = .Some(.Depth32f)
@@ -474,6 +481,7 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
         env_sky: be.gfx.Gpu.pipeline(env_sky)?, env_lit: be.gfx.Gpu.pipeline(env_lit)?, env_city: be.gfx.Gpu.pipeline(env_city)?, env_paint: be.gfx.Gpu.pipeline(env_paint)?, env_floor: be.gfx.Gpu.pipeline(env_floor)?, env_glass: be.gfx.Gpu.pipeline(env_glass)?, present: be.gfx.Gpu.pipeline(present)?
         half_depth: be.gfx.NONE_TEXTURE, shade_raw: be.gfx.NONE_TEXTURE, shades: be.gfx.NONE_TEXTURE
         shade_pass: be.gfx.Gpu.pipeline(shade_pass)?, smooth_pass: be.gfx.Gpu.pipeline(smooth_pass)?
+        tiles: be.gfx.Gpu.texture(TILES_X, TILES_Y, .R32f, true, true, 1)?, tiles_pass: be.gfx.Gpu.pipeline(tiles_pass)?
         sky: be.gfx.Gpu.pipeline(sky)?, shadow: be.gfx.Gpu.pipeline(shadow)?
         foliage: be.gfx.Gpu.pipeline(foliage)?
         scan: be.gfx.Gpu.pipeline(scan)?, scan_shadow: be.gfx.Gpu.pipeline(scan_shadow)?
@@ -641,13 +649,70 @@ priv fn ball_in_view(where_: be.core.Vec3, r: f32, consts: [f32], at: u64, level
     true
 }
 
+/// Which objects a picture has to show: those in view that the last one doesn't tell are wholly behind others.
+priv fn Renderer.seen(mut r: Renderer, scene: Scene, consts: [f32], camera: Camera, aspect: f32) -> Vec<bool> needs { be.gfx.Gpu } {
+    // The newest that the card has done; older ones are of no more use.
+    for k in 0..r.awaited.len() {
+        let i = r.awaited.len() - 1 - k
+        let far: Vec<f32> = Vec.filled((TILES_X * TILES_Y).to_u64(), 1.0)
+        if !be.gfx.Gpu.fetched(r.awaited[i].ticket, mut far) { continue }
+        r.known = .Some(Tiles { view: r.awaited[i].view.clone(), eye: r.awaited[i].eye, far })
+        let rest: Vec<Awaited> = []
+        for j in i + 1..r.awaited.len() { rest.push(r.awaited[j].clone()) }
+        r.awaited = rest
+        break
+    }
+    r.sift(scene, consts, camera, aspect)
+}
+
+priv fn Renderer.sift(r: Renderer, scene: Scene, consts: [f32], camera: Camera, aspect: f32) -> Vec<bool> {
+    let eye = camera.position()
+    let window: Option<Window> = if !scene.hides { .None } else if r.known is .Some(t) { t.window(corners(camera, aspect)) } else { .None }
+    let out: Vec<bool> = Vec.filled(scene.objects.len(), false)
+    for i in 0..scene.objects.len() {
+        let o = scene.objects[i]
+        if !scene.shows(o) || !in_view(o, consts, 0, false) { continue }
+        out[i] = true
+        let now = window ?? continue
+        let t = r.known ?? continue
+        if o.about is .Some(b) {
+            let half = be.core.Vec3.new(b.1, b.1, b.1)
+            out[i] = !t.hide(now, eye, b.0.sub(half), b.0.add(half), be.core.Float4x4.IDENTITY)
+        } else if o.mesh.hull is .Some(h) {
+            out[i] = !t.hide(now, eye, h.0, h.1, o.model)
+        } else if o.mesh.ball is .Some(b) {
+            let half = be.core.Vec3.new(b.1, b.1, b.1)
+            out[i] = !t.hide(now, eye, b.0.sub(half), b.0.add(half), o.model)
+        }
+    }
+    out
+}
+
+/// Finds the farthest depth in each tile of the small depth picture, and asks for it.
+priv fn Renderer.measure(mut r: Renderer, consts: [f32], eye: be.core.Vec3) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let p = be.gfx.Pass.new()
+    p.color = r.tiles
+    be.gfx.Gpu.label("tiles")
+    be.gfx.Gpu.begin_pass(p)?
+    be.gfx.Gpu.set_pipeline(r.tiles_pass)
+    be.gfx.Gpu.set_texture(0, r.half_depth)
+    be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+    be.gfx.Gpu.end_pass()
+    let ticket = be.gfx.Gpu.fetch(r.tiles)
+    if ticket == 0 { return }
+    let view: Vec<f32> = []
+    for i in 0..16u64 { view.push(consts[i]) }
+    r.awaited.push(Awaited { ticket, view, eye })
+}
+
 /// What a picture would draw, the most triangles first: how many, which object, and how far its nearest side is.
 pub fn Renderer.weigh(r: Renderer, scene: Scene, camera: Camera) -> Vec<(u64, u64, f32)> {
     let consts = frame_constants(scene, camera, r.width.to_f32() / std.num.max(r.height, 1).to_f32(), r.width, r.height, r.last_vp, r.clouds, Mirrors { on: false, past: false, cube: false }, Still {})
     let out: Vec<(u64, u64, f32)> = []
+    let seen = r.sift(scene, consts, camera, r.width.to_f32() / std.num.max(r.height, 1).to_f32())
     for i in 0..scene.objects.len() {
+        if !seen[i] { continue }
         let o = scene.objects[i]
-        if !scene.shows(o) || !in_view(o, consts, 0, false) { continue }
         let n: u64 = 0
         let level = o.level(viewer(camera))
         for p in (if level == 0 { o.mesh.parts.clone() } else { o.coarse[level - 1].1.parts.clone() }) { n += p.count.to_u64() / 3 }
@@ -680,7 +745,7 @@ test "the small depth picture sees a thing where the picture itself does, far fr
 }
 
 /// Draws the depth of what's in view, small, and finds from it how open each place is to the light all around.
-priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>, from_: Viewer, shading: bool) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+priv fn Renderer.soft_shade(mut r: Renderer, scene: Scene, seen: [bool], consts: Vec<f32>, from_: Viewer, shading: bool) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let first = be.gfx.Pass.new()
     first.depth = r.half_depth
     first.clear_depth = .Some(1.0)
@@ -691,8 +756,9 @@ priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>, from_: 
     let eye = consts.clone()
     for i in 0..16u64 { eye[32 + i] = consts[i] }
     let set: u8 = 2
-    for o in scene.objects {
-        if !scene.shows(o) || !in_view(o, consts, 0, false) { continue }
+    for i in 0..scene.objects.len() {
+        if !seen[i] { continue }
+        let o = scene.objects[i]
         let want: u8 = if o.mesh.is_posed() { 1 } else { 0 }
         if set != want {
             be.gfx.Gpu.set_pipeline(if want == 1 { r.shadow_posed } else { r.shadow })
@@ -704,6 +770,7 @@ priv fn Renderer.soft_shade(r: Renderer, scene: Scene, consts: Vec<f32>, from_: 
         o.draw(from_, .Shadow)
     }
     be.gfx.Gpu.end_pass()
+    r.measure(consts, from_.eye)?
     if !shading { return }
     for step in 0..2u64 {
         let p = be.gfx.Pass.new()
@@ -911,7 +978,8 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
     }
     be.gfx.Gpu.end_pass()
 
-    if scene.soft_shade || scene.reflections { r.soft_shade(scene, consts, from_, scene.soft_shade)? }
+    let seen = r.seen(scene, consts, camera, aspect)
+    if scene.soft_shade || scene.reflections { r.soft_shade(scene, seen, consts, from_, scene.soft_shade)? }
     if scene.reflections && scene.probe != 2 {
         // One face a frame, all six after a cut; they lag a few frames behind the camera, which a reflection hardly shows.
         // Shut in, what's mirrored is the place itself and at once.
@@ -946,8 +1014,8 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
     let order: Vec<(i64, u64)> = []
     let eye = camera.position()
     for i in 0..scene.objects.len() {
+        if !seen[i] { continue }
         let o = scene.objects[i]
-        if !scene.shows(o) || !in_view(o, consts, 0, false) { continue }
         let far: f32 = if o.floor { 1.0e9 } else if o.mesh.ball is .Some(b) { be.core.Vec3.new(o.model.c3.x, o.model.c3.y, o.model.c3.z).add(b.0).sub(eye).length() - b.1 } else { 0.0 }
         order.push(((far * 1000.0).to_i64(), i))
     }
@@ -1087,7 +1155,7 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
         be.gfx.Gpu.fragment_constants(1, past)
         be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
         be.gfx.Gpu.end_pass()
-        r.movers(scene, consts, past, from_)?
+        r.movers(scene, seen, consts, past, from_)?
         be.gfx.Gpu.steady(writing, r.depth, r.motion, r.clean, nudge, all_faces)?
         r.last_turn = turn
         r.drawn += 1
@@ -1120,7 +1188,7 @@ priv fn apart(a: be.core.Float4, b: be.core.Float4) -> f32 { be.core.Vec3.new(a.
 
 /// Draws how far each thing that moves by itself has come since the last picture over `motion`, which knows only of the camera:
 /// people, cars, doors. Without it they'd be gathered from where they no longer are, and smear.
-priv fn Renderer.movers(mut r: Renderer, scene: Scene, consts: Vec<f32>, past: Vec<f32>, from_: Viewer) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+priv fn Renderer.movers(mut r: Renderer, scene: Scene, seen_now: [bool], consts: Vec<f32>, past: Vec<f32>, from_: Viewer) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let mp = be.gfx.Pass.new()
     mp.color = r.motion
     mp.depth = r.depth
@@ -1129,7 +1197,8 @@ priv fn Renderer.movers(mut r: Renderer, scene: Scene, consts: Vec<f32>, past: V
     be.gfx.Gpu.begin_pass(mp)?
     let set: u8 = 2
     let now = r.drawn + 1
-    for o in scene.objects {
+    for i in 0..scene.objects.len() {
+        let o = scene.objects[i]
         if !scene.shows(o) { continue }
         let k = o.mesh.number()
         while r.was.len() <= k { r.was.push((0u64, be.core.Float4x4.IDENTITY)) }
@@ -1143,7 +1212,7 @@ priv fn Renderer.movers(mut r: Renderer, scene: Scene, consts: Vec<f32>, past: V
         // Moved by more than anything goes in one picture: put somewhere else.
         if step > 8.0 { continue }
         if !posed && step < 0.00002 && apart(o.model.c0, before.c0) + apart(o.model.c2, before.c2) < 0.00001 { continue }
-        if !in_view(o, consts, 0, false) { continue }
+        if !seen_now[i] { continue }
         let want: u8 = if posed { 1 } else { 0 }
         if set != want {
             be.gfx.Gpu.set_pipeline(if posed { r.moved_posed } else { r.moved })

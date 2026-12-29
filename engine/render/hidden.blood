@@ -1,0 +1,110 @@
+/// What stands wholly behind something else needn't be drawn. Each picture leaves behind its own depth in coarse tiles (the farthest
+/// in each), the card hands them over a picture or two later, and a thing whose whole box is beyond them is left out. A box is let
+/// out by as far as the eye has come since, and a bit, so that what comes round a corner is there in time. See docs/RENDERING.md.
+namespace be.render
+
+/// How many tiles, across and down.
+pub const TILES_X: u32 = 96
+pub const TILES_Y: u32 = 60
+
+/// Metres that things, and what hides them, may have moved by themselves since.
+priv const LEEWAY: f32 = 0.25
+
+const TILES_MSL: str = """
+fragment float4 fs_tiles(SkyOut in [[stage_in]], depth2d<float> depth [[texture(0)]]) {
+    uint2 size = uint2(depth.get_width(), depth.get_height()), n = uint2(96, 60), t = uint2(in.clip.xy);
+    uint2 from = t * size / n, to = max(from + 1, ((t + 1) * size + n - 1) / n);
+    float far = 0.0;
+    for (uint y = from.y; y < min(to.y, size.y); y++) for (uint x = from.x; x < min(to.x, size.x); x++) far = max(far, depth.read(uint2(x, y)));
+    return float4(far, 0.0, 0.0, 1.0);
+}
+"""
+
+/// How far one could see in a picture: its view from its own eye, column by column, and the farthest depth in each tile, the top
+/// row first.
+struct Tiles { view: Vec<f32>, eye: be.core.Vec3, far: Vec<f32> }
+
+/// A picture's view, whose tiles the card still has to hand over under this number.
+struct Awaited { ticket: i32, view: Vec<f32>, eye: be.core.Vec3 }
+
+/// The part of an older picture that a new view looks at, in that picture's own -1 to 1.
+@derive(Copy)
+struct Window { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+priv fn onto(m: [f32], x: f32, y: f32, z: f32, w: f32) -> be.core.Float4 {
+    be.core.Float4 {
+        x: m[0] * x + m[4] * y + m[8] * z + m[12] * w, y: m[1] * x + m[5] * y + m[9] * z + m[13] * w
+        z: m[2] * x + m[6] * y + m[10] * z + m[14] * w, w: m[3] * x + m[7] * y + m[11] * z + m[15] * w
+    }
+}
+
+/// Where the corners of the new view, as directions, are in the older picture: none if it has turned too far to tell.
+fn Tiles.window(t: Tiles, corners: [be.core.Vec3]) -> Option<Window> {
+    let out = Window { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9 }
+    for c in corners {
+        let p = onto(t.view, c.x, c.y, c.z, 0.0)
+        if p.w < 0.05 * c.length() { return .None }
+        out.x0 = be.core.min(out.x0, p.x / p.w)
+        out.x1 = be.core.max(out.x1, p.x / p.w)
+        out.y0 = be.core.min(out.y0, p.y / p.w)
+        out.y1 = be.core.max(out.y1, p.y / p.w)
+    }
+    .Some(out)
+}
+
+/// Whether nothing of a box can be seen from `eye` through `now`. The box is `low` to `high` in its own space, which `m` puts in the world.
+fn Tiles.hide(t: Tiles, now: Window, eye: be.core.Vec3, low: be.core.Vec3, high: be.core.Vec3, m: be.core.Float4x4) -> bool {
+    let slack = LEEWAY + eye.sub(t.eye).length()
+    let middle = low.add(high).scale(0.5)
+    let half = high.sub(low).scale(0.5)
+    let (a, b, c) = (be.core.Vec3.new(m.c0.x, m.c0.y, m.c0.z), be.core.Vec3.new(m.c1.x, m.c1.y, m.c1.z), be.core.Vec3.new(m.c2.x, m.c2.y, m.c2.z))
+    let at = a.scale(middle.x).add(b.scale(middle.y)).add(c.scale(middle.z)).add(be.core.Vec3.new(m.c3.x, m.c3.y, m.c3.z)).sub(t.eye)
+    let u = a.scale(half.x + slack / be.core.max(a.length(), 1.0e-6))
+    let v = b.scale(half.y + slack / be.core.max(b.length(), 1.0e-6))
+    let w = c.scale(half.z + slack / be.core.max(c.length(), 1.0e-6))
+    let (x0, y0, x1, y1, near) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32, 1.0f32)
+    for k in 0..8u64 {
+        let p = at.add(u.scale(if k & 1 == 0 { -1.0 } else { 1.0 })).add(v.scale(if k & 2 == 0 { -1.0 } else { 1.0 })).add(w.scale(if k & 4 == 0 { -1.0 } else { 1.0 }))
+        let q = onto(t.view, p.x, p.y, p.z, 1.0)
+        // It reaches to the eye, or behind it.
+        if q.w < 0.05 || q.z <= 0.0 { return false }
+        x0 = be.core.min(x0, q.x / q.w)
+        x1 = be.core.max(x1, q.x / q.w)
+        y0 = be.core.min(y0, q.y / q.w)
+        y1 = be.core.max(y1, q.y / q.w)
+        near = be.core.min(near, q.z / q.w)
+    }
+    x0 = be.core.max(x0, now.x0)
+    x1 = be.core.min(x1, now.x1)
+    y0 = be.core.max(y0, now.y0)
+    y1 = be.core.min(y1, now.y1)
+    // Beside the new view altogether: that isn't for this to say.
+    if x0 > x1 || y0 > y1 { return false }
+    // The older picture doesn't show all of where it would be. A hair's breadth is for the shake of steady pictures.
+    if x0 < -1.004 || x1 > 1.004 || y0 < -1.004 || y1 > 1.004 { return false }
+    let across = TILES_X.to_f32()
+    let down = TILES_Y.to_f32()
+    let i0 = be.core.clamp((x0 * 0.5 + 0.5) * across - 0.1, 0.0, across - 1.0).to_u64()
+    let i1 = be.core.clamp((x1 * 0.5 + 0.5) * across + 0.1, 0.0, across - 1.0).to_u64()
+    let j0 = be.core.clamp((0.5 - y1 * 0.5) * down - 0.1, 0.0, down - 1.0).to_u64()
+    let j1 = be.core.clamp((0.5 - y0 * 0.5) * down + 0.1, 0.0, down - 1.0).to_u64()
+    for j in j0..=j1 {
+        for i in i0..=i1 { if t.far[j * TILES_X.to_u64() + i] >= near { return false } }
+    }
+    true
+}
+
+/// The corners of what a camera sees, as directions.
+fn corners(camera: Camera, aspect: f32) -> [be.core.Vec3; 4] {
+    let m = camera.turned()
+    let up = be.core.tan(camera.fov_y * 0.5) * 1.01
+    let side = up * aspect
+    let out: [be.core.Vec3; 4] = [be.core.Vec3.ZERO, be.core.Vec3.ZERO, be.core.Vec3.ZERO, be.core.Vec3.ZERO]
+    for k in 0..4u64 {
+        let x: f32 = if k & 1 == 0 { -side } else { side }
+        let y: f32 = if k & 2 == 0 { -up } else { up }
+        // The turn's rows are the camera's right, its up, and what's behind it.
+        out[k] = be.core.Vec3.new(m.c0.x * x + m.c0.y * y - m.c0.z, m.c1.x * x + m.c1.y * y - m.c1.z, m.c2.x * x + m.c2.y * y - m.c2.z)
+    }
+    out
+}
