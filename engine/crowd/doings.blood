@@ -112,6 +112,14 @@ pub fn Held.axis(h: Held, lift: f32) -> be.core.Vec3 {
     be.core.Vec3.new(0.0, be.core.cos(a), -be.core.sin(a))
 }
 
+/// Where a vessel's middle is with its near rim (or its straw's tip) at `lips`: the vessel is ahead of the face, not half inside it.
+pub fn Held.at_lips(h: Held, lips: be.core.Vec3, lift: f32) -> be.core.Vec3 {
+    let axis = h.axis(lift)
+    let glass = !h.straw && (h.vessel == .Beer || h.vessel == .Soda || h.vessel == .Can)
+    let reach: f32 = if glass { h.outline()[1].0 - 0.006 } else { 0.0 }
+    lips.sub(axis.scale(h.rim())).add(be.core.Vec3.new(0.0, -axis.z, axis.y).scale(reach))
+}
+
 /// Where somebody's hand holds a vessel: the wrist joint, and where the palm is from it at rest (the way to the middle finger's base, a
 /// little over half). `lips` is the middle of the drawn mouth (the upper and lower lip's own vertices) from the head joint, at rest.
 /// The rest are the hand's own frame at rest: `across` the line of the knuckles from the little finger to the index, `face` out of the
@@ -137,6 +145,10 @@ pub struct Grip {
     pub thumb: be.core.Vec3
     pub wrap: [f32; 15]
     pub wrapped: u64
+    /// Round a round vessel (`Grip.stored`): the finger joints' own turns, its axis in the hand's frame at rest, and its middle from the palm point.
+    pub turns: [be.anim.Quat; 15]
+    pub axis: be.core.Vec3
+    pub at: be.core.Vec3
 }
 
 /// No finger joint closed.
@@ -176,7 +188,7 @@ pub fn Grip.of(m: be.human.Model, shape: be.human.Shape, left: bool, fist: be.an
         if o.length() > 0.23 { continue }
         if be.core.abs(o.dot(front)) < 0.02 && o.dot(across) < 0.0 && o.dot(across) > -0.025 { pad = be.core.max(pad, o.dot(face)) }
     }
-    .Some(Grip { hand, off, lips: sum.scale(1.0 / n).sub(shape.joints[head]), left, across, face, front, pad, stood: 0.0, ahead: 0.0, slid: 0.0, thumb: be.core.Vec3.ZERO, wrap: NO_WRAP, wrapped: 0 })
+    .Some(Grip { hand, off, lips: sum.scale(1.0 / n).sub(shape.joints[head]), left, across, face, front, pad, stood: 0.0, ahead: 0.0, slid: 0.0, thumb: be.core.Vec3.ZERO, wrap: NO_WRAP, wrapped: 0, turns: [be.anim.Quat.IDENTITY; 15], axis: be.core.Vec3.ZERO, at: be.core.Vec3.ZERO })
 }
 
 /// Where the palm is, from the forward kinematics.
@@ -199,6 +211,63 @@ pub fn put_palm(body: be.ik.Body, limits: be.ik.Limits, mut pose: be.anim.Pose, 
     }
 }
 
+/// How uncomfortable an arm is that holds a vessel with its hand turned `psi` about the vessel's axis and its elbow swung `swivel` round the line from
+/// the shoulder to the wrist, from hanging straight down; and the elbow's way from that line. Only sums: no pose is solved. A wrist out of its range
+/// costs most; then an elbow that isn't low, or sticks out to the side or behind; then a palm that faces the sky or the floor.
+priv fn hold_cost(shoulder: be.core.Vec3, upper: f32, lower: f32, g: Grip, h: Held, axis: be.core.Vec3, centre: be.core.Vec3, down: be.core.Vec3, psi: f32, swivel: f32) -> (f32, be.core.Vec3) {
+    let sx: f32 = if g.left { -1.0 } else { 1.0 }
+    let q = g.turn(axis, psi * sx)
+    let wrist = centre.sub(g.holds(h, q)).sub(be.ik.rotate(q, g.off))
+    let line = wrist.sub(shoulder)
+    let d = be.core.clamp(line.length(), 0.05, (upper + lower) * 0.995)
+    let along = be.ik.unit(line, be.core.Vec3.new(0.0, 0.0, 1.0))
+    let hang = be.ik.unit(down.sub(along.scale(down.dot(along))), be.core.Vec3.new(0.0, 0.0, -1.0))
+    let way = be.ik.rotate(be.ik.about(along, swivel * sx), hang)
+    let x = (upper * upper - lower * lower + d * d) / (2.0 * d)
+    let elbow = shoulder.add(along.scale(x)).add(way.scale(std.f32.sqrt(be.core.max(0.0, upper * upper - x * x))))
+    let (flex, dev) = bend_of(be.ik.unit(wrist.sub(elbow), along), q, g)
+    let rad = be.core.PI / 180.0
+    let over = be.core.max(0.0, be.core.max(flex - 60.0 * rad, -flex - 50.0 * rad)) + be.core.max(0.0, be.core.max(dev - 15.0 * rad, -dev - 30.0 * rad))
+    let easy = be.core.max(0.0, be.core.max(flex - 15.0 * rad, -flex - 30.0 * rad)) + be.core.max(0.0, be.core.max(dev - 8.0 * rad, -dev - 15.0 * rad))
+    let palm = wrist.add(be.ik.rotate(q, g.off))
+    let short = be.core.max(0.0, 0.24 - (palm.y - elbow.y))
+    let out = elbow.sub(shoulder).x * (if g.left { 1.0 } else { -1.0 })
+    let wide = be.core.max(0.0, out - 0.12) + be.core.max(0.0, -out)
+    let behind = be.core.max(0.0, shoulder.z - elbow.z)
+    let level = be.core.max(0.0, be.core.abs(be.ik.rotate(q, g.face).y) - 0.4)
+    (over * over * 200.0 + easy * easy + short * short * 40.0 + wide * wide * 30.0 + behind * behind * 15.0 + level * level * 4.0, way)
+}
+
+/// The hand's turn about a round vessel and the way the elbow points, for the most comfortable arm: downhill from the way people take a glass, so that it
+/// follows smoothly as the vessel moves and never jumps from one hold to another.
+pub fn choose_hold(shoulder: be.core.Vec3, upper: f32, lower: f32, g: Grip, h: Held, axis: be.core.Vec3, centre: be.core.Vec3, down: be.core.Vec3) -> (f32, be.core.Vec3) {
+    let at: [f32; 2] = [HOLD_START, 0.0]
+    let (cost, way) = hold_cost(shoulder, upper, lower, g, h, axis, centre, down, at[0], at[1])
+    let step: f32 = 0.4
+    while step > 0.004 {
+        let moved = false
+        // All eight ways: the turn and the elbow go together along the wrist's valley.
+        for k in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7)] {
+            let to: [f32; 2] = [at[0] + k.0 * step, at[1] + k.1 * step]
+            if to[0] < HOLD_LEAST || to[0] > HOLD_MOST || be.core.abs(to[1]) > 1.4 { continue }
+            let (c, w) = hold_cost(shoulder, upper, lower, g, h, axis, centre, down, to[0], to[1])
+            if c < cost {
+                cost = c
+                way = w
+                at = to
+                moved = true
+            }
+        }
+        if !moved { step *= 0.5 }
+    }
+    (if g.left { -at[0] } else { at[0] }, way)
+}
+/// Where the search begins: the palm's turn about the vessel, in radians from facing straight to the middle of the body, back towards the drinker.
+priv const HOLD_START: f32 = 0.5
+/// How far it may go either way: less, and the hand is between the vessel and the face; more, and the palm looks back at the chest.
+priv const HOLD_LEAST: f32 = -0.35
+priv const HOLD_MOST: f32 = 1.4
+
 /// Puts what is held, `h` with its axis along `axis`, so that the middle of it, where its rim and base are measured from, is at `centre`:
 /// a round vessel stands off the palm's skin and the hand turns to hold it, anything else is held at the palm point. A round vessel may be
 /// held from any side, so it is turned about its own upright axis, the least that keeps the wrist in what a wrist does.
@@ -207,37 +276,10 @@ pub fn put_vessel(body: be.ik.Body, limits: be.ik.Limits, mut pose: be.anim.Pose
         put_palm(body, limits, mut pose, mut fk, side, g, centre, pole, .None)
         return
     }
-    // What is chosen, in this order of importance: the wrist in range, the elbow well under the hand (a drinker's forearm rises steeply from below, the elbow 12 cm or
-    // more under the palm), the palm near level (within 35 degrees: it faces the middle, not the sky or the floor). The hand's turn about the vessel's axis is free for a
-    // round vessel, and so is how far the elbow hangs: the pole is tried straight down first, then less so, as the wrist wants.
-    let best_cost: f32 = 99.0
-    let best_pose = be.ik.copy(pose)
-    let best_fk = body.forward(best_pose)
-    let steps: [f32] = [0.0, 0.15, -0.15, 0.3, -0.3, 0.45, -0.45, 0.6, -0.6, 0.75, -0.75, 0.9, -0.9, 1.05, -1.05, 1.2, -1.2, 1.4, -1.4, 1.6, -1.6, 1.85, -1.85, 2.1, -2.1, 2.4, -2.4, 2.75, -2.75, 3.1]
-    let hangs: [f32] = [1.0, 0.7, 0.45, 0.3, 0.15]
     let arm = body.arm(side)
-    for hang in hangs {
-        let p = be.core.Vec3.new(pole.x, pole.y * hang, pole.z)
-        for psi in steps {
-            let q = g.turn(axis, psi)
-            let trial = be.ik.copy(pose)
-            let trial_fk = body.forward(trial)
-            put_palm(body, limits, mut trial, mut trial_fk, side, g, centre.sub(g.holds(h, q)), p, .Some(q))
-            let excess = wrist_excess(body, trial_fk, side, g)
-            let under = g.palm(trial_fk).y - trial_fk.at[arm.mid].y
-            let level = be.core.abs(be.ik.rotate(q, g.face).y)
-            let cost = excess * 4.0 + be.core.max(0.0, 0.125 - under) * 12.0 + be.core.max(0.0, level - 0.55) * 3.0
-            if cost < best_cost {
-                best_cost = cost
-                best_pose = trial
-                best_fk = trial_fk
-            }
-            if cost <= 0.0 { break }
-        }
-        if best_cost <= 0.0 { break }
-    }
-    pose = best_pose
-    fk = best_fk
+    let (psi, elbow) = choose_hold(fk.at[arm.root], arm.upper, arm.lower, g, h, axis, centre, pole)
+    let q = g.turn(axis, psi)
+    put_palm(body, limits, mut pose, mut fk, side, g, centre.sub(g.holds(h, q)), elbow, .Some(q))
 }
 
 /// The pose with the drink `lift` of the way from where it rests (`rest`, a palm place; without one, held in front of the chest) to the
@@ -257,7 +299,7 @@ pub fn drink_arm(body: be.ik.Body, limits: be.ik.Limits, pose: be.anim.Pose, g: 
         held_low = fk.at[arm.root].add(be.core.Vec3.new(sx * 0.1, -(arm.upper + arm.lower) * 0.93, 0.03))
     }
     let up = if h.vessel == .Bag { 0.0 } else { lift }
-    let at_lips = mouth_of(body, fk, g).sub(h.axis(up).scale(h.rim()))
+    let at_lips = h.at_lips(mouth_of(body, fk, g), up)
     let palm_goal = held_low.add(at_lips.sub(held_low).scale(be.core.clamp(up, 0.0, 1.0)))
     let pole = be.core.Vec3.new(sx * 0.35, -1.0, -0.1)
     let made = be.ik.copy(out)
@@ -444,8 +486,13 @@ priv fn perch_base(kit: be.life.Kit, limits: be.ik.Limits, body: be.ik.Body, sha
         let pole = be.core.Vec3 { x: out * 0.35, y: -1.0, z: -0.1 }
         if holding {
             // The vessel stands on what the hand rests on; between sips the hand keeps it there, and lifting is from there to the lips.
-            let at_lips = mouth_of(body, fk, g).sub(held.axis(lift).scale(held.rim()))
-            let on = spot.add(be.core.Vec3.new(0.0, held.base() - 0.02, 0.0))
+            let at_lips = held.at_lips(mouth_of(body, fk, g), lift)
+            // Whoever holds a drink has it on the table, whatever their hands do without one; with no table in reach they hold it before them, the forearm near
+            // level: standing it on a thigh would bend the wrist past its range.
+            let on = rest_place(fk, body, side, 1, floor, edge, top).add(be.core.Vec3.new(0.0, held.base() - 0.02, 0.0))
+            if on.y - held.base() < floor + top - 0.001 || on.y - held.base() > floor + top + 0.001 || !held.round() {
+                on = if held.round() { fk.at[arm.root].add(be.core.Vec3.new(out * 0.02, -0.31, 0.3)) } else { spot.add(be.core.Vec3.new(0.0, held.base() - 0.02, 0.0)) }
+            }
             let goal = on.add(at_lips.sub(on).scale(be.core.clamp(lift, 0.0, 1.0)))
             put_vessel(body, limits, mut pose, mut fk, side, g, held, held.axis(lift), goal, pole)
         } else {

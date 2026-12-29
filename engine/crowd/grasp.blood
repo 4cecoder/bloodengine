@@ -56,7 +56,7 @@ pub fn Held.outline(h: Held) -> Vec<(f32, f32)> {
         .Beer => { out = [(0.0, 0.085), (0.037, 0.085), (0.038, 0.075), (0.034, -0.03), (0.030, -0.045), (0.0, -0.045)] }
         .Soda => { out = [(0.0, 0.075), (0.033, 0.075), (0.034, 0.066), (0.031, -0.03), (0.028, -0.04), (0.0, -0.04)] }
         .Can => { out = [(0.0, 0.075), (0.029, 0.075), (0.033, 0.067), (0.033, -0.045), (0.029, -0.052), (0.0, -0.052)] }
-        .Coconut => { out = [(0.0, 0.105), (0.028, 0.098), (0.055, 0.072), (0.07, 0.03), (0.072, -0.02), (0.062, -0.065), (0.035, -0.095), (0.0, -0.105)] }
+        .Coconut => { out = [(0.0, 0.105), (0.0186, 0.1014), (0.036, 0.0909), (0.0509, 0.0742), (0.0624, 0.0525), (0.0695, 0.0272), (0.072, 0.0), (0.0695, -0.0272), (0.0624, -0.0525), (0.0509, -0.0742), (0.036, -0.0909), (0.0186, -0.1014), (0.0, -0.105)] }
         _ => {}
     }
     out
@@ -80,7 +80,7 @@ pub fn Held.round(h: Held) -> bool { match h.vessel { .Beer => true, .Soda => tr
 priv const TILT: f32 = 0.45
 
 /// The vessel's axis in the hand's own frame at rest, and the line across it in the palm's plane, towards the fingers.
-pub fn Grip.line(g: Grip) -> be.core.Vec3 { g.across.scale(be.core.cos(TILT)).sub(g.front.scale(be.core.sin(TILT))) }
+pub fn Grip.line(g: Grip) -> be.core.Vec3 { if g.wrapped != 0 { g.axis } else { g.across.scale(be.core.cos(TILT)).sub(g.front.scale(be.core.sin(TILT))) } }
 pub fn Grip.side(g: Grip) -> be.core.Vec3 { g.front.scale(be.core.cos(TILT)).add(g.across.scale(be.core.sin(TILT))) }
 
 /// Where the vessel's middle is from the palm point, in the hand's own frame at rest: out of the palm's skin by its radius (less the curve
@@ -88,7 +88,7 @@ pub fn Grip.side(g: Grip) -> be.core.Vec3 { g.front.scale(be.core.cos(TILT)).add
 /// Found with the fingers, in `Grip.wrapped`; before that, straight out of the palm's highest point.
 pub fn Held.hold(h: Held, g: Grip) -> be.core.Vec3 {
     if !h.round() { return be.core.Vec3.ZERO }
-    if g.wrapped == h.vessel.index() + 1 { return g.face.scale(g.stood).add(g.side().scale(g.ahead)).sub(g.line().scale(g.slid)) }
+    if g.wrapped == h.vessel.index() + 1 { return g.at }
     g.face.scale(g.pad + h.radius())
 }
 
@@ -122,12 +122,17 @@ pub fn wrist_excess(body: be.ik.Body, fk: be.ik.Fk, side: be.ik.Side, g: Grip) -
 pub fn wrist_angles(body: be.ik.Body, fk: be.ik.Fk, side: be.ik.Side, g: Grip) -> (f32, f32) {
     let arm = body.arm(side)
     let a = be.ik.unit(fk.at[arm.end].sub(fk.at[arm.mid]), be.core.Vec3.new(0.0, 0.0, 1.0))
-    let q = fk.turns[g.hand]
+    bend_of(a, fk.turns[g.hand], g)
+}
+
+/// The same for a forearm that points along `a` and a hand turned by `q` in the world.
+pub fn bend_of(a: be.core.Vec3, q: be.anim.Quat, g: Grip) -> (f32, f32) {
     let n = be.ik.rotate(q, g.face)
     let c = be.ik.rotate(q, g.across)
     let f = be.ik.rotate(q, g.front)
     let flex = be.core.atan2(-a.dot(n), a.dot(f))
-    let dev = be.core.atan2(-a.dot(c), a.dot(f))
+    // Out of the plane the wrist bends in: measured against the fingers' line instead, a bent wrist looks further to the side than it is.
+    let dev = be.core.asin(be.core.clamp(-a.dot(c), -1.0, 1.0))
     (flex, dev)
 }
 
@@ -142,55 +147,5 @@ pub fn Held.field(h: Held, centre: be.core.Vec3, line: be.core.Vec3) -> Field {
     Field { prims, evals: 0, open: false }
 }
 
-/// The grip with its fingers closed on a vessel `h`: where the palm stands against it (from the person's own skin), then the fingers by `Fingers.solve`, which closes
-/// each joint until its skin touches the vessel's outline. A vessel too wide for the fingers to meet leaves them spread on it, each as far as it reaches. `fi` is the
-/// person's hand's chains, made once with `Fingers.of`.
-pub fn Grip.wrapped_with(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, fi: Fingers) -> Grip {
-    let out = g
-    out.wrap = NO_WRAP
-    out.wrapped = 0
-    if !h.round() { return out }
-    let joints = finger_joints(m, g.left)
-    if joints.len() != 15 { return out }
-    let group = m.group(if g.left { "left_hand" } else { "right_hand" }) ?? return out
-    let palm = shape.joints[g.hand].add(g.off)
-    // The axis stands as near the palm as it can without any palm skin (not the thumb's mound or the fingers) in it: the vessel is round,
-    // so skin off to the side of the palm's middle can be higher than the middle.
-    let r = h.radius()
-    let stood: f32 = 0.0
-    // The vessel sits over the finger roots, a share of the way from the palm point to the knuckles, so that the fingers wrap its near side.
-    out.ahead = 0.6 * shape.joints[joints[6]].sub(palm).dot(g.side())
-    let ext: f32 = 0.0
-    for i in 0..shape.vertices.len() {
-        if !m.in_group(i, group) { continue }
-        let o = shape.vertices[i].sub(palm)
-        if o.length() > 0.23 { continue }
-        let f = o.dot(g.front)
-        if o.dot(g.across) < 0.0 && be.core.abs(f) < 0.045 { ext = be.core.max(ext, -o.dot(g.line())) }
-        let fa = o.dot(g.side()) - out.ahead
-        if (o.dot(g.across) > 0.012 && fi.thumb_moves[i]) || o.dot(g.across) > 0.05 || o.dot(g.across) < -0.04 || f < -0.045 || f > 0.03 || be.core.abs(fa) >= r { continue }
-        // The mound beside the palm (a little of it may be in the vessel: skin gives there) counts a little less.
-        stood = be.core.max(stood, o.dot(g.face) + std.f32.sqrt(r * r - fa * fa) - (if o.dot(g.across) > 0.012 { 0.0025 } else { 0.0 }))
-    }
-    // A big round thing sinks into the pad of the palm a little (the pad gives, the more the bigger it is); the hand rides 4.5 mm higher than its bare skin says.
-    out.stood = stood - 0.001 - be.core.max(0.0, 0.1 * (r - 0.034))
-    // Palm first: the vessel lies across the palm, and the index finger's root is at 65 % of its height from the base (so the thumb, above it, is at about 70 and no finger is
-    // under the bottom), but never with the heel of the hand below the base.
-    let outline = h.outline()
-    let tall = outline[0].1 - outline[outline.len() - 1].1
-    let idx = shape.joints[joints[3]].sub(palm).dot(g.line())
-    out.slid = be.core.max(be.core.max(0.0, ext - h.base() + 0.0085), 0.15 * tall - idx)
-    out.wrapped = h.vessel.index() + 1
-    let field = h.field(palm.add(h.hold(out)), g.line())
-    let solved = fi.solve(mut field, GraspKind.Power)
-    let with = out.with_contact(fi, solved)
-    with
-}
-
-/// The same, making the hand's chains on the way (some milliseconds: keep `Fingers` and use `wrapped_with` when it is done often).
-pub fn Grip.wrapped(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, fist: be.anim.Pose) -> Grip {
-    match Fingers.of(m, shape, g, fist) {
-        .Some(fi) => g.wrapped_with(m, shape, h, fi)
-        .None => { let out = g; out.wrap = NO_WRAP; out.wrapped = 0; out }
-    }
-}
+/// The grip with its fingers closed on a vessel `h`.
+pub fn Grip.wrapped(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, fist: be.anim.Pose) -> Grip { g.stored(m, shape, h) }
