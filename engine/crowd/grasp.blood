@@ -2,12 +2,6 @@
 /// closes until its skin touches. All of it is worked out from the person's own mesh, once for each person and kind of vessel.
 namespace be.crowd
 
-/// How far a finger joint may close, as a share of the clips' fist.
-priv const MOST_CLOSED: f32 = 1.3
-
-/// How near the skin may come to the vessel before a finger stops, in metres (negative: short of it).
-priv const SHORT_OF: f32 = -0.0005
-
 /// The five fingers' joints of a hand, thumb to little finger, three each, or none if the model lacks one.
 priv fn finger_joints(m: be.human.Model, left: bool) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -137,72 +131,28 @@ pub fn wrist_angles(body: be.ik.Body, fk: be.ik.Fk, side: be.ik.Side, g: Grip) -
     (flex, dev)
 }
 
-/// How deep the skin of one finger, from joint `from` on, is in the vessel, when its three joints are closed by `shares` of the fist: the
-/// most, in metres, that any of its skin is inside (negative when it is clear of it).
-priv fn finger_depth(m: be.human.Model, shape: be.human.Shape, g: Grip, joints: [u64], all: [be.core.Vec3], finger: u64, shares: [f32], spread: be.core.Vec3, from: u64, skin: [(u64, u64)], centre: be.core.Vec3, outline: [(f32, f32)]) -> (f32, f32) {
-    let turns: Vec<be.core.Vec3> = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
-    for q in 0..3u64 { turns[joints[finger * 3 + q]] = all[joints[finger * 3 + q]].scale(shares[q]) }
-    if finger == 0 { turns[joints[0]] = then_turn(spread, turns[joints[0]]) }
-    let bones = m.bones(shape, turns, be.core.Vec3.ZERO)
-    let deep: f32 = -9.0
-    let tip: f32 = 9.0
-    for s in skin {
-        if s.1 < from { continue }
-        let j = joints[finger * 3 + s.1]
-        let at = bones[j].turn.mul_vec(shape.vertices[s.0].sub(shape.joints[j])).add(bones[j].at)
-        let o = at.sub(centre)
-        let y = o.dot(g.line())
-        let w = girth_at(outline, y)
-        if w < 0.0 {
-            // A tip off the end of the vessel counts as far, the further the more.
-            if s.1 == 2 { tip = be.core.min(tip, 0.05 + be.core.max(y - outline[0].1, outline[outline.len() - 1].1 - y)) }
-            continue
-        }
-        let r = o.sub(g.line().scale(y)).length()
-        deep = be.core.max(deep, w - r)
-        if s.1 == 2 { tip = be.core.min(tip, r - w) }
+/// The vessel as a distance field in the hand's rest frame, standing with its middle at `centre` and its axis along `line`: one cone for each stretch of its outline.
+pub fn Held.field(h: Held, centre: be.core.Vec3, line: be.core.Vec3) -> Field {
+    let o = h.outline()
+    let prims: Vec<Prim> = []
+    for i in 0..o.len() - 1 {
+        if o[i].1 - o[i + 1].1 < 1.0e-4 { continue }
+        prims.push(cone(centre.add(line.scale(o[i].1)), centre.add(line.scale(o[i + 1].1)), o[i].0, o[i + 1].0))
     }
-    (deep, tip)
+    Field { prims, evals: 0, open: false }
 }
 
-/// The grip with its fingers closed on a vessel `h`: each finger closes joint by joint from open, the first first, until its skin (the
-/// person's own: each hand vertex goes with the finger segment nearest it) touches the vessel's outline, and stops there; the next joint
-/// closes the same way. A vessel too wide for the fingers to meet leaves them spread on it, each as far as it reaches.
-pub fn Grip.wrapped(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, fist: be.anim.Pose) -> Grip {
-    let w = g.wrapping(m, shape, h, fist)
-    while w.step < WRAP_STEPS { w.on(m, shape) }
-    w.out
-}
-
-/// A hand half closed round a vessel: the whole takes some ten milliseconds, too long for one frame, so it can be done a step at a time.
-struct Wrapping {
-    g: Grip
-    out: Grip
-    vessel: u64
-    joints: Vec<u64> = []
-    all: Vec<be.core.Vec3> = []
-    centre: be.core.Vec3 = be.core.Vec3.ZERO
-    outline: Vec<(f32, f32)> = []
-    skin: Vec<Vec<(u64, u64)>> = []
-    local: be.core.Vec3 = be.core.Vec3.ZERO
-    best_tip: f32 = 99.0
-    spread: be.core.Vec3 = be.core.Vec3.ZERO
-    best: Vec<f32> = [0.0, 0.0, 0.0]
-    step: u64 = 0
-}
-
-/// The thumb's nine swings, its closing, and the four fingers.
-const WRAP_STEPS: u64 = 14
-
-fn Grip.wrapping(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, fist: be.anim.Pose) -> Wrapping {
+/// The grip with its fingers closed on a vessel `h`: where the palm stands against it (from the person's own skin), then the fingers by `Fingers.solve`, which closes
+/// each joint until its skin touches the vessel's outline. A vessel too wide for the fingers to meet leaves them spread on it, each as far as it reaches. `fi` is the
+/// person's hand's chains, made once with `Fingers.of`.
+pub fn Grip.wrapped_with(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, fi: Fingers) -> Grip {
     let out = g
     out.wrap = NO_WRAP
     out.wrapped = 0
-    if !h.round() { return Wrapping { g, out, vessel: 0, step: WRAP_STEPS } }
+    if !h.round() { return out }
     let joints = finger_joints(m, g.left)
-    if joints.len() != 15 { return Wrapping { g, out, vessel: 0, step: WRAP_STEPS } }
-    let group = m.group(if g.left { "left_hand" } else { "right_hand" }) ?? return Wrapping { g, out, vessel: 0, step: WRAP_STEPS }
-    let all = fist.rotations()
+    if joints.len() != 15 { return out }
+    let group = m.group(if g.left { "left_hand" } else { "right_hand" }) ?? return out
     let palm = shape.joints[g.hand].add(g.off)
     // The axis stands as near the palm as it can without any palm skin (not the thumb's mound or the fingers) in it: the vessel is round,
     // so skin off to the side of the palm's middle can be higher than the middle.
@@ -218,84 +168,24 @@ fn Grip.wrapping(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, fis
         let f = o.dot(g.front)
         if o.dot(g.across) < 0.0 && be.core.abs(f) < 0.045 { ext = be.core.max(ext, -o.dot(g.line())) }
         let fa = o.dot(g.side()) - out.ahead
-        if o.dot(g.across) > 0.012 || o.dot(g.across) < -0.04 || f < -0.045 || f > 0.03 || be.core.abs(fa) >= r { continue }
-        stood = be.core.max(stood, o.dot(g.face) + std.f32.sqrt(r * r - fa * fa))
+        if (o.dot(g.across) > 0.012 && fi.thumb_moves[i]) || o.dot(g.across) > 0.05 || o.dot(g.across) < -0.04 || f < -0.045 || f > 0.03 || be.core.abs(fa) >= r { continue }
+        // The mound beside the palm (a little of it may be in the vessel: skin gives there) counts a little less.
+        stood = be.core.max(stood, o.dot(g.face) + std.f32.sqrt(r * r - fa * fa) - (if o.dot(g.across) > 0.012 { 0.0025 } else { 0.0 }))
     }
-    out.stood = stood - 0.001
-    out.slid = be.core.max(0.0, ext - h.base() + 0.004)
+    // A big round thing sinks into the pad of the palm a little (the pad gives, the more the bigger it is); the hand rides 4.5 mm higher than its bare skin says.
+    out.stood = stood - 0.001 - be.core.max(0.0, 0.1 * (r - 0.034))
+    out.slid = be.core.max(0.0, ext - h.base() + 0.0085)
     out.wrapped = h.vessel.index() + 1
-    let centre = palm.add(h.hold(out))
-    let outline = h.outline()
-    // Which finger segment each hand vertex goes with: the nearest of the fifteen, no further than 2.2 cm from it and not behind its start.
-    let skin: Vec<Vec<(u64, u64)>> = [[], [], [], [], []]
-    for i in 0..shape.vertices.len() {
-        if !m.in_group(i, group) { continue }
-        let v = shape.vertices[i]
-        if v.sub(shape.joints[g.hand]).length() > 0.23 { continue }
-        let best: f32 = 0.022
-        let at: u64 = 99
-        for p in 0..15u64 {
-            let a = shape.joints[joints[p]]
-            let b = if p % 3 < 2 { shape.joints[joints[p + 1]] } else { a.add(a.sub(shape.joints[joints[p - 1]]).scale(0.9)) }
-            let ab = b.sub(a)
-            let t = v.sub(a).dot(ab) / std.f32.max(ab.dot(ab), 1.0e-9)
-            if t < 0.0 { continue }
-            let d = v.sub(a).sub(ab.scale(be.core.min(t, 1.0))).length()
-            if d < best { best = d; at = p }
-        }
-        if at < 15 { skin[at / 3].push((i, at % 3)) }
-    }
-    // The thumb first swings away from the fingers' side, about the palm's normal, just far enough to clear the vessel.
-    let swing = be.ik.unit(g.face, be.core.Vec3.ZERO)
-    if g.face.cross(g.across).dot(g.front) > 0.0 { swing = swing.scale(-1.0) }
-    let local = in_joint_frame(m, shape, joints[0], swing)
-    Wrapping { g, out, vessel: h.vessel.index() + 1, joints, all, centre, outline, skin, local }
+    let field = h.field(palm.add(h.hold(out)), g.line())
+    let solved = fi.solve(mut field, GraspKind.Power)
+    let with = out.with_contact(fi, solved)
+    with
 }
 
-fn Wrapping.on(mut w: Wrapping, m: be.human.Model, shape: be.human.Shape) {
-    let shares: Vec<f32> = [0.0, 0.0, 0.0]
-    if w.step < 9 {
-        // The thumb has no one way to close: try its swing and each joint's bend over a coarse grid, keep the one whose tip comes
-        // nearest the surface without any skin in it, then close each joint on from there until it touches.
-        let sp = w.local.scale(0.3 * w.step.to_f32())
-        for a in 0..3u64 { for b in 0..4u64 { for c in 0..3u64 {
-            shares[0] = 0.4 * a.to_f32()
-            shares[1] = 0.4 * b.to_f32()
-            shares[2] = 0.5 * c.to_f32()
-            let (pen, tip) = finger_depth(m, shape, w.g, w.joints, w.all, 0, shares, sp, 0, w.skin[0], w.centre, w.outline)
-            let score = if pen <= SHORT_OF { tip } else { 10.0 + pen }
-            if score < w.best_tip { w.best_tip = score; w.spread = sp; for q in 0..3u64 { w.best[q] = shares[q] } }
-        } } }
-    } else if w.step == 9 {
-        for q in 0..3u64 { shares[q] = w.best[q] }
-        for q in [2u64, 1, 0] {
-            let lo = shares[q]
-            let hi = MOST_CLOSED
-            for _ in 0..10 {
-                let mid = 0.5 * (lo + hi)
-                shares[q] = mid
-                if finger_depth(m, shape, w.g, w.joints, w.all, 0, shares, w.spread, 0, w.skin[0], w.centre, w.outline).0 > SHORT_OF { hi = mid } else { lo = mid }
-            }
-            shares[q] = lo
-        }
-        w.out.thumb = w.spread
-        for q in 0..3u64 { w.out.wrap[q] = shares[q] }
-    } else {
-        let finger = w.step - 9
-        for q in 0..3u64 {
-            shares[q] = MOST_CLOSED
-            if finger_depth(m, shape, w.g, w.joints, w.all, finger, shares, w.spread, q, w.skin[finger], w.centre, w.outline).0 > SHORT_OF {
-                let lo: f32 = 0.0
-                let hi = MOST_CLOSED
-                for _ in 0..12 {
-                    let mid = 0.5 * (lo + hi)
-                    shares[q] = mid
-                    if finger_depth(m, shape, w.g, w.joints, w.all, finger, shares, w.spread, q, w.skin[finger], w.centre, w.outline).0 > SHORT_OF { hi = mid } else { lo = mid }
-                }
-                shares[q] = lo
-            }
-            w.out.wrap[finger * 3 + q] = shares[q]
-        }
+/// The same, making the hand's chains on the way (some milliseconds: keep `Fingers` and use `wrapped_with` when it is done often).
+pub fn Grip.wrapped(g: Grip, m: be.human.Model, shape: be.human.Shape, h: Held, fist: be.anim.Pose) -> Grip {
+    match Fingers.of(m, shape, g, fist) {
+        .Some(fi) => g.wrapped_with(m, shape, h, fi)
+        .None => { let out = g; out.wrap = NO_WRAP; out.wrapped = 0; out }
     }
-    w.step += 1
 }

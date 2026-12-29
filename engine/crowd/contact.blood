@@ -1,0 +1,463 @@
+/// A hand takes an object by its shape: any object is a distance field made of a few primitives, a grasp type is chosen from its size and shape, and each finger
+/// is a chain of three capsules that closes on the field with a few secant steps, not by testing all of the skin. What an artist adds (a handle, a rung, a rail)
+/// gets a grip from its shape alone; authored grip points can be given to override where the palm goes.
+///
+/// Sources (formulas and published numbers only; no code taken):
+/// - Distance functions of the primitives: the standard ones, as collected by Inigo Quilez, "distance functions", iquilezles.org (formulas).
+/// - Grasp types: Feix, Romero, Schmiedmayer, Dollar, Kragic, "The GRASP Taxonomy of Human Grasp Types", IEEE Trans. Human-Machine Systems 46(1), 2016. Of its 33
+///   types the ones here: power (medium wrap), precision (pinch), hook (non-prehensile, the fingers only), lateral (key pinch), and palm rest (a platform).
+/// - The last joint of a finger follows the one before it, about two thirds as far: Lee and Kroemer 1991 / Kamper, Cruz, Rymer 2003 (DIP flexion is about 2/3 of PIP).
+/// - Aperture: the hand opens widest at about 60 to 75 % of the way to the object, then closes on it: Jeannerod 1984, "The timing of natural prehension
+///   movements", J. Motor Behavior 16; Wing and Fraser 1983.
+/// - Grip force and slip: a held object slips when friction times the squeeze is under its weight: Johansson and Westling 1984, Exp. Brain Research 56;
+///   dry skin on glass or metal has a coefficient of friction of 0.5 to 1.0 in those studies; people hold with a margin of 30 to 100 % over the slip force.
+///
+/// Levels (cost measured by `contact_tests`, counted in field evaluations; time on beasty, release, printed there, is about 15 microseconds a solve):
+///   level  where      what it does                                        cost                              what is seen
+///   0      under 4 m   `Fingers.solve` once at the grasp (about 370        the solve; then `warm`: 5         fingertips on the object, no skin more than 2 mm in
+///                      evaluations), then `warm` while it is held          evaluations a frame (one a tip)
+///   1      4 to 12 m   the solved shares kept in the cycle's bake          nothing a frame                   the hand closed round it, to a few mm
+///   2      over 12 m   the clip's own fist                                 nothing                           a hand a few pixels across
+/// Not yet hooked into `Grip.wrapped`'s callers (doings.blood, grasp.blood, frame.blood are another's): `Grip.with_contact` gives the same fields.
+namespace be.crowd
+
+// ---- The field ----
+
+/// One primitive of an object, in the world of the hand at rest. `kind`: 0 sphere (at `a`, radius `r`), 1 capsule (a to b, radius `r`), 2 rounded box (middle `a`,
+/// half sizes `h` before rounding, rounding `r`; its axes are the world's), 3 cylinder or cone (a to b, radius `r` at a and `r2` at b, flat ends),
+/// 4 torus (middle `a`, axis `b` a unit vector, ring radius `r`, tube radius `r2`).
+@derive(Copy)
+pub struct Prim { pub kind: u64, pub a: be.core.Vec3, pub b: be.core.Vec3, pub r: f32, pub r2: f32, pub h: be.core.Vec3 }
+
+/// An object: the union of its primitives. `evals` counts distance evaluations, for tests to count work by. `open` says the object can be hooked: a handle or rung
+/// with space round it.
+pub struct Field { pub prims: Vec<Prim>, pub evals: u64 = 0, pub open: bool = false }
+
+pub fn sphere(at: be.core.Vec3, r: f32) -> Prim { Prim { kind: 0, a: at, b: at, r, r2: 0.0, h: be.core.Vec3.ZERO } }
+pub fn capsule(a: be.core.Vec3, b: be.core.Vec3, r: f32) -> Prim { Prim { kind: 1, a, b, r, r2: 0.0, h: be.core.Vec3.ZERO } }
+pub fn rounded_box(at: be.core.Vec3, half: be.core.Vec3, round: f32) -> Prim { Prim { kind: 2, a: at, b: at, r: round, r2: 0.0, h: half.sub(be.core.Vec3.splat(round)) } }
+pub fn cone(a: be.core.Vec3, b: be.core.Vec3, ra: f32, rb: f32) -> Prim { Prim { kind: 3, a, b, r: ra, r2: rb, h: be.core.Vec3.ZERO } }
+pub fn torus(at: be.core.Vec3, axis: be.core.Vec3, ring: f32, tube: f32) -> Prim { Prim { kind: 4, a: at, b: axis, r: ring, r2: tube, h: be.core.Vec3.ZERO } }
+
+priv fn prim_dist(q: Prim, p: be.core.Vec3) -> f32 {
+    match q.kind {
+        0 => p.sub(q.a).length() - q.r
+        1 => {
+            let ab = q.b.sub(q.a)
+            let t = be.core.clamp(p.sub(q.a).dot(ab) / std.f32.max(ab.dot(ab), 1.0e-9), 0.0, 1.0)
+            p.sub(q.a.add(ab.scale(t))).length() - q.r
+        }
+        2 => {
+            let d = p.sub(q.a).abs().sub(q.h)
+            let out = be.core.Vec3.new(std.f32.max(d.x, 0.0), std.f32.max(d.y, 0.0), std.f32.max(d.z, 0.0)).length()
+            out + std.f32.min(std.f32.max(d.x, std.f32.max(d.y, d.z)), 0.0) - q.r
+        }
+        3 => {
+            let ab = q.b.sub(q.a)
+            let len = std.f32.max(ab.length(), 1.0e-6)
+            let u = ab.scale(1.0 / len)
+            let rel = p.sub(q.a)
+            let t = rel.dot(u)
+            let radial = rel.sub(u.scale(t)).length()
+            let rr = q.r + (q.r2 - q.r) * be.core.clamp(t / len, 0.0, 1.0)
+            let dr = radial - rr
+            let da = be.core.abs(t - 0.5 * len) - 0.5 * len
+            std.f32.sqrt(std.f32.max(dr, 0.0) * std.f32.max(dr, 0.0) + std.f32.max(da, 0.0) * std.f32.max(da, 0.0)) + std.f32.min(std.f32.max(dr, da), 0.0)
+        }
+        _ => {
+            let rel = p.sub(q.a)
+            let y = rel.dot(q.b)
+            let ring = rel.sub(q.b.scale(y)).length() - q.r
+            std.f32.sqrt(ring * ring + y * y) - q.r2
+        }
+    }
+}
+
+/// How far a point is from the object, negative inside it.
+pub fn Field.dist(mut f: Field, p: be.core.Vec3) -> f32 {
+    f.evals += 1
+    let best: f32 = 9.0
+    for i in 0..f.prims.len() { best = std.f32.min(best, prim_dist(f.prims[i], p)) }
+    best
+}
+
+/// The thinnest the object is anywhere, in metres across (what the fingers have to span), and the longest it goes.
+pub fn Field.width(f: Field) -> f32 {
+    let w: f32 = 9.0
+    for q in f.prims {
+        let x = match q.kind {
+            0 => 2.0 * q.r
+            1 => 2.0 * q.r
+            2 => 2.0 * (std.f32.min(q.h.x, std.f32.min(q.h.y, q.h.z)) + q.r)
+            3 => 2.0 * std.f32.min(q.r, if q.r2 > 0.0 { q.r2 } else { q.r })
+            _ => 2.0 * q.r2
+        }
+        w = std.f32.min(w, x)
+    }
+    w
+}
+
+// ---- Which grasp ----
+
+/// The grasp types used (Feix et al. 2016): power wrap, precision pinch, hook, lateral (key) pinch, palm rest.
+@derive(Copy, Eq)
+pub enum GraspKind { Power, Pinch, Hook, Lateral, Rest }
+
+/// The grasp a hand takes on an object, from its size and shape: under 2 cm across it is pinched; a thin plate by its edge is held laterally; space round it (a
+/// handle, a rung, a rail) is hooked or wrapped; over 16 cm across (a table top, a big flat thing) is only rested on; the rest wrapped. `plate` is whether
+/// the object is a flat plate (one half size under 1.2 cm).
+pub fn choose_grasp(f: Field, plate: bool) -> GraspKind {
+    let w = f.width()
+    if plate { return if w < 0.02 { GraspKind.Lateral } else { GraspKind.Rest } }
+    if w < 0.02 { return GraspKind.Pinch }
+    if w > 0.16 { return GraspKind.Rest }
+    // A handle or rung much thicker than the fingers are long is hooked rather than wrapped.
+    if f.open && w > 0.045 { return GraspKind.Hook }
+    GraspKind.Power
+}
+
+/// Which of the five fingers (thumb first) close for a grasp, and how far the others rest closed, as a share of the clips' fist.
+pub fn GraspKind.engaged(k: GraspKind) -> [bool; 5] {
+    match k {
+        .Power => [true, true, true, true, true]
+        .Pinch => [true, true, false, false, false]
+        .Lateral => [true, true, false, false, false]
+        .Hook => [false, true, true, true, true]
+        .Rest => [false, false, false, false, false]
+    }
+}
+pub fn GraspKind.resting(k: GraspKind) -> f32 { match k { .Pinch => 0.35, .Lateral => 0.8, .Hook => 0.0, .Rest => 0.0, .Power => 0.0 } }
+
+// ---- Hands as chains ----
+
+/// One finger as a chain of three capsules, at rest, in the world of the shape: its four points (joints and the tip), the world axis each of its three joints closes
+/// about and how far it turns at a full share (the clips' fist), and its skin's radius round each segment.
+pub struct Chain { pub p: [be.core.Vec3; 5], pub axis: [be.core.Vec3; 3], pub turn: [f32; 3], pub r: [f32; 3], pub joint: [u64; 3], pub extra: Vec<(u64, be.core.Vec3)> }
+
+/// The hand's five chains, thumb first, and what the thumb swings about.
+pub struct Fingers { pub chains: Vec<Chain>, pub thumb_moves: Vec<bool>, pub swing: be.core.Vec3, pub local: be.core.Vec3 }
+
+priv fn quat_turn(q: be.anim.Quat, v: be.core.Vec3) -> be.core.Vec3 { be.ik.rotate(q, v) }
+
+/// A hand's chains from its model, shape, grip frame and the fist the clips close it to.
+pub fn Fingers.of(m: be.human.Model, shape: be.human.Shape, g: Grip, fist: be.anim.Pose) -> Option<Fingers> {
+    let joints = finger_joints(m, g.left)
+    if joints.len() != 15 { return .None }
+    let side = if g.left { "left" } else { "right" }
+    let group = m.group("${side}_hand") ?? return .None
+    let all = fist.rotations()
+    let chains: Vec<Chain> = []
+    // Which finger segment each skin vertex of the hand is nearest, for the capsules' radii.
+    let sums: Vec<f32> = Vec.filled(15, 0.0)
+    let counts: Vec<f32> = Vec.filled(15, 0.0)
+    let tops: Vec<f32> = Vec.filled(15, 0.0)
+    let far: Vec<(f32, be.core.Vec3, u64)> = []
+    for i in 0..shape.vertices.len() {
+        if !m.in_group(i, group) { continue }
+        let v = shape.vertices[i]
+        if v.sub(shape.joints[g.hand]).length() > 0.23 { continue }
+        let best: f32 = 0.022
+        let at: u64 = 99
+        for p in 0..15u64 {
+            let a = shape.joints[joints[p]]
+            let b = if p % 3 < 2 { shape.joints[joints[p + 1]] } else { a.add(a.sub(shape.joints[joints[p - 1]]).scale(0.9)) }
+            let ab = b.sub(a)
+            let t = v.sub(a).dot(ab) / std.f32.max(ab.dot(ab), 1.0e-9)
+            if t < 0.0 { continue }
+            let d = v.sub(a).sub(ab.scale(be.core.min(t, 1.0))).length()
+            if d < best { best = d; at = p }
+        }
+        if at < 15 { sums[at] += best; counts[at] += 1.0; tops[at] = std.f32.max(tops[at], best) }
+    }
+    // Which thumb segment each skin vertex goes with, by what moves it: turning the root moves segments 0 to 2, the next joint 1 and 2, the last only 2.
+    let moved: Vec<Vec<be.core.Vec3>> = []
+    for j in 0..3u64 {
+        let turns: Vec<be.core.Vec3> = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+        turns[joints[j]] = all[joints[j]].scale(0.5)
+        moved.push(m.pose(shape, turns, be.core.Vec3.ZERO))
+    }
+    for i in 0..shape.vertices.len() {
+        if !m.in_group(i, group) { continue }
+        let v = shape.vertices[i]
+        if v.sub(shape.joints[joints[0]]).length() > 0.09 { continue }
+        let m0 = moved[0][i].sub(v).length() > 0.001
+        let m1 = moved[1][i].sub(v).length() > 0.001
+        let m2 = moved[2][i].sub(v).length() > 0.001
+        let seg: u64 = if m2 { 2 } else if m1 { 1 } else if m0 { 0 } else { 99 }
+        if seg == 99 { continue }
+        let a0 = shape.joints[joints[seg]]
+        let ab = (if seg < 2 { shape.joints[joints[seg + 1]] } else { a0.add(a0.sub(shape.joints[joints[1]]).scale(0.9)) }).sub(a0)
+        let t = be.core.clamp(v.sub(a0).dot(ab) / std.f32.max(ab.dot(ab), 1.0e-9), 0.0, 1.0)
+        far.push((v.sub(a0.add(ab.scale(t))).length(), v, seg))
+    }
+    // The thumb's skin bulges out of its capsules (the mound at its root above all): its three outermost skin points on each segment, spread apart, are tested too.
+    let outliers: Vec<(u64, be.core.Vec3)> = []
+    for seg in 0..3u64 {
+        let got: Vec<be.core.Vec3> = []
+        for _ in 0..2u64 {
+            let top: f32 = 0.0
+            let at: u64 = 999
+            for i in 0..far.len() {
+                if far[i].2 != seg { continue }
+                let near = false
+                for o in got { if o.sub(far[i].1).length() < 0.012 { near = true } }
+                if !near && far[i].0 > top { top = far[i].0; at = i }
+            }
+            if at < 999 { got.push(far[at].1); outliers.push((seg, far[at].1)) }
+        }
+    }
+    for f in 0..5u64 {
+        let p: [be.core.Vec3; 5] = [be.core.Vec3.ZERO; 5]
+        let axis: [be.core.Vec3; 3] = [be.core.Vec3.ZERO; 3]
+        let turn: [f32; 3] = [0.0; 3]
+        let r: [f32; 3] = [0.01; 3]
+        let jj: [u64; 3] = [0; 3]
+        for q in 0..3u64 {
+            let j = joints[f * 3 + q]
+            jj[q] = j
+            p[q] = shape.joints[j]
+            let rot = all[j]
+            turn[q] = rot.length()
+            let turns: Vec<be.core.Vec3> = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+            turns[j] = rot
+            let t = m.bones(shape, turns, be.core.Vec3.ZERO)[j].turn
+            axis[q] = be.ik.unit(be.core.Vec3.new(t.z.y - t.y.z, t.x.z - t.z.x, t.y.x - t.x.y), g.across)
+            if counts[f * 3 + q] > 5.0 { let mean = sums[f * 3 + q] / counts[f * 3 + q]; r[q] = mean + 0.6 * (tops[f * 3 + q] - mean) }
+        }
+        let end = m.joint("${side}_hand_${["thumb", "index", "middle", "ring", "pinky"][f]}_4")
+        p[3] = match end { .Some(e) => shape.joints[e], .None => p[2].add(p[2].sub(p[1]).scale(0.8)) }
+        p[4] = p[3].add(p[3].sub(p[2]).scale(0.35))
+        chains.push(Chain { p, axis, turn, r, joint: jj, extra: if f == 0 { outliers.clone() } else { [] } })
+    }
+    let swing = be.ik.unit(g.face, be.core.Vec3.ZERO)
+    if g.face.cross(g.across).dot(g.front) > 0.0 { swing = swing.scale(-1.0) }
+    let thumb_moves: Vec<bool> = []
+    for i in 0..shape.vertices.len() { thumb_moves.push(moved[0][i].sub(shape.vertices[i]).length() > 0.008) }
+    .Some(Fingers { chains, thumb_moves, swing, local: in_joint_frame(m, shape, joints[0], swing) })
+}
+
+/// A finger's four segments' turns, when its joints are closed by shares `s0`, `s1` of the fist's turn and the last joint by two thirds of the middle's plus `s2` more,
+/// after the thumb's root has swung by `psi` about `swing` (0 for the fingers).
+pub fn Chain.turns(c: Chain, s0: f32, s1: f32, s2: f32, swing: be.core.Vec3, psi: f32) -> [be.anim.Quat; 3] {
+    let r0 = if psi != 0.0 { be.ik.about(swing, psi) } else { be.anim.Quat.IDENTITY }
+    let a0 = be.ik.rotate(r0, c.axis[0])
+    let r1 = be.ik.mul(be.ik.about(a0, s0 * c.turn[0]), r0)
+    let a1 = be.ik.rotate(r1, c.axis[1])
+    let r2 = be.ik.mul(be.ik.about(a1, s1 * c.turn[1]), r1)
+    let a2 = be.ik.rotate(r2, c.axis[2])
+    let r3 = be.ik.mul(be.ik.about(a2, (0.667 * s1 + s2) * c.turn[2]), r2)
+    [r1, r2, r3]
+}
+
+/// The segments' ends: where the joints and the tip are.
+pub fn Chain.pose(c: Chain, s0: f32, s1: f32, s2: f32, swing: be.core.Vec3, psi: f32) -> [be.core.Vec3; 5] {
+    let r = c.turns(s0, s1, s2, swing, psi)
+    let out: [be.core.Vec3; 5] = [c.p[0]; 5]
+    out[1] = c.p[0].add(be.ik.rotate(r[0], c.p[1].sub(c.p[0])))
+    out[2] = out[1].add(be.ik.rotate(r[1], c.p[2].sub(c.p[1])))
+    out[3] = out[2].add(be.ik.rotate(r[2], c.p[3].sub(c.p[2])))
+    out[4] = out[3].add(be.ik.rotate(r[2], c.p[4].sub(c.p[3])))
+    out
+}
+
+/// How far the nearest skin of a finger, from segment `from` on, is from the object: negative if it is in it.
+priv fn Chain.gap(c: Chain, mut f: Field, pts: [be.core.Vec3; 5], from: u64) -> f32 {
+    let best: f32 = 9.0
+    for q in from..3u64 {
+        let mid = pts[q].add(pts[q + 1]).scale(0.5)
+        best = std.f32.min(best, f.dist(mid) - c.r[q])
+        best = std.f32.min(best, f.dist(pts[q + 1]) - c.r[q])
+    }
+    best = std.f32.min(best, f.dist(pts[4]) - c.r[2])
+    best
+}
+
+/// The most a joint closes, as a share of the fist.
+priv const CLOSED: f32 = 1.3
+
+/// The share of joint `which` (0 first, 1 middle, 2 last beyond its coupling) at which the finger's skin from segment `from` on touches the object, the other shares as
+/// given: the Illinois form of the secant method on the gap, which falls as the finger closes; at most 6 gaps.
+priv fn Chain.close_one(c: Chain, mut f: Field, s0: f32, s1: f32, which: u64, from: u64, swing: be.core.Vec3, psi: f32) -> f32 {
+    let lo: f32 = 0.0
+    let hi = if which == 2 { 0.9 } else { CLOSED }
+    let flo = c.gap_at(mut f, s0, s1, lo, which, from, swing, psi)
+    if flo <= AIM { return lo }
+    let fhi = c.gap_at(mut f, s0, s1, hi, which, from, swing, psi)
+    if fhi > AIM { return hi }
+    let side: i64 = 0
+    for _ in 0..4u64 {
+        let x = (lo * (fhi - AIM) - hi * (flo - AIM)) / (fhi - flo)
+        let fx = c.gap_at(mut f, s0, s1, x, which, from, swing, psi)
+        if be.core.abs(fx - AIM) < 0.0008 { return x }
+        if fx > AIM {
+            lo = x; flo = fx
+            if side == 1 { fhi = AIM + 0.5 * (fhi - AIM) }
+            side = 1
+        } else {
+            hi = x; fhi = fx
+            if side == -1 { flo = AIM + 0.5 * (flo - AIM) }
+            side = -1
+        }
+    }
+    lo
+}
+
+priv fn Chain.gap_at(c: Chain, mut f: Field, s0: f32, s1: f32, x: f32, which: u64, from: u64, swing: be.core.Vec3, psi: f32) -> f32 {
+    let pts = if which == 0 { c.pose(x, 0.0, 0.0, swing, psi) } else if which == 1 { c.pose(s0, x, 0.0, swing, psi) } else { c.pose(s0, s1, x, swing, psi) }
+    let best = c.gap(mut f, pts, from)
+    if c.extra.is_empty() { return best }
+    let r = c.turns(if which == 0 { x } else { s0 }, if which == 1 { x } else if which == 2 { s1 } else { 0.0 }, if which == 2 { x } else { 0.0 }, swing, psi)
+    let low = best
+    for e in c.extra {
+        if e.0 < from { continue }
+        low = std.f32.min(low, f.dist(pts[e.0].add(be.ik.rotate(r[e.0], e.1.sub(c.p[e.0])))))
+    }
+    low
+}
+
+/// The skin comes this near before a finger stops, in metres: a hair short of touching: the capsules are a little smaller than the skin at a fingertip.
+priv const AIM: f32 = 0.0
+
+/// What a solve gives: for each finger the closing of its first joint and of its middle joint (the last follows the middle), and the thumb's swing.
+pub struct Solved { pub shares: [f32; 15], pub swing: f32, pub kind: GraspKind, pub evals: u64, pub tip: [f32; 5] }
+
+/// Closes the hand's fingers on the object by the grasp `kind`: the engaged fingers close, the first joint, then the middle and last together; the thumb first swings
+/// to oppose them (a direct angle: the thumb's tip towards the point of the object nearest the fingertips' middle), then closes the same way. Others stay as the
+/// kind says. About 300 field evaluations.
+pub fn Fingers.solve(fi: Fingers, mut f: Field, kind: GraspKind) -> Solved {
+    let start = f.evals
+    let out = Solved { shares: [0.0; 15], swing: 0.0, kind, evals: 0, tip: [9.0; 5] }
+    let on = kind.engaged()
+    // Fingers first: the thumb opposes where they end.
+    let tips = be.core.Vec3.ZERO
+    let n: f32 = 0.0
+    for k in 1..5u64 {
+        let c = fi.chains[k]
+        if !on[k] { out.shares[k * 3] = kind.resting(); out.shares[k * 3 + 1] = kind.resting(); continue }
+        let s0 = c.close_one(mut f, 0.0, 0.0, 0, 0, be.core.Vec3.ZERO, 0.0)
+        let s1 = c.close_one(mut f, s0, 0.0, 1, 1, be.core.Vec3.ZERO, 0.0)
+        let s2 = c.close_one(mut f, s0, s1, 2, 2, be.core.Vec3.ZERO, 0.0)
+        out.shares[k * 3] = s0
+        out.shares[k * 3 + 1] = s1
+        out.shares[k * 3 + 2] = s2
+        tips = tips.add(c.pose(s0, s1, s2, be.core.Vec3.ZERO, 0.0)[4])
+        n += 1.0
+    }
+    if on[0] {
+        let c = fi.chains[0]
+        // The thumb's swing, a direct solve: the least angle about the palm's normal that takes it clear of the object by 1.5 mm (its mound is not all in its capsules) with the joints open (the same secant step
+        // on the swing as on the joints), and at least the angle towards the middle of the fingers' tips, so that it comes round the other side.
+        let psi: f32 = 0.0
+        let g0 = c.gap_at(mut f, 0.0, 0.0, 0.0, 0, 0, fi.swing, 0.0)
+        if g0 < 0.0015 {
+            let lo: f32 = 0.0
+            let hi: f32 = 2.2
+            let glo = g0
+            let ghi = c.gap_at(mut f, 0.0, 0.0, 0.0, 0, 0, fi.swing, hi)
+            for _ in 0..6u64 {
+                if ghi <= 0.0015 { break }
+                let x = lo + (hi - lo) * (0.0015 - glo) / std.f32.max(ghi - glo, 1.0e-5)
+                let gx = c.gap_at(mut f, 0.0, 0.0, 0.0, 0, 0, fi.swing, x)
+                if gx < 0.0015 { lo = x; glo = gx } else { hi = x; ghi = gx }
+            }
+            psi = hi
+        }
+        out.swing = psi
+        let s0 = c.close_one(mut f, 0.0, 0.0, 0, 0, fi.swing, psi)
+        let s1 = c.close_one(mut f, s0, 0.0, 1, 1, fi.swing, psi)
+        let s2 = c.close_one(mut f, s0, s1, 2, 2, fi.swing, psi)
+        out.shares[0] = s0
+        out.shares[1] = s1
+        out.shares[2] = s2
+    }
+    for k in 0..5u64 {
+        if on[k] { out.tip[k] = fi.chains[k].tip_gap(mut f, out.shares[k * 3], out.shares[k * 3 + 1], out.shares[k * 3 + 2], if k == 0 { fi.swing } else { be.core.Vec3.ZERO }, if k == 0 { out.swing } else { 0.0 }) }
+    }
+    out.evals = f.evals - start
+    out
+}
+
+/// How far a finger's tip skin is from the object, at these shares: one field evaluation.
+pub fn Chain.tip_gap(c: Chain, mut f: Field, s0: f32, s1: f32, s2: f32, swing: be.core.Vec3, psi: f32) -> f32 {
+    f.dist(c.pose(s0, s1, s2, swing, psi)[4]) - c.r[2]
+}
+
+/// Keeps a solve warm while the hand holds: one field evaluation for each engaged finger, at its tip. A tip that has moved off by over 2 mm from where it was
+/// solved (the object moved in the hand, or was swapped) has its finger solved again from open. While the object is fixed in the hand frame nothing moves and
+/// this costs those five evaluations and no more. Returns how many fingers were solved again.
+pub fn Fingers.warm(fi: Fingers, mut f: Field, mut s: Solved) -> u64 {
+    let on = s.kind.engaged()
+    let again: u64 = 0
+    for k in 0..5u64 {
+        if !on[k] { continue }
+        let c = fi.chains[k]
+        let sw = if k == 0 { fi.swing } else { be.core.Vec3.ZERO }
+        let psi = if k == 0 { s.swing } else { 0.0 }
+        let d = c.tip_gap(mut f, s.shares[k * 3], s.shares[k * 3 + 1], s.shares[k * 3 + 2], sw, psi)
+        if be.core.abs(d - s.tip[k]) <= 0.002 { continue }
+        let a = c.close_one(mut f, 0.0, 0.0, 0, 0, sw, psi)
+        let b = c.close_one(mut f, a, 0.0, 1, 1, sw, psi)
+        let e = c.close_one(mut f, a, b, 2, 2, sw, psi)
+        s.shares[k * 3] = a
+        s.shares[k * 3 + 1] = b
+        s.shares[k * 3 + 2] = e
+        s.tip[k] = c.tip_gap(mut f, a, b, e, sw, psi)
+        again += 1
+    }
+    again
+}
+
+/// How far from the hand a hand's work is done: the level of detail by distance in metres. 0 the full solve and a warm check, within 4 m; 1 the solved shares
+/// baked into the cycle, to 12 m; 2 the clip's own fist, beyond.
+pub fn level(distance: f32) -> u64 { if distance < 4.0 { 0 } else if distance < 12.0 { 1 } else { 2 } }
+
+/// An object held: where its origin is in the hand's own frame, fixed from the moment the fingers close until the release, so that it never slides, and the grasp's
+/// margin against slipping (see `hold_margin`; physics lets go under 1).
+@derive(Copy)
+pub struct HeldAt { pub at: be.core.Vec3, pub margin: f32 }
+
+/// Where the held object is in the world, for a hand at `hand` turned by `q`.
+pub fn HeldAt.world(h: HeldAt, hand: be.core.Vec3, q: be.anim.Quat) -> be.core.Vec3 { hand.add(be.ik.rotate(q, h.at)) }
+
+/// What `Solved` gives as a grip's finger joints: three shares a finger (the last coupled to the middle by two thirds), and the thumb's swing as a turn in its own frame.
+pub fn Grip.with_contact(g: Grip, fi: Fingers, s: Solved) -> Grip {
+    let out = g
+    for k in 0..5u64 {
+        out.wrap[k * 3] = s.shares[k * 3]
+        out.wrap[k * 3 + 1] = s.shares[k * 3 + 1]
+        out.wrap[k * 3 + 2] = (0.667 * s.shares[k * 3 + 1] * fi.chains[k].turn[1] / std.f32.max(fi.chains[k].turn[2], 1.0e-4)) + s.shares[k * 3 + 2]
+    }
+    out.thumb = fi.local.scale(s.swing)
+    out
+}
+
+// ---- Time: reaching, closing, holding, letting go ----
+
+/// How far the fingers are closed, as a share of the final grip, while the hand reaches (`reach` 0 to 1 is how far along the way to the object), closes (`since` seconds
+/// after it arrived) and lets go (`until` seconds before the object is released, negative while not releasing). The hand is pre-shaped on the way: it opens to its widest
+/// at 70 % of the reach (Jeannerod 1984) and is back to 70 % of the final closure on arrival; then it closes over 0.2 s; and opens again in the 0.15 s before the release.
+pub fn closure(reach: f32, since: f32, until: f32) -> f32 {
+    if reach < 1.0 {
+        let u = be.core.clamp(reach, 0.0, 1.0)
+        let bell = if u <= 0.7 { be.core.sin(1.5707964 * u / 0.7) } else { be.core.cos(1.5707964 * (u - 0.7) / 0.3) }
+        return 0.7 * (1.0 - 0.5 * bell)
+    }
+    let c = 0.7 + 0.3 * be.core.smoothstep(0.0, 0.2, since)
+    if until >= 0.0 { return c * (0.3 + 0.7 * be.core.smoothstep(0.0, 0.15, until)) }
+    c
+}
+
+// ---- Holding ----
+
+/// How many times the squeeze exceeds what the object's weight needs to slip: friction times the squeeze of the engaged fingers over the weight. Under 1 it slips.
+/// A finger squeezes with about 6 N in a power or hook grip and 4 N in a pinch (Johansson and Westling: grip forces for light objects run 2 to 10 N a digit); the
+/// coefficient of friction `mu` is 0.5 to 1.0 for dry skin. Physics can drop the object when this is under 1.
+pub fn hold_margin(kind: GraspKind, mu: f32, weight_kg: f32) -> f32 {
+    let on = kind.engaged()
+    let n: f32 = 0.0
+    for k in 0..5u64 { if on[k] { n += 1.0 } }
+    let each: f32 = match kind { .Pinch => 4.0, .Lateral => 4.0, .Rest => 0.0, _ => 6.0 }
+    // A palm rest holds by the palm's own weight on a surface, not by squeeze: it needs none.
+    if kind == GraspKind.Rest { return 9.0 }
+    mu * each * n / std.f32.max(weight_kg * 9.81, 1.0e-4)
+}
