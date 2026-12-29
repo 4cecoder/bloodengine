@@ -1,0 +1,227 @@
+/// How somebody sits so that it fits: what the chair and table are (`Furniture`), what the skin of a seated body does against them
+/// (`SitMeasure`), and the fit worked out from that once for a person and a seat (`SitFit`, see `fit_sit`).
+namespace be.crowd
+
+/// The chair and table a person sits at, in the person's frame: the hip joint is at the origin, +z ahead, and heights are from the floor.
+@derive(Copy)
+pub struct Furniture {
+    /// The top of the seat.
+    pub seat: f32
+    /// How far ahead of the hips the table's near edge is, and the top's height. A counter (`table` 0) has no underside to bump.
+    pub edge: f32
+    pub top: f32
+    /// 0 a counter, 1 a square table on four posts with cleats under its top, 2 the same without cleats, 3 round on one post.
+    pub table: u64
+    /// Where the front of the chair's back is, behind the hips (a negative z), and the top of its armrests (0 for none).
+    pub back: f32
+    pub arm: f32
+}
+
+/// Thickness of a table's top, the cleats under it, and its half width.
+pub const TOP_THICK: f32 = 0.035
+pub const CLEAT_DEEP: f32 = 0.025
+pub const TABLE_HALF: f32 = 0.41
+/// The posts of a square table: how far from its middle they stand, and their half width.
+pub const POST_AT: f32 = 0.33
+pub const POST_HALF: f32 = 0.0225
+
+/// The kinds of seat there are: 0 a folding bar chair at a kiosk's wooden table, 1 a café chair at a round table, 2 a plastic armchair at
+/// a plastic table, 3 a stool at a counter.
+pub fn furniture(kind: u64, edge: f32) -> Furniture {
+    match kind {
+        0 => Furniture { seat: 0.444, edge, top: 0.735, table: 1, back: -0.16, arm: 0.0 }
+        1 => Furniture { seat: 0.46, edge, top: 0.735, table: 3, back: -0.16, arm: 0.0 }
+        2 => Furniture { seat: 0.44, edge, top: 0.735, table: 2, back: -0.16, arm: 0.645 }
+        _ => Furniture { seat: 0.78, edge, top: 1.07, table: 0, back: -9.0, arm: 0.0 }
+    }
+}
+
+/// The parts of the skin, told apart once for a person at rest by which bone each vertex is nearest: 1 trunk and pelvis, 2 thigh, 3 shin
+/// and foot, 4 upper arm, 5 forearm, 6 hand, 0 the rest (the head).
+pub fn skin_classes(m: be.human.Model, body: be.ik.Body, shape: be.human.Shape) -> Vec<u8> {
+    let rest = body.forward(be.anim.Pose.rest(body.joint_count()))
+    let a: Vec<be.core.Vec3> = []
+    let b: Vec<be.core.Vec3> = []
+    let k: Vec<u8> = []
+    a.push(rest.at[body.hips]); b.push(rest.at[body.neck]); k.push(1)
+    for side in [be.ik.Side.Left, be.ik.Side.Right] {
+        let leg = body.leg(side)
+        let arm = body.arm(side)
+        a.push(rest.at[leg.root]); b.push(rest.at[leg.mid]); k.push(2)
+        a.push(rest.at[leg.mid]); b.push(rest.at[leg.end]); k.push(3)
+        a.push(rest.at[leg.end]); b.push(rest.at[body.toe(side)]); k.push(3)
+        a.push(rest.at[arm.root]); b.push(rest.at[arm.mid]); k.push(4)
+        a.push(rest.at[arm.mid]); b.push(rest.at[arm.end]); k.push(5)
+    }
+    let hands = [m.group("left_hand") ?? 0, m.group("right_hand") ?? 0]
+    let out: Vec<u8> = []
+    for i in 0..shape.vertices.len() {
+        let v = shape.vertices[i]
+        let best: f32 = 9.0
+        let c: u8 = 0
+        for s in 0..a.len() { let d = seg_distance(v, a[s], b[s]); if d < best { best = d; c = k[s] } }
+        if m.in_group(i, hands[0]) || m.in_group(i, hands[1]) { c = 6 }
+        out.push(c)
+    }
+    out
+}
+
+/// How far a point is from a segment.
+pub fn seg_distance(p: be.core.Vec3, a: be.core.Vec3, b: be.core.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let t = be.core.clamp(p.sub(a).dot(ab) / std.f32.max(ab.dot(ab), 1.0e-6), 0.0, 1.0)
+    p.sub(a.add(ab.scale(t))).length()
+}
+
+/// What the skin of a seated person does against the furniture, in metres, `floor` being the lowest skin (the soles' level).
+@derive(Copy)
+pub struct SitMeasure {
+    /// How far the lowest skin over the seat is below its top (positive: pressed in; negative: floating).
+    pub press: f32
+    /// The deepest hand skin and forearm skin in the table's top, and the deepest leg skin in it or in a cleat.
+    pub hand_in: f32
+    pub fore_in: f32
+    pub leg_in: f32
+    /// The least room between leg skin and the underside of the top or a cleat (9 if no leg is under the table).
+    pub clear: f32
+    /// The deepest leg skin in a table post (a post is a box, or the round table's column).
+    pub post_in: f32
+    /// From the belly to the table's edge, and the deepest trunk skin behind the chair's back plane.
+    pub belly: f32
+    pub back_in: f32
+    /// The lowest hand skin and the lowest forearm skin over the table's top, above it (positive), where they lie over it.
+    pub palm_gap: f32
+    pub fore_gap: f32
+    /// The deepest forearm skin in an armrest, and the lowest forearm skin above it, where one lies on it.
+    pub arm_in: f32
+    pub arm_gap: f32
+}
+
+/// Whether the point (`x`, `z`) in the person's frame is over the table's top, and its underside there (the top's own, or a cleat's).
+pub fn Furniture.under(f: Furniture, x: f32, z: f32, floor: f32) -> Option<f32> {
+    if f.table == 0 { return .None }
+    let under = floor + f.top - TOP_THICK
+    let mid = f.edge + TABLE_HALF
+    let zz = z - mid
+    if f.table == 3 {
+        if x * x + zz * zz < TABLE_HALF * TABLE_HALF { return .Some(under) }
+        return .None
+    }
+    if be.core.abs(x) > TABLE_HALF || be.core.abs(zz) > TABLE_HALF { return .None }
+    if f.table == 1 && be.core.abs(be.core.abs(x) - 0.27) < 0.025 && be.core.abs(zz) < 0.35 { return .Some(under - CLEAT_DEEP) }
+    .Some(under)
+}
+
+/// Measures a posed body (`mesh` its skin from `Model.pose`) against the furniture. `classes` is from `skin_classes`, `hips` the hip joint.
+pub fn measure_sit(classes: [u8], mesh: [be.core.Vec3], hips: be.core.Vec3, f: Furniture, floor: f32) -> SitMeasure {
+    let seat = floor + f.seat
+    let top = floor + f.top
+    let low: f32 = 9.0
+    let hand_in: f32 = 0.0
+    let fore_in: f32 = 0.0
+    let leg_in: f32 = 0.0
+    let clear: f32 = 9.0
+    let post_in: f32 = 0.0
+    let front: f32 = -9.0
+    let back_in: f32 = 0.0
+    let palm_low: f32 = 9.0
+    let fore_low: f32 = 9.0
+    let arm_in: f32 = 0.0
+    let arm_low: f32 = 9.0
+    let mid = f.edge + TABLE_HALF
+    for i in 0..mesh.len() {
+        let c = classes[i]
+        if c == 0 { continue }
+        let p = mesh[i].sub(hips)
+        // Seat: the skin over the seat's footprint at about its height.
+        if (c == 1 || c == 2) && p.z > -0.22 && p.z < 0.25 && be.core.abs(p.x) < 0.25 && mesh[i].y > seat - 0.09 && mesh[i].y < seat + 0.12 { low = be.core.min(low, mesh[i].y) }
+        if c == 1 && mesh[i].y > seat + 0.05 && mesh[i].y < seat + 0.4 && f.back > -1.0 { back_in = be.core.max(back_in, f.back - p.z) }
+        if c == 1 && mesh[i].y > hips.y + 0.05 && mesh[i].y < hips.y + 0.4 { front = be.core.max(front, p.z) }
+        if f.table != 0 {
+            match f.under(p.x, p.z, floor) {
+                .Some(under) => {
+                    let y = mesh[i].y
+                    if c == 6 {
+                        if y < top && y > under { hand_in = be.core.max(hand_in, top - y) }
+                        if y >= top - 0.002 { palm_low = be.core.min(palm_low, y - top) }
+                    } else if c == 5 || c == 4 {
+                        if y < top && y > under { fore_in = be.core.max(fore_in, top - y) }
+                        if c == 5 && y >= top - 0.002 { fore_low = be.core.min(fore_low, y - top) }
+                    } else if c == 2 || c == 3 {
+                        if y < top { clear = be.core.min(clear, under - y) }
+                        if y > under && y < top { leg_in = be.core.max(leg_in, y - under) }
+                    }
+                }
+                .None => {}
+            }
+            // The posts: four boxes, or the one column of the round table; the legs below the underside must keep out of them.
+            if (c == 2 || c == 3) && mesh[i].y < top - TOP_THICK {
+                if f.table == 3 {
+                    let r = std.f32.sqrt(p.x * p.x + (p.z - mid) * (p.z - mid))
+                    if mesh[i].y < floor + 0.03 { post_in = be.core.max(post_in, 0.2 - r) }
+                    post_in = be.core.max(post_in, 0.025 - r)
+                } else {
+                    for px in [-POST_AT, POST_AT] { for pz in [mid - POST_AT, mid + POST_AT] {
+                        let d = be.core.max(be.core.abs(p.x - px), be.core.abs(p.z - pz))
+                        post_in = be.core.max(post_in, POST_HALF - d)
+                    } }
+                }
+            }
+        }
+        if f.arm > 0.0 && c == 5 && be.core.abs(be.core.abs(p.x) - 0.21) < 0.0225 && p.z > -0.17 && p.z < 0.25 {
+            if mesh[i].y < floor + f.arm && mesh[i].y > floor + f.arm - 0.025 { arm_in = be.core.max(arm_in, floor + f.arm - mesh[i].y) }
+            if mesh[i].y >= floor + f.arm - 0.001 { arm_low = be.core.min(arm_low, mesh[i].y - floor - f.arm) }
+        }
+    }
+    SitMeasure { press: seat - low, hand_in, fore_in, leg_in, clear, post_in, belly: if front > -8.0 { f.edge - front } else { 9.0 }, back_in, palm_gap: palm_low, fore_gap: fore_low, arm_in, arm_gap: arm_low }
+}
+
+/// How far into the seat the lowest skin of the buttocks is set: the drawn trousers add a few millimetres on top.
+pub const PRESS: f32 = 0.006
+
+/// The skin that rests on a seat, told apart at rest: 1 the buttocks (what lies behind the hips and within 26 cm below them, as the baked bodies
+/// are set down by), 2 the thighs ahead of them up to `front`, 0 the rest.
+pub fn seat_zone(body: be.ik.Body, shape: be.human.Shape, front: f32) -> Vec<u8> {
+    let hip = shape.joints[body.hips]
+    let out: Vec<u8> = []
+    for v in shape.vertices {
+        let o = v.sub(hip)
+        let c: u8 = 0
+        if o.y > -0.26 && o.y < 0.02 && be.core.abs(o.x) < 0.25 {
+            if o.z < 0.02 && o.z > -0.22 { c = 1 } else if o.z >= 0.02 && o.z < front { c = 2 }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// The lowest skin of the buttocks and of the thighs (see `seat_zone`) in a posed mesh; 9 where there is none.
+pub fn seat_low(zone: [u8], mesh: [be.core.Vec3]) -> (f32, f32) {
+    let butt: f32 = 9.0
+    let thigh: f32 = 9.0
+    for i in 0..mesh.len() {
+        if zone[i] == 1 { butt = be.core.min(butt, mesh[i].y) } else if zone[i] == 2 { thigh = be.core.min(thigh, mesh[i].y) }
+    }
+    (butt, thigh)
+}
+
+/// How high the hip joint is to be over the seat of `f` for this person sitting this way (`sit`) so that the lowest buttock skin is `PRESS`
+/// into it: the pose is made, the skin measured, and the hips moved by the miss, a few times (the legs reach down to the floor from wherever
+/// the hips are, so one step is not exact). Worked out once for a person and a seat, not each frame. A thigh that slopes down in front (legs
+/// too short for the seat) may go no deeper than 12 mm into it only where that costs the buttocks no more than 5 mm of float.
+pub fn fit_hip(kit: be.life.Kit, m: be.human.Model, limits: be.ik.Limits, body: be.ik.Body, shape: be.human.Shape, legs: f32, f: Furniture, sit: Sit) -> f32 {
+    let zone = seat_zone(body, shape, if f.table == 0 { 0.2 } else { 0.25 })
+    let floor: f32 = 9.0
+    for v in shape.vertices { floor = be.core.min(floor, v.y) }
+    let hip: f32 = 0.1
+    for _ in 0..4 {
+        let pose = perch_pose(kit, limits, body, shape, legs, f.seat, hip, sit, f.edge, f.top, [], .None, 0.0, be.core.Vec3.ZERO)
+        let mesh = m.pose(shape, pose.rotations(), pose.root)
+        let (b, t) = seat_low(zone, mesh)
+        if b > 8.0 { break }
+        let up = (floor + f.seat - PRESS) - b
+        if t < 8.0 { up = be.core.min(be.core.max(up, (floor + f.seat - 0.012) - t), up + 0.005) }
+        hip += up
+    }
+    hip
+}
