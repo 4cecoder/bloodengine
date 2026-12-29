@@ -29,7 +29,8 @@ for (const f of execFileSync('git', ['ls-files', '-z'], { cwd: ROOT, maxBuffer: 
 }
 export const missingLinks: string[] = []
 
-const files = readdirSync(DOCS).filter((f) => f.endsWith('.md'))
+// Pages live in folders (docs/start, docs/engine, ...). A page's slug is its file name, so names must be unique across folders.
+const files = (readdirSync(DOCS, { recursive: true }) as string[]).map((f) => f.split('\\').join('/')).filter((f) => f.endsWith('.md'))
 const bySlug = new Map(files.map((f) => [slugOf(f), f]))
 
 export const allSlugs = () => files.filter((f) => f !== 'README.md').map(slugOf)
@@ -82,7 +83,7 @@ function rewrite(file: string) {
           const h = hash ? `#${hash}` : ''
           const target = resolve(dir, decodeURIComponent(path))
           if (target === join(DOCS, 'README.md')) el.properties.href = `${BASE}/docs/${h}`
-          else if (dirname(target) === DOCS && target.endsWith('.md') && bySlug.has(slugOf(target)))
+          else if (target.startsWith(`${DOCS}/`) && target.endsWith('.md') && bySlug.has(slugOf(target)))
             el.properties.href = `${BASE}/docs/${slugOf(target)}/${h}`
           else if (target.startsWith(ROOT)) {
             const url = blobUrl(target, h)

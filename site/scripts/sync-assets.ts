@@ -26,9 +26,9 @@ function walk(dir: string, rel: string) {
 walk(docs, '')
 // Pictures the docs show from elsewhere in the repo, for example apps/light_demo/room08.png
 const root = resolve(docs, '..')
-for (const name of readdirSync(docs).filter((f) => f.endsWith('.md'))) {
+for (const name of (readdirSync(docs, { recursive: true }) as string[]).filter((f) => f.endsWith('.md'))) {
   for (const m of readFileSync(join(docs, name), 'utf8').matchAll(/!\[[^\]]*\]\((\.\.\/[^)\s]+)\)/g)) {
-    const src = resolve(docs, m[1])
+    const src = resolve(docs, dirname(name), m[1])
     if (!src.startsWith(`${root}/`) || !existsSync(src)) continue
     const dest = join(out, '_repo', src.slice(root.length + 1))
     mkdirSync(dirname(dest), { recursive: true })
