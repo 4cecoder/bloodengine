@@ -399,6 +399,11 @@ float3 ambient_at(float3 world, float3 n, constant Frame& f) {
 
 constexpr sampler smooth_s(filter::linear, address::clamp_to_edge);
 
+// And how much of the sun, near what stands on the ground.
+float contact_sun(float2 frag, texture2d<float> shades, constant Frame& f) {
+    return f.screen.z > 0.0 ? shades.sample(smooth_s, frag * f.screen.xy).z : 1.0;
+}
+
 float soft_shade(float2 frag, texture2d<float> shades, constant Frame& f) {
     return f.screen.z > 0.0 ? shades.sample(smooth_s, frag * f.screen.xy).x : 1.0;
 }
@@ -588,13 +593,14 @@ struct Look {
     float3 flake_n;     // the normal of the flake at this place
     float pearl;        // 0 to 1
     float sheen;        // cloth's fuzz at the edges, 0 to 1, which also softens the line between light and dark
+    float sun;          // how much of the sun gets past what touches the ground close by, 0 to 1 (`contact_shade`)
 };
 
 Look no_look() {
     Look l;
     l.coat = 0.0; l.coat_rough = 0.05; l.coat_n = float3(0, 1, 0);
     l.aniso = 0.0; l.tangent = float3(0.0);
-    l.flake = 0.0; l.flake_n = float3(0, 1, 0); l.pearl = 0.0; l.sheen = 0.0;
+    l.flake = 0.0; l.flake_n = float3(0, 1, 0); l.pearl = 0.0; l.sheen = 0.0; l.sun = 1.0;
     return l;
 }
 
@@ -669,7 +675,7 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     float3 comp = 1.0 + f0 * (1.0 / max(ab.x + ab.y, 1e-3) - 1.0);
     // Cloth lets light round the corner a little: the line between light and dark is soft.
     float ndw = lk.sheen > 0.0 ? saturate((dot(n, l) + 0.25) / 1.25) : ndl;
-    float sh = ndw > 0.0 ? shadow_term(world, n, lk.sheen > 0.0 ? max(ndl, 0.1) : ndl, map, f, frag) : 0.0;
+    float sh = ndw > 0.0 ? shadow_term(world, n, lk.sheen > 0.0 ? max(ndl, 0.1) : ndl, map, f, frag) * lk.sun : 0.0;
 
     // The coat: a second, sharper mirror over all of that, which takes its share of the light.
     float cs = lk.coat;
@@ -982,6 +988,7 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
     }
     Look lk = no_look();
     float far = length(f.cam.xyz - in.world), ao = soft_shade(in.clip.xy, shades, f);
+    lk.sun = contact_sun(in.clip.xy, shades, f);
     if (kind == 24) {
         float open = 1.0, lot = 0.0;
         if (f.lie_map.z > 0.0) {
@@ -1120,7 +1127,9 @@ fragment float4 fs_ground(VOut in [[stage_in]], constant Frame& f [[buffer(0)]],
     float2 dxz = in.world.xz - f.contact.xy;
     ao -= f.contact.w * exp(-dot(dxz, dxz) / (f.contact.z * f.contact.z));
     Maps mp = { past, hdepth, cube, heaven };
-    float3 c = shade(in.world, n, base, rough, m.pbr.y, ao, f, map, in.clip.xy, mp, no_look());
+    Look lk = no_look();
+    lk.sun = contact_sun(in.clip.xy, shades, f);
+    float3 c = shade(in.world, n, base, rough, m.pbr.y, ao, f, map, in.clip.xy, mp, lk);
     c = fog(c, in.world, f, heaven);
     if (f.refl.y > 0.5) return float4(c, 1.0);
     return float4(finish(c, in.clip.xy, f), 1.0);
