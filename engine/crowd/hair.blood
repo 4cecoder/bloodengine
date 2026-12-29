@@ -9,23 +9,27 @@ fn Crowd.hair_at(mut c: Crowd, i: u64, want: u64, until: u64) -> be.render.Mesh 
     let s = c.shared
     // Nothing is begun either once the frame's time is spent: they would all begin in the one where they come near.
     if !c.people[i].combed[want] && (c.hair_ms <= 0.0 || std.perf.now_ns() < until) {
-        if c.people[i].growing.is_empty() {
-            if growing_for(s, c.people[i], want) is .Some(g) { c.people[i].growing.push(g) } else {
-                let mesh = hair_mesh(c.people[i], made_for(s, c.people[i], want))?
-                c.people[i].hair[want] = mesh
-                c.people[i].combed[want] = true
+        if c.people[i].growing.is_empty() && c.people[i].packing.is_empty() {
+            if growing_for(s, c.people[i], want) is .Some(g) { c.people[i].growing.push(g) } else { let sent = packing_for(c.people[i], want, be.human.Groom {}); c.people[i].packing.push(sent) }
+        }
+        while !c.people[i].growing.is_empty() && (c.hair_ms <= 0.0 || std.perf.now_ns() < until) {
+            let grown = c.people[i].growing.pop() ?? break
+            let done = false
+            while !done && (c.hair_ms <= 0.0 || std.perf.now_ns() < until) { done = grown.step(s.m, c.people[i].neutral, c.people[i].look.person) }
+            if !done { c.people[i].growing.push(grown) } else {
+                let sent = packing_for(c.people[i], grown.lod, grown.taken())
+                c.people[i].packing.push(sent)
             }
         }
-        while !c.people[i].growing.is_empty() {
-            let w = c.people[i].growing.pop() ?? break
-            let done = false
-            while !done && (c.hair_ms <= 0.0 || std.perf.now_ns() < until) { done = w.step(s.m, c.people[i].neutral, c.people[i].look.person) }
-            if !done { c.people[i].growing.push(w); break }
-            let mesh = hair_mesh(c.people[i], w.groom)?
-            c.people[i].hair[w.lod] = mesh
-            c.people[i].combed[w.lod] = true
-            // At once means the level that was asked for, not one that was on its way.
-            if c.hair_ms <= 0.0 && w.lod != want { return c.hair_at(i, want, until)? }
+        while !c.people[i].packing.is_empty() && (c.hair_ms <= 0.0 || std.perf.now_ns() < until) {
+            if c.people[i].packing[0].step()? is .Some(mesh) {
+                let lod = c.people[i].packing[0].lod
+                c.people[i].packing.clear()
+                c.people[i].hair[lod] = mesh
+                c.people[i].combed[lod] = true
+                // At once means the level that was asked for, not one that was on its way.
+                if c.hair_ms <= 0.0 && lod != want { return c.hair_at(i, want, until)? }
+            }
         }
     }
     let p = c.people[i]
@@ -46,10 +50,13 @@ fn Crowd.shave(mut c: Crowd, i: u64) needs { be.gfx.Gpu } {
         c.people[i].combed[level] = false
     }
     c.people[i].growing.clear()
+    for w in c.people[i].packing { for m in w.mesh { let half = m.clone(); half.free() } }
+    c.people[i].packing.clear()
 }
 
+priv fn packing_for(p: Person, level: u64, move g: be.human.Groom) -> Packing { packing(p.look.cut, p.look.person.grey, p.look.seed, level, g) }
+
 priv fn growing_for(s: Shared, p: Person, level: u64) -> Option<be.human.Growth> { be.human.growing(s.m, p.neutral, p.look.person, p.look.cut, level, p.look.seed, p.look.hair) }
-priv fn made_for(s: Shared, p: Person, level: u64) -> be.human.Groom { be.human.groom_coloured(s.m, p.neutral, p.look.person, p.look.cut, level, p.look.seed, p.look.hair) }
 
 /// The ones who get every strand: those nearest of the full bodies in view.
 fn combed_ones(far: [f32]) -> Vec<u64> {
@@ -72,40 +79,104 @@ test "every strand is for the three nearest, and for no more than there are" {
     assert combed_ones([-1.0f32, 3.0]) == [1u64]
 }
 
-/// Batch the cards by tint so the number of draws is independent of strand count. The strands are made by the hair shader;
-/// the mesh carries, for every vertex, which way the strand runs and where on its ribbon the vertex is.
-priv fn hair_mesh(p: Person, g: be.human.Groom) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    if g.points.len() == 0 {
-        // Nobody to dress here (bald, and too far for brows): one triangle of no size, so that there is still a mesh.
-        let nothing = be.core.Vec3.ZERO
-        return be.render.Mesh.new([nothing, nothing, nothing], [be.core.Vec3.new(0.0, 1.0, 0.0), be.core.Vec3.new(0.0, 1.0, 0.0), be.core.Vec3.new(0.0, 1.0, 0.0)], [0, 1, 2], [be.render.Part { first: 0, count: 3, material: dyed(0x101010, 0.64), hair: .None }], false)?
-    }
-    let colours: Vec<u32> = []
-    for col in g.colours {
-        let found = for c in colours { if c == col { break true } } else { false }
-        if !found { colours.push(col) }
-    }
-    let indices: Vec<u32> = []
-    let parts: Vec<be.render.Part> = []
-    let cut = p.look.cut
+/// How many points, or corners of triangles, are packed and sent to the card in one step.
+pub const SENT: u64 = 6000
+
+/// Finished hair on its way to the card, some of it at a time. The cards are batched by tint, so the number of draws is independent of strand
+/// count. The strands are made by the hair shader; the mesh carries, for every vertex, which way the strand runs and where on its ribbon it is.
+pub struct Packing {
+    groom: be.human.Groom
+    lod: u64
+    look: be.render.HairLook
+    colours: Vec<u32>
+    parts: Vec<be.render.Part>
+    indices: Vec<u32>
+    /// 0 finds the colours, 1 sorts the triangles by them, 2 asks for room, 3 sends points, 4 corners.
+    stage: u64
+    at: u64
+    first: u32
+    lo: be.core.Vec3
+    hi: be.core.Vec3
+    /// The most points or corners sent in one step.
+    pub most: u64
+    mesh: Vec<be.render.Mesh>
+}
+
+pub fn packing(cut: be.human.Cut, grey: f32, seed: u32, lod: u64, move g: be.human.Groom) -> Packing {
     let coily = cut == .Coily || cut == .Afro || cut == .Curly
     let look = be.render.HairLook {
         shine: if coily { 0.12 } else if cut == .Straight || cut == .Long { 0.55 } else { 0.35 }
-        grey: be.core.min(p.look.person.grey, 0.92)
+        grey: be.core.min(grey, 0.92)
         curl: if coily { 0.9 } else if cut == .Wavy { 0.35 } else { 0.0 }
-        seed: (p.look.seed % 997).to_f32() / 997.0
+        seed: (seed % 997).to_f32() / 997.0
     }
-    for col in colours {
-        let first = indices.len().to_u32()
-        for i in 0..g.colours.len() {
-            if g.colours[i] == col { for k in 0..3u64 { indices.push(g.indices[i*3+k]) } }
-        }
-        parts.push(be.render.Part { first, count: indices.len().to_u32()-first, material: dyed(col, 0.64), hair: .Some(look) })
-    }
-    let data: Vec<u32> = Vec.with_capacity(g.points.len() * be.render.HAIR_WORDS)
-    for i in 0..g.points.len() {
-        let f = g.fibres[i]
-        be.render.Hair { along_way: f.tangent, along: f.along, faces: g.normals[i], light: f.depth, id: f.id, across: f.across, kind: f.kind, width: f.width, length: f.length }.pack(mut data)
-    }
-    be.render.Mesh.strands(g.points, indices, parts, data)?
+    let far = be.core.Vec3.new(1.0e9, 1.0e9, 1.0e9)
+    Packing { groom: g, lod, look, colours: [], parts: [], indices: [], stage: 0, at: 0, first: 0, lo: far, hi: far.scale(-1.0), most: 0, mesh: [] }
 }
+
+/// Goes on with it; the mesh when it is all there.
+pub fn Packing.step(mut w: Packing) -> Option<be.render.Mesh> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if w.groom.points.len() == 0 {
+        // Nobody to dress here (bald, and too far for brows): one triangle of no size, so that there is still a mesh.
+        let nothing = be.core.Vec3.ZERO
+        return .Some(be.render.Mesh.new([nothing, nothing, nothing], [be.core.Vec3.new(0.0, 1.0, 0.0), be.core.Vec3.new(0.0, 1.0, 0.0), be.core.Vec3.new(0.0, 1.0, 0.0)], [0, 1, 2], [be.render.Part { first: 0, count: 3, material: dyed(0x101010, 0.64), hair: .None }], false)?)
+    }
+    let tris = w.groom.colours.len()
+    match w.stage {
+        0 => {
+            let end = fewer(w.at + SENT * 4, tris)
+            for i in w.at..end {
+                let col = w.groom.colours[i]
+                let found = for c in w.colours { if c == col { break true } } else { false }
+                if !found { w.colours.push(col) }
+            }
+            w.at = end
+            if end < tris { return .None }
+        }
+        1 => {
+            let col = w.colours[w.parts.len()]
+            let end = fewer(w.at + SENT, tris)
+            for i in w.at..end { if w.groom.colours[i] == col { for k in 0..3u64 { w.indices.push(w.groom.indices[i * 3 + k]) } } }
+            w.at = end
+            if end < tris { return .None }
+            w.at = 0
+            let all = w.indices.len().to_u32()
+            w.parts.push(be.render.Part { first: w.first, count: all - w.first, material: dyed(col, 0.64), hair: .Some(w.look) })
+            w.first = all
+            if w.parts.len() < w.colours.len() { return .None }
+        }
+        2 => { w.mesh.push(be.render.Mesh.strands_begun(w.groom.points.len(), w.indices.len(), w.parts)?) }
+        3 => {
+            let end = fewer(w.at + SENT, w.groom.points.len())
+            let places: Vec<be.core.Vec3> = Vec.with_capacity(SENT)
+            let data: Vec<u32> = Vec.with_capacity(SENT * be.render.HAIR_WORDS)
+            for i in w.at..end {
+                let f = w.groom.fibres[i]
+                let v = w.groom.points[i]
+                places.push(v)
+                w.lo = be.core.Vec3.new(be.core.min(w.lo.x, v.x), be.core.min(w.lo.y, v.y), be.core.min(w.lo.z, v.z))
+                w.hi = be.core.Vec3.new(be.core.max(w.hi.x, v.x), be.core.max(w.hi.y, v.y), be.core.max(w.hi.z, v.z))
+                be.render.Hair { along_way: f.tangent, along: f.along, faces: w.groom.normals[i], light: f.depth, id: f.id, across: f.across, kind: f.kind, width: f.width, length: f.length }.pack(mut data)
+            }
+            w.mesh[0].put_strands(w.at, places, data)?
+            w.most = if end - w.at > w.most { end - w.at } else { w.most }
+            w.at = end
+            if end < w.groom.points.len() { return .None }
+            w.mesh[0].ball = .Some((w.lo.add(w.hi).scale(0.5), w.hi.sub(w.lo).length() * 0.5))
+        }
+        _ => {
+            let end = fewer(w.at + SENT * 3, w.indices.len())
+            let some: Vec<u32> = Vec.with_capacity(SENT * 3)
+            for i in w.at..end { some.push(w.indices[i]) }
+            w.mesh[0].put_corners(w.at, some)?
+            w.at = end
+            if end < w.indices.len() { return .None }
+            return .Some(w.mesh[0].clone())
+        }
+    }
+    w.stage += 1
+    w.at = 0
+    .None
+}
+
+priv fn fewer(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
