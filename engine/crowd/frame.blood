@@ -89,29 +89,49 @@ priv fn parts_of(s: Shared, q: Quality, p: Person, level: u64) -> Vec<be.render.
 }
 
 /// The garments drawn now: underwear only when nothing is over it, the shirt and trousers, a coat, and the shoes.
-priv fn cloth_parts(w: Pattern, p: Person) -> Vec<be.render.Part> {
+priv fn cloth_parts(s: Shared, p: Person, level: u64) -> Vec<be.render.Part> {
     let parts: Vec<be.render.Part> = []
-    for g in 0..w.parts.len() {
-        if w.parts[g].1 == 0 { continue }
+    let style = s.styles[p.style]
+    let runs = if level == 1 { style.lighter.clone() } else { style.patterns[level].parts.clone() }
+    for g in 0..runs.len() {
+        if runs[g].1 == 0 { continue }
         let shown = if g == UNDER { !p.inner } else if g == SHIRT || g == TROUSERS { p.inner } else if g == OUTER { p.outer } else { true }
-        if shown { parts.push(be.render.Part { first: w.parts[g].0, count: w.parts[g].1, material: p.wears[g] }) }
+        if shown { parts.push(be.render.Part { first: runs[g].0, count: runs[g].1, material: p.wears[g] }) }
     }
     parts
 }
 
+/// Their clothes' points at a level: some milliseconds for the full cut, so that is a frame's work by itself.
+priv fn sew(s: Shared, p: Person, level: u64) -> Vec<be.core.Vec3> {
+    if level == 0 { return s.styles[p.style].patterns[0].sew(p.neutral.vertices, p.normals) }
+    let skin: Vec<be.core.Vec3> = []
+    for k in s.levels[level - 1].keep { skin.push(p.neutral.vertices[k.to_u64()]) }
+    s.styles[p.style].patterns[level].sew(skin, vertex_normals(skin, s.levels[level - 1].indices))
+}
+
 /// Their clothes at a level, sewn for their shape. Cut from a simpler body they come out torn, with ragged necks and holes at the shoulders: so
-/// whoever is seen wears the full cut, over whichever body, and the simplest one's only casts shadows.
+/// whoever is seen wears the full cut, over whichever body, and the simplest one's only casts shadows. The two levels that are seen are one mesh, with
+/// two sets of triangles: only the first to be needed is sewn.
 priv fn dress(s: Shared, p: Person, seen_at: u64) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let level: u64 = if seen_at < 2 { 0 } else { 2 }
-    let skin: Vec<be.core.Vec3> = []
-    if level == 0 { skin = p.neutral.vertices.clone() } else { for k in s.levels[level - 1].keep { skin.push(p.neutral.vertices[k.to_u64()]) } }
-    let normals = if level == 0 { p.normals.clone() } else { vertex_normals(skin, s.levels[level - 1].indices) }
+    if seen_at < 2 && p.have[1 - seen_at] {
+        let same = p.clothes[1 - seen_at].clone()
+        same.parts = cloth_parts(s, p, seen_at)
+        return same
+    }
     let w = s.styles[p.style].patterns[level]
-    let at = w.sew(skin, normals)
+    let at = if level == 0 && !p.seams.is_empty() { p.seams.clone() } else { sew(s, p, level) }
     p.look.hang(w, mut at, p.neutral.joints[s.m.joint("hips") ?? 0])
     // The simplest casts the finer ones' shadows, and must not stand out of them.
     if level == 2 { let out = vertex_normals(at, w.indices); for v in 0..at.len() { at[v] = at[v].sub(out[v].scale(0.011)) } }
-    be.render.Mesh.posed(s.styles[p.style].rigs[level], at, vertex_normals(at, w.indices), cloth_parts(w, p), s.palette, 0, false)?
+    be.render.Mesh.posed(s.styles[p.style].rigs[level], at, vertex_normals(at, w.indices), cloth_parts(s, p, seen_at), s.palette, 0, false)?
+}
+
+/// Throws a level's clothes away: what the two seen levels share, only with the last of them. Call it before `have[level]` is cleared.
+priv fn undress(mut p: Person, level: u64, nothing: be.render.Mesh) needs { be.gfx.Gpu } {
+    if level > 1 || !p.have[1 - level] { p.clothes[level].free() }
+    p.clothes[level] = nothing.clone()
+    p.have[level] = false
 }
 
 /// The longest single thing done in a frame, to know what a stutter was.
@@ -383,6 +403,18 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
         if built && !mine && !c.people[i].have[level] {
             for other in [1u64, 0, 2] { if c.people[i].have[other] { level = other; break } }
         }
+        // Whoever has nothing yet to be seen in is made at the simplest first, which costs little and is needed for their shadow. Then their clothes
+        // are sewn in one frame and put on in the next.
+        if !mine && level < 2 && !c.people[i].have[level] {
+            if !c.people[i].have[0] && !c.people[i].have[1] && !c.people[i].have[2] { level = 2 }
+            else if !c.people[i].have[1 - level] && c.people[i].seams.is_empty() {
+                let began_sewing = std.perf.now_ns()
+                c.people[i].seams = sew(s, c.people[i], 0)
+                longest.took("clothes", began_sewing)
+                built = true
+                level = 2
+            }
+        }
         if !c.people[i].have[level] {
             let began_body = std.perf.now_ns()
             c.people[i].meshes[level] = make_mesh(s, q, mut c.people[i], level)?
@@ -390,6 +422,7 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
             let began_clothes = std.perf.now_ns()
             c.people[i].clothes[level] = dress(s, c.people[i], level)?
             longest.took("clothes", began_clothes)
+            if level < 2 { c.people[i].seams = [] }
             c.people[i].have[level] = true
             built = true
         }
@@ -397,13 +430,11 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
             c.people[i].far_for += dt
             if c.people[i].far_for > 4.0 {
                 c.people[i].meshes[0].free()
-                c.people[i].clothes[0].free()
+                undress(mut c.people[i], 0, s.nothing)
                 if c.people[i].combed[0] { c.people[i].hair[0].free() }
                 c.people[i].hair[0] = s.nothing.clone()
                 c.people[i].combed[0] = false
-                c.people[i].clothes[0] = s.nothing.clone()
                 c.people[i].meshes[0] = s.nothing.clone()
-                c.people[i].have[0] = false
                 c.people[i].has_now = false
                 c.people[i].now = be.human.Shape { vertices: [], joints: [] }
                 c.people[i].now_normals = []
