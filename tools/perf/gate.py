@@ -36,7 +36,14 @@ def read(text):
     return out
 
 
+# Made by tools/human and tools/anim, not kept in git. The town runs without them, only emptier: for a while this gate measured streets with no crowd.
+NEEDED = ["assets/human/body.behuman", "assets/human/body_lod.belod", "assets/human/body_throng.belod", "assets/human/faces.benet", "assets/anim/ual.beanim"]
+
+
 def run(binary):
+    missing = [f for f in NEEDED if not (ROOT / f).exists()]
+    if missing:
+        sys.exit("PERFORMANCE GATE FAILED: the town isn't whole without " + ", ".join(missing))
     args = [str(pathlib.Path(binary).resolve()), "--place", "assets/world/windsor.txt", "--grounds", "assets/world/windsor_graded.txt",
             "--script", str(HERE / "scenes.txt")]
     done = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=300)
