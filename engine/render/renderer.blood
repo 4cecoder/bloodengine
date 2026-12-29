@@ -93,6 +93,9 @@ pub struct Renderer {
     priv shadow_hair: be.gfx.Pipeline
     priv lit: be.gfx.Pipeline
     priv lit_cut: be.gfx.Pipeline
+    /// For the two levels of an object crossing over: they leave pixels out, which is why nothing else may.
+    priv lit_fade: be.gfx.Pipeline
+    priv paint_fade: be.gfx.Pipeline
     priv city: be.gfx.Pipeline
     priv city_cut: be.gfx.Pipeline
     priv paint: be.gfx.Pipeline
@@ -221,6 +224,24 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
     lit_cut.cull = .Back
     lit_cut.strides = [12, 12]
     lit_cut.attributes = attrs.clone()
+    let lit_fade = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_fade")
+    lit_fade.color = lit.color
+    lit_fade.depth_format = lit.depth_format
+    lit_fade.samples = samples
+    lit_fade.depth = .Less
+    lit_fade.depth_write = true
+    lit_fade.cull = .Back
+    lit_fade.strides = [12, 12]
+    lit_fade.attributes = attrs.clone()
+    let paint_fade = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_paint_fade")
+    paint_fade.color = lit.color
+    paint_fade.depth_format = lit.depth_format
+    paint_fade.samples = samples
+    paint_fade.depth = .Less
+    paint_fade.depth_write = true
+    paint_fade.cull = .Back
+    paint_fade.strides = [12, 12]
+    paint_fade.attributes = attrs.clone()
     let city = be.gfx.PipelineDesc.new(MSL, "vs_main", "fs_city_solid")
     city.color = lit.color
     city.depth_format = lit.depth_format
@@ -519,7 +540,7 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
         sky: be.gfx.Gpu.pipeline(sky)?, shadow: be.gfx.Gpu.pipeline(shadow)?, shadow_hair: be.gfx.Gpu.pipeline(shadow_hair)?
         foliage: be.gfx.Gpu.pipeline(foliage)?
         scan: be.gfx.Gpu.pipeline(scan)?, scan_shadow: be.gfx.Gpu.pipeline(scan_shadow)?
-        lit: be.gfx.Gpu.pipeline(lit)?, lit_cut: be.gfx.Gpu.pipeline(lit_cut)?, city: be.gfx.Gpu.pipeline(city)?, city_cut: be.gfx.Gpu.pipeline(city_cut)?, paint: be.gfx.Gpu.pipeline(paint)?, paint_posed: be.gfx.Gpu.pipeline(paint_posed)?, floor: be.gfx.Gpu.pipeline(floor)?, grass: be.gfx.Gpu.pipeline(grass)?, sward: be.gfx.Gpu.pipeline(sward)?, glass: be.gfx.Gpu.pipeline(glass)?, river: be.gfx.Gpu.pipeline(river)?, sea: be.gfx.Gpu.pipeline(sea)?, eye: be.gfx.Gpu.pipeline(eye)?, skin: be.gfx.Gpu.pipeline(skin)?, hair_atlas: grain, grain
+        lit: be.gfx.Gpu.pipeline(lit)?, lit_cut: be.gfx.Gpu.pipeline(lit_cut)?, lit_fade: be.gfx.Gpu.pipeline(lit_fade)?, paint_fade: be.gfx.Gpu.pipeline(paint_fade)?, city: be.gfx.Gpu.pipeline(city)?, city_cut: be.gfx.Gpu.pipeline(city_cut)?, paint: be.gfx.Gpu.pipeline(paint)?, paint_posed: be.gfx.Gpu.pipeline(paint_posed)?, floor: be.gfx.Gpu.pipeline(floor)?, grass: be.gfx.Gpu.pipeline(grass)?, sward: be.gfx.Gpu.pipeline(sward)?, glass: be.gfx.Gpu.pipeline(glass)?, river: be.gfx.Gpu.pipeline(river)?, sea: be.gfx.Gpu.pipeline(sea)?, eye: be.gfx.Gpu.pipeline(eye)?, skin: be.gfx.Gpu.pipeline(skin)?, hair_atlas: grain, grain
         shadow_posed: be.gfx.Gpu.pipeline(shadow_posed)?, lit_posed: be.gfx.Gpu.pipeline(lit_posed)?
         eye_posed: be.gfx.Gpu.pipeline(eye_posed)?, skin_posed: be.gfx.Gpu.pipeline(skin_posed)?, hair: be.gfx.Gpu.pipeline(hair)?
         heaven: heaven()?
@@ -785,7 +806,7 @@ pub fn Renderer.weigh(r: Renderer, scene: Scene, camera: Camera) -> Vec<(u64, u6
         if !seen[i] { continue }
         let o = scene.objects[i]
         let n: u64 = 0
-        let level = o.level(viewer(camera))
+        let level = o.level(viewer(camera, .None))
         for p in (if level == 0 { o.mesh.parts.clone() } else { o.coarse[level - 1].1.parts.clone() }) { n += p.count.to_u64() / 3 }
         let far: f32 = if o.mesh.ball is .Some(b) { be.core.Vec3.new(o.model.c3.x, o.model.c3.y, o.model.c3.z).add(b.0).sub(camera.position()).length() - b.1 } else { -1.0 }
         out.push((n, i, far))
@@ -1041,7 +1062,7 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
     }
     let consts = frame_constants(scene, camera, aspect, r.width, r.height, r.last_vp, r.clouds, mirrors, still, r.shade)
     let writing = if r.cur == 0 { r.hist_a } else { r.hist_b }
-    let from_ = viewer(camera)
+    let from_ = viewer(camera, scene.lod_eye)
     let shut = scene.within is .Some(_)
 
 
@@ -1160,6 +1181,10 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
         be.gfx.Gpu.fragment_constants(0, consts)
         be.gfx.Gpu.vertex_constants(1, model_constants(o))
         if o.floor { be.gfx.Gpu.set_bias(0.0, 0.0) }
+        if scene.cross && !o.coarse.is_empty() && !posed && !o.floor && !o.mesh.has(.Skin) && !o.mesh.has(.Hair) && !o.mesh.has(.Eyes) {
+            let (level, share) = o.crossing(from_)
+            if share < 1.0 { r.cross(o, level, share); continue }
+        }
         o.draw(from_, .Lit)
         if o.has(.City) {
             be.gfx.Gpu.set_pipeline(r.city)
@@ -1208,7 +1233,7 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
         o.mesh.draw(.CityCut)
     }
     if scene.throng is .Some(t) { t.draw_lit(r.throng, consts) }
-    if !shut && !scene.foliage.is_empty() {
+    if !shut && scene.plants && !scene.foliage.is_empty() {
         be.gfx.Gpu.set_pipeline(r.foliage)
         be.gfx.Gpu.vertex_constants(0, consts)
         be.gfx.Gpu.fragment_constants(0, consts)
@@ -1344,6 +1369,21 @@ priv fn apart(a: be.core.Float4, b: be.core.Float4) -> f32 { be.core.Vec3.new(a.
 
 /// Draws how far each thing that moves by itself has come since the last picture over `motion`, which knows only of the camera:
 /// people, cars, doors. Without it they'd be gathered from where they no longer are, and smear.
+/// Two levels of one object while they cross over: the nearer keeps the pixels below `share` of the dither and the plainer the rest. Their
+/// own pipelines may leave pixels out; the model's first column's w tells them how (see `vs_main`).
+priv fn Renderer.cross(r: Renderer, o: Object, level: u64, share: f32) needs { be.gfx.Gpu } {
+    for k in 0..2u64 {
+        let mesh = if level + k == 0 { o.mesh } else { o.coarse[level + k - 1].1 }
+        let m = model_constants(o)
+        m[3] = if k == 0 { share } else { -share }
+        be.gfx.Gpu.vertex_constants(1, m)
+        if mesh.has(.Lit) { be.gfx.Gpu.set_pipeline(r.lit_fade); mesh.draw(.Lit) }
+        if mesh.has(.Paint) { be.gfx.Gpu.set_pipeline(r.paint_fade); mesh.draw(.Paint) }
+        // The city's own shader dithers by tiles' share and ignores this: the level that has most of it draws.
+        if mesh.has(.City) && (share >= 0.5) == (k == 0) { be.gfx.Gpu.set_pipeline(r.city); mesh.draw(.City) }
+    }
+}
+
 priv fn Renderer.movers(mut r: Renderer, scene: Scene, seen_now: [bool], consts: Vec<f32>, past: Vec<f32>, from_: Viewer) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let mp = be.gfx.Pass.new()
     mp.color = r.motion
