@@ -27,6 +27,13 @@ pub struct Gathering {
     priv pool: Vec<Slot>
     /// How many people were handed over to a body of the crowd's own in the last picture.
     pub handed: u64
+    /// People set down by hand, for pictures and tests: a body, and where and how it stands.
+    pub pins: Vec<(u64, be.render.ThrongPlace)>
+    /// How far each kind's baked chair and cloth cycles were set down to touch, by cycle: the same lift goes to a near body.
+    priv lifts: Vec<Vec<f32>>
+    /// Heights at rest of the hips and shoulders of each baked body, and each pool body's own vertices before any build is put on.
+    priv bands: Vec<(f32, f32)>
+    priv pristine: Vec<Vec<be.core.Vec3>>
 }
 
 /// Bakes `THRONG_BODIES` people and puts them on the card. `body`, `levels` (body_throng.belod) and `kit` as `Baker.new` has them.
@@ -36,11 +43,16 @@ pub fn Gathering.new(seed: i64, body: [u8], levels: [u8], move kit: be.life.Kit)
     let (sources, missing) = cycle_sources(baker.kit, 1.0)
     let kinds: Vec<be.render.ThrongKind> = []
     let legs: Vec<f32> = []
+    let lifts: Vec<Vec<f32>> = []
+    let bands: Vec<(f32, f32)> = []
     for s in seeds {
         let w = baker.wearer(s)?
         let made = baker.bodies(w)
-        let all = baker.cycles(mut w, made.joints, sources)
-        let k = be.render.ThrongKind.new(made.near, made.far, made.joints.len(), sources.len(), all)?
+        let lift: Vec<f32> = []
+        let all = baker.cycles(mut w, made, sources, mut lift)
+        lifts.push(lift)
+        bands.push((w.hips_y(), w.shoulders_y()))
+        let k = be.render.ThrongKind.new(made.near, made.far, made.joints.len(), sources.len(), all, w.hips_y(), w.shoulders_y())?
         kinds.push(k)
         legs.push(w.legs)
     }
@@ -48,7 +60,31 @@ pub fn Gathering.new(seed: i64, body: [u8], levels: [u8], move kit: be.life.Kit)
     let variants: Vec<Vec<u32>> = []
     for k in 0..8u32 { variants.push([k * 2, k * 2 + 1]) }
     let mob = Mob.new(seed, wardrobe_of(baker.m), variants, legs)
-    Gathering { mob, throng: be.render.Throng.new(kinds)?, missing, kinds: seeds.len(), seeds: seeds.clone(), sources: sources.clone(), pool: [], handed: 0 }
+    Gathering { mob, throng: be.render.Throng.new(kinds)?, missing, kinds: seeds.len(), seeds: seeds.clone(), sources: sources.clone(), pool: [], handed: 0, pins: [], lifts, bands, pristine: [] }
+}
+
+/// The `nth` wardrobe entry of a bucket (an age and sex), for pictures.
+pub fn Gathering.wardrobe_for(g: Gathering, bucket: u32, nth: u64) -> u64 {
+    let seen: u64 = 0
+    for i in 0..THRONG_WARDROBE {
+        if g.mob.wardrobe_of(i).bucket != bucket { continue }
+        if seen == nth { return i }
+        seen += 1
+    }
+    0
+}
+
+/// Somebody at a seat (see `Mob.seat`).
+pub fn Gathering.sit(mut g: Gathering, at: be.core.Vec3, heading: f32, seat: u32, who: u64) -> u64 { g.mob.seat(at, heading, seat, who) }
+
+/// The wardrobe entry `i` (wrapped) dressed as a place for body `kind`, standing at `at` facing `heading`, at this point of this cycle.
+pub fn Gathering.pin(mut g: Gathering, kind: u64, cycle: u32, at: be.core.Vec3, heading: f32, phase: f32, i: u64) {
+    let w = g.mob.wardrobe_of(i)
+    let a = g.mob.shaped(w, i)
+    g.pins.push((kind, be.render.ThrongPlace {
+        at, heading, scale: a.scale, shoulder: a.shoulder, waist: a.waist, hip: a.hip, depth: a.depth, cycle, phase, fade: 1.0, skin: w.skin, hair: w.hair, top: w.top, bottom: w.bottom, shoes: w.shoes, edge: w.edge, design: w.design,
+        was_at: at, was_heading: heading, was_phase: phase
+    }))
 }
 
 pub fn Gathering.free(g: Gathering) needs { be.gfx.Gpu } {
@@ -62,6 +98,7 @@ pub fn Gathering.recruit(mut g: Gathering, mut crowd: Crowd) needs { be.gfx.Gpu 
         for _ in 0..POOL_EACH {
             let id = crowd.add(g.seeds[k], Intent.standing(be.core.Vec3.new(0.0, -1000.0, 0.0), 0.0))?
             g.pool.push(Slot { id, kind: k.to_u32(), owner: NO_AGENT })
+            g.pristine.push(crowd.people[id].neutral.vertices.clone())
         }
     }
 }
@@ -71,9 +108,16 @@ priv fn print_of(design: u32) -> Print {
 }
 
 /// Gives a body of the crowd's own the skin, hair and clothes of this person, and puts them where they are in their step.
-priv fn Gathering.dress(g: Gathering, mut crowd: Crowd, slot: Slot, a: Agent, dt: f32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+priv fn Gathering.dress(g: Gathering, mut crowd: Crowd, k: u64, a: Agent, dt: f32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let slot = g.pool[k]
     let id = slot.id
     let w = a.look
+    // Their build, as the small body has it.
+    let (hy, sy) = g.bands[slot.kind.to_u64()]
+    let shaped: Vec<be.core.Vec3> = Vec.with_capacity(g.pristine[k].len())
+    for v in g.pristine[k] { shaped.push(be.render.morph_point(v, a.shoulder, a.waist, a.hip, a.depth, hy, sy)) }
+    crowd.people[id].normals = vertex_normals(shaped, crowd.shared.indices[0])
+    crowd.people[id].neutral.vertices = shaped
     crowd.people[id].look.print = print_of(w.design)
     crowd.people[id].look.edge = w.edge
     crowd.people[id].look.hair = w.hair
@@ -129,7 +173,7 @@ pub fn Gathering.frame(mut g: Gathering, mut crowd: Crowd, dt: f32, eye: be.core
                 g.mob.agents[i].slot = k
                 a.slot = k
                 a.fade = 1.0
-                g.dress(mut crowd, g.pool[k], a, dt)?
+                g.dress(mut crowd, k, a, dt)?
                 taken += 1
                 break
             }
@@ -147,6 +191,8 @@ pub fn Gathering.frame(mut g: Gathering, mut crowd: Crowd, dt: f32, eye: be.core
                 let it = Intent.standing(a.at, a.heading)
                 it.speed = if cycle == CYCLE_STAND { 0.0 } else { a.speed }
                 if cycle >= CYCLE_TALK { it.clip = g.sources[cycle.to_u64()].clip }
+                if g.sources[cycle.to_u64()].special == SPECIAL_CHAIR { it.seat = LOW_SEAT; it.seat_hip = g.lifts[a.variant.to_u64()][cycle.to_u64()] }
+                if g.sources[cycle.to_u64()].special == SPECIAL_LYING { it.at.y += g.lifts[a.variant.to_u64()][cycle.to_u64()] }
                 crowd.set(g.pool[a.slot].id, it)
                 g.handed += 1
             }
@@ -158,7 +204,7 @@ pub fn Gathering.frame(mut g: Gathering, mut crowd: Crowd, dt: f32, eye: be.core
         let casts = d < shadows && a.slot == NO_AGENT
         if behind && !casts { continue }
         let p = be.render.ThrongPlace {
-            at: a.at, heading: a.heading, scale: a.scale, cycle: a.cycle(), phase: a.phase, fade: a.fade,
+            at: a.at, heading: a.heading, scale: a.scale, shoulder: a.shoulder, waist: a.waist, hip: a.hip, depth: a.depth, cycle: a.cycle(), phase: a.phase, fade: a.fade,
             skin: a.look.skin, hair: a.look.hair, top: a.look.top, bottom: a.look.bottom, shoes: a.look.shoes, edge: a.look.edge, design: a.look.design,
             was_at: a.was_at, was_heading: a.was_heading, was_phase: a.was_phase
         }
@@ -171,5 +217,6 @@ pub fn Gathering.frame(mut g: Gathering, mut crowd: Crowd, dt: f32, eye: be.core
             g.throng.add(kind, if a.fade >= 1.0 { be.render.LIST_NEAR } else { be.render.LIST_FADE }, p)
         }
     }
+    for (k, p) in g.pins { g.throng.add(k, be.render.LIST_NEAR, p) }
     g.throng.flush()?
 }

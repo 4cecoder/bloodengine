@@ -11,7 +11,7 @@ pub const THRONG_FRAMES: u64 = 32
 pub const THRONG_PLACES: u64 = 4096
 /// A vertex is 12 words (48 bytes), a place 20 words (80 bytes).
 priv const VERTEX_WORDS: u64 = 12
-priv const PLACE_WORDS: u64 = 20
+priv const PLACE_WORDS: u64 = 24
 /// Regions of the places' buffer start a multiple of 256 bytes in: 16 places.
 priv const ALIGN: u64 = 16
 
@@ -110,10 +110,13 @@ pub struct ThrongKind {
     matrices: be.gfx.Buffer
     pub joints: u32
     pub cycles: u32
+    /// Heights at rest of the hips and of the shoulders, where the build's bands are.
+    pub hips: f32 = 0.95
+    pub shoulders: f32 = 1.4
 }
 
 /// `matrices` hold `cycles` cycles of `THRONG_FRAMES` frames of `joints` joints, 12 numbers each (`Palette.write`'s).
-pub fn ThrongKind.new(near: ThrongMesh, far: ThrongMesh, joints: u64, cycles: u64, matrices: [f32]) -> ThrongKind needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+pub fn ThrongKind.new(near: ThrongMesh, far: ThrongMesh, joints: u64, cycles: u64, matrices: [f32], hips: f32, shoulders: f32) -> ThrongKind needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     if matrices.len() != cycles * THRONG_FRAMES * joints * 12 || joints == 0 || joints > 255 {
         fail be.gfx.GpuError { why: "a kind needs 12 numbers for each joint of each frame of each cycle" }
     }
@@ -130,11 +133,24 @@ pub fn ThrongKind.new(near: ThrongMesh, far: ThrongMesh, joints: u64, cycles: u6
     be.gfx.Gpu.write_u32(fi, 0, far.indices)?
     let mb = be.gfx.Gpu.buffer(matrices.len() * 4, false)?
     be.gfx.Gpu.write_f32(mb, 0, matrices)?
-    ThrongKind { near_vertices: nv, near_indices: ni, near_count: near.indices.len().to_u32(), far_vertices: fv, far_indices: fi, far_count: far.indices.len().to_u32(), matrices: mb, joints: joints.to_u32(), cycles: cycles.to_u32() }
+    ThrongKind { near_vertices: nv, near_indices: ni, near_count: near.indices.len().to_u32(), far_vertices: fv, far_indices: fi, far_count: far.indices.len().to_u32(), matrices: mb, joints: joints.to_u32(), cycles: cycles.to_u32(), hips, shoulders }
 }
 
 pub fn ThrongKind.free(k: ThrongKind) needs { be.gfx.Gpu } {
     for b in [k.near_vertices, k.near_indices, k.far_vertices, k.far_indices, k.matrices] { be.gfx.Gpu.free_buffer(b) }
+}
+
+/// The build as the card applies it (`th_morph` in the shader), for the processor to apply to a body of the crowd's own: widths at the hips,
+/// waist and shoulders and depth through the torso, by height at rest. `hips` and `shoulders` are the heights of those joints.
+pub fn morph_point(p: be.core.Vec3, shoulder: f32, waist: f32, hip: f32, depth: f32, hips: f32, shoulders: f32) -> be.core.Vec3 {
+    let mid = hips + 0.5 * (shoulders - hips)
+    let m: f32 = 1.0
+    if p.y > hips - 0.4 && p.y <= hips { m = be.core.lerp(1.0, hip, (p.y - (hips - 0.4)) / 0.4) }
+    else if p.y > hips && p.y <= mid { m = be.core.lerp(hip, waist, (p.y - hips) / (mid - hips)) }
+    else if p.y > mid && p.y <= shoulders { m = be.core.lerp(waist, shoulder, (p.y - mid) / (shoulders - mid)) }
+    else if p.y > shoulders && p.y < shoulders + 0.2 { m = be.core.lerp(shoulder, 1.0, (p.y - shoulders) / 0.2) }
+    let torso = be.core.smoothstep(hips - 0.1, hips + 0.1, p.y) * (1.0 - be.core.smoothstep(shoulders, shoulders + 0.1, p.y))
+    be.core.Vec3 { x: p.x * m, y: p.y, z: p.z * (1.0 + (m - 1.0) * 0.5) * be.core.lerp(1.0, depth, torso) }
 }
 
 /// A person of the throng, as the card has them. Colours are 0xRRGGBB. `was_*` say where they were and how far through their cycle
@@ -144,6 +160,11 @@ pub struct ThrongPlace {
     pub at: be.core.Vec3
     pub heading: f32
     pub scale: f32 = 1.0
+    /// Build, as multiples of the baked body's width at the shoulders, waist and hips, and of its depth through the chest and belly.
+    pub shoulder: f32 = 1.0
+    pub waist: f32 = 1.0
+    pub hip: f32 = 1.0
+    pub depth: f32 = 1.0
     pub cycle: u32 = 0
     /// How far through the cycle, 0 to 1 (and round again).
     pub phase: f32 = 0.0
@@ -164,7 +185,7 @@ pub struct ThrongPlace {
 
 priv fn ThrongPlace.push(p: ThrongPlace, mut out: Vec<f32>) {
     for x in [p.at.x, p.at.y, p.at.z, p.heading, p.scale, p.cycle.to_f32(), p.phase, p.fade, p.skin.to_f32(), p.hair.to_f32(), p.top.to_f32(), p.bottom.to_f32(),
-              p.shoes.to_f32(), p.edge.to_f32(), p.design.to_f32(), p.was_phase, p.at.x - p.was_at.x, p.at.y - p.was_at.y, p.at.z - p.was_at.z, p.heading - p.was_heading] {
+              p.shoes.to_f32(), p.edge.to_f32(), p.design.to_f32(), p.was_phase, p.at.x - p.was_at.x, p.at.y - p.was_at.y, p.at.z - p.was_at.z, p.heading - p.was_heading, p.shoulder, p.waist, p.hip, p.depth] {
         out.push(x)
     }
 }
@@ -267,7 +288,7 @@ priv fn Throng.region(t: Throng, kind: u64, list: u64, far: bool) needs { be.gfx
     be.gfx.Gpu.set_vertices(0, if far { k.far_vertices } else { k.near_vertices }, 0)
     be.gfx.Gpu.set_vertices(1, t.places, (first * PLACE_WORDS * 4).to_u32())
     be.gfx.Gpu.set_vertices(2, k.matrices, 0)
-    be.gfx.Gpu.vertex_constants(1, [THRONG_FRAMES.to_f32(), k.joints.to_f32(), 0.0, 0.0])
+    be.gfx.Gpu.vertex_constants(1, [THRONG_FRAMES.to_f32(), k.joints.to_f32(), k.hips, k.shoulders])
     if far { be.gfx.Gpu.instances(k.far_indices, k.far_count, count.to_u32()) } else { be.gfx.Gpu.instances(k.near_indices, k.near_count, count.to_u32()) }
 }
 
@@ -327,7 +348,7 @@ const THRONG_MSL: str = """
 // A baked vertex: place and part, normal, joints and weights as bytes.
 struct TVert { float4 a; float4 b; uint j; uint w; float2 pad; };
 // A person: at and heading, scale cycle phase fade, four colours, shoes and print edge and design and the phase before, and the move since the picture before.
-struct TPlace { float4 at; float4 look; float4 c0; float4 c1; float4 was; };
+struct TPlace { float4 at; float4 look; float4 c0; float4 c1; float4 was; float4 build; };
 
 float3 th_hex(float c) {
     uint u = uint(c + 0.5);
@@ -357,9 +378,25 @@ void th_pose(TVert v, device const float4* mats, uint cycle, float phase, float2
 }
 
 // Where it is in the world, turned about y by the heading and scaled.
-void th_place(TVert v, TPlace pl, device const float4* mats, float2 tp, float phase, float3 at, float heading, thread float3& world, thread float3& n) {
+// The body's build: widths at the hips, waist and shoulders and depth through the torso, by height at rest, before it is posed.
+float3 th_morph(float3 p, float4 b, float2 kn) {
+    float hips = kn.x, sh = kn.y;
+    float mid = hips + 0.5 * (sh - hips);
+    float m = 1.0;
+    if (p.y > hips - 0.4 && p.y <= hips) m = mix(1.0, b.z, (p.y - (hips - 0.4)) / 0.4);
+    else if (p.y > hips && p.y <= mid) m = mix(b.z, b.y, (p.y - hips) / (mid - hips));
+    else if (p.y > mid && p.y <= sh) m = mix(b.y, b.x, (p.y - mid) / (sh - mid));
+    else if (p.y > sh && p.y < sh + 0.2) m = mix(b.x, 1.0, (p.y - sh) / 0.2);
+    float torso = smoothstep(hips - 0.1, hips + 0.1, p.y) * (1.0 - smoothstep(sh, sh + 0.1, p.y));
+    p.x *= m;
+    p.z *= (1.0 + (m - 1.0) * 0.5) * mix(1.0, b.w, torso);
+    return p;
+}
+
+void th_place(TVert v, TPlace pl, device const float4* mats, float4 tp, float phase, float3 at, float heading, thread float3& world, thread float3& n) {
     float3 p, q;
-    th_pose(v, mats, uint(pl.look.y + 0.5), phase, tp, p, q);
+    v.a.xyz = th_morph(v.a.xyz, pl.build, tp.zw);
+    th_pose(v, mats, uint(pl.look.y + 0.5), phase, tp.xy, p, q);
     float c = cos(heading), s = sin(heading);
     p *= pl.look.x;
     world = at + float3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
@@ -378,7 +415,7 @@ vertex TOut vs_throng(uint vid [[vertex_id]], uint iid [[instance_id]], device c
     TVert v = verts[vid];
     TPlace pl = places[iid];
     float3 world, n;
-    th_place(v, pl, mats, tp.xy, pl.look.z, pl.at.xyz, pl.at.w, world, n);
+    th_place(v, pl, mats, tp, pl.look.z, pl.at.xyz, pl.at.w, world, n);
     TOut o;
     o.clip = on_screen(f, world);
     o.world = world; o.n = n; o.local = v.a.xyz;
@@ -402,7 +439,7 @@ vertex float4 vs_throng_shadow(uint vid [[vertex_id]], uint iid [[instance_id]],
                                device const float4* mats [[buffer(2)]], constant Frame& f [[buffer(4)]], constant float4& tp [[buffer(5)]]) {
     TPlace pl = places[iid];
     float3 world, n;
-    th_place(verts[vid], pl, mats, tp.xy, pl.look.z, pl.at.xyz, pl.at.w, world, n);
+    th_place(verts[vid], pl, mats, tp, pl.look.z, pl.at.xyz, pl.at.w, world, n);
     return f.light_view_proj * float4(world, 1.0);
 }
 
@@ -411,8 +448,8 @@ vertex MovedOut vs_throng_moved(uint vid [[vertex_id]], uint iid [[instance_id]]
     TVert v = verts[vid];
     TPlace pl = places[iid];
     float3 now, before, n;
-    th_place(v, pl, mats, tp.xy, pl.look.z, pl.at.xyz, pl.at.w, now, n);
-    th_place(v, pl, mats, tp.xy, pl.c1.w, pl.at.xyz - pl.was.xyz, pl.at.w - pl.was.w, before, n);
+    th_place(v, pl, mats, tp, pl.look.z, pl.at.xyz, pl.at.w, now, n);
+    th_place(v, pl, mats, tp, pl.c1.w, pl.at.xyz - pl.was.xyz, pl.at.w - pl.was.w, before, n);
     return moved(float4(now, 1.0), float4(before, 1.0), f, m);
 }
 

@@ -21,7 +21,10 @@ pub const CYCLE_SIT: u32 = 5
 pub const CYCLE_CROUCH: u32 = 6
 pub const CYCLE_LIE: u32 = 7
 pub const CYCLE_DANCE: u32 = 8
-pub const CYCLES: u64 = 9
+/// Leaning back in a low beach chair, and lying on a cloth, set down on what they rest on (see `LOW_SEAT`).
+pub const CYCLE_CHAIR: u32 = 9
+pub const CYCLE_CLOTH: u32 = 10
+pub const CYCLES: u64 = 11
 
 /// How far from the viewer people are looked after every frame, and every fourth; and where they are let go.
 priv const NEAR_RING: f32 = 30.0
@@ -71,12 +74,21 @@ pub struct Agent {
     pub phase: f32 = 0.0
     pub variant: u32 = 0
     pub scale: f32 = 1.0
+    /// Build, as `ThrongPlace` has it.
+    pub shoulder: f32 = 1.0
+    pub waist: f32 = 1.0
+    pub hip: f32 = 1.0
+    pub depth: f32 = 1.0
     pub look: Wardrobe = Wardrobe { bucket: 0, tone: 0.5, skin: 0xc8a080, hair: 0x211916, top: 0xf0eee6, bottom: 0x3a5476, shoes: 0x1f2a44, edge: 0xf4efe2, design: 0 }
     /// Where and how they were a frame ago, for motion.
     pub was_at: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: -1000.0, z: 0.0 }
     pub was_heading: f32 = 0.0
     pub was_phase: f32 = 0.0
     /// Whose body is theirs when they are near (a person of the crowd), and how much of them the throng shows meanwhile.
+    /// Set down by hand and left where it is: not moved, not thought for (someone at a seat).
+    pub fixed: bool = false
+    /// What they sit or lie on, for `cycle`: 0 nothing, 1 a low chair, 2 a cloth.
+    pub seat: u32 = 0
     pub slot: u64 = NO_AGENT
     pub fade: f32 = 1.0
 }
@@ -218,6 +230,33 @@ pub fn Mob.new(seed: i64, wardrobe: [Wardrobe], variants: [Vec<u32>], legs: [f32
     Mob { agents: [], decided: 0, live: 0, grid: Grid.build([]), ids: [], dice: be.core.Random.seeded(seed), wardrobe: wardrobe.to_vec(), variants: variants.to_vec(), legs: legs.to_vec(), tick: 0, seen: [0; 4], memo_keys: Vec.filled(MEMO, -1), memo_kinds: Vec.filled(MEMO, 0), looked: 0, held: 0.0, ahead_hold: false }
 }
 
+pub fn Mob.wardrobe_of(m: Mob, i: u64) -> Wardrobe { m.wardrobe[i % m.wardrobe.len()] }
+
+/// Sets somebody down at a seat: `at` is the ground under the hips, `heading` the way they face, `seat` 1 for a low chair or 2 for a cloth,
+/// and `who` which of the wardrobe they are. They stay as they are until they are far off.
+pub fn Mob.seat(mut m: Mob, at: be.core.Vec3, heading: f32, seat: u32, who: u64) -> u64 {
+    let w = m.wardrobe[who % m.wardrobe.len()]
+    let options = m.variants[w.bucket.to_u64()].clone()
+    let a = Agent { on: true, at, heading, variant: options[who / 7 % options.len()], look: w, fixed: true, seat, doing: if seat == 2 { .Lie } else { .Sit } }
+    a.wish = heading
+    a.speed = 0.0
+    a.phase = (who % 97).to_f32() / 97.0
+    a.was_at = at
+    a.was_heading = heading
+    a.was_phase = a.phase
+    a = m.build(a)
+    let i = m.free_slot()
+    m.agents[i] = a
+    m.live += 1
+    i
+}
+
+/// An agent of this look with a height and build drawn for them, for pictures.
+pub fn Mob.shaped(mut m: Mob, w: Wardrobe, who: u64) -> Agent {
+    let a = Agent { look: w }
+    m.build(a)
+}
+
 pub fn Mob.count(m: Mob) -> u64 { m.live }
 
 priv fn mob_way(h: f32) -> be.core.Vec3 { be.core.Vec3.new(be.core.sin(h), 0.0, be.core.cos(h)) }
@@ -257,6 +296,8 @@ priv fn Mob.steer(mut m: Mob, ground: (f32, f32) -> u32, at: be.core.Vec3, h: f3
 
 /// Which cycle someone is in now.
 pub fn Agent.cycle(a: Agent) -> u32 {
+    if a.seat == 1 { return CYCLE_CHAIR }
+    if a.seat == 2 { return CYCLE_CLOTH }
     match a.doing {
         .Stand => CYCLE_STAND
         .Talk => CYCLE_TALK
@@ -268,14 +309,56 @@ pub fn Agent.cycle(a: Agent) -> u32 {
 }
 
 /// Puts someone on the ground at `at`, of this look and body, doing what they do there.
+/// A number between `lo` and `hi`, `d` of the way.
+priv fn mob_span(lo: f32, hi: f32, d: f32) -> f32 { lo + (hi - lo) * d }
+
+/// Gives somebody a height and a build, each from its own draw. Most adults are lean, toned or muscular, a fifth average or solid and a few heavy;
+/// men and women have ranges of their own; children keep to the body they have.
+priv fn Mob.build(mut m: Mob, agent: Agent) -> Agent {
+    let a = agent
+    let w = a.look
+    let feminine = w.bucket % 2 == 1
+    let adult = w.bucket >= 2
+    let r = m.dice.next_float()
+    let d1 = m.dice.next_float()
+    let d2 = m.dice.next_float()
+    let d3 = m.dice.next_float()
+    let d4 = m.dice.next_float()
+    a.scale = if adult { (if feminine { 0.94 } else { 0.95 }) + 0.12 * (0.5 * m.dice.next_float() + 0.5 * m.dice.next_float()) } else { 0.97 + 0.06 * d1 }
+    if adult {
+        if r < 0.78 {
+            // Lean, toned, athletic or muscular: broad shoulders over a narrow waist, in the degree each has.
+            a.shoulder = if feminine { mob_span(0.95, 1.04, d1) } else { mob_span(1.0, 1.14, d1) }
+            a.waist = if feminine { mob_span(0.84, 0.95, d2) } else { mob_span(0.86, 0.97, d2) }
+            a.hip = if feminine { mob_span(1.0, 1.1, d3) } else { mob_span(0.94, 1.02, d3) }
+            a.depth = mob_span(0.92, 1.02, d4)
+        } else if r < 0.96 {
+            a.shoulder = if feminine { mob_span(0.97, 1.05, d1) } else { mob_span(0.98, 1.06, d1) }
+            a.waist = if feminine { mob_span(0.97, 1.08, d2) } else { mob_span(1.0, 1.12, d2) }
+            a.hip = if feminine { mob_span(1.04, 1.14, d3) } else { mob_span(0.98, 1.06, d3) }
+            a.depth = mob_span(1.0, 1.1, d4)
+        } else {
+            a.shoulder = mob_span(1.0, 1.08, d1)
+            a.waist = mob_span(1.18, 1.32, d2)
+            a.hip = mob_span(1.08, 1.16, d3)
+            a.depth = mob_span(1.12, 1.22, d4)
+        }
+    } else {
+        a.shoulder = mob_span(0.98, 1.03, d1)
+        a.waist = mob_span(0.98, 1.03, d2)
+        a.hip = mob_span(0.98, 1.03, d3)
+    }
+    a
+}
+
 priv fn Mob.person(mut m: Mob, at: be.core.Vec3, ground_kind: u32, height: f32) -> Agent {
     let w = m.wardrobe[(m.dice.next() % m.wardrobe.len().to_u32()).to_u64()]
     let options = m.variants[w.bucket.to_u64()].clone()
     let variant = options[(m.dice.next() % options.len().to_u32()).to_u64()]
     let a = Agent { on: true, at: be.core.Vec3.new(at.x, height, at.z), heading: m.dice.next_float() * be.core.TAU, variant, look: w }
     a.wish = a.heading
-    a.scale = 0.95 + 0.1 * m.dice.next_float()
-    a.pace = 1.05 + 0.5 * m.dice.next_float()
+    a = m.build(a)
+    a.pace = 0.85 + 0.45 * m.dice.next_float()
     a.phase = m.dice.next_float()
     if m.dice.next_float() < 0.06 { a.pace = 2.7 }
     a.speed = a.pace
@@ -458,6 +541,7 @@ pub fn Mob.step(mut m: Mob, dt: f32, eye: be.core.Vec3, ahead: be.core.Vec3, wan
         off.y = 0.0
         let d2 = off.lengthsq()
         if d2 > GONE * GONE { m.agents[i].on = false; m.live -= 1; continue }
+        if a.fixed { continue }
         let ring: u64 = if d2 < NEAR_RING * NEAR_RING { 1 } else if d2 < MID_RING * MID_RING { 4 } else { 16 }
         // Moving: every frame, at the pace and way they are going.
         a.was_at = a.at
