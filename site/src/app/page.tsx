@@ -23,8 +23,8 @@ const gallery = [
   { src: 'pictures/deck-1.jpg', w: 1440, h: 900, alt: 'People at a table on a beach deck with a red parasol, the promenade and towers behind', cap: 'A table on a beach deck, with the promenade and towers of Barra behind.' },
   { src: 'pictures/deck-2.jpg', w: 1440, h: 900, alt: 'A man and a woman at a table on a deck above a crowded beach, a rail in front of them', cap: 'The same deck, looking out over a beach full of people.' },
   { src: 'pictures/deck-3.jpg', w: 1240, h: 775, alt: 'A woman in an orange top drinking at a table beside a kiosk, a mosaic promenade beside her', cap: 'Beside a kiosk, on a mosaic promenade.' },
-  { src: 'hospital/1.waiting.jpg', w: 864, h: 540, alt: 'A hospital waiting room with rows of blue chairs and bags left on seats', cap: 'A hospital waiting room. The engine lays out 13 levels of rooms.' },
-  { src: 'rio-network.png', w: 900, h: 900, alt: 'A map of Barra da Tijuca in green relief with roads in white, yellow and red and the sea in blue', cap: 'The land is Barra da Tijuca, from map and height data. Map data © OpenStreetMap contributors; relief from Copernicus GLO-30.' },
+  { src: 'game/pictures/hospital/1.waiting.jpg', w: 864, h: 540, alt: 'A hospital waiting room with rows of blue chairs and bags left on seats', cap: 'A hospital waiting room. The engine lays out 13 levels of rooms.' },
+  { src: 'game/pictures/rio-network.png', w: 900, h: 900, alt: 'A map of Barra da Tijuca in green relief with roads in white, yellow and red and the sea in blue', cap: 'The land is Barra da Tijuca, from map and height data. Map data © OpenStreetMap contributors; relief from Copernicus GLO-30.' },
 ]
 
 function Row({ label, note, children, id }: { label: string; note?: React.ReactNode; children: React.ReactNode; id?: string }) {
