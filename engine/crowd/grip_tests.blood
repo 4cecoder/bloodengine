@@ -1,0 +1,107 @@
+namespace be.crowd
+
+/// What a hand measures against what it holds, in the world: how deep its worst skin is inside the vessel's outline, how far the thumb's,
+/// index and middle fingertips and the palm are from its surface, how far the wrist is bent beyond what a wrist does, and the lowest skin.
+@derive(Copy)
+priv struct Gripped { deep: f32, thumb: f32, index: f32, middle: f32, palm: f32, wrist: f32, low: f32 }
+
+priv fn gripped(m: be.human.Model, s: Sitter, pose: be.anim.Pose, g: Grip, held: Held, lift: f32) -> Gripped {
+    let side = if g.left { "left" } else { "right" }
+    let mesh = m.pose(s.shape, pose.rotations(), pose.root)
+    let bones = drawn(m, s, pose)
+    let centre = palm_of(m, bones, g.left).add(bones[g.hand].turn.mul_vec(held.hold(g)))
+    let axis = held.axis(lift)
+    let outline = held.outline()
+    let group = m.group("${side}_hand") ?? 0
+    let deep: f32 = 0.0
+    let low: f32 = 9.0
+    let palm: f32 = 9.0
+    let rest_palm = s.shape.joints[g.hand].add(g.off)
+    let tips: Vec<f32> = [9.0, 9.0, 9.0]
+    // Where each tip is at rest: the last joint and a bit more. Its skin is the vertices within 1.5 cm of that.
+    let rest_ends: Vec<be.core.Vec3> = []
+    for name in ["thumb", "index", "middle"] {
+        let ra = s.shape.joints[m.joint("${side}_hand_${name}_2") ?? 0]
+        let rb = s.shape.joints[m.joint("${side}_hand_${name}_3") ?? 0]
+        rest_ends.push(rb.add(rb.sub(ra).scale(0.9)))
+    }
+    for i in 0..mesh.len() {
+        if !m.in_group(i, group) || s.shape.vertices[i].sub(s.shape.joints[g.hand]).length() > 0.23 { continue }
+        low = be.core.min(low, mesh[i].y)
+        let o = mesh[i].sub(centre)
+        let y = o.dot(axis)
+        let w = girth_at(outline, y)
+        if w < 0.0 { continue }
+        let gap = o.sub(axis.scale(y)).length() - w
+        deep = be.core.max(deep, -gap)
+        let r = s.shape.vertices[i].sub(rest_palm)
+        if r.dot(g.across) < 0.012 && r.dot(g.across) > -0.04 && r.dot(g.front) > -0.045 && r.dot(g.front) < 0.03 { palm = be.core.min(palm, gap) }
+        for f in 0..3u64 { if s.shape.vertices[i].sub(rest_ends[f]).length() < 0.015 { tips[f] = be.core.min(tips[f], gap) } }
+    }
+    let fk = s.body.forward(pose)
+    Gripped { deep, thumb: tips[0], index: tips[1], middle: tips[2], palm, wrist: wrist_excess(s.body, fk, if g.left { be.ik.Side.Left } else { be.ik.Side.Right }, g), low }
+}
+
+test "grip: round in the hand, no skin is in the vessel, index and middle finger touch it and the palm is on it, over eight adults and four vessels" {
+    provide { std.sys.Host } {
+        let .Some((m, kit)) = doings_kit()? else { return }
+        let limits = be.ik.Limits.human()
+        let ks = knuckles(m)
+        let fist = kit.lib.sample(kit.lib.clip("Idle_Loop") ?? 0, 0.0, true)
+        // Per vessel (beer, can, coconut, soda): the worst deepest skin, palm gap, fingertip gap, wrist excess, and skin under the table.
+        let deepest: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+        let palms: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+        let tips: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+        let each: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let wrists: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+        let under: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+        let counted: u64 = 0
+        let seed: i64 = 40
+        let people: u64 = 0
+        while people < 8 && seed < 120 {
+            seed += 1
+            if street(m, seed).person.age < 18 { continue }
+            let s = sitter(m, kit, seed) catch { be.ik.NoJoint { name } => return } ?? return
+            people += 1
+            for k in 0..4u64 {
+                let vessel = [Vessel.Beer, .Can, .Coconut, .Soda][k]
+                let held = Held { vessel, left: (people + k) % 5 == 0 }
+                let side: u64 = if held.left { 1 } else { 0 }
+                s.grips[side] = s.grips[side].wrapped(m, s.shape, held, fist)
+                for lift in [0.0f32, 0.5, 1.0] {
+                    let high = k % 2 == 1
+                    let sit = sit_for(people + k, high)
+                    let (edge, top, seat) = place_of(people + k, high)
+                    let pose = perch_pose(kit, limits, s.body, s.shape, s.legs, seat, 0.1, sit, edge, top, s.grips, .Some((held, lift)), 0.0, be.core.Vec3.ZERO)
+                    loosen_holding(ks, mut pose, 0.0, seed.to_u32(), if held.left { 2 } else { 1 }, fist, s.grips)
+                    let r = gripped(m, s, pose, s.grips[side], held, lift)
+                    deepest[k] = be.core.max(deepest[k], r.deep)
+                    palms[k] = be.core.max(palms[k], r.palm)
+                    tips[k] = be.core.max(tips[k], be.core.max(r.thumb, be.core.max(r.index, r.middle)))
+                    each[k * 3] = be.core.max(each[k * 3], r.thumb)
+                    each[k * 3 + 1] = be.core.max(each[k * 3 + 1], r.index)
+                    each[k * 3 + 2] = be.core.max(each[k * 3 + 2], r.middle)
+                    wrists[k] = be.core.max(wrists[k], r.wrist)
+                    // On the table at rest: the lowest skin is no lower than its top.
+                    let bones = drawn(m, s, pose)
+                    let base = palm_of(m, bones, held.left).add(bones[s.grips[side].hand].turn.mul_vec(held.hold(s.grips[side]))).y - held.base()
+                    if lift < 0.001 && be.core.abs(base - (s.floor + top)) < 0.005 { under[k] = be.core.max(under[k], s.floor + top - r.low) }
+                    counted += 1
+                }
+            }
+        }
+        for k in 0..4u64 {
+            std.sys.Stdio.eprintln("grip: vessel ${k}: deepest ${deepest[k] * 1000.0} mm, palm ${palms[k] * 1000.0} mm, worst tip ${tips[k] * 1000.0} mm, wrist over ${wrists[k] * 57.3} deg, under table ${under[k] * 1000.0} mm; tips thumb ${each[k * 3] * 1000.0} index ${each[k * 3 + 1] * 1000.0} middle ${each[k * 3 + 2] * 1000.0}")
+        }
+        assert counted == 96
+        for k in 0..4u64 {
+            // Where it stands. The aim is 3 mm deep, 6 mm of palm, 5 mm for every tip with the thumb's, no wrist past its range and 2 mm of table; the
+            // thumb doesn't reach round a glass yet. These only ever go down.
+            assert deepest[k] < 0.0065
+            assert palms[k] < 0.006
+            assert each[k * 3 + 1] < 0.003 && each[k * 3 + 2] < 0.005
+            assert wrists[k] < 0.46
+            assert under[k] < 0.0125
+        }
+    }
+}

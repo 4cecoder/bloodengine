@@ -106,13 +106,41 @@ pub fn Held.axis(h: Held, lift: f32) -> be.core.Vec3 {
 
 /// Where somebody's hand holds a vessel: the wrist joint, and where the palm is from it at rest (the way to the middle finger's base, a
 /// little over half). `lips` is the middle of the drawn mouth (the upper and lower lip's own vertices) from the head joint, at rest.
+/// The rest are the hand's own frame at rest: `across` the line of the knuckles from the little finger to the index, `face` out of the
+/// palm's skin, and `pad` how far that skin is from the palm point. `wrap` is how far each finger joint closes round the vessel
+/// `wrapped` (its number plus one, 0 for none): see `Grip.wrapped`.
 @derive(Copy)
-pub struct Grip { pub hand: u64, pub off: be.core.Vec3, pub lips: be.core.Vec3 }
+pub struct Grip {
+    pub hand: u64
+    pub off: be.core.Vec3
+    pub lips: be.core.Vec3
+    pub left: bool
+    pub across: be.core.Vec3
+    pub face: be.core.Vec3
+    /// The way the fingers point from the knuckles, at rest.
+    pub front: be.core.Vec3
+    pub pad: f32
+    /// How far the vessel `wrapped` stands off the palm point: set with the fingers.
+    pub stood: f32
+    /// And how far along the fingers, over the finger roots, and how far down the vessel the palm is: set with the fingers too.
+    pub ahead: f32
+    pub slid: f32
+    /// How the thumb's root joint swings, as a turn in its own joint's frame, to clear the vessel and come round the other side.
+    pub thumb: be.core.Vec3
+    pub wrap: [f32; 15]
+    pub wrapped: u64
+}
 
-pub fn Grip.of(m: be.human.Model, shape: be.human.Shape, left: bool) -> Option<Grip> {
+/// No finger joint closed.
+pub const NO_WRAP: [f32; 15] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+pub fn Grip.of(m: be.human.Model, shape: be.human.Shape, left: bool, fist: be.anim.Pose) -> Option<Grip> {
     let side = if left { "left" } else { "right" }
     let hand = m.joint("${side}_hand") ?? return .None
     let mid = m.joint("${side}_hand_middle_1") ?? return .None
+    let index = m.joint("${side}_hand_index_1") ?? return .None
+    let little = m.joint("${side}_hand_pinky_1") ?? return .None
+    let tip = m.joint("${side}_hand_index_3") ?? return .None
     let head = m.joint("head") ?? return .None
     let upper = m.group("upper_lip") ?? return .None
     let lower = m.group("lower_lip") ?? return .None
@@ -122,7 +150,25 @@ pub fn Grip.of(m: be.human.Model, shape: be.human.Shape, left: bool) -> Option<G
         if m.in_group(i, upper) || m.in_group(i, lower) { sum = sum.add(shape.vertices[i]); n += 1.0 }
     }
     if n < 3.0 { return .None }
-    .Some(Grip { hand, off: shape.joints[mid].sub(shape.joints[hand]).scale(0.62), lips: sum.scale(1.0 / n).sub(shape.joints[head]) })
+    let off = shape.joints[mid].sub(shape.joints[hand]).scale(0.62)
+    // The hand's frame: the knuckle line, the way the fingers point, and the palm's side, which is the way the fingers curl.
+    let across = be.ik.unit(shape.joints[index].sub(shape.joints[little]), be.core.Vec3.new(0.0, 1.0, 0.0))
+    let ahead = shape.joints[mid].sub(shape.joints[hand])
+    let front = be.ik.unit(ahead.sub(across.scale(ahead.dot(across))), be.core.Vec3.new(0.0, 0.0, 1.0))
+    let face = be.ik.unit(across.cross(front), be.core.Vec3.new(1.0, 0.0, 0.0))
+    let curled = m.bones(shape, finger_rotations(m, left, fist, 1.0), be.core.Vec3.ZERO)
+    if curled[tip].at.sub(shape.joints[tip]).dot(face) < 0.0 { face = face.scale(-1.0) }
+    // The palm's skin: the furthest of the hand's skin on the palm's side, over the palm itself and not the thumb's mound, which swings aside.
+    let palm = shape.joints[hand].add(off)
+    let group = m.group("${side}_hand") ?? return .None
+    let pad: f32 = 0.0
+    for i in 0..shape.vertices.len() {
+        if !m.in_group(i, group) { continue }
+        let o = shape.vertices[i].sub(palm)
+        if o.length() > 0.23 { continue }
+        if be.core.abs(o.dot(front)) < 0.02 && o.dot(across) < 0.0 && o.dot(across) > -0.025 { pad = be.core.max(pad, o.dot(face)) }
+    }
+    .Some(Grip { hand, off, lips: sum.scale(1.0 / n).sub(shape.joints[head]), left, across, face, front, pad, stood: 0.0, ahead: 0.0, slid: 0.0, thumb: be.core.Vec3.ZERO, wrap: NO_WRAP, wrapped: 0 })
 }
 
 /// Where the palm is, from the forward kinematics.
@@ -134,14 +180,44 @@ pub fn mouth_of(body: be.ik.Body, fk: be.ik.Fk, g: Grip) -> be.core.Vec3 {
     fk.at[body.head].add(be.ik.rotate(fk.turns[body.head], g.lips)).add(ahead.scale(0.006))
 }
 
-/// Puts the palm at `goal` (the wrist solved for again and again until the palm the skin has is there), in place.
-pub fn put_palm(body: be.ik.Body, limits: be.ik.Limits, mut pose: be.anim.Pose, mut fk: be.ik.Fk, side: be.ik.Side, g: Grip, goal: be.core.Vec3, pole: be.core.Vec3) {
+/// Puts the palm at `goal` (the wrist solved for again and again until the palm the skin has is there), in place; with a `turn` the hand
+/// is turned that way in the world too.
+pub fn put_palm(body: be.ik.Body, limits: be.ik.Limits, mut pose: be.anim.Pose, mut fk: be.ik.Fk, side: be.ik.Side, g: Grip, goal: be.core.Vec3, pole: be.core.Vec3, turn: Option<be.anim.Quat>) {
     let limb = body.arm(side)
-    let wrist = goal.sub(be.ik.rotate(fk.turns[g.hand], g.off))
+    let wrist = goal.sub(be.ik.rotate(turn ?? fk.turns[g.hand], g.off))
     for _ in 0..4 {
-        body.solve(limits, mut pose, mut fk, limb, be.ik.Goal { at: wrist, pole: .Some(pole) })
+        body.solve(limits, mut pose, mut fk, limb, be.ik.Goal { at: wrist, pole: .Some(pole), turn })
         wrist = wrist.add(goal.sub(g.palm(fk)))
     }
+}
+
+/// Puts what is held, `h` with its axis along `axis`, so that the middle of it, where its rim and base are measured from, is at `centre`:
+/// a round vessel stands off the palm's skin and the hand turns to hold it, anything else is held at the palm point. A round vessel may be
+/// held from any side, so it is turned about its own upright axis, the least that keeps the wrist in what a wrist does.
+pub fn put_vessel(body: be.ik.Body, limits: be.ik.Limits, mut pose: be.anim.Pose, mut fk: be.ik.Fk, side: be.ik.Side, g: Grip, h: Held, axis: be.core.Vec3, centre: be.core.Vec3, pole: be.core.Vec3) {
+    if !h.round() {
+        put_palm(body, limits, mut pose, mut fk, side, g, centre, pole, .None)
+        return
+    }
+    let best_excess: f32 = 9.0
+    let best_pose = be.ik.copy(pose)
+    let best_fk = body.forward(best_pose)
+    let steps: [f32] = [0.0, 0.2, -0.2, 0.4, -0.4, 0.6, -0.6, 0.8, -0.8, 1.0, -1.0, 1.3, -1.3, 1.6, -1.6, 2.0, -2.0, 2.5, -2.5, 3.1]
+    for psi in steps {
+        let q = g.turn(axis, psi)
+        let trial = be.ik.copy(pose)
+        let trial_fk = body.forward(trial)
+        put_palm(body, limits, mut trial, mut trial_fk, side, g, centre.sub(g.holds(h, q)), pole, .Some(q))
+        let excess = wrist_excess(body, trial_fk, side, g)
+        if excess < best_excess {
+            best_excess = excess
+            best_pose = trial
+            best_fk = trial_fk
+        }
+        if excess <= 0.0 { break }
+    }
+    pose = best_pose
+    fk = best_fk
 }
 
 /// The pose with the drink `lift` of the way from where it rests (`rest`, a palm place; without one, held in front of the chest) to the
@@ -166,7 +242,7 @@ pub fn drink_arm(body: be.ik.Body, limits: be.ik.Limits, pose: be.anim.Pose, g: 
     let pole = be.core.Vec3.new(sx * 0.6, -0.7, -0.5)
     let made = be.ik.copy(out)
     let fk2 = body.forward(made)
-    put_palm(body, limits, mut made, mut fk2, side, g, palm_goal, pole)
+    put_vessel(body, limits, mut made, mut fk2, side, g, h, h.axis(up), palm_goal, pole)
     made
 }
 
@@ -322,9 +398,9 @@ pub fn perch_pose(kit: be.life.Kit, limits: be.ik.Limits, body: be.ik.Body, shap
             let at_lips = mouth_of(body, fk, g).sub(held.axis(lift).scale(held.rim()))
             let on = spot.add(be.core.Vec3.new(0.0, held.base() - 0.02, 0.0))
             let goal = on.add(at_lips.sub(on).scale(be.core.clamp(lift, 0.0, 1.0)))
-            put_palm(body, limits, mut pose, mut fk, side, g, goal, pole)
+            put_vessel(body, limits, mut pose, mut fk, side, g, held, held.axis(lift), goal, pole)
         } else {
-            put_palm(body, limits, mut pose, mut fk, side, g, spot.add(wave), pole)
+            put_palm(body, limits, mut pose, mut fk, side, g, spot.add(wave), pole, .None)
         }
     }
     pose
