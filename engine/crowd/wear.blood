@@ -113,6 +113,8 @@ pub struct Pattern {
     priv hips_y: f32
     /// A top that falls straight, as against one that is tucked into a skirt (a `Brief` bottom: the skirt is made separately).
     priv straight: bool
+    /// How far off the average body each vertex came to stand (`fit_on`), empty until then: a start for everyone else's sewing.
+    priv stands: Vec<f32>
 }
 
 priv const NO_VERTEX: u32 = 0xffffffff
@@ -315,7 +317,7 @@ pub fn cut_crisp(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep:
 priv fn cut_with(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep: [u32], indices: [u32], c: Cutting, crisp: bool) -> Pattern {
     let (points, zones, t) = measure(m, sk, average, keep, true)
     let n = points.len()
-    let out = Pattern { from: [], indices: [], parts: Vec.filled(GARMENTS, (0u32, 0u32)), shift: [], ease: [], hem: [], opening: [], leg: [], starts: [], next: [], rounds: Vec.filled(GARMENTS, 0u64), round: [], shoes: 0, shoe: c.shoe, open_a: [], open_b: [], snug: [], edge: [], seam_at: [], seam_axis: [], seam_radius: [], ring_z: [], cut_of: [], zone: [], chest: t.chest, hips_y: t.hips.y, straight: c.bottom != .Brief }
+    let out = Pattern { from: [], stands: [], indices: [], parts: Vec.filled(GARMENTS, (0u32, 0u32)), shift: [], ease: [], hem: [], opening: [], leg: [], starts: [], next: [], rounds: Vec.filled(GARMENTS, 0u64), round: [], shoes: 0, shoe: c.shoe, open_a: [], open_b: [], snug: [], edge: [], seam_at: [], seam_axis: [], seam_radius: [], ring_z: [], cut_of: [], zone: [], chest: t.chest, hips_y: t.hips.y, straight: c.bottom != .Brief }
     let garments: Vec<u64> = [UNDER]
     if c.bottom != .Brief { garments.push(TROUSERS) }
     if c.top != .Bare { garments.push(SHIRT) }
@@ -603,10 +605,13 @@ fn Pattern.stitch(p: Pattern, mut w: Sewing) -> bool {
             // Held to the body at an armhole, a neck or a waist, standing off further from them.
             w.room.push(be.core.max(p.ease[v] * (1.0 - 0.6 * medial) * be.core.smoothstep(0.0, SNUG, p.snug[v]), be.core.min(p.ease[v], 0.003)))
         }
-        for v in 0..p.shoes { w.out.push(w.base[v].add(w.way[v].scale(w.room[v]))) }
+        for v in 0..p.shoes {
+            let off = if p.stands.is_empty() { w.room[v] } else { be.core.clamp(p.stands[v], w.room[v], slack(w.room[v])) }
+            w.out.push(w.base[v].add(w.way[v].scale(off)))
+        }
         return true
     }
-    while w.garment < GARMENTS && (p.parts[w.garment].1 == 0 || w.round >= p.rounds[w.garment]) { w.garment += 1; w.round = 0 }
+    while w.garment < GARMENTS && (p.parts[w.garment].1 == 0 || w.round >= p.rounds_for(w.garment)) { w.garment += 1; w.round = 0 }
     if w.garment >= GARMENTS { return false }
     if w.round == 0 {
         let (first, count) = p.parts[w.garment];
@@ -629,10 +634,26 @@ fn Pattern.stitch(p: Pattern, mut w: Sewing) -> bool {
         if n < 1.0 { continue }
         // Only in and out: sideways the points would run into each other. Never nearer the skin than its ease.
         let off = sum.scale(1.0 / n).add(before[v - low]).scale(0.5).sub(w.base[v]).dot(w.way[v])
-        w.out[v] = w.base[v].add(w.way[v].scale(be.core.clamp(off, w.room[v], w.room[v] + (if w.room[v] < 0.0034 { 0.0025 } else { 0.05 }))))
+        w.out[v] = w.base[v].add(w.way[v].scale(be.core.clamp(off, w.room[v], slack(w.room[v]))))
     }
     w.round += 1
     true
+}
+
+/// The furthest off the skin cloth with this much room stands.
+priv fn slack(room: f32) -> f32 { room + (if room < 0.0034 { 0.0025 } else { 0.05 }) }
+
+/// Fewer once it is known how the clothes stand off the average body.
+priv fn Pattern.rounds_for(p: Pattern, garment: u64) -> u64 { if p.stands.is_empty() || p.rounds[garment] == 0 { p.rounds[garment] } else { p.rounds[garment] / 4 + 1 } }
+
+/// Sews the clothes on the average body once and keeps how far off it they stand, from which other people's are sewn in a quarter of the rounds.
+fn Pattern.fit_on(mut p: Pattern, skin: [be.core.Vec3], normals: [be.core.Vec3]) {
+    p.stands = []
+    let w = p.sewing(skin, normals)
+    while p.stitch(mut w) {}
+    let stands: Vec<f32> = Vec.with_capacity(p.shoes)
+    for v in 0..p.shoes { stands.push(w.out[v].sub(w.base[v]).dot(w.way[v])) }
+    p.stands = stands
 }
 
 fn Pattern.finish(p: Pattern, w: Sewing, skin: [be.core.Vec3], normals: [be.core.Vec3]) -> Vec<be.core.Vec3> {
