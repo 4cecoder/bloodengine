@@ -20,9 +20,18 @@ they're from; that is most of the plan.
 | A lift from the lobby to the event rooms | A search summary of a trade article; not checked |
 | The street, the neighbour and the shore: see below | OpenStreetMap (Overpass), ODbL |
 
-Conflicts: some listings say the beach is 200 yards away, one 600 m; the shore in OpenStreetMap is about 150 m from the origin. One
-listing speaks of an "18th-floor" pool; every other source says 16 floors, so the pool is on the roof of the 16th. Star ratings
-disagree (three, four).
+## From someone who has been there
+
+These win over every guess and every listing:
+
+- It stands in the **second row**, behind the hotel on the avenue and among other tall buildings. From the beach you walk round the building
+  in front, to the **side entrance**.
+- Its levels are numbered **-3 to 18, with a 0**. -3, -2 and -1 are for maintenance.
+- **18 is the top**: the rooftop, with a bar, a gym and a pool. Part of it is indoors; the rest is a deck all the way round, with the pool on
+  one side and views on the other three. The lift's button for it says 18.
+- **Two lift systems** stand in the centre columns. Only the one at the back goes down to -1, -2 and -3.
+
+A listing's "18th-floor pool" was right, and the "16 floors" of the others are the floors with rooms.
 
 ## Seen in photographs
 
@@ -51,42 +60,52 @@ Not found: the tower by night, the other sides of the building, the drive from t
 and any street-level imagery that can be used (Mapillary and the like were not reachable without a login). Booking.com, Expedia,
 Tripadvisor and two others refused or challenged automated reading and were left alone.
 
-## From OpenStreetMap
+## Where it stands
 
-- The map's origin, 23.0116 S 43.3219 W, is where OpenStreetMap puts the node "Windsor Barra" (the five-star hotel next door, address
-  2630 Avenida Lucio Costa). Windsor Tower itself is not mapped as a building there, so its footprint is a guess.
-- The big building 35 to 73 m east of the origin (way 732563379), about 105 m long and turned 13 degrees clockwise from north, is
-  the next-door hotel. Rua Martinho de Mesquita (way 268900921) runs the same way, 25 to 40 m west. Avenida Lucio Costa is 45 m
-  south of the origin and the shore 150 m. So the plot is a strip between that street and that building, and the sea is to the south.
-- The plan is turned 12.7 degrees to stand square to both.
+- The map's origin, 23.0116 S 43.3219 W, is OpenStreetMap's node "Windsor Barra", the five-star hotel on the avenue (2630 Avenida Lucio
+  Costa). That is the building in front.
+- Windsor Tower's own address is Rua Martinho de Mesquita 150. OpenStreetMap has no building there, but the open outlines of Overture Maps
+  do: one of 38.5 x 35.6 m, turned 11.1 degrees, 118 m north of the origin, with the street along its west side. We take that to be it.
+  This is an inference.
+- The buildings round it, Windsor Barra included, are Overture's outlines too (`tools/world/neighbours.json`, ODbL): `city.py` puts them in
+  `city.bin`. Their heights are guesses.
+- The height survey had mounds of up to 13 m where the towers stand, because it saw roofs. `tools/world/level.py` takes them out of the
+  ground: the bar of sand between the lagoon and the beach is flat, about four metres up.
+
+## The sea front
+
+`apps/town/front.blood` lays Barra's front along the map's own cycle path (way 29915543, 7.9 km, `tools/world/front.py` into
+`assets/world/front.csv`), bends and all. From the water inland: sand, dunes with creepers and duckboards, a low wall, the walk, the cycle
+path, Avenida Lucio Costa 8 m further in, and only then buildings; the ground climbs from the water to the road. The walk's pictures in black,
+white and red stone are original, a whole one every 40 m (`calcada` in `engine/render/surface.blood`). Widths, furniture and spacing are
+guesses. The floodlight columns stand where the map has masts.
 
 ## Coordinates
 
-The file's (x, y) are its own metres. x runs along the front from the west wall; y runs towards the sea. The map's are
+The file's (x, y) are its own metres. x runs from the street at the side; y runs towards the sea. The map's are
 
-    east  = 2.75 + x cos T - y sin T
-    north = 48.58 - x sin T - y cos T        T = 12.7 degrees
+    east  = 12.16 + x cos T - y sin T
+    north = 140.75 - x sin T - y cos T        T = 11.1 degrees
 
-The world's x is east and its z is minus north (right-handed, +Y up), so the world's (x, z) is (east, -north). The origin (0, 0) is
-then in the lobby bar (file point 8, 48). The tower's corners, in map metres: north-west (2.8, 48.6), north-east (18.9, 44.9),
-south-west (-11.5, -14.6); the podium's far corner (27.5, -23.4).
+The world's x is east and its z is minus north (right-handed, +Y up), so the world's (x, z) is (east, -north).
 
 ## What was built
 
-18 storeys, 1,020 rooms (with baths), about 24,000 m2, 3,400 things.
+22 levels, 1,199 rooms (with baths), about 29,000 m2, 3,600 things. The building is 38.6 x 35.6 m on every level.
 
-| Storey | Floor, height | Contents |
+| Level | Floor, height | Contents |
 |---|---|---|
-| B1 | -3.6, 3.6 m | Parking for a sample of cars, laundry, linen, staff changing and canteen, stores, kitchen cold store, plant, generator, electrical and IT rooms |
-| 1 | 0, 5.4 | Lobby with reception and columns, lobby bar, restaurant, breakfast room with buffet, cafe, kitchen with pastry and dry store, events foyer, shop, toilets, offices, security, luggage |
-| 2 | 5.4, 4.6 | Ballroom (590 m2) with stage, pre-function foyer, meeting rooms, business centre, executive lounge, cloakrooms |
-| 3 | 10, 3 | 27 rooms, and the podium's roof as a garden with a lounge |
-| 4 to 16 | 13 to 49, 3 | 27 units each: 26 rooms and a two-room suite at the sea end |
-| roof | 52, 3.2 | Pool, jacuzzi, loungers, pool bar, gym, sauna, steam room, changing, a lounge, sun decks; top at 55.2 m |
+| -3 | -10.2, 3.4 m | Water tanks, pumps and heating, chillers, generator, fuel, transformers, fire pumps |
+| -2 | -6.8, 3.4 | Cold store, dry goods, wine, carpentry, electrical and plumbing shops, furniture and event stores |
+| -1 | -3.4, 3.4 | Laundry, linen, uniforms, housekeeping, engineering, IT, waste, staff changing and canteen, receiving |
+| 0 | 0, 5.4 | Side entrance from the street, lobby with reception, bar, lounge, restaurant, kitchen, offices |
+| 1 | 5.4, 4.6 | Breakfast room, ballroom with stage, six meeting rooms, business centre, executive lounge |
+| 2 to 17 | 10 to 55, 3 | 24 rooms each in a ring round the centre; from 12 up, the south-east corner is a two-room suite |
+| 18 | 58, 4.2 | Bar, gym, sauna, steam room, changing; pool deck to the east, open decks on the other sides; top at 62.2 m |
 
-378 units: 14 storeys of 27. Four lifts for guests, a service lift and two stairs in the slab, and stairs from the foyer to the garage
-and the roof garden. The slab is 16.6 x 64.8 m, a corridor between two rows of 3.6 m rooms, each 7.2 m deep with its bath at the
-corridor. The podium is 40 x 64.8 m.
+378 units: 10 levels of 24 and 6 of 23. The centre is the same everywhere: three guest lifts that open towards the sea (0 to 18), three back
+lifts behind them that open on to the back hall (-3 to 18), and a stair on either side. On 18 the guest lifts look straight through the
+bar's glass to the sea.
 
 What changed from the photographs: the guest rooms lost their balconies; the walls above the podium are `look=glass` (dark curtain
 glass) with white posts every three rooms, and the podium is `look=granite`; guest windows are small, wide windows over a sill; rooms
@@ -101,23 +120,15 @@ covers the hotel.
 
 ## The ground
 
-`tools/world/windsor_grounds.py` makes `assets/world/windsor_grounds.txt` from OpenStreetMap (ODbL, credited in its header). Use it
-with `--place assets/world/windsor.txt --grounds assets/world/windsor_grounds.txt`. From the map: Rua Martinho de Mesquita, Avenida
-Lucio Costa (both carriageways), the side streets and service roads, the cycle path along the shore (the promenade's line), the shore
-line, car parks, ball courts, and the next-door block (way 732563379). Ours: the pavements' widths, the Portuguese pavement beside
-the cycle path (a black and white pattern, as along that beach; the width and the pattern are a guess), sand between it and the shore,
-the front drive and its paving, the palms (along the avenue, the promenade and the hotel's front), four cars on the street, the
-next-door block's height (46 m, fourteen storeys) and four more blocks west and north that the map doesn't have (heights and looks
-guessed; the photographs show blocks of that kind beyond the park). The sea is not drawn: past the shore is grass.
+`python3 tools/world/grade.py` levels the plot, 48 x 48 m, and writes `windsor_graded.txt` and `windsor.grade`. The streets round it are the
+town's own and stop at its edge. When the plot or its place changes, make again, in this order: `level.py`, `windsor.py`, `grade.py`,
+`city.py`, `front.py`, `streets.py`, `corners.py`, `clearance.py`, `yards.py` (all in `tools/world`), and the alleys
+([ALLEYS.md](ALLEYS.md)).
 
 ## Guessed
 
-Everything about the plan, which is ours: the footprint and its position; the length of the slab (it follows from 27 rooms a
-floor); that the podium has two storeys and the garage one; the storey heights (the lobby is much lower in the photographs); room
-sizes (about 26 m2 with bath), the position of the bath, bed and desk in each, which side is which; the places of the restaurant,
-kitchen, bar, ballroom, meeting rooms, gym and pool; the sizes of the lift lobby and corridor; the suites; the shop, the cafe and the
-cloakrooms; and that the tower has its own events floor. How the photographed bits sit in the plan is a guess: for instance the pool
-is along the roof's edge, as photographed, but which edge is ours.
+Everything inside is ours: which rooms are on which side, their sizes, the storey heights, what the maintenance levels hold, how many lifts
+each bank has, and where the bar and gym lie on 18. The photographs show the Gavea rock beyond the pool, so the pool is on the east.
 
 ## Looks wrong or missing
 
@@ -128,8 +139,7 @@ is along the roof's edge, as photographed, but which edge is ours.
 - Glass is a dark box: the pool's balustrade and the roof rail are plain 1.1 m walls; the gym's glass wall is windows with frames.
 - Rooms have the ceiling tiles of the engine, not plain white; no curtains, mirrors, pictures or sconces; beds have no skirt of their
   own colour; bathrooms are plain (a vanity top, a mirror box would be the next step).
-- The garage has no columns now (the lobby's column kind would be wrong in it) and no ramp: levels can't slope.
+- There is no garage, though listings speak of paid parking.
 - Door leaves are solid. Hotel's pool water is a single box.
 - No spa, no second restaurant: none was found. The convention centre and the other two hotels are not made.
-- The sea past the shore is grass; the ground has no trees apart from palms.
 - Minds sleep in things of kind `bed`; the hotel's are `double_bed` and `twin_beds`.

@@ -15,14 +15,14 @@ def baked():
     assert len(b)==i+36*n
     for k,x,z,a,y,parent,key,length,rise in struct.iter_unpack('<IiiiiIIii',b[i:]):
         x,z=x/100,z/100
-        hotel=abs(x)<120 and abs(z)<120
-        if hotel: u,v,dx,dz,t=2.75,-48.58,0,0,.2216568
+        hotel=abs(x-27)<40 and abs(z+118)<40
+        if hotel: u,v,dx,dz,t=12.16,-140.75,0,0,.1937315
         elif abs(x-2681)<300 and abs(z+2329)<300: u,v,dx,dz,t=2681,-2329,57,39,-pi*5/12
         else: continue
         yield hotel,names[k],dx+(x-u)*cos(t)+(z-v)*sin(t),dz-(x-u)*sin(t)+(z-v)*cos(t),y/1000
 
 def floor(hotel):
-    rows=Path('assets/world/'+('windsor' if hotel else 'hospital')+'.txt').read_text().split('\nlevel 1 ')[1].split('\nlevel 2 ')[0]
+    rows=Path('assets/world/'+('windsor' if hotel else 'hospital')+'.txt').read_text().split('\nlevel '+('0 ' if hotel else '1 '))[1].split('\nlevel '+('1 ' if hotel else '2 '))[0]
     for l in rows.splitlines():
         if l.startswith('window '):
             x,z=map(float,l.split()[1].split(','))
@@ -63,7 +63,7 @@ class Walk(unittest.TestCase):
         data=list(baked())
         for name,points in legs.items():
             hotel=name=='beach'
-            vertical=hotel or name=='storm'
+            vertical=name=='storm'
             axis=2 if vertical else 0
             a,b=sorted((points[0][axis],points[-1][axis]))
             mid=points[0][2-axis]

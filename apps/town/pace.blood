@@ -44,11 +44,46 @@ struct Sharp {
     /// Half seconds since the last change; loading a place at the start says nothing.
     calm: u64 = 0
     settled: bool = false
+    /// The sharpest that leaves the card room to spare, as `preflight` found, and what's taken off it while the computer is hot.
+    most: f32 = 1.0
+    hot: f32 = 0.0
 }
+
+/// Milliseconds of the card's a picture may take: four fifths of a sixtieth of a second. The rest is for a busier street, and for
+/// whatever else the computer is doing.
+const ROOM: f32 = 13.3
+
+/// The sharpest picture that stays within `ROOM`, from what pictures took at two sharpnesses: part of the time is the same for any,
+/// and part goes with the pixels.
+fn sharpest(low: (f32, f32), high: (f32, f32)) -> f32 {
+    let a = low.0 * low.0
+    let b = high.0 * high.0
+    if b - a < 0.01 { return low.0 }
+    // Measured, so it wobbles: neither part is less than nothing.
+    let each = be.core.max((high.1 - low.1) / (b - a), 0.1)
+    let fixed = be.core.max(low.1 - each * a, 0.0)
+    if fixed >= ROOM { return 0.5 }
+    be.core.clamp((std.f32.sqrt((ROOM - fixed) / each) * 20.0 + 0.01).floor() / 20.0, 0.5, 1.0)
+}
+
+test "the picture is as sharp as leaves a fifth of the time to spare" {
+    // 4 ms whatever the size, and 16 for a full picture.
+    let s = sharpest((0.5, 8.0), (0.8, 14.24))
+    assert s >= 0.70 && s <= 0.77 && 4.0 + 16.0 * s * s <= ROOM
+    assert sharpest((0.5, 2.0), (0.8, 3.0)) == 1.0
+    assert sharpest((0.5, 20.0), (0.8, 30.0)) == 0.5
+    // A wobble that says more pixels take less time.
+    assert sharpest((0.5, 9.0), (0.8, 8.0)) == 1.0
+}
+
+/// How much sharpness is taken off for the computer's heat, so that it cools down instead of slowing itself.
+fn cooler(heat: u64) -> f32 { if heat >= 3 { 0.2 } else if heat == 2 { 0.1 } else { 0.0 } }
 
 /// Half a second has gone by with a picture `every` so many milliseconds, `world` of them the processor's. True if `now` has changed.
 fn Sharp.step(mut s: Sharp, every: f32, world: f32) -> bool {
     s.calm += 1
+    let top = be.core.max(s.most - s.hot, 0.5)
+    if s.settled && s.now > top + 0.001 { s.now = be.core.max(s.now - 0.05, top); s.calm = 0; return true }
     if !s.settled { if s.calm < 8 { return false }; s.settled = true; s.calm = 2 }
     if s.until > 0 { s.until -= 1; if s.until == 0 { s.much = 9.0 } }
     // The half second in which it changed has the change's own hitch in it.
@@ -58,7 +93,7 @@ fn Sharp.step(mut s: Sharp, every: f32, world: f32) -> bool {
         s.much = s.now
         s.until = 120
         s.now = be.core.max(be.core.min((s.now * std.f32.sqrt(16.0 / every) * 20.0 + 0.01).floor() / 20.0, s.now - 0.05), 0.5)
-    } else if every < 17.2 && s.calm >= 4 && s.now + 0.05 < s.much - 0.01 { s.now = be.core.min(s.now + 0.05, 1.0) }
+    } else if every < 17.2 && s.calm >= 4 && s.now + 0.05 < s.much - 0.01 { s.now = be.core.min(s.now + 0.05, top) }
     if s.now == was { return false }
     s.calm = 0
     true
@@ -77,6 +112,13 @@ test "the picture gets as sharp as sixty a second allows, stays there, and isn't
     assert s.now > 0.78 && s.now < 0.92
     // Now and then it tries again, and no more than that.
     assert changes <= 6
+    // It never uses up the room that's meant to be spare, and gives some back while the computer is hot.
+    let spare = Sharp { now: 0.67, most: 0.75 }
+    for _ in 0..60u64 { let _ = spare.step(16.7, 2.0) }
+    assert spare.now > 0.74 && spare.now < 0.76
+    spare.hot = cooler(2)
+    for _ in 0..10u64 { let _ = spare.step(16.7, 2.0) }
+    assert spare.now > 0.64 && spare.now < 0.66
     let slow = Sharp { now: 0.67 }
     for _ in 0..40u64 { let _ = slow.step(30.0, 25.0) }
     assert slow.now > 0.66

@@ -44,3 +44,4 @@ void bg_stats(double *out) { out[0] = out[1] = 0.0; }
 void bg_timing(int on) { (void)on; }
 void bg_label(const unsigned char *name) { (void)name; }
 int bg_report(char *out, int n) { (void)n; out[0] = 0; return 0; }
+int bg_heat(void) { return 0; }

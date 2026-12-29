@@ -33,6 +33,7 @@ everything held and 1 if not.
 | `heard` | What each foot came down on since last asked, `!` for a landing |
 | `shot FILE BACK` | A picture over the player's shoulder, from BACK metres or the nearest wall |
 | `plan STYLE FILE` | Save a local place file for brick, colonial, barra or shop. |
+| `thing NAME METRES N` | In front of the Nth nearest thing of that name (a scan of `apps/town/things.blood`, or an alley model such as `pole`), looking at it |
 | `atworld X Z HEIGHT` | Stand at survey coordinates, HEIGHT metres above the map |
 | `streetmesh FILE` | Export the drawn terrain and paving triangles around the observer for the [street checks](STREETS.md) |
 | `streetdrive` | Time 600 CPU terrain and paving steps east at 70 m/s, without GPU upload |
@@ -83,3 +84,6 @@ Run `--script assets/scripts/clinical_day.txt` on a fresh town for the [clinical
 `site windsor` and `site hospital` load the named plan and its own surroundings, resetting that simulation.
 `alleycost` measures 100 instance selections at the eye and prints their mean in microseconds. It excludes uploads.
 For CPU-only runs, replace the shot lines with `alleycost`. See [Alleys](ALLEYS.md).
+
+- `light` says what the sun and sky give now, and how many times darker open shade is than flat ground in the sun (5 to 8 on a clear day).
+- `time start` does what the windowed game does before play to find how sharp this computer can draw.

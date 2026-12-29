@@ -6,6 +6,9 @@ namespace be.land
 /// walking, driving and the drawn ground and water all agree.
 pub const RIVER_AREA: f32 = 90000.0
 priv const BANK_SLOPE: f32 = 0.7
+/// A city river's concrete sides: how steep, and up to what height over the sea and how near streets it has them.
+priv const WALL_SLOPE: f32 = 2.0
+priv const CITY_BELOW: f32 = 45.0
 priv const BANK_REACH: f32 = 7.0
 priv const BUCKET: f32 = 32.0
 priv const BUCKETS: u64 = 376
@@ -20,6 +23,8 @@ pub struct Channels {
     pub half: Vec<f32> = []
     pub depth: Vec<f32> = []
     pub area: Vec<f32> = []
+    /// 1 where the city has walled it in concrete, as it has the Maracanã and the Joana, and 0 where its banks are its own.
+    pub walled: Vec<f32> = []
     /// The node downstream, or `NONE`.
     pub down: Vec<u64> = []
     priv offset: Vec<u32> = []
@@ -86,6 +91,21 @@ pub fn Terrain.channels(t: Terrain) -> Channels {
         let h = be.core.min(t.raw(c.x[i], c.z[i]), be.core.min(be.core.min(t.raw(c.x[i] + STEP, c.z[i]), t.raw(c.x[i] - STEP, c.z[i])), be.core.min(t.raw(c.x[i], c.z[i] + STEP), t.raw(c.x[i], c.z[i] - STEP))))
         low.push(be.core.max(h - 0.05, 0.0))
     }
+    // Streets close by on low ground: walled. A few steps of smoothing keep single squares from making a wall start and stop.
+    let near_streets: Vec<f32> = []
+    for i in 0..n {
+        let roads: u64 = 0
+        for j in 0..9u64 { for k in 0..9u64 { if (flags(t, cell(c.x[i] + (j.to_f32() - 4.0) * 10.0, c.z[i] + (k.to_f32() - 4.0) * 10.0)) & 1) != 0 { roads += 1 } } }
+        near_streets.push(if low[i] < CITY_BELOW && low[i] > 0.6 && roads >= 7 { 1.0 } else { 0.0 })
+    }
+    for _ in 0..10 {
+        let next = near_streets.clone()
+        for i in 0..n { let d = c.down[i]; if d != NONE { next[i] = 0.5 * (near_streets[i] + near_streets[d]); next[d] = be.core.lerp(next[d], near_streets[i], 0.25) } }
+        near_streets = next
+    }
+    for i in 0..n { c.walled.push(if near_streets[i] > 0.5 && low[i] < CITY_BELOW { 1.0 } else { 0.0 }) }
+    // The city's rivers were dug out: their water lies a couple of metres under the streets.
+    for i in 0..n { low[i] = be.core.max(low[i] - 2.2 * be.core.smoothstep(0.2, 0.7, near_streets[i]), be.core.min(low[i], 0.3)) }
     c.level = low.clone()
     c.half = Vec.filled(n, 0.0)
     c.depth = Vec.filled(n, 0.0)
@@ -144,7 +164,7 @@ pub fn Terrain.channels(t: Terrain) -> Channels {
 /// Where a point is in the channel: distance from the middle line, the water level, half width and depth there, and the
 /// node upstream and downstream with how far along.
 @derive(Copy)
-pub struct Near { pub r: f32, pub level: f32, pub half: f32, pub depth: f32, pub from: u64, pub to: u64, pub along: f32 }
+pub struct Near { pub r: f32, pub level: f32, pub half: f32, pub depth: f32, pub from: u64, pub to: u64, pub along: f32, pub walled: f32 }
 
 /// The nearest stretch of river within reach of the point, if any.
 pub fn Channels.near(c: Channels, x: f32, z: f32) -> Option<Near> {
@@ -167,7 +187,7 @@ pub fn Channels.near(c: Channels, x: f32, z: f32) -> Option<Near> {
         if r < far {
             far = r
             best = .Some(Near { r, level: be.core.lerp(c.level[i], c.level[d], s), half: be.core.lerp(c.half[i], c.half[d], s),
-                depth: be.core.lerp(c.depth[i], c.depth[d], s), from: i, to: d, along: s })
+                depth: be.core.lerp(c.depth[i], c.depth[d], s), from: i, to: d, along: s, walled: be.core.lerp(c.walled[i], c.walled[d], s) })
         }
     }
     match best { .Some(b) => if b.r < b.half + BANK_REACH { best } else { .None }, .None => .None }
@@ -178,21 +198,24 @@ priv fn smin(a: f32, b: f32, k: f32) -> f32 {
     be.core.min(a, b) - h * h * k * 0.25
 }
 
-/// The ground with the river bed cut into it: a parabolic bed under the water, banks rising at 1 in 1.4 to meet the land.
+/// The ground with the river bed cut into it: a parabolic bed under the water, banks rising at 1 in 1.4 to meet the land, or
+/// steeply behind a wall.
 pub fn Near.carve(n: Near, ground: f32) -> f32 {
     let cut = if n.r <= n.half {
         let u = n.r / n.half
         n.level - n.depth * (1.0 - u * u)
     } else {
-        n.level + (n.r - n.half) * BANK_SLOPE
+        // Behind a wall the earth keeps well back, so that no corner of the drawn ground comes through it.
+        be.core.lerp(n.level + (n.r - n.half) * BANK_SLOPE, n.level - 0.5 + be.core.max(n.r - n.half - 0.35, 0.0) * WALL_SLOPE, n.walled)
     }
     let fade = be.core.smoothstep(n.half + BANK_REACH, n.half + BANK_REACH - 3.0, n.r)
-    let low = if n.r <= n.half { be.core.min(ground, cut) } else { smin(ground, cut, 0.45) }
+    let low = if n.r <= n.half { be.core.min(ground, cut) } else { smin(ground, cut, be.core.lerp(0.45, 0.05, n.walled)) }
     be.core.lerp(ground, be.core.min(low, ground), fade)
 }
 
 /// One strip of water for the card, in the survey's own metres. Per vertex: `flow` is (east, south) velocity, across from -1 to 1
-/// over the water (more beyond it, over the banks), and the depth; `extra` is turbulence, tea (0 clear, 1 brown), and two spare.
+/// over the water (more beyond it, over the banks), and the depth; `extra` is turbulence, tea (0 clear, 1 brown), how far it is walled
+/// in concrete, and how near its end.
 pub struct Ribbon {
     pub positions: Vec<be.core.Vec3> = []
     pub flow: Vec<f32> = []
@@ -284,7 +307,7 @@ pub fn Terrain.ribbons(t: Terrain) -> Ribbon {
                 let wet = if t.on_site(px, pz) { 0.0 } else { be.core.max(lev[k] - bed, 0.0) }
                 r.positions.push(be.core.Vec3.new(px, lev[k], pz))
                 r.flow.push(dx * speed); r.flow.push(dz * speed); r.flow.push(u / 1.35 * 1.35); r.flow.push(wet)
-                r.extra.push(turb); r.extra.push(tea); r.extra.push(w); r.extra.push(be.core.saturate(1.0 - to_end[k] / 9.0))
+                r.extra.push(turb); r.extra.push(tea); r.extra.push(c.walled[path[std.num.min(k, path.len() - 1)]]); r.extra.push(be.core.saturate(1.0 - to_end[k] / 9.0))
             }
         }
         for k in 0..pos.len() - 1 {
@@ -299,4 +322,55 @@ pub fn Terrain.ribbons(t: Terrain) -> Ribbon {
         }
     }
     r
+}
+
+/// The concrete sides of the walled rivers, in the survey's own metres: a sloping face from under the water to the land, a coping along
+/// the top and its back. Every stretch shares its ends with the next, so there is no gap at a bend.
+pub fn Terrain.walls(t: Terrain) -> Mesh {
+    let c = t.rivers
+    let m = Mesh {}
+    let n = c.x.len()
+    // Which way the river goes at each node: the way it leaves it, turned halfway to the way its biggest stream comes in.
+    let gx: Vec<f32> = Vec.filled(n, 0.0)
+    let gz: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        let d = c.down[i]
+        if d == NONE { continue }
+        let len = be.core.max(std.f32.sqrt((c.x[d] - c.x[i]) * (c.x[d] - c.x[i]) + (c.z[d] - c.z[i]) * (c.z[d] - c.z[i])), 0.01)
+        for k in [i, d] { gx[k] += (c.x[d] - c.x[i]) / len * c.half[i]; gz[k] += (c.z[d] - c.z[i]) / len * c.half[i] }
+    }
+    for i in 0..n {
+        let d = c.down[i]
+        if d == NONE || c.walled[i] < 0.5 || c.walled[d] < 0.5 { continue }
+        for side in [-1.0f32, 1.0] {
+            let rows: Vec<be.core.Vec3> = []
+            let whole = true
+            for k in [i, d] {
+                let len = be.core.max(std.f32.sqrt(gx[k] * gx[k] + gz[k] * gz[k]), 0.01)
+                let (ox, oz) = (-gz[k] / len * side, gx[k] / len * side)
+                let bank = t.raw(c.x[k] + ox * (c.half[k] + 2.5), c.z[k] + oz * (c.half[k] + 2.5))
+                let rise = be.core.clamp(bank - c.level[k], 0.5, 4.5)
+                // Another river's mouth is no place for a wall, nor is an engineered site.
+                if t.on_site(c.x[k], c.z[k]) { whole = false }
+                if t.rivers.near(c.x[k] + ox * (c.half[k] + 1.2), c.z[k] + oz * (c.half[k] + 1.2)) is .Some(q) && q.r < q.half * 0.9 { whole = false }
+                let foot = c.half[k] - 0.25
+                let top = c.half[k] + rise / WALL_SLOPE - 0.10
+                let y = c.level[k] + rise + 0.12
+                rows.push(be.core.Vec3.new(c.x[k] + ox * foot, c.level[k] - 0.4, c.z[k] + oz * foot))
+                rows.push(be.core.Vec3.new(c.x[k] + ox * top, y, c.z[k] + oz * top))
+                rows.push(be.core.Vec3.new(c.x[k] + ox * (top + 0.55), y, c.z[k] + oz * (top + 0.55)))
+                rows.push(be.core.Vec3.new(c.x[k] + ox * (top + 0.57), y - 0.9, c.z[k] + oz * (top + 0.57)))
+            }
+            if !whole { continue }
+            for q in 0..3u64 {
+                let (a, b, e, f) = (rows[q], rows[q + 1], rows[q + 4], rows[q + 5])
+                let normal = e.sub(a).cross(b.sub(a)).scale(-side).normalize()
+                let first = m.positions.len().to_u32()
+                for v in [a, b, e, f] { m.positions.push(v); m.normals.push(normal) }
+                let order: Vec<u32> = if side < 0.0 { [0u32, 2, 1, 1, 2, 3].to_vec() } else { [0u32, 1, 2, 1, 3, 2].to_vec() }
+                for o in order { m.indices.push(first + o) }
+            }
+        }
+    }
+    m
 }

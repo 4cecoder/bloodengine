@@ -7,7 +7,7 @@ from math import sin,cos,pi
 from pathlib import Path
 
 WORLD=Path('assets/world')
-FRAMES={'hospital':(2681,-2329,-pi*5/12,57,39),'windsor':(2.75,-48.58,.2216568,0,0)}
+FRAMES={'hospital':(2681,-2329,-pi*5/12,57,39),'windsor':(12.16,-140.75,.1937315,0,0)}
 DOORS={'door','staff','shutter'}
 # Signs hung on purpose over the glass of an entrance.
 HUNG={'wait','entry','coffee','shopfront','awning','span','high','drop','bird'}

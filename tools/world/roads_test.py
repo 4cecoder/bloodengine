@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks tools/world/roads.py and the road lines in assets/world/grounds.txt and windsor_grounds.txt: python3 tools/world/roads_test.py"""
+"""Checks tools/world/roads.py and the road lines in assets/world/grounds.txt: python3 tools/world/roads_test.py"""
 import math, os, subprocess, sys, tempfile, unittest, json
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -7,7 +7,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 import roads
 
-FILES = ['grounds.txt', 'windsor_grounds.txt']
+FILES = ['grounds.txt']
 
 
 def parse(path):
@@ -22,16 +22,13 @@ def parse(path):
 
 class Roads(unittest.TestCase):
     def test_splice_is_idempotent_and_keeps_other_bytes(self):
-        osm = {'elements': [
-            {'type': 'way', 'id': 1, 'tags': {'highway': 'residential', 'name': 'Rua A'}, 'geometry': [{'lat': -23.0116 + i * 1e-4, 'lon': -43.3219} for i in range(4)]},
-            {'type': 'way', 'id': 2, 'tags': {'highway': 'service'}, 'geometry': [{'lat': -23.0116 + 1e-4, 'lon': -43.3219}, {'lat': -23.0116 + 1e-4, 'lon': -43.3216}]}]}
+        ways = [(1, {'highway': 'residential', 'name': 'Rua A'}, [(0, 0), (0, 11), (0, 22)]), (2, {'highway': 'service'}, [(0, 11), (30, 11)])]
         with tempfile.TemporaryDirectory() as d:
-            f, j = os.path.join(d, 'windsor_grounds.txt'), os.path.join(d, 'm.json')
-            json.dump(osm, open(j, 'w'))
+            f = os.path.join(d, 'grounds.txt')
             open(f, 'wb').write(b'# head\nflat road 0.02 0,0 1,0 0,1\nroad street old 0,0 1,1\nend 0,0 join\nkerb 0,0 1,0\n')
-            run = lambda: subprocess.run([sys.executable, os.path.join(HERE, 'roads.py'), 'splice', f, j], check=True, capture_output=True)
-            run(); a = open(f, 'rb').read()
-            run(); b = open(f, 'rb').read()
+            lines = roads.finish(roads.lines_for(ways, (-50, -50, 50, 50)), 'two streets')
+            roads.splice(f, lines); a = open(f, 'rb').read()
+            roads.splice(f, lines); b = open(f, 'rb').read()
             self.assertEqual(a, b)
             self.assertTrue(a.startswith(b'# head\nflat road 0.02 0,0 1,0 0,1\nkerb 0,0 1,0\n'))
             self.assertNotIn(b'road street old', a)

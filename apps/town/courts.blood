@@ -1,0 +1,117 @@
+/// What the ground about each house is laid with. Hardly any plot in Rio is lawn from wall to wall: most are slabs, old cement or
+/// pavers, some bare earth, a few grass. The nearest house decides, out to a few metres; beyond is open ground.
+namespace town
+
+/// A plot's ground: how far it reaches from the wall, whether it's paved, how much is bare earth, and the sort of paving (0 slabs, 128 old
+/// cement, 255 pavers).
+@derive(Copy)
+struct Court { reach:f32, paved:bool=false, earth:f32=0.0, sort:u8=0, own:u8=0 }
+
+fn Parcel.court(p:Parcel) -> Court {
+    let h=be.core.hash_end(p.seed*2654435761+101)
+    let roll=h%100
+    let own=(h/128%256).to_u8()
+    let (reach,paved,earth)=match p.style {
+        .Tower => (15.0f32,62u64,74u64)
+        .Shop => (8.0f32,84u64,94u64)
+        .Hillside => (4.5f32,58u64,96u64)
+        .Shed => (13.0f32,55u64,92u64)
+        .Church => (12.0f32,70u64,78u64)
+        .House => (7.5f32,56u64,72u64)
+    }
+    let sort:u8=match p.style {
+        .Tower | .Church => if h/32768%5<3 { 0 } else { 255 }
+        .Shed | .Hillside => 128
+        _ => if h/32768%5<2 { 128 } else if h/32768%5<4 { 0 } else { 255 }
+    }
+    Court { reach:reach+(h/1024%5).to_f32()*0.6, paved:roll<paved, earth:if roll>=paved && roll<earth { 0.95 } else { 0.0 }, sort, own }
+}
+
+/// How far (x, z) is from an outline, 0 inside it.
+fn off_ring(ring:[be.core.Vec3],x:f32,z:f32) -> f32 {
+    let best=1.0e12f32
+    let inside=false
+    let a=ring[ring.len()-1]
+    for b in ring {
+        let (dx,dz)=(b.x-a.x,b.z-a.z)
+        let t=be.core.clamp(((x-a.x)*dx+(z-a.z)*dz)/be.core.max(dx*dx+dz*dz,1.0e-6),0.0,1.0)
+        let (u,v)=(x-a.x-dx*t,z-a.z-dz*t)
+        best=be.core.min(best,u*u+v*v)
+        if (a.z>z)!=(b.z>z) && x<dx*(z-a.z)/dz+a.x { inside=!inside }
+        a=b
+    }
+    if inside { 0.0 } else { std.f32.sqrt(best) }
+}
+
+const COURT_MOST:f32=18.0
+
+/// Fills the yard bytes of one 32 m tile (see `be.render.Mask`).
+fn Landscape.courts(l:Landscape,mut out:Vec<u8>,u:i32,v:i32,ox:u64,oz:u64,wide:u64) {
+    let (x0,z0)=(u.to_f32()*32.0,v.to_f32()*32.0)
+    let near:Vec<(u64,Court,f32,f32,f32,f32)> = []
+    for i in 0..l.city.blocks.len() {
+        let c=l.city.centres[i]
+        if be.core.abs(c.x-x0-16.0)>110.0 || be.core.abs(c.z-z0-16.0)>110.0 { continue }
+        for k in l.city.blocks[i] {
+            let (ax,az,bx,bz)=l.city.lots[k].span()
+            let court=l.city.lots[k].court()
+            if ax-court.reach<x0+32.0 && bx+court.reach>x0 && az-court.reach<z0+32.0 && bz+court.reach>z0 { near.push((k,court,ax,az,bx,bz)) }
+        }
+    }
+    for j in 0..32u64 { for i in 0..32u64 {
+        let k=((oz+j)*wide+ox+i)*4
+        let (x,z)=(x0+i.to_f32()+0.5,z0+j.to_f32()+0.5)
+        let (first,second)=(COURT_MOST*2.0,COURT_MOST*2.0)
+        let hit=Court { reach:0.0 }
+        for (id,court,ax,az,bx,bz) in near {
+            // The box about it is never farther than the house.
+            let gx=be.core.max(0.0,be.core.max(ax-x,x-bx))
+            let gz=be.core.max(0.0,be.core.max(az-z,z-bz))
+            if gx*gx+gz*gz>=second*second { continue }
+            let d=off_ring(l.city.lots[id].ring.view_of(),x,z)
+            if d<first { second=first; first=d; hit=court } else if d<second { second=d }
+        }
+        // Metres inside the plot's own edge: where its reach ends, or half way to the next house.
+        let inside=be.core.min(hit.reach-first,(second-first)*0.5)
+        let r=if hit.paved { 0.5+inside*0.25 } else { 0.0 }
+        out[k]=(be.core.clamp(r,0.0,1.0)*255.0).to_u8()
+        out[k+1]=if inside>0.0 { (hit.earth*255.0).to_u8() } else { 0 }
+        out[k+2]=hit.own
+        out[k+3]=hit.sort
+    } }
+}
+
+/// The box about a house's outline: low x and z, high x and z.
+fn Parcel.span(p:Parcel) -> (f32,f32,f32,f32) {
+    let (ax,az,bx,bz)=(1.0e6f32,1.0e6f32,-1.0e6f32,-1.0e6f32)
+    for q in p.ring { ax=be.core.min(ax,q.x); az=be.core.min(az,q.z); bx=be.core.max(bx,q.x); bz=be.core.max(bz,q.z) }
+    (ax,az,bx,bz)
+}
+
+priv fn relief_cell(v:f32) -> u64 { be.core.clamp((v/be.land.STEP).round()+1333.0,0.0,(be.land.RELIEF_SIDE-1).to_f32()).to_u64() }
+
+/// The same for the whole map, in the fourth number of the land's own map (0 is a building site, left alone): 128 open ground, 191 bare
+/// earth, 255 paved.
+fn Landscape.plot_grounds(l:Landscape,mut map:Vec<u8>) {
+    let side=be.land.RELIEF_SIDE
+    let near:Vec<f32> = Vec.filled(side*side,99.0f32)
+    for k in 0..side*side { if map[4*k+3]!=0 { map[4*k+3]=128 } }
+    for lot in l.city.lots {
+        let court=lot.court()
+        let ring:Vec<be.core.Vec3> = []
+        let (ax,az,bx,bz)=(1.0e6f32,1.0e6f32,-1.0e6f32,-1.0e6f32)
+        for q in lot.ring {
+            let w=l.world(q.x,q.z)
+            ring.push(w)
+            ax=be.core.min(ax,w.x); az=be.core.min(az,w.z); bx=be.core.max(bx,w.x); bz=be.core.max(bz,w.z)
+        }
+        let code:u8=if court.paved { 255 } else if court.earth>0.5 { 191 } else { 128 }
+        for j in relief_cell(az-court.reach)..=relief_cell(bz+court.reach) { for i in relief_cell(ax-court.reach)..=relief_cell(bx+court.reach) {
+            let k=j*side+i
+            let d=off_ring(ring.view_of(),(i.to_f32()-1333.0)*be.land.STEP,(j.to_f32()-1333.0)*be.land.STEP)
+            if d>=near[k] || d>court.reach || map[4*k+3]==0 { continue }
+            near[k]=d
+            map[4*k+3]=code
+        } }
+    }
+}

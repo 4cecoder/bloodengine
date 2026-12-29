@@ -156,8 +156,12 @@ struct CityView {
     first:u64 = 0
     ends:Vec<u32> = []
     slot:Vec<u64> = []
+    /// Of each detailed tile, where its trims' and its silhouette's indices begin.
+    cuts:Vec<(u32,u32)> = []
     spare:Vec<u64> = []
     detailed:Vec<bool> = []
+    /// How much of each tile's detail shows, from none to all.
+    shown:Vec<f32> = []
     live:Vec<u64> = []
     target:Vec<u64> = []
     pending:Vec<u64> = []
@@ -167,9 +171,10 @@ struct CityView {
 }
 
 fn City.show(city:City,mut scene:be.render.Scene) -> CityView needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    let view=CityView { first:scene.objects.len(), detailed:Vec.filled(city.blocks.len(),false) }
+    let view=CityView { first:scene.objects.len(), detailed:Vec.filled(city.blocks.len(),false), shown:Vec.filled(city.blocks.len(),0.0) }
     view.ends=Vec.filled(city.blocks.len(),0)
     view.slot=Vec.filled(city.blocks.len(),0)
+    view.cuts=Vec.filled(city.blocks.len(),(0,0))
     for batch in city.batches {
         let m=be.land.Mesh {}
         for tile in batch {
@@ -208,15 +213,20 @@ struct FitTile {
     done:u64 = 0
     first_far:u64 = 0
     mesh:be.land.Mesh = be.land.Mesh {}
+    /// Balconies, sills and the like: they end up between the walls and the far silhouette, so that each can be drawn by itself.
+    trims:be.land.Mesh = be.land.Mesh {}
+    /// Where the trims' and the silhouette's indices begin.
+    first_trim:u64 = 0
+    first_shape:u64 = 0
 }
 
 /// Stop between lots. Keep the current GPU mesh live until the replacement
 /// has uploaded successfully, even after a jump to another viewpoint.
 fn FitTile.build(mut job:FitTile,l:Landscape) -> bool {
     let ids=l.city.blocks[job.index]
-    let start=job.mesh.indices.len()
+    let start=job.mesh.indices.len()+job.trims.indices.len()
     let first=job.done
-    while job.done<ids.len() && job.done-first<6 && job.mesh.indices.len()-start<18000 {
+    while job.done<ids.len() && job.done-first<6 && job.mesh.indices.len()+job.trims.indices.len()-start<18000 {
         let p=l.city.lots[ids[job.done]]
         let front=p.front(l)
         if front!=0 {
@@ -225,10 +235,17 @@ fn FitTile.build(mut job:FitTile,l:Landscape) -> bool {
             p.ring=move ring
         }
         p.middle(mut job.mesh)
-        p.trim(l,mut job.mesh)
+        p.trim(l,mut job.trims)
         job.done+=1
     }
     if job.done!=ids.len() { return false }
+    job.first_trim=job.mesh.indices.len()
+    let before=job.mesh.positions.len().to_u32()
+    for p in job.trims.positions { job.mesh.positions.push(p) }
+    for n in job.trims.normals { job.mesh.normals.push(n) }
+    for i in job.trims.indices { job.mesh.indices.push(before+i) }
+    job.trims=be.land.Mesh {}
+    job.first_shape=job.mesh.indices.len()
     job.first_far=job.mesh.normals.len()
     l.city.transition(ids,mut job.mesh)
     true
@@ -277,6 +294,34 @@ fn CityView.replace(mut v:CityView,city:City,i:u64,m:be.land.Mesh,mut scene:be.r
     }
 }
 
+/// What's drawn of a detailed tile of which `share` shows, seen from `at`. While it changes over that's all of it, with pixels left
+/// out. After that the silhouette isn't drawn, and the walls are solid. Trims thin out from 150 to 165 m and are gone beyond; the eye
+/// may be a few metres from `at`.
+fn tile_parts(cuts:(u32,u32),all:u32,share:f32,ball:Option<(be.core.Vec3,f32)>,at:be.core.Vec3) -> Vec<be.render.Part> {
+    let look=facade()
+    look.base.x=share
+    if share<1.0 { return [be.render.Part { first:0,count:all,material:look,cut:true }] }
+    let parts:Vec<be.render.Part> = []
+    if cuts.0>0 { parts.push(be.render.Part { first:0,count:cuts.0,material:look }) }
+    let (middle,radius)=ball ?? (at,0.0)
+    let off=middle.sub(at).length()
+    if cuts.1>cuts.0 && off-radius<170.0 {
+        parts.push(be.render.Part { first:cuts.0,count:cuts.1-cuts.0,material:look,cut:off+radius>145.0 })
+    }
+    parts
+}
+
+test "a detailed tile draws no silhouette once it has changed over, and no trims far off" {
+    let ball=Option.Some((be.shape.xyz(0.0,0.0,0.0),40.0f32))
+    let near=tile_parts((30,60),90,1.0,ball,be.shape.xyz(50.0,0.0,0.0))
+    assert near.len()==2 && near[1].first==30 && near[1].count==30 && !near[0].cut && !near[1].cut
+    let edge=tile_parts((30,60),90,1.0,ball,be.shape.xyz(150.0,0.0,0.0))
+    assert edge.len()==2 && !edge[0].cut && edge[1].cut
+    assert tile_parts((30,60),90,1.0,ball,be.shape.xyz(230.0,0.0,0.0)).len()==1
+    let half=tile_parts((30,60),90,0.5,ball,be.shape.xyz(50.0,0.0,0.0))
+    assert half.len()==1 && half[0].count==90 && half[0].cut
+}
+
 /// The spare draw already contains the far silhouette. A newly ready tile
 /// starts there and trades pixels with the detailed geometry over ten frames.
 fn CityView.follow(mut v:CityView,l:Landscape,at:be.core.Vec3,mut scene:be.render.Scene) -> bool needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
@@ -285,10 +330,11 @@ fn CityView.follow(mut v:CityView,l:Landscape,at:be.core.Vec3,mut scene:be.rende
     for j in 0..v.live.len() {
         let i=v.live[j]
         let k=v.slot[i]
-        let old=scene.objects[k].mesh.parts[0].material.base.x
+        let old=v.shown[i]
         let keep=v.target.contains(i)
         let next=be.core.clamp(old+if keep { 0.1 } else { -0.1 },0.0,1.0)
-        scene.objects[k].mesh.parts[0].material.base.x=next
+        v.shown[i]=next
+        scene.objects[k].mesh.parts=tile_parts(v.cuts[i],scene.objects[k].mesh.indices,next,scene.objects[k].mesh.ball,at)
         if next<1.0 { waiting=true }
         if !keep && next==0.0 {
             v.used-=scene.objects[k].mesh.indices.to_u64()/3
@@ -329,7 +375,10 @@ fn CityView.follow(mut v:CityView,l:Landscape,at:be.core.Vec3,mut scene:be.rende
         return true
     }
     v.replace(l.city,i,v.work[0].mesh,mut scene)?
-    scene.objects[v.slot[i]].mesh.parts[0].material.base.x=0.0
+    v.cuts[i]=(v.work[0].first_trim.to_u32(),v.work[0].first_shape.to_u32())
+    v.shown[i]=0.0
+    let k=v.slot[i]
+    scene.objects[k].mesh.parts=tile_parts(v.cuts[i],scene.objects[k].mesh.indices,0.0,scene.objects[k].mesh.ball,at)
     v.used+=cost
     v.live.push(i)
     v.work=[]

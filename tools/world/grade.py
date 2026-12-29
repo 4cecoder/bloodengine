@@ -40,13 +40,14 @@ def footprint(line):
 
 
 def building(name):
+    street = "0." if name == "windsor" else "1."      # the level with the front doors
     rooms = {}
     doors = []
     for line in (ROOT / (name + ".txt")).read_text().splitlines():
         w = line.split()
-        if line.startswith("room 1."):
+        if line.startswith("room " + street):
             rooms[w[1]] = Polygon([xy(p) for p in w[2:] if "," in p])
-        if line.startswith("door 1.") and ("forecourt" in line or "ambulance_bay" in line):
+        if line.startswith("door " + street) and ("forecourt" in line or "ambulance_bay" in line):
             doors.append((w[1], xy(w[3].split("=")[1])))
     return sh.union_all(list(rooms.values())), doors
 
@@ -352,9 +353,7 @@ class Site:
 
             if not vehicle:
                 for name, (u, v) in self.doors:
-                    if self.name == "windsor":
-                        start, d = (-14, v + 1.5), (-1, 0)
-                    elif u == 0:
+                    if u == 0:
                         start, d = (-11, 8), (0, -1)
                     else:
                         start, d = (u + 1.5, 96), (0, 1)
@@ -474,7 +473,7 @@ class Site:
     def patch(self):
         # Sample the continuous subdivision on a metre lattice. The apron
         # outside the engineered site meets the unmodified survey exactly.
-        margin = 96 if self.name == "hospital" else 16
+        margin = 96 if self.name == "hospital" else 4
         x0, z0 = self.x0 - margin, self.z0 - margin
         x, z = np.meshgrid(
             np.arange(x0, self.x.max() + margin + 1), np.arange(z0, self.z.max() + margin + 1)
@@ -588,7 +587,8 @@ class Site:
             )
 
     def write(self, path):
-        self.access()
+        if self.name == "hospital":
+            self.access()
         self.solve()
         rows = [
             "# © OpenStreetMap contributors, ODbL. Heights and notices in docs/LAND.md.",
@@ -643,14 +643,19 @@ def campus(lines, ways, roofs, tarmac, paths, gutter, apron, world):
     site.write(ROOT / "grounds.txt")
 
 
+HOTEL = (-9, -4, 39, 44), (12.16, -140.75), 11.1, 5      # the plot, where its corner is, its turn and the ground floor's height
+
+
 def hotel():
-    site = Site("windsor", (-32, -16, 56, 80), (2.75, -48.58), 12.7, 5)
-    street = LineString([(-23, -16), (-23, 80)])
-    site.road(street, "city", 8)
-    site.road(box(-19, 25, 0, 44), "path", 2)
-    site.materials = {
-        "road": street.buffer(4, cap_style="flat"),
-        "sidewalk": box(-19, -16, -16, 80),
-        "paving": box(-19, 25, 0, 44),
-    }
-    site.write(ROOT / "windsor_grounds.txt")
+    """Windsor Tower's plot only: the streets round it are the town's own (streets.py), and stop at the plot's edge."""
+    site = Site("windsor", *HOTEL)
+    house = box(0, 0, 38.6, 35.6)
+    court = box(-9, 11, 0, 24)                             # where cars stop at the side doors
+    site.road(court, "path", 2)
+    walk = house.buffer(2.4, join_style="mitre").difference(house).intersection(site.zone)
+    site.materials = {"sidewalk": walk.union(box(-9, 0, -2.4, 35.6)).difference(court), "paving": court}
+    site.write(ROOT / "windsor_graded.txt")
+
+
+if __name__ == "__main__":
+    hotel()

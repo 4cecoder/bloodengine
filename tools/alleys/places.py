@@ -65,7 +65,7 @@ class Place:
 
 def record(name,x,z,angle=0,y=0,hotel=False):
     if hotel:
-        u,v,a=2.75,-48.58,.2216568
+        u,v,a=12.16,-140.75,.1937315
     else:
         x,z=x-57,z-39
         u,v,a=2681,-2329,-pi*5/12
@@ -131,15 +131,15 @@ def places():
             beco.put('downpipe',i,.02,.05)
             beco.put('drain',i,.61,.054)
             beco.put('tin',i-.54,.36,.05)
-    beach=Place('beach',40.17,64,-pi/2,62,6,'beach',71,True)
+    beach=Place('beach',2,35.77,0,34,6,'beach',71,True)
     beach.paving('walk')
-    beach.wall('beach',0,62)
-    for i in range(1,62,2):
-        beach.put('palm' if i%8==1 else 'gardenwall',i,4.86)
+    beach.wall('beach',0,34)
+    for i in range(1,34,2):
+        beach.put('gardenwall',i,4.86)
         if i%8==5: beach.put('bench',i,4.32,0,pi)
         if i%6==3: beach.put('channel',i,3.73,.055)
-    for i in range(4,62,8): beach.put('lamp',i,.01,3.15)
-    for i in range(2,62,4): beach.put('tiles',i,.01,.69)
+    for i in range(4,34,8): beach.put('lamp',i,.01,3.15)
+    for i in range(2,34,4): beach.put('tiles',i,.01,.69)
     beach.put('shore',18,.01,3.25)
     garden=Place('garden',-8,84,0,18,6,'garden',8)
     garden.paving('walk')

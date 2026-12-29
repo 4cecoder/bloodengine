@@ -18,6 +18,7 @@ Real surfaces and plants, made into engine files by `tools/scan`. Only sources w
 | island_tree_01.plant, island_tree_01_{trunk,trunk_n,trunk_r}.pic; island_tree_03.plant, island_tree_03_{trunk,trunk_n,trunk_r}.pic | Poly Haven, "Island Tree 01" and "Island Tree 03" (glTF and trunk pictures, 1k; their leaf and branch pictures are the same files as Island Tree 02's, which are used instead), plant.py, trunk pictures at 512 | CC0 |
 | pachira_aquatica_01_{c,d}.plant, pachira_aquatica_01_{leaf,leaf_n,leaf_r,trunk,trunk_n,trunk_r}.pic | Poly Haven, "Pachira Aquatica 01" (two of its four plants, 1k pictures at 512), plant.py `--bark/--leaves` | CC0 |
 | shrub_02_{a,d}.plant, shrub_02_{leaf,leaf_n,leaf_r}.pic | Poly Haven, "Shrub 02" (two of its four plants, 1k pictures at 512), plant.py `--leaves` | CC0 |
+| things/*.plant, things/things.pic, things_n.pic, things_r.pic | Poly Haven models at 1k: Fire Hydrant, Utility Box 01 and 02, Water Manhole Cover, Exterior Aircon Unit, Plastic Monobloc Chair 01, Plastic Crate 02, Cardboard Box 01, Metal Trash Can, Trashbag, Painted Wooden Bench, Potted Plant 02 and 04, Planter Pot Clay, Football, Small LPG Tank, Security Camera 01, Outdoor Table Chair Set 01, Rollershutter Door, Covered Car, Concrete Road Barrier 02, Cement Bag, Old Tyre, Wooden Ladder; made with tools/scan/things.py (three levels each, one shared sheet of pictures) | CC0 |
 
 No palm: Poly Haven has no CC0 palm model (only a palm bark texture), so palms stay the engine's own.
 
@@ -27,3 +28,25 @@ No palm: Poly Haven has no CC0 palm model (only a palm bark texture), so palms s
 `tools/scan/picture.py`. Used for the trunks of the engine's own palms. No CC0 palm model exists; fronds are the engine's geometry.
 
 `tools/scan/plant.py FILE --check` tests a shipped `.plant`: no wood hangs from nothing and every leaf stalk is on wood.
+
+## Wall material atlases
+
+`walls_atlas.pic` (1536 x 1536: nine tiles of 512 in 3 x 3, colour, height in alpha) and `walls_atlas_n.pic` (768 x 768: nine tiles of 256, normal x and y, roughness, cavity), baked by `tools/material/bake.py` (our own nodes, see tools/material/README.md). About 11 MiB on disk, 15 MiB on the card. One row per scan, all Poly Haven, CC0 (Diffuse, nor_gl, rough, displacement, 1k):
+
+| Scan | Authors | Used for |
+|---|---|---|
+| Poly Haven, "Grey Plaster 03" | Rob Tuytel | stucco, tile 0 (slow blotches taken out, grain kept) |
+| Poly Haven, "Painted Plaster Wall" | Amal Kumar | painted plaster, tile 1 |
+| Poly Haven, "Long White Tiles" | Jenelle van Heerden, Sergej Majboroda | small ceramic tile, tile 2 (glossy, roughness about 0.22) |
+| Poly Haven, "Brick Wall 001" | Rob Tuytel, Dimitrios Savva | exposed brick, tile 3 |
+| Poly Haven, "Concrete Wall 007" | Dario Barresi, Charlotte Baglioni, Rico Cilliers | concrete, tile 4 |
+| Poly Haven, "Granite Tile 04" | Amal Kumar | stone plinth, tile 5 |
+| Poly Haven, "Clay Roof Tiles 02" | Amal Kumar | clay roof, tile 6, graded to the measured colour |
+| Poly Haven, "Painted Metal Shutter" | Dario Barresi, Rico Cilliers, Charlotte Baglioni | metal shutters, frames, tile 7 |
+| Poly Haven, "Brown Planks 03" | Rob Tuytel | wood doors, tile 8 |
+
+## Worn metal
+
+`metal_rust.pic`, `metal_rust_nr.pic`: Poly Haven "Rust Coarse 01" (CC0), 1k colour, normal (OpenGL) and roughness, made with
+`tools/scan/picture.py` at 512 wide; the second picture packs the normal's x and y in red and green and roughness in blue. Used by
+`wear_to_metal` and `steel_look` in `engine/render/shaders.blood` for rust and bare steel on cars, and meant for gates, poles and shutters.

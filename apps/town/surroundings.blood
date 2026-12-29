@@ -8,6 +8,8 @@ struct Window {
     v: Vec<i32> = []
     map: Vec<u8> = []
     high: Vec<u8> = []
+    /// What the plots are laid with (`Landscape.courts`).
+    yard: Vec<u8> = []
     /// What the trunks were last stamped from.
     stamped: u64 = 1
     dirty: bool = false
@@ -16,7 +18,7 @@ struct Window {
 priv const WIDE: u64 = 160
 
 fn Window.start() -> Window {
-    Window { u: Vec.filled(25, -99999), v: Vec.filled(25, -99999), map: Vec.filled(WIDE * WIDE * 4, 0u8), high: Vec.filled(WIDE * WIDE * 4, 0u8) }
+    Window { u: Vec.filled(25, -99999), v: Vec.filled(25, -99999), map: Vec.filled(WIDE * WIDE * 4, 0u8), high: Vec.filled(WIDE * WIDE * 4, 0u8), yard: Vec.filled(WIDE * WIDE * 4, 0u8) }
 }
 
 /// Whether anything is laid or stands on the metre square about (x, z), in the place's own frame: a floor, a slab, paving, a wall, a
@@ -81,6 +83,7 @@ fn Landscape.water_near(l: Landscape, x: f32, z: f32) -> u8 {
 priv fn Landscape.fill_tile(l: Landscape, mut w: Window, u: i32, v: i32, laid: be.place.Bare) {
     let ox = ((u + 5000) % 5).to_u64() * 32
     let oz = ((v + 5000) % 5).to_u64() * 32
+    l.courts(mut w.yard, u, v, ox, oz, WIDE)
     let wet: Vec<f32> = []
     for b in 0..25u64 {
         wet.push(l.water_near(u.to_f32() * 32.0 + (b % 5).to_f32() * 8.0, v.to_f32() * 32.0 + (b / 5).to_f32() * 8.0).to_f32())
@@ -93,7 +96,7 @@ priv fn Landscape.fill_tile(l: Landscape, mut w: Window, u: i32, v: i32, laid: b
         let kind = l.paving.contact(q.x, q.z)
         w.map[k] = if kind == .Some(0) { 255 } else { 0 }
         w.map[k + 1] = if kind == .Some(1) { 255 } else { 0 }
-        w.map[k + 2] = if (kind is .Some(c) && c != 0 && c != 1) || (kind == .None && covered(laid, x, z)) { 255 } else { 0 }
+        w.map[k + 2] = if (kind is .Some(c) && c != 0 && c != 1) || (kind == .None && (covered(laid, x, z) || l.laid_on(x, z) || l.front.paved(x, z))) { 255 } else { 0 }
         w.map[k + 3] = 0
         let h = be.core.clamp((l.height(x, z) + 300.0) / 1024.0, 0.0, 1.0) * 65535.0
         let n = h.to_u64()
@@ -111,6 +114,12 @@ priv fn Landscape.fill_tile(l: Landscape, mut w: Window, u: i32, v: i32, laid: b
         w.high[k + 3] = 255
     } }
 }
+
+/// A running sum that never leaves 32 bits, so that it cannot overflow however many tiles, trees and plants go into it.
+fn mix(sum: u64, v: u64) -> u64 { (sum * 31 + v % 4294967291) % 4294967291 }
+
+/// The cell of the window's map that metre `c` falls in, anywhere on the map (west and north of the datum `c` is negative).
+fn window_slot(c: i32) -> u64 { (((c + 5000) % 160 + 160) % 160).to_u64() }
 
 /// Brings the window to the eye (at most one tile of paving each call unless `all`) and stamps the trunks of the grove's trees.
 @overflow(wrap)
@@ -143,9 +152,9 @@ fn Outside.surroundings(mut o: Outside, l: Landscape, p: be.core.Vec3, all: bool
     }
     // The trees: stamped afresh whenever there are others, or the window has moved.
     let sum: u64 = 7
-    for g in o.grove { sum = sum * 31 + (g.x + 100000).to_u64() * 7 + (g.z + 100000).to_u64() + g.plants.len() }
-    for u in o.window.u { sum = sum * 31 + (u + 100000).to_u64() }
-    for u in o.window.v { sum = sum * 31 + (u + 100000).to_u64() }
+    for g in o.grove { sum = mix(mix(mix(sum, (g.x + 100000).to_u64()), (g.z + 100000).to_u64()), g.plants.len()) }
+    for u in o.window.u { sum = mix(sum, (u + 100000).to_u64()) }
+    for u in o.window.v { sum = mix(sum, (u + 100000).to_u64()) }
     if sum != o.window.stamped && made == 0 {
         for k in 0..WIDE * WIDE { o.window.map[k * 4 + 3] = 0 }
         for g in o.grove { for t in g.plants {
@@ -157,7 +166,7 @@ fn Outside.surroundings(mut o: Outside, l: Landscape, p: be.core.Vec3, all: bool
             let cx = t.at.x.floor().to_i32()
             let cz = t.at.z.floor().to_i32()
             for dz in -1..2i32 { for dx in -1..2i32 {
-                let k = (((cz + dz + 5000) % 160).to_u64() * WIDE + ((cx + dx + 5000) % 160).to_u64()) * 4 + 3
+                let k = (window_slot(cz + dz) * WIDE + window_slot(cx + dx)) * 4 + 3
                 o.window.map[k] = if dx == 0 && dz == 0 { 255 } else if o.window.map[k] < 150 { 150 } else { o.window.map[k] }
             } }
         } }
@@ -165,7 +174,7 @@ fn Outside.surroundings(mut o: Outside, l: Landscape, p: be.core.Vec3, all: bool
         o.window.dirty = true
     }
     if o.window.dirty {
-        if scene.mask is .Some(m) { m.write(o.window.map, o.window.high)? }
+        if scene.mask is .Some(m) { m.write(o.window.map, o.window.high, o.window.yard)? }
         o.window.dirty = false
     }
 }

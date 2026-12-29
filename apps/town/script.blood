@@ -67,6 +67,30 @@ fn Script.act(mut s: Script, ws: [str]) -> Result<str, str> {
             let land = s.town.ground.grade.height(s.player.body.at.x, s.player.body.at.z)
             if s.player.body.at.y < land && s.player.body.at.y > land - 1.0 { s.player.body.at.y = land; s.player.ground = land }
         }
+        "probe" => {
+            // Names the lots whose outline lies within this many metres of x z (for finding what stands where).
+            let out = ""
+            if s.town.land.is_empty() { return .Err("no land loaded") }
+            let at = be.core.Vec3.new(n, 0.0, number(ws, 2, 0.0))
+            let reach = number(ws, 3, 10.0)
+            for i in 0..s.town.land[0].city.lots.len() {
+                let p = s.town.land[0].city.lots[i]
+                let lo = p.ring[0]
+                let hi = lo
+                for q in p.ring { lo = lo.min(q); hi = hi.max(q) }
+                if at.x < lo.x - reach || at.x > hi.x + reach || at.z < lo.z - reach || at.z > hi.z + reach { continue }
+                out = "$out lot $i seed ${p.seed} levels ${p.levels} corners ${p.ring.len()} x ${round(lo.x)}..${round(hi.x)} z ${round(lo.z)}..${round(hi.z)} base ${round(p.base)} top ${round(p.top)}"
+                if reach < 5.0 { for q in p.ring { out = "$out (${round(q.x*10.0)/10.0},${round(q.z*10.0)/10.0})" } }
+                out = "$out;"
+            }
+            return .Ok(out)
+        }
+        "rise" => {
+            // Up by this many metres from where the player stands, flying, to look at roofs and terraces from where they can be seen.
+            s.player.body.at.y += n
+            s.player.ground = s.player.body.at.y
+            s.player.fly = true
+        }
         "atworld" => {
             // At the survey's own x and z, this many metres above the ground there (for looking at the land from afar).
             if s.town.land.is_empty() { return .Err("no land loaded") }
@@ -76,6 +100,23 @@ fn Script.act(mut s: Script, ws: [str]) -> Result<str, str> {
             s.player = Player.at(p, s.player.yaw, s.player.pitch)
             s.player.who = who
             s.player.ground = p.y
+            s.player.fly = true
+        }
+        "thing" => {
+            // In front of the nearest thing of that name, NUMBER metres off, looking at it; `thing NAME metres N` for the Nth nearest.
+            if s.town.land.is_empty() || ws.len()<2 { return .Err("thing needs land and a name") }
+            let far = number(ws, 2, 2.0)
+            let found = s.town.land[0].things_named(ws[1], s.player.body.at)
+            let nth = number(ws, 3, 0.0).to_u64()
+            if nth >= found.len() { return .Err("only ${found.len()} of ${ws[1]} near") }
+            let q = found[nth]
+            let l = s.town.land[0]
+            let (x, z) = (q.at.x - (q.s + 0.35 * q.c) * far * 0.94, q.at.z + (q.c - 0.35 * q.s) * far * 0.94)
+            let eye = be.core.max(l.height(x, z) + 1.55, q.at.y + 0.5)
+            let who = s.player.who
+            s.player = Player.at(be.core.Vec3.new(x, eye - 1.55, z), be.core.atan2(x - q.at.x, z - q.at.z), be.core.atan2(eye - q.at.y - 0.4, far))
+            s.player.who = who
+            s.player.ground = s.player.body.at.y
             s.player.fly = true
         }
         "aircraft" => {
@@ -176,6 +217,7 @@ priv fn say(line: str) needs { std.sys.Stdio } {
 fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio, std.sys.Fs } fails { be.gfx.GpuError, std.sys.IoError } {
     let spared: Vec<str> = []
     let sighted = true
+    let lamps_on = true
     let lasting = false
     // Made for the first picture: a script without any needs no graphics card.
     let eyes: Vec<be.render.Renderer> = []
@@ -193,7 +235,7 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
             let count:u64=0
             let start=std.perf.now_ns()
             for _ in 0..100u64 {
-                let list=a.select(eye)
+                let list=a.select(eye,false)
                 for poses in list { count+=poses.len()/8 }
             }
             say("$line: ${count/100} instances, ${(std.perf.now_ns()-start)/100000} us per selection")
@@ -218,6 +260,20 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
             if !found { say("$line: FAILED $l: no plan for ${ws[1]}"); return 1 }
             continue
         }
+        if ws[0] == "light" {
+            // What the sun and the sky give now, and how much darker open shade is than flat ground in the sun.
+            let c = be.render.Scene.new()
+            s.day.light(mut c, 0.0, 5.0)
+            let up = c.sun.toward.y
+            let open = c.sky.zenith.lerp(c.sky.horizon, be.core.Vec3.splat(0.3)).scale(0.62)
+            say("$line: sun ${round(c.sun.color.x)} ${round(c.sun.color.y)} ${round(c.sun.color.z)} at ${round(up)}, zenith ${round(c.sky.zenith.x)} ${round(c.sky.zenith.y)} ${round(c.sky.zenith.z)}, horizon ${round(c.sky.horizon.x)} ${round(c.sky.horizon.y)} ${round(c.sky.horizon.z)}, exposure ${round(c.exposure)}, sun to shade ${round((c.sun.color.y * up + open.y) / open.y)}")
+            continue
+        }
+        if ws[0] == "stairs" {
+            // Every flight in the world, by kind: how many, how many fail each limit, and the worst of each.
+            say((stairs_census() ?? Census {}).text())
+            continue
+        }
         if ws[0] == "census" {
             for i in 0..s.town.built.len() {
                 let b = s.town.built[i]
@@ -237,6 +293,7 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
             continue
         }
         if ws[0] == "sight" && ws.len() == 2 { sighted = ws[1] != "0"; continue }
+        if ws[0] == "lamps" && ws.len() == 2 { lamps_on = ws[1] != "0"; continue }
         if ws[0] == "unseen" {
             // Which groups of furniture are left out here, and the rooms in them, to see what the visibility missed.
             if shown.len() > 0 {
@@ -296,12 +353,15 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
             if eyes.len() == 0 { eyes.push(renderer(s.width, s.height, true)?); shown.push(show(s.town, s.kit, false)?); if embody(s.player, s.town.pool.people, s.town.rounds)? is .Some(me) { shown[0].self_.push(me) } }
             eyes[0].scale(if eyes[0].still { s.inner * DRAWN } else { s.inner })?
             shown[0].sighted = sighted
+            shown[0].lamps_on = lamps_on
             shown[0].follow(s.town, s.player.body.at, s.player.fly)?
             // Without the last one's air the whole sky is drawn at once, as a picture on its own needs.
             if !lasting { shown[0].scene.air = .None }
             shown[0].scene.reflections = s.mirrors
             shown[0].scene.probe = s.probe
             shown[0].lit(s.town, s.day)
+            // "without ..." leaves things out of pictures as it does of timings.
+            if !spared.is_empty() { shown[0].scene.spare(spared) }
             let camera = shown[0].see(s.player, 0.0)
             // A distance after the file's name looks over the player's shoulder from that far.
             // "face" and so many metres looks back at the player from ahead.
@@ -336,6 +396,8 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                 // People's joints are written afresh for every frame, as they are in the game: there is a copy for each one in flight.
                 for k in 0..(if eyes[0].still && !lasting { 24u64 } else { 1 }) {
                     if k > 0 { shown[0].embodied(s.town, s.player, camera, s.width, s.height, outside, 0.0)? }
+                    // The same goes for where plants and things stand.
+                    if k > 0 && k < 3 && !s.town.land.is_empty() { shown[0].replant(s.town.land[0], camera.position())? }
                     eyes[0].frame(shown[0].scene, camera)?
                 }
                 eyes[0].save_png(ws[1])?; say("$line: $l: ${s.state()}"); continue }
@@ -406,6 +468,39 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                 be.gfx.Gpu.timing(false)
                 continue
             }
+            if ws[1] == "start" {
+                // What the windowed game does before play, to see how sharp this computer can draw: "time start".
+                let best = preflight(mut shown[0], s.town, s.day, camera, s.width, s.height)?
+                say("$line: at most ${(best * 100.0).round().to_u64()} hundredths sharp")
+                continue
+            }
+            if ws[1] == "against" {
+                // The whole picture and the one "without" something by turns, a pair at a time: the card's clock wanders far more than
+                // most things cost, but hardly between two pictures in a row. "time against 60".
+                let n = be.core.max(number(ws, 2, 60.0), 1.0).to_u64()
+                let less: Vec<f64> = []
+                let whole: Vec<f64> = []
+                let nothing: Vec<str> = []
+                // What `spare` takes out of the scene altogether is put back for the whole one.
+                let (lawn, sea, rivers) = (shown[0].scene.lawn.clone(), shown[0].scene.sea.clone(), shown[0].scene.rivers.clone())
+                let lamps = shown[0].scene.lamps.clone()
+                for k in 0..n * 2 + 8 {
+                    // Whole, without, without, whole: neither is always the later one.
+                    let bare = k % 4 == 1 || k % 4 == 2
+                    shown[0].lit(s.town, s.day)
+                    if !bare { shown[0].scene.lawn = lawn.clone(); shown[0].scene.sea = sea.clone(); shown[0].scene.rivers = rivers.clone(); shown[0].scene.lamps = lamps.clone() }
+                    shown[0].scene.spare(if bare { spared } else { nothing })
+                    eyes[0].frame(shown[0].scene, camera)?
+                    be.gfx.Gpu.finish()
+                    if k < 8 { continue }
+                    if bare { less.push(be.gfx.Gpu.stats().gpu_ms) } else { whole.push(be.gfx.Gpu.stats().gpu_ms) }
+                }
+                let costs: Vec<f64> = []
+                for k in 0..std.num.min(less.len(), whole.len()) { costs.push(whole[k] - less[k]) }
+                for v in [0u64, 1, 2] { if v == 0 { whole.sort_by_key({ c => (c * 1000.0).to_i64() }) } else if v == 1 { less.sort_by_key({ c => (c * 1000.0).to_i64() }) } else { costs.sort_by_key({ c => (c * 1000.0).to_i64() }) } }
+                say("$line: whole ${round(whole[whole.len() / 2].to_f32())} ms, without ${round(less[less.len() / 2].to_f32())}: it costs ${round(costs[costs.len() / 2].to_f32())} ms (${round(costs[costs.len() / 4].to_f32())} to ${round(costs[costs.len() * 3 / 4].to_f32())}) over ${costs.len()} pairs; ${spared}")
+                continue
+            }
             let frames = be.core.max(number(ws, 1, 1.0), 1.0).to_u64()
             let card: Vec<f64> = []
             for _ in 0..frames { shown[0].lit(s.town, s.day); shown[0].scene.spare(spared); eyes[0].frame(shown[0].scene, camera)?; be.gfx.Gpu.finish(); card.push(be.gfx.Gpu.stats().gpu_ms) }
@@ -423,9 +518,14 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
     0
 }
 
+const PROBE_UNSOLID: u32 = 5
+
 /// Leaves parts out of the picture, to see what each costs: "without shade lawn" and then "time 60". It lasts until the next "without".
 priv fn be.render.Scene.spare(mut s: be.render.Scene, parts: [str]) {
     s.soft_shade = true
+    s.atlas = true
+    s.edges = true
+    if s.probe == PROBE_UNSOLID { s.probe = 0 }
     for o in 0..s.objects.len() { s.objects[o].visible = true }
     let flags: u64 = 0
     let bare = false
@@ -435,10 +535,16 @@ priv fn be.render.Scene.spare(mut s: be.render.Scene, parts: [str]) {
         if p.starts_with("seaf") { flags += (std.num.parse_f64(p[4..p.len()]) ?? 0.0).to_u64(); continue }
         match p {
             "shade" => { s.soft_shade = false }
+            "lamps" => { s.lamps.clear() }
+            // Draws all that's solid with the shader that may leave pixels out, as it once was.
+            "solid" => { s.probe = PROBE_UNSOLID }
             "lawn" => { s.lawn = .None }
+            "atlas" => { s.atlas = false }
+            "edges" => { s.edges = false }
             "rivers" => { s.rivers.clear() }
             "sea" => { s.sea = .None }
             "shadows" => { for o in 0..s.objects.len() { s.objects[o].casts_shadow = false } }
+            "bridges" => { for o in 0..s.objects.len() { if s.objects[o].coarse.len() == 3 && s.objects[o].coarse[2].0 == 1800.0 { s.objects[o].visible = false; s.objects[o].casts_shadow = false } } }
             "things" => { for o in 0..s.objects.len() { s.objects[o].visible = false } }
             "people" => { for o in 0..s.objects.len() { if s.objects[o].mesh.is_posed() { s.objects[o].visible = false; s.objects[o].casts_shadow = false } } }
             _ => {}

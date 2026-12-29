@@ -36,6 +36,24 @@ Not decided yet: how carrying things works. A suggestion that needs no screen: y
 pockets, a belt and a bag, each with room for so much. Open the bag and the things themselves are in it, to look through and
 take out. Weight shows in how someone walks. NPCs carry the same way, and people can see what you hold.
 
+
+## The order of work
+
+1. **Looks real, and runs at sixty pictures a second with a fifth of the card free.** Judged against photographs of Rio at three
+   distances: across a street, at arm's length, and close up (skin, hair, cloth, leaves, bark, grass, water). Colours are measured,
+   not guessed. Crowds of hundreds. Streets, bridges, wires, signs and signals as they are there.
+2. **Water by kind.** River, canal, lagoon, sea, beach, pool and puddle each know what they are, and have their own flow, colour,
+   bed, banks and growth: Rio's rivers run brown over boulders in the hills and grey between concrete walls in the city; its
+   lagoons are green and still, with mangrove; its sea is clear green over sand and dark blue beyond.
+3. **A full world.** What stands in Rio's streets and blocks and not yet in ours: walls and yards between houses, trees within
+   blocks, parked cars, bins, stalls, kiosks, rubble, signs, awnings, laundry, water tanks, satellite dishes. Scanned things (CC0)
+   before modelled ones, each drawn at several levels and counted against the picture's time.
+4. **Light that bounces, by what the computer can do.** The start-up check picks one: rays traced by the card where it has the hardware
+   for it (Apple M3 and later), a few rays a picture into light probes where it hasn't, and today's sky light on the slowest. No tier
+   may take a picture past its time: 13.3 ms, a fifth less than sixty a second allows.
+5. **Then the game and its physics:** glass that cracks and falls by how it was hit, things that break, bullets, vehicles and bodies
+   at the level of Arma and of the best open worlds.
+
 ## First playable: a small map with a hospital
 
 One street with a few homes and a shop, and a small hospital you can walk all through: waiting room, triage, treatment rooms,
@@ -318,3 +336,22 @@ they go there. Everything costs in proportion to how much of it a player can not
 - Changing between levels must never show, and never change what happens: a far mind takes the same decisions, less often.
 - A server runs minds and physics but draws nothing.
 - Each part has a budget in milliseconds and a benchmark that measures it. Sixty frames a second on a plain laptop is the aim.
+
+## Big reveals
+
+Places are led up to and then shown whole, as they are in life; each is judged beside photographs of the real view.
+
+- Windsor Tower's 18th floor: the lift shuts the world out, and its doors open on the rooftop bar, the gym and the pool, with the open deck all
+  round: the pool on one side and the beach, the lagoons and the mountains on the other three.
+- Mountain roads: out of a tunnel or round a bend, a range opens over a town below, with houses built up the slopes; by night their lights
+  climb the mountain.
+- What they need: far things that hold up at once (no popping as the doors open), haze by distance, lit windows and street lamps kept to the
+  horizon, and roads whose bends and cuttings hide the view until it's due.
+
+## After graphics and speed
+
+In this order, once the picture and the frame rate are where they should be:
+
+1. Bodies that meet the world: feet, hands and wheels that touch what's really there (kerbs, steps, sand that gives, slopes), calibrated against
+   measured walking; weight that shows in the ankles, the knees and the hips; no foot that slides or sinks.
+2. A behaviour engine: people with somewhere to go and a reason to, who notice, remember, wait, give way, talk, shop, work and go home.

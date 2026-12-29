@@ -1,0 +1,385 @@
+/// The street's supply: which pole each cable is fixed to and how its crossarms are turned, so that no wire ends in the air, hangs in
+/// the road, or goes through a house. The poles and who feeds whom come from the bake (`tools/alleys/power.py`).
+namespace town
+
+/// Which of the baked models are the street's supply.
+@derive(Copy)
+struct Wires { pole:u64=NONE, transformer:u64=NONE, span:u64=NONE, drop:u64=NONE, meter:u64=NONE }
+
+fn Alleys.wire_models(a:Alleys) -> Wires {
+    let w=Wires {}
+    for k in 0..a.names.len() {
+        match a.names[k] { "pole" => { w.pole=k }, "transformer" => { w.transformer=k }, "span" => { w.span=k }, "drop" => { w.drop=k }, "meter" => { w.meter=k }, _ => {} }
+    }
+    w
+}
+
+/// A pole or a cable as it has been put up, in the map's metres and angles. A cable's `near` and `far` are how its ends' crossarms
+/// are turned from square to it.
+@derive(Copy)
+struct Strung { x:f32=0.0, z:f32=0.0, turn:f32=0.0, long:f32=1.0, near:f32=0.0, far:f32=0.0, kept:bool=true, from_:u64=NONE, to:u64=NONE }
+
+@derive(Copy)
+struct Support { x:f32, z:f32, turn:f32, node:u64, c2:f32=0.0, s2:f32=0.0, lines:u64=0 }
+
+@derive(Copy)
+struct HouseLine { x:f32, z:f32, turn:f32, long:f32, rise:f32, node:u64, pole:u64 }
+
+struct Supply {
+    /// By the bake's node: poles and cables.
+    placed:Map<u64,Strung> = Map.new()
+    poles:Vec<Support> = []
+    drops:Vec<HouseLine> = []
+    /// Lines added to the bake's own, to join what stood apart, and how many poles came down since nothing reached them.
+    joins:Vec<Strung> = []
+    down:u64 = 0
+    /// By a pole's node, a place on the middle wire that leaves it: where, how high over the ground there, and which way the wire runs.
+    perches:Map<u64,(f32,f32,f32,f32)> = Map.new()
+    /// Cables left out: an end with no pole there, a house in the way, or too low.
+    loose:u64 = 0
+    blocked:u64 = 0
+    low:u64 = 0
+    moved:u64 = 0
+}
+
+/// Where a house's line leaves the pole and where it meets the wall, above the ground at each.
+const DROP_FROM:f32=7.0
+const DROP_TO:f32=3.4
+/// The least height of any cable over the ground under it, and over a road.
+const WIRE_LOW:f32=3.0
+const WIRE_ROAD:f32=4.7
+/// The longest line that may be added between two poles, and the fewest poles that make a street's supply.
+const JOIN_MOST:f32=62.0
+const LEAST_RUN:u64=5
+/// The lowest line on a pole.
+const WIRE_LAST:f32=5.8
+
+/// An angle to within a quarter turn either way: a line's direction without its sense.
+fn quarter(a:f32) -> f32 {
+    let x=a
+    while x>1.5707964 { x-=be.core.PI }
+    while x<= -1.5707964 { x+=be.core.PI }
+    x
+}
+
+/// What tells the card that an instance is a cable: its kind and its two crossarms' turns, in 256 steps each of half a turn.
+fn cable_tone(high:bool,ends:(f32,f32)) -> f32 {
+    let step=1.5707964f32/128.0
+    let a=be.core.clamp((ends.0/step).round()+128.0,0.0,255.0)
+    let b=be.core.clamp((ends.1/step).round()+128.0,0.0,255.0)
+    -(1.0+(if high { 1.0 } else { 0.0 })+2.0*(a+256.0*b))
+}
+
+/// How high above its first end a line hangs `t` of the way along, as the card draws it.
+fn hangs(t:f32,long:f32,rise:f32,slack:f32) -> f32 {
+    let a=be.core.max(200.0*slack,long*long/(8.0*(1.1-0.5*slack)))
+    // The parabola is within millimetres of the catenary at these spans.
+    rise*t-long*long*t*(1.0-t)/(2.0*a)
+}
+
+priv fn square_at(x:f32,z:f32) -> u64 { ((x+8000.0)/32.0).floor().to_u64()*1000+((z+8000.0)/32.0).floor().to_u64() }
+
+/// The nearest place to stand beside the road for what is in it, half a metre in from the kerb; none if it isn't in the road or
+/// there's nowhere within 9 m.
+fn Landscape.off_road(l:Landscape,x:f32,z:f32) -> Option<(f32,f32)> {
+    if l.paving.contact(x,z)!=.Some(0) { return .None }
+    for ring in 1..19 {
+        let r=ring.to_f32()*0.5
+        for i in 0..24 {
+            let t=be.core.TAU*i.to_f32()/24.0
+            let (c,s)=(be.core.cos(t),be.core.sin(t))
+            if l.paving.contact(x+c*r,z+s*r)!=.Some(0) {
+                let (qx,qz)=(x+c*(r+0.45),z+s*(r+0.45))
+                return .Some(if l.paving.contact(qx,qz)==.Some(0) { (x+c*r,z+s*r) } else { (qx,qz) })
+            }
+        }
+    }
+    .None
+}
+
+/// The houses by the 32 m squares they touch, in the town's own metres.
+priv fn City.by_square(c:City) -> Map<u64,Vec<u64>> {
+    let out:Map<u64,Vec<u64>> = Map.new()
+    let none:Vec<u64> = []
+    for k in 0..c.lots.len() {
+        let (lo,hi)=((1.0e6f32,1.0e6f32),(-1.0e6f32,-1.0e6f32))
+        for p in c.lots[k].ring {
+            lo=(be.core.min(lo.0,p.x),be.core.min(lo.1,p.z))
+            hi=(be.core.max(hi.0,p.x),be.core.max(hi.1,p.z))
+        }
+        let x=lo.0
+        while x<hi.0+32.0 {
+            let z=lo.1
+            while z<hi.1+32.0 {
+                let key=square_at(be.core.min(x,hi.0),be.core.min(z,hi.1))
+                let there=(out.get(key) ?? none).clone()
+                if !there.contains(k) { there.push(k); out.insert(key,there) }
+                z+=32.0
+            }
+            x+=32.0
+        }
+    }
+    out
+}
+
+fn Parcel.over(p:Parcel,x:f32,z:f32) -> bool {
+    let inside=false
+    let j=p.ring.len()-1
+    for i in 0..p.ring.len() {
+        let (a,b)=(p.ring[i],p.ring[j])
+        if (a.z>z)!=(b.z>z) && x<(b.x-a.x)*(z-a.z)/(b.z-a.z)+a.x { inside=!inside }
+        j=i
+    }
+    inside
+}
+
+/// Why a line can't hang there: 0 it can, 1 a house is in the way, 2 it's too low. Ends in the map's metres, heights above the ground at
+/// each. A house's own line may touch its house, `spare` metres from the far end.
+fn Landscape.fouls(l:Landscape,houses:Map<u64,Vec<u64>>,a:(f32,f32),b:(f32,f32),from_:f32,to:f32,slack:f32,spare:f32) -> u64 {
+    let none:Vec<u64> = []
+    let p=l.local(be.core.Vec3.new(a.0,0.0,a.1))
+    let q=l.local(be.core.Vec3.new(b.0,0.0,b.1))
+    let start=l.height(p.x,p.z)+from_
+    let rise=l.height(q.x,q.z)+to-start
+    let long=q.sub(p).length()
+    let n=be.core.max(long.ceil(),2.0).to_u64()
+    for i in 1..n {
+        let t=i.to_f32()/n.to_f32()
+        if (1.0-t)*long<spare { break }
+        let (x,z)=(p.x+(q.x-p.x)*t,p.z+(q.z-p.z)*t)
+        let y=start+hangs(t,long,rise,slack)
+        for k in (houses.get(square_at(x,z)) ?? none) {
+            let lot=l.city.lots[k]
+            if y<lot.top+0.6 && lot.over(x,z) { return 1 }
+        }
+        let clear=y-l.height(x,z)
+        let w=(a.0+(b.0-a.0)*t,a.1+(b.1-a.1)*t)
+        if clear<(if l.paving.contact(w.0,w.1)==.Some(0) { WIRE_ROAD } else { WIRE_LOW }) { return 2 }
+    }
+    0
+}
+
+/// How far a meter's middle is from the corner of its house: the walls' ends are bare for 0.45 m and more (`Parcel.field`).
+const METER_IN:f32=0.24
+
+/// Where the meter surveyed at (x, z) belongs: on the nearest wall within 4 m, at the end where the downpipe isn't. Map metres and turn.
+fn Landscape.meter_spot(l:Landscape,houses:Map<u64,Vec<u64>>,x:f32,z:f32) -> Option<(f32,f32,f32)> {
+    let p=l.local(be.core.Vec3.new(x,0.0,z))
+    let none:Vec<u64> = []
+    let best=16.0f32
+    let hit:Option<(f32,f32,f32)>=.None
+    for i in 0..9 {
+        for k in (houses.get(square_at(p.x+4.0*((i%3).to_f32()-1.0),p.z+4.0*((i/3).to_f32()-1.0))) ?? none) {
+            let lot=l.city.lots[k]
+            let core=lot.inset(lot.recess())
+            // A hillside house's lower storey fills its whole outline.
+            if core.is_empty() || lot.style==.Hillside && lot.levels>1 { core=lot.ring.clone() }
+            for e in 0..core.len() {
+                let a=level_at(core[e],0.0)
+                let d=level_at(core[(e+1)%core.len()],0.0).sub(a)
+                let long=d.length()
+                if long<1.2 { continue }
+                let along=d.scale(1.0/long)
+                let t=be.core.clamp(level_at(p,0.0).sub(a).dot(along),0.0,long)
+                let far=level_at(p,0.0).sub(a.add(along.scale(t))).lengthsq()
+                if far>=best { continue }
+                best=far
+                let away=be.shape.left(along).scale(-1.0)
+                let q=a.add(along.scale(METER_IN)).add(away.scale(0.005))
+                let w=l.world(q.x,q.z)
+                hit=.Some((w.x,w.z,be.core.atan2(-away.x,away.z)+l.turn))
+            }
+        }
+    }
+    hit
+}
+
+/// Which of the runs of poles joined by wires a pole belongs to, and joining two.
+priv fn root(mut part:Vec<u64>,k:u64) -> u64 {
+    let r=k
+    while part[r]!=r { part[r]=part[part[r]]; r=part[r] }
+    r
+}
+priv fn join(mut part:Vec<u64>,a:u64,b:u64) {
+    let (x,y)=(root(mut part,a),root(mut part,b))
+    part[y]=x
+}
+
+/// The ground's height at a place on the map.
+priv fn Landscape.level_there(l:Landscape,x:f32,z:f32) -> f32 {
+    let p=l.local(be.core.Vec3.new(x,0.0,z))
+    l.height(p.x,p.z)
+}
+
+/// Puts up the supply from the bake's `n` records at `first`.
+fn Landscape.string_up(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Supply {
+    let out=Supply {}
+    let near:Map<u64,Vec<u64>> = Map.new()
+    let none:Vec<u64> = []
+    // Where the poles were is what the cables' ends are found by; where they are now is beside the road.
+    let was:Vec<(f32,f32)> = []
+    for node in 1..=n {
+        let r=first+36*(node-1)
+        let model=city_word(b,r)
+        if model!=w.pole && model!=w.transformer { continue }
+        let (x,z)=(metres(b,r+4),metres(b,r+8))
+        let key=square_at(x,z)
+        let there=(near.get(key) ?? none).clone()
+        there.push(out.poles.len())
+        near.insert(key,there)
+        was.push((x,z))
+        let turn=metres(b,r+12)*0.001
+        if l.off_road(x,z) is .Some(q) { x=q.0; z=q.1; out.moved+=1 }
+        out.poles.push(Support { x,z,turn,node })
+    }
+    let spans:Vec<(u64,Strung)> = []
+    for node in 1..=n {
+        let r=first+36*(node-1)
+        if city_word(b,r)!=w.span { continue }
+        let (x,z)=(metres(b,r+4),metres(b,r+8))
+        let turn=metres(b,r+12)*0.001
+        let long=metres(b,r+28)*0.1
+        let ends=[NONE,NONE]
+        for e in 0..2 {
+            let (px,pz)=if e==0 { (x,z) } else { (x+be.core.cos(turn)*long,z+be.core.sin(turn)*long) }
+            let best=1.0f32
+            for i in 0..9 {
+                for k in (near.get(square_at(px+32.0*((i%3).to_f32()-1.0),pz+32.0*((i/3).to_f32()-1.0))) ?? none) {
+                    let d=(was[k].0-px)*(was[k].0-px)+(was[k].1-pz)*(was[k].1-pz)
+                    if d<best { best=d; ends[e]=k }
+                }
+            }
+        }
+        if ends[0]==NONE || ends[1]==NONE || ends[0]==ends[1] { out.loose+=1; out.placed.insert(node,Strung { kept:false }); continue }
+        let (p,q)=(out.poles[ends[0]],out.poles[ends[1]])
+        let (dx,dz)=(q.x-p.x,q.z-p.z)
+        let along=be.core.atan2(dz,dx)
+        spans.push((node,Strung { x:p.x,z:p.z,turn:along,long:be.core.max(std.f32.sqrt(dx*dx+dz*dz),1.02),from_:ends[0],to:ends[1] }))
+    }
+    let houses=l.city.by_square()
+    for k in 0..spans.len() {
+        let (p,q)=(out.poles[spans[k].1.from_],out.poles[spans[k].1.to])
+        // The slackest line on it is the lowest.
+        let why=l.fouls(houses,(p.x,p.z),(q.x,q.z),WIRE_LAST,WIRE_LAST,0.36,0.0)
+        if why!=0 { spans[k].1.kept=false; if why==1 { out.blocked+=1 } else { out.low+=1 }; continue }
+        // Directions without a sense add up at twice their angle.
+        for e in [spans[k].1.from_,spans[k].1.to] {
+            out.poles[e].c2+=be.core.cos(2.0*spans[k].1.turn)
+            out.poles[e].s2+=be.core.sin(2.0*spans[k].1.turn)
+            out.poles[e].lines+=1
+        }
+    }
+    // No pole stands on its own: the shortest lines that can hang join what is apart, and a handful that still leads nowhere comes down.
+    let part:Vec<u64> = []
+    for k in 0..out.poles.len() { part.push(k) }
+    for (_,s) in spans { if s.kept { join(mut part,s.from_,s.to) } }
+    let maybe:Vec<(u64,u64,u64)> = []
+    for k in 0..out.poles.len() {
+        for i in 0..25 {
+            for j in (near.get(square_at(was[k].0+32.0*((i%5).to_f32()-2.0),was[k].1+32.0*((i/5).to_f32()-2.0))) ?? none) {
+                if j<=k || root(mut part,j)==root(mut part,k) { continue }
+                let (dx,dz)=(out.poles[j].x-out.poles[k].x,out.poles[j].z-out.poles[k].z)
+                let d=std.f32.sqrt(dx*dx+dz*dz)
+                if d>4.0 && d<JOIN_MOST { maybe.push(((d*100.0).to_u64(),k,j)) }
+            }
+        }
+    }
+    maybe.sort_by_key({ m => m.0 })
+    for (_,k,j) in maybe {
+        if root(mut part,j)==root(mut part,k) { continue }
+        let (p,q)=(out.poles[k],out.poles[j])
+        if l.fouls(houses,(p.x,p.z),(q.x,q.z),WIRE_LAST,WIRE_LAST,0.36,0.0)!=0 { continue }
+        join(mut part,k,j)
+        let s=Strung { x:p.x,z:p.z,turn:be.core.atan2(q.z-p.z,q.x-p.x),long:be.core.max(std.f32.sqrt((q.x-p.x)*(q.x-p.x)+(q.z-p.z)*(q.z-p.z)),1.02),from_:k,to:j }
+        out.joins.push(s)
+        for e in [k,j] {
+            out.poles[e].c2+=be.core.cos(2.0*s.turn)
+            out.poles[e].s2+=be.core.sin(2.0*s.turn)
+            out.poles[e].lines+=1
+        }
+    }
+    let size:Vec<u64> = Vec.filled(part.len(),0)
+    for k in 0..part.len() { size[root(mut part,k)]+=1 }
+    let stands:Vec<bool> = []
+    for k in 0..part.len() { stands.push(size[root(mut part,k)]>=LEAST_RUN); if !stands[k] { out.poles[k].lines=0; out.down+=1 } }
+    // A crossarm is square to the lines it carries, turned whichever way keeps the lamp over the road.
+    for k in 0..out.poles.len() {
+        let p=out.poles[k]
+        if p.lines>0 && p.c2*p.c2+p.s2*p.s2>0.01 {
+            let arm=be.core.atan2(p.s2,p.c2)*0.5+1.5707964
+            p.turn=p.turn+quarter(arm-p.turn)
+            out.poles[k]=p
+        }
+        out.placed.insert(p.node,Strung { x:p.x,z:p.z,turn:p.turn,kept:stands[k] })
+    }
+    for i in 0..out.joins.len() {
+        out.joins[i].near=quarter(out.poles[out.joins[i].from_].turn-out.joins[i].turn-1.5707964)
+        out.joins[i].far=quarter(out.poles[out.joins[i].to].turn-out.joins[i].turn-1.5707964)
+        out.joins[i].kept=stands[out.joins[i].from_]
+    }
+    for (node,s) in spans {
+        let q=s
+        if !stands[s.from_] { q.kept=false }
+        if q.kept {
+            let t=0.25+0.05*(node%9).to_f32()
+            let at=(q.x+be.core.cos(q.turn)*q.long*t,q.z+be.core.sin(q.turn)*q.long*t)
+            let (a,b,c)=(l.level_there(q.x,q.z),l.level_there(q.x+be.core.cos(q.turn)*q.long,q.z+be.core.sin(q.turn)*q.long),l.level_there(at.0,at.1))
+            out.perches.insert(out.poles[s.from_].node,(at.0,at.1,a+10.8+hangs(t,q.long,b-a,1.0)-c,q.turn))
+        }
+        q.near=quarter(out.poles[s.from_].turn-s.turn-1.5707964)
+        q.far=quarter(out.poles[s.to].turn-s.turn-1.5707964)
+        out.placed.insert(node,q)
+    }
+    // Each house's own line, from the nearest pole that carries something and can reach its meter.
+    if w.drop!=NONE {
+        for node in 1..=n {
+            let r=first+36*(node-1)
+            if city_word(b,r)!=w.meter { continue }
+            let (x,z)=(metres(b,r+4),metres(b,r+8))
+            // On the bare end of its house's wall, clear of every window; none without a house.
+            let q=l.meter_spot(houses,x,z)
+            if q is .Some(spot) { x=spot.0; z=spot.1; out.placed.insert(node,Strung { x,z,turn:spot.2 }) } else { out.placed.insert(node,Strung { x,z,kept:false }); continue }
+            let found:Vec<(u64,u64)> = []
+            for i in 0..9 {
+                for k in (near.get(square_at(x+32.0*((i%3).to_f32()-1.0),z+32.0*((i/3).to_f32()-1.0))) ?? none) {
+                    let p=out.poles[k]
+                    let d=(p.x-x)*(p.x-x)+(p.z-z)*(p.z-z)
+                    if p.lines>0 && d>9.0 && d<900.0 { found.push(((d*100.0).to_u64(),k)) }
+                }
+            }
+            found.sort_by_key({ f => f.0 })
+            for j in 0..std.num.min(found.len(),3) {
+                let p=out.poles[found[j].1]
+                if l.fouls(houses,(p.x,p.z),(x,z),DROP_FROM,DROP_TO,0.4,1.5)!=0 { continue }
+                let (from_,to)=(l.local(be.core.Vec3.new(p.x,0.0,p.z)),l.local(be.core.Vec3.new(x,0.0,z)))
+                out.drops.push(HouseLine { x:p.x,z:p.z,turn:be.core.atan2(z-p.z,x-p.x),long:be.core.max(level_at(to,0.0).sub(level_at(from_,0.0)).length(),1.02),
+                    rise:l.height(to.x,to.z)+DROP_TO-l.height(from_.x,from_.z)-DROP_FROM,node,pole:found[j].1 })
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Lines between two supports, for the shader's cables: how high each is fixed, how far out on the arm, and how slack (1 as a power
+/// line). Heights go by 0.2 m, for the shader tells a ribbon's edge from its middle by that.
+fn cable_lines(lines:[(f32,f32,f32)],pieces:u64) -> Vec<f32> {
+    let out:Vec<f32> = []
+    for (y,z,slack) in lines {
+        for i in 0..pieces {
+            let a=i.to_f32()/pieces.to_f32()
+            let b=(i+1).to_f32()/pieces.to_f32()
+            for (t,h) in [(a,-0.012f32),(b,-0.012),(b,0.012),(a,-0.012),(b,0.012),(a,0.012)] {
+                for v in [t,y+h,z,0.0, 0.0,1.0,0.0,slack, 0.018,0.018,0.018,0.0] { out.push(v) }
+            }
+        }
+    }
+    out
+}
+
+/// What hangs between two of Rio's poles: three wires of 13.8 kV on the crossarm, the four of 220 V one over another, and under them,
+/// slacker and no two alike, what the telephone and network companies have strung up over the years.
+fn span_lines(pieces:u64) -> Vec<f32> {
+    cable_lines([(10.8,-0.9,1.0),(10.8,0.0,1.0),(10.8,0.9,1.0),(7.8,0.18,0.9),(7.6,0.18,0.88),(7.4,0.18,0.86),(7.2,0.18,0.84),
+        (6.2,0.20,0.62),(6.2,0.26,0.50),(6.0,0.16,0.55),(6.0,0.23,0.42),(5.8,0.20,0.48),(5.8,0.28,0.36)],pieces)
+}

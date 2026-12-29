@@ -10,7 +10,7 @@ Windsor Tower second and the BarraShopping mall third. The seed varies people an
 | | Mission Hospital | Windsor Tower |
 |---|---|---|
 | What it's like in life | A hospital in Asheville, North Carolina | A tall hotel by the beach in Barra da Tijuca, Rio de Janeiro (the Windsor Tower Hotel) |
-| Where it is in the game | **Moved** to a mountain in Rio: 2,681 m east and 2,329 m north of Windsor Tower, about 80 m up | **Stays where it really is**: 23.0116 S, 43.3219 W, by the shore. It's the map's origin (0, 0) |
+| Where it is in the game | **Moved** to a mountain in Rio: 2,681 m east and 2,329 m north of the map's origin, about 80 m up | **Stays where it really is**: Rua Martinho de Mesquita 150, second row from the beach, 118 m north and 27 m east of the map's origin (0, 0), which is the hotel in front of it |
 | What stands round it | The garages, lots, roads and buildings of its own campus, which move with it as one piece | Its real neighbours in Barra |
 | Work on it | First | Second |
 | Files | `assets/world/hospital.txt`, `assets/world/grounds.txt` | `assets/world/windsor.txt`, made by `tools/world/windsor.py` |

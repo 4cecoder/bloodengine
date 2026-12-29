@@ -1,4 +1,5 @@
 """Bake surveyed footprints and street approaches. © OpenStreetMap contributors, ODbL 1.0."""
+import json
 from collections import Counter
 from pathlib import Path
 import math
@@ -16,6 +17,10 @@ MAP = box(-5990, -5990, 5990, 5990)
 WIDTH = {"motorway": 7, "trunk": 6, "primary": 5, "secondary": 4,
          "tertiary": 3.5, "residential": 3, "unclassified": 3, "service": 2,
          "footway": .8, "pedestrian": 1.6, "path": .7, "steps": .8, "living_street": 2.5}
+
+
+# Beside Windsor Tower: the map says nothing of its height, and from the rooftop one looks over it.
+HEIGHTS = {732563379: {"building:levels": "16"}}
 
 
 def ways(source):
@@ -40,11 +45,19 @@ def ways(source):
             continue
         if "building" in t and t["building"] not in {"no","roof","ruins","bridge","carport","construction"}:
             if MAP.contains(poly):
-                buildings.append((w.id, poly, dict(t)))
+                buildings.append((w.id, poly, dict(t) | HEIGHTS.get(w.id, {})))
         if t.get("landuse") in {"industrial","commercial","residential","retail"}:
             districts.append((poly,t["landuse"]))
         if t.get("leisure") in {"pitch","stadium","park","golf_course","sports_centre","playground"} or t.get("landuse") in {"cemetery","forest","grass","recreation_ground"} or t.get("natural") in {"water","beach","wetland"} or t.get("aeroway")=="aerodrome":
             open_space.append(poly)
+    # Round Windsor Tower the map lacks most buildings, so their outlines come from Overture Maps (ODbL): neighbours.json, in the game's
+    # metres. Nothing says how tall they are; the photographs show towers.
+    known = STRtree([p for _,p,_ in buildings])
+    for i,pts in enumerate(json.loads((Path(__file__).parent/"neighbours.json").read_text())):
+        poly = Polygon(pts)
+        if not any(buildings[k][1].intersection(poly).area>.2*poly.area for k in known.query(poly)):
+            tall = 11+(i*5)%6 if poly.area>380 else 4+(i*3)%7      # Windsor Tower's deck, 63 m up, looks over them
+            buildings.append((100+i,poly,{"building":"apartments","building:levels":str(tall)}))
     return sorted(buildings),roads,districts,open_space
 
 
@@ -147,7 +160,8 @@ def clean(source):
 def infill(roads,road_area,h,blocked,taken,parks,zones,districts):
     # The road owns a row on each side. Earlier rows reserve space at junctions.
     buckets = {}
-    reserved = sites()
+    # Where the real outlines are known nothing is invented between them (neighbours.json reaches 450 m from Windsor Tower).
+    reserved = sites().union(Point(27,-118).buffer(450))
     sh.prepare(reserved)
     serial = 0
     for line,width,hw in roads:
