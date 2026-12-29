@@ -1,0 +1,274 @@
+/// Skirts: cut to the wearer's own waist, and hung as cloth that has its own weight and speed (`be.cloth.Swing`).
+namespace be.crowd
+
+priv const AROUND: u64 = 48
+priv const RINGS: u64 = 16
+
+/// How a skirt is cut: how long from the waist, in metres, and how far it opens, in radians from hanging straight.
+@derive(Copy)
+priv struct SkirtCut { long: f32, open: f32 }
+
+/// Above the knee to below it, from a straight one to a full one.
+priv fn skirt_cut(seed: u32, dress: bool) -> SkirtCut {
+    let random = be.core.Random.seeded(seed.to_i64() + 90210)
+    let long = 0.40 + 0.20 * random.next_float() + (if dress { 0.04 } else { 0.0 })
+    SkirtCut { long, open: 0.20 + 0.42 * random.next_float() }
+}
+
+/// The wearer's legs and seat as round shapes, measured on their own body: each piece of a limb, with the skin joint that
+/// carries it, its two ends at rest and its radius.
+priv struct Limbs { ends: Vec<(u64, be.core.Vec3, be.core.Vec3, f32)>, seat: Vec<(be.core.Vec3, f32)>, hips: u64, knees: Vec<(u64, be.core.Vec3)> }
+
+struct Drape {
+    cloth: be.cloth.Swing
+    mesh: be.render.Mesh
+    /// The held ring at rest, and the hips it goes with.
+    waist: Vec<be.core.Vec3>
+    limbs: Limbs
+    /// The hips when the cloth was last moved: until it is again it goes along with them as it hangs.
+    hips: be.core.Float4x4
+}
+
+/// The vertices of the trunk and legs: arms and hands hang beside them, however wide someone is.
+fn trunk_and_legs(m: be.human.Model, sk: Skeleton, shape: be.human.Shape) -> Vec<be.core.Vec3> {
+    let body: Vec<bool> = Vec.filled(sk.joints, false)
+    for name in ["hips", "spine_1", "spine_2", "spine_3", "left_leg", "right_leg", "left_knee", "right_knee", "left_foot", "right_foot"] {
+        if m.joint(name) is .Some(j) { body[j] = true }
+    }
+    let out: Vec<be.core.Vec3> = []
+    for v in 0..shape.vertices.len() {
+        let sum: f32 = 0.0
+        for i in sk.starts[v]..sk.starts[v + 1] { if body[sk.follow(sk.joint_of[i].to_u64())] { sum += sk.weight_of[i] } }
+        if sum > 0.6 { out.push(shape.vertices[v]) }
+    }
+    out
+}
+
+/// How far the body goes out from (0, y, z) at a height, `AROUND` ways round, a little smoothed.
+priv fn girth(vertices: [be.core.Vec3], y: f32, z: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(AROUND, 0.0)
+    for v in vertices {
+        if be.core.abs(v.y - y) > 0.018 { continue }
+        let a = be.core.atan2(v.z - z, v.x) / be.core.TAU
+        let k = ((a + 1.0) * AROUND.to_f32() + 0.5).to_u64() % AROUND
+        out[k] = be.core.max(out[k], std.f32.sqrt(v.x * v.x + (v.z - z) * (v.z - z)))
+    }
+    // Ways that no vertex lies in take the nearest that has one.
+    for i in 0..AROUND {
+        if out[i] > 0.0 { continue }
+        for d in 1..AROUND / 2 {
+            let far = be.core.max(out[(i + d) % AROUND], out[(i + AROUND - d) % AROUND])
+            if far > 0.0 { out[i] = far; break }
+        }
+    }
+    for _ in 0..3u64 {
+        let was = out.clone()
+        for i in 0..AROUND { out[i] = be.core.max(was[i], 0.25 * was[(i + 1) % AROUND] + 0.5 * was[i] + 0.25 * was[(i + AROUND - 1) % AROUND]) }
+    }
+    out
+}
+
+/// The middle of a limb `t` of the way between two joints, and how far its outline goes from there. Flesh is not centred on the bone:
+/// a thigh is in front of it, and a calf behind.
+priv fn section(vertices: [be.core.Vec3], a: be.core.Vec3, b: be.core.Vec3, t: f32) -> (be.core.Vec3, f32) {
+    let axis = b.sub(a)
+    let l2 = axis.dot(axis)
+    let at = a.add(axis.scale(t))
+    let near: Vec<be.core.Vec3> = []
+    let low = xyz(9.0, 9.0, 9.0)
+    let high = xyz(-9.0, -9.0, -9.0)
+    for v in vertices {
+        if v.x * a.x <= 0.0 || be.core.abs(v.sub(a).dot(axis) / l2 - t) > 0.05 || v.sub(at).length() > 0.17 { continue }
+        near.push(v)
+        low = xyz(be.core.min(low.x, v.x), 0.0, be.core.min(low.z, v.z))
+        high = xyz(be.core.max(high.x, v.x), 0.0, be.core.max(high.z, v.z))
+    }
+    if near.is_empty() { return (at, 0.06) }
+    (xyz(0.5 * (low.x + high.x), at.y, 0.5 * (low.z + high.z)), 0.25 * (high.x - low.x + high.z - low.z))
+}
+
+/// How thick a piece of a limb from `a` to `b` has to be for all its flesh to be in it; `about` is roughly how thick it is.
+priv fn outline(vertices: [be.core.Vec3], a: be.core.Vec3, b: be.core.Vec3, about: f32) -> f32 {
+    let piece = be.cloth.Shape.capsule(a, b, about)
+    let most = about
+    for v in vertices {
+        if v.x * a.x <= 0.0 || v.y > a.y || v.y < b.y { continue }
+        let d = v.sub(a.add(b.sub(a).scale(piece.along(v)))).length()
+        // Further out than this is a hand.
+        if d < about * 1.3 { most = be.core.max(most, d) }
+    }
+    most
+}
+
+priv fn no_limb(name: str) -> be.gfx.GpuError { be.gfx.GpuError { why: "a skirt's wearer has no skin joint for $name" } }
+
+priv fn carried(m: be.human.Model, sk: Skeleton, name: str) -> u64 fails { be.gfx.GpuError } {
+    let j = m.joint(name) ?? fail no_limb(name)
+    sk.carrier(j) ?? fail no_limb(name)
+}
+
+priv fn limbs_of(m: be.human.Model, sk: Skeleton, shape: be.human.Shape) -> Limbs fails { be.gfx.GpuError } {
+    let body = trunk_and_legs(m, sk, shape)
+    let out = Limbs { ends: [], seat: [], hips: carried(m, sk, "hips")?, knees: [] }
+    for side in ["left", "right"] {
+        let hip = m.joint("${side}_leg") ?? 0
+        let knee = m.joint("${side}_knee") ?? 0
+        let foot = m.joint("${side}_foot") ?? 0
+        let thigh = carried(m, sk, "${side}_leg")?
+        let shin = carried(m, sk, "${side}_knee")?
+        out.knees.push((shin, shape.joints[knee]))
+        for (a, b, from, to) in [(hip, knee, 0.16f32, 0.38f32), (hip, knee, 0.38, 0.60), (hip, knee, 0.60, 0.82), (hip, knee, 0.82, 1.0), (knee, foot, 0.0, 0.25), (knee, foot, 0.25, 0.55)] {
+            let (c, r) = section(body, shape.joints[a], shape.joints[b], from)
+            let (d, q) = section(body, shape.joints[a], shape.joints[b], to)
+            out.ends.push((if a == hip { thigh } else { shin }, c, d, outline(body, c, d, 0.5 * (r + q))))
+        }
+    }
+    // Two balls side by side at four heights, as wide and as deep as they are there.
+    let hip = shape.joints[m.joint("hips") ?? 0]
+    let leg = shape.joints[m.joint("left_leg") ?? 0]
+    for y in [leg.y - 0.05, leg.y + 0.01, hip.y, hip.y + 0.06] {
+        let wide: f32 = 0.0
+        let front: f32 = -9.0
+        let back: f32 = 9.0
+        for v in body {
+            if be.core.abs(v.y - y) > 0.02 { continue }
+            wide = be.core.max(wide, be.core.abs(v.x))
+            front = be.core.max(front, v.z)
+            back = be.core.min(back, v.z)
+        }
+        if front <= back { continue }
+        let r = 0.5 * (front - back)
+        for side in [1.0f32, -1.0] { out.seat.push((xyz(side * be.core.max(wide - r, 0.0), y, 0.5 * (front + back)), r)) }
+    }
+    out
+}
+
+/// Where the limbs are with the joints as `posed` and the wearer heading `h`, and the place between their knees.
+priv fn Limbs.shapes(l: Limbs, posed: [f32], h: f32) -> (Vec<be.cloth.Shape>, be.core.Vec3) {
+    let out: Vec<be.cloth.Shape> = []
+    for (c, r) in l.seat { out.push(be.cloth.Shape.sphere(rotate_about_y(h, through(posed, l.hips, c, true)), r)) }
+    for (skin, a, b, r) in l.ends { out.push(be.cloth.Shape.capsule(rotate_about_y(h, through(posed, skin, a, true)), rotate_about_y(h, through(posed, skin, b, true)), r)) }
+    let low = be.core.Vec3.ZERO
+    for (skin, k) in l.knees { low = low.add(rotate_about_y(h, through(posed, skin, k, true)).scale(0.5)) }
+    (out, low)
+}
+
+/// The cloth of a skirt for someone's own shape, as it is cut.
+priv fn cut_skirt(m: be.human.Model, sk: Skeleton, shape: be.human.Shape, cut: SkirtCut) -> Vec<be.core.Vec3> {
+    let hip = shape.joints[m.joint("hips") ?? 0]
+    let top = hip.y + 0.085
+    let body = trunk_and_legs(m, sk, shape)
+    let round = girth(body, top, hip.z)
+    let seat = girth(body, hip.y - 0.06, hip.z)
+    let out: Vec<be.core.Vec3> = []
+    for r in 0..RINGS {
+        let down = cut.long * r.to_f32() / (RINGS - 1).to_f32()
+        // Over the seat first, then as it opens.
+        let over = be.core.saturate(down / 0.145)
+        for i in 0..AROUND {
+            let a = be.core.TAU * i.to_f32() / AROUND.to_f32()
+            let fits = round[i] + (be.core.max(seat[i], round[i]) - round[i]) * over * (2.0 - over) + be.cloth.CLEAR
+            let wide = be.core.max(fits, round[i] + be.cloth.CLEAR + down * be.core.sin(cut.open)) + be.core.max(down - 0.145, 0.0) * be.core.sin(cut.open) * 0.35
+            // Cut a little unevenly, so that it folds somewhere, and not everywhere alike.
+            let fold = 1.0 + 0.02 * (down / cut.long) * be.core.sin(9.0 * a + cut.open * 40.0)
+            out.push(xyz(hip.x + wide * fold * be.core.cos(a), top - down * be.core.cos(cut.open), hip.z + wide * fold * be.core.sin(a)))
+        }
+    }
+    out
+}
+
+/// Moves someone's skirt and gives it to draw, with its place in the world. `active` moves it as cloth; the rest go along as they hang.
+priv fn drape(s: Shared, mut p: Person, dt: f32, active: bool) -> (be.render.Mesh, be.core.Float4x4) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let h = p.intent.heading
+    let hips = be.render.rotate_y(h).mul(joint_matrix(p.shown, carried(s.m, s.sk, "hips")?))
+    let place = be.core.Float4x4.translate(p.intent.at)
+    let first = p.drapes.is_empty()
+    if first {
+        let points = cut_skirt(s.m, s.sk, p.neutral, skirt_cut(p.look.seed, p.look.dress))
+        let cloth = be.cloth.Swing.tube(points, AROUND)
+        let part = be.render.Part { first: 0, count: cloth.faces.len().to_u32(), material: if p.look.dress { p.wears[SHIRT] } else { p.wears[TROUSERS] } }
+        let mesh = be.render.Mesh.new(points, vertex_normals(points, cloth.faces), cloth.faces, [part], true)?
+        for i in 0..points.len() { cloth.points[i] = hips.transform(points[i]) }
+        p.drapes.push(Drape { cloth, mesh, waist: points[0..AROUND].to_vec(), limbs: limbs_of(s.m, s.sk, p.neutral)?, hips })
+    }
+    if active || first {
+        let held: Vec<be.core.Vec3> = []
+        for w in p.drapes[0].waist { held.push(hips.transform(w)) }
+        let (bodies, low) = p.drapes[0].limbs.shapes(p.shown, h)
+        // It has gone along with them since it was last moved.
+        let wind = xyz(0.7, 0.0, 0.4)
+        // Newly put on, it has a moment to fall into its folds.
+        for _ in 0..(if first { 40u64 } else { 1 }) { p.drapes[0].cloth.advance(p.intent.at, held, bodies, low, wind, if first { 1.0 / 60.0 } else { dt }) }
+        p.drapes[0].hips = hips
+        p.drapes[0].mesh.update(p.drapes[0].cloth.points, vertex_normals(p.drapes[0].cloth.points, p.drapes[0].cloth.faces))?
+        return (p.drapes[0].mesh.clone(), place)
+    }
+    (p.drapes[0].mesh.clone(), place.mul(hips.mul(p.drapes[0].hips.inverse())))
+}
+
+test "a skirt is cut to its wearer's waist and never into their legs" {
+    provide { std.sys.Host } {
+        let path = "assets/human/body.behuman"
+        if std.sys.Fs.exists(path)? {
+            let m = be.human.Model.load(std.sys.Fs.read(path)?)?
+            let shape = m.shape([])
+            let sk = Skeleton.read(std.sys.Fs.read(path)?)?
+            let limbs = limbs_of(m, sk, shape)?
+            assert limbs.ends.len() == 12 && limbs.seat.len() == 8
+            for (_, _, _, r) in limbs.ends { assert r > 0.03 && r < 0.13 }
+            for seed in 0..20u32 {
+                let cut = skirt_cut(seed, false)
+                let points = cut_skirt(m, sk, shape, cut)
+                assert points.len() == AROUND * RINGS
+                // The waistband is on the skin, within 2 cm.
+                for i in 0..AROUND {
+                    let r = std.f32.sqrt(points[i].x * points[i].x + (points[i].z - shape.joints[0].z) * (points[i].z - shape.joints[0].z))
+                    assert r > 0.07 && r < 0.21
+                }
+                for p in points {
+                    for (_, a, b, r) in limbs.ends {
+                        let c = be.cloth.Shape.capsule(a, b, r)
+                        assert p.sub(c.a.add(c.b.sub(c.a).scale(c.along(p)))).length() > r - 0.03
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the limbs that cloth lies on are where the legs are drawn, in mid stride" {
+    provide { std.sys.Host } {
+        let path = "assets/human/body.behuman"
+        if std.sys.Fs.exists(path)? {
+            let file = std.sys.Fs.read(path)?
+            let m = be.human.Model.load(file.clone())?
+            let sk = Skeleton.read(file)?
+            let shape = m.shape([])
+            let limbs = limbs_of(m, sk, shape)?
+            let (joints, weights) = sk.influences([])
+            let waist = shape.joints[m.joint("hips") ?? 0].y
+            for much in [0.0f32, 0.4, -0.55] {
+                let turns: Vec<be.core.Vec3> = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+                turns[m.joint("left_leg") ?? 0] = xyz(much, 0.0, 0.0)
+                turns[m.joint("right_leg") ?? 0] = xyz(-0.8 * much, 0.0, 0.0)
+                turns[m.joint("left_knee") ?? 0] = xyz(be.core.abs(much), 0.0, 0.0)
+                let posed: Vec<f32> = []
+                sk.matrices(m.parents, shape.joints, turns, be.core.Vec3.ZERO, mut posed)
+                let (bodies, _) = limbs.shapes(posed, 0.0)
+                let worst: f32 = -1.0
+                let at = be.core.Vec3.ZERO
+                for v in 0..shape.vertices.len() {
+                    let r = shape.vertices[v]
+                    // From the seat to the knee; the hands hang wider.
+                    if r.y > waist || r.y < waist - 0.45 || be.core.abs(r.x) > 0.2 { continue }
+                    let (q, _) = be.render.skinned(joints, weights, posed, v, r, xyz(0.0, 1.0, 0.0))
+                    let d: f32 = 9.0
+                    for b in bodies { d = be.core.min(d, q.sub(b.a.add(b.b.sub(b.a).scale(b.along(q)))).length() - b.radius) }
+                    if d > worst { worst = d; at = r }
+                }
+                dbg("turned $much: flesh stands out by $worst at ${at.x} ${at.y} ${at.z}")
+                assert worst < 0.010
+            }
+        }
+    }
+}

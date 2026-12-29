@@ -16,16 +16,35 @@ pub struct HairLook {
 
 pub fn HairLook.constants(l: HairLook) -> Vec<f32> { [l.shine, l.grey, l.curl, l.seed] }
 
-/// Floats a vertex of a hair mesh has, in three groups of four: the strand's direction towards its tip and how far along it
-/// the vertex is; the strand's number, how far across its ribbon (-1 to 1), how deep in the hair (0 against the scalp, 1 outermost)
-/// and what kind of thing it is (0 a card, 1 the scalp's shell, 2 a loose fibre, 3 stubble, 4 a rope, 5 a brow or lash); the ribbon's width and length.
-pub const HAIR_FLOATS: u64 = 12
 
-/// Lets parts of `m` be hair: `data` has `HAIR_FLOATS` for each vertex.
-pub fn Mesh.give_hair(mut m: Mesh, data: [f32]) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    if data.len() != m.vertices.to_u64() * HAIR_FLOATS { fail be.gfx.GpuError { why: "hair needs a dozen numbers for every vertex" } }
+/// What a vertex of hair knows about its strand, in five words: the way it runs and how far along it is, the way the hair faces and how much light
+/// reaches it (a byte each), its number, its width with how far across, and its length with the kind of hair. With its place that is 32 bytes.
+pub const HAIR_WORDS: u64 = 5
+
+@derive(Copy)
+pub struct Hair { pub along_way: be.core.Vec3, pub along: f32, pub faces: be.core.Vec3, pub light: f32, pub id: u32, pub across: f32, pub kind: f32, pub width: f32, pub length: f32 }
+
+priv fn eighth(x: f32) -> u32 { (be.core.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+priv fn bytes(v: be.core.Vec3, w: f32) -> u32 { eighth(v.x * 0.5 + 0.5) | eighth(v.y * 0.5 + 0.5) << 8 | eighth(v.z * 0.5 + 0.5) << 16 | eighth(w) << 24 }
+
+/// Adds the five words. `along` holds up to 1.4, widths up to 13 cm in steps of a micron, lengths under 8 m.
+pub fn Hair.pack(h: Hair, mut out: Vec<u32>) {
+    out.push(bytes(h.along_way, h.along / 1.4))
+    out.push(bytes(h.faces, h.light))
+    out.push(h.id.to_f32().to_bits())
+    out.push(((h.width * 1000000.0 + 0.5).to_u32() * 128 + ((h.across * 0.5 + 0.5) * 126.0 + 0.5).to_u32()).to_f32().to_bits())
+    out.push((h.kind * 8.0 + h.length).to_bits())
+}
+
+/// A mesh of hair: places, whole triangles, and `HAIR_WORDS` for every place.
+pub fn Mesh.strands(positions: [be.core.Vec3], indices: [u32], parts: [Part], data: [u32]) -> Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if positions.is_empty() || data.len() != positions.len() * HAIR_WORDS || indices.is_empty() || indices.len() % 3 != 0 { fail be.gfx.GpuError { why: "hair needs five words for every vertex, and whole triangles" } }
+    for i in indices { if i.to_u64() >= positions.len() { fail be.gfx.GpuError { why: "a triangle of hair uses a vertex that is not there" } } }
+    let p = be.gfx.Gpu.buffer(positions.len() * 12, false)?
     let b = be.gfx.Gpu.buffer(data.len() * 4, false)?
-    be.gfx.Gpu.write_f32(b, 0, data)?
-    if m.hair is .Some(old) { be.gfx.Gpu.free_buffer(old) }
-    m.hair = .Some(b)
+    let ib = be.gfx.Gpu.buffer(indices.len() * 4, false)?
+    be.gfx.Gpu.write_vec3(p, 0, positions)?
+    be.gfx.Gpu.write_u32(b, 0, data)?
+    be.gfx.Gpu.write_u32(ib, 0, indices)?
+    Mesh.of_strands(p, b, ib, positions, indices.len().to_u32(), parts)
 }

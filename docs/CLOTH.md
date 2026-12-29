@@ -105,13 +105,40 @@ Never run NeDO's own scripts into `reference/`.
 3. `apps/cloth_demo`, then cloth on the walking person with capsules fitted to the skeleton.
 4. NeDO runs 5 sub-steps of 30 rounds for a 60 fps frame; how few the checkpoint tolerates is a measurement to make.
 
-## Quick panels in town
+## Cloth that swings: `swing.blood`
+
+Skirts in the town are `be.cloth.Swing`: a tube of 48 threads by 16 rows held at the waist, XPBD with small steps (at most 4.2 ms, one pass each).
+
+- **Its own speed.** Points are kept along the world's axes from a place that goes with the wearer, so cloth is left behind, swings on and flares.
+- **Air.** Each piece is pushed by how fast the air meets it: skirt cotton of 250 g/m2, and air near someone that goes along with them. A hinged sheet
+  at 3.2 m/s should lift about 24 degrees by hand (0.46 v2 cos2 = g sin); the hem came to 0.61 to 0.65 m against 0.64.
+- **Limbs.** Each thread belongs to its own side of the wearer, and must be past every limb on that side, not only outside it: a limb that has
+  got through is otherwise never caught. Friction is against the limb's own motion; against the ground's it bunched the front up over the waist.
+- **Fit.** `engine/crowd/skirt.blood` cuts each skirt to the wearer's waist, and measures legs and seat on their own body.
+
+| Measured in a test | Limit |
+|---|---|
+| A limb seen in front of the cloth, at 1.4, 1.75 and 3.2 m/s | under 6 mm |
+| Drawn flesh outside the limbs that cloth lies on, in three poses | under 10 mm |
+| Hem trails a walk; swings on after a stop | over 15 mm; over 12 mm |
+| Folds at the hem, standing | 6 turns or more, 3 cm deep |
+| At rest: stretch at most, on average; fastest point | 6%, 1.2%; 0.15 m/s |
+| Hem at a jog and a run (hangs at 0.6 m, waist at 1.0 m) | 0.80 m on average |
+
+Loose shirts and coats use it too (`engine/crowd/shirt.blood`): a coarse tube (24 by 9) held at the armpits lies on the wearer's own trunk, seat and
+thighs, and the drawn garment follows it at 24 places by joints that only add to the bones. A new top needs nothing done, at any level of
+detail, and no more is sent for each vertex. The nearest twelve within 14 m swing; the rest keep the way they last hung. A test walks one: the hem trails
+by more than 4 mm, swings on by more than 4 mm, and no place goes into the trunk.
+
+Left: cloth doesn't meet itself, hands go through it, sitting isn't tested, sleeves and trousers only follow the bones, and cloth is never wet.
+
+## Quick panels
 
 The separate CPU solver in `quick.blood` uses Macklin et al., *XPBD* (2016) and *Small Steps in Physics Simulation* (2019).
 After contacts it solves a quadratic for each stretched edge and takes the smallest allowed fraction of the displacement
 from the target. The bound is 1.049 times rest length. This limits extension, not compression. An already overstretched
 target falls back to translated rest geometry, so incompatible pins can slip. The projection can also give up some
-contact clearance. Town skirts use rigid hip space and keep opaque trousers underneath.
+contact clearance. The town no longer uses it: see below.
 
 `blood run --release looks.main` times four runs of 300 frames at each size and samples the final strain of each run.
 The crowd test checks every edge on every step of a separate 120-step sequence with a swinging capsule and gusts.

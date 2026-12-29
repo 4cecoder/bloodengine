@@ -82,6 +82,7 @@ priv struct Range { first: u32, count: u32 }
 priv struct Shared {
     m: be.human.Model
     sk: Skeleton
+    flesh: Flesh
     kit: be.life.Kit
     limits: be.ik.Limits
     levels: Vec<Level>
@@ -123,6 +124,10 @@ pub enum Layer { Under, Inner, Outer }
 
 priv struct Person {
     drapes: Vec<Drape> = []
+    /// Their loose top, once they've been near.
+    tops: Vec<Hanging> = []
+    /// How their flesh swings, and the matrices they're drawn with.
+    sway: Swaying
     cutting: Cutting
     style: u64
     inner: bool
@@ -130,6 +135,9 @@ priv struct Person {
     adult: bool
     look: Street
     hair: Vec<be.render.Mesh>
+    /// Which levels of hair are made, and the one being made.
+    combed: Vec<bool>
+    growing: Vec<be.human.Growth> = []
     neutral: be.human.Shape
     normals: Vec<be.core.Vec3>
     /// The shape with the face it has now, and its normals, once someone is near enough to see it.
@@ -184,6 +192,8 @@ pub struct Crowd {
     priv placed: bool = false
     /// For pictures: a haircut number (0 to 12) given to everyone added after, or -1 for their own.
     pub force_cut: i64 = -1
+    /// Milliseconds a frame may spend on growing hair, or 0 to have all of it at once, as pictures need.
+    pub hair_ms: f32 = 0.0
     /// And a hair colour (0xRRGGBB) and a share of grey, for pictures; below 0 for their own.
     pub force_hair: i64 = -1
     pub force_grey: f32 = -1.0
@@ -232,7 +242,7 @@ priv fn sort_skin(mut indices: Vec<u32>, all: Range, cover: Cover) -> (Vec<Range
 }
 
 /// The clothes' triangles, following the joints that the skin under them does.
-priv fn cloth_rig(p: Pattern, joints: [u32], weights: [f32], points: [be.render.SkinPoint], normals: [be.core.Vec3]) -> be.render.Rig needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+priv fn cloth_rig(p: Pattern, joints: [u32], weights: [f32], points: [be.render.SkinPoint], rest: [be.core.Vec3], normals: [be.core.Vec3], hangs: bool, chest: f32, bones: u64, places: u64) -> be.render.Rig needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let j: Vec<u32> = []
     let w: Vec<f32> = []
     let q: Vec<be.render.SkinPoint> = []
@@ -241,6 +251,7 @@ priv fn cloth_rig(p: Pattern, joints: [u32], weights: [f32], points: [be.render.
         for i in 0..be.render.INFLUENCES { j.push(joints[k * be.render.INFLUENCES + i]); w.push(weights[k * be.render.INFLUENCES + i]) }
         q.push(points[k])
     }
+    if hangs { let at = p.sew(rest, normals); for g in [SHIRT, OUTER] { p.hang_on(at, g, chest, bones, places, mut j, mut w) } }
     // Cloth has no use for skin's numbers: its rig carries how it was made instead (see `Pattern.making`).
     let made = p.making(normals)
     for v in 0..q.len() {
@@ -293,6 +304,8 @@ pub fn Crowd.new(body: [u8], levels: [u8], move kit: be.life.Kit, capacity: u32)
     }
     let rigs: Vec<be.render.Rig> = []
     let (joints, weights) = sk.influences([])
+    let flesh = Flesh.find(m, sk, average)
+    flesh.share(sk, [], mut joints, mut weights)
     let covers: Vec<Cover> = [cover(m, sk, average, [])]
     let (first_skin, first_groups) = sort_skin(mut idx, full_parts[0], covers[0])
     let skins: Vec<Vec<Range>> = [first_skin]
@@ -307,6 +320,7 @@ pub fn Crowd.new(body: [u8], levels: [u8], move kit: be.life.Kit, capacity: u32)
         let (lot, masks) = sort_skin(mut simpler[i].indices, part_ranges(simpler[i])[0], covers[i + 1])
         skins.push(lot)
         groups.push(masks)
+        flesh.share(sk, simpler[i].keep.clone(), mut simpler[i].joints, mut simpler[i].weights)
         let l = simpler[i]
         let own: Vec<be.render.SkinPoint> = []
         for k in l.keep { own.push(points[k.to_u64()]) }
@@ -328,7 +342,7 @@ pub fn Crowd.new(body: [u8], levels: [u8], move kit: be.life.Kit, capacity: u32)
     let head_skin = sk.skin_of(m.joint("head") ?? 0) ?? fail CrowdError { why: "missing head joint" }
     let shared = Shared {
         head_skin,
-        m, sk, kit, limits, levels: simpler, rigs, indices, parts, skins, groups, covers, styles: [], average, influence, level_points, points
+        m, sk, flesh, kit, limits, levels: simpler, rigs, indices, parts, skins, groups, covers, styles: [], average, influence, level_points, points
         palette: be.render.Palette.new(capacity)?, face, eye_rigs, eye_skin, nothing
     }
     Crowd {
@@ -377,12 +391,13 @@ pub fn Crowd.add(mut c: Crowd, seed: i64, intent: Intent) -> u64 needs { be.gfx.
     let people = c.people.len()
     let interval: u64 = 1
     c.people.push(Person {
+        sway: Swaying.of(s.flesh, shape, look.person.age >= 18, !look.person.feminine)
         cutting: look.cutting, style, inner: true, outer: look.cutting.coat, adult: look.person.age >= 18
         neutral: shape, normals, now: be.human.Shape { vertices: [], joints: [] }, now_normals: [], has_now: false, writing: 0
         legs: s.kit.lib.leg_ratio(s.m, shape), gait: look.seed.to_u64() % be.life.STYLES, body, life, gaze: be.ik.LookState.new(), soles: under, eye, skin
         plain: be.render.Material.new(colour, 0.5, 0.0)
         meshes: [s.nothing.clone(), s.nothing.clone(), s.nothing.clone()], have: [false, false, false]
-        look, wears, hair: [s.nothing.clone(), s.nothing.clone(), s.nothing.clone()], clothes: [s.nothing.clone(), s.nothing.clone(), s.nothing.clone()]
+        look, wears, hair: [s.nothing.clone(), s.nothing.clone(), s.nothing.clone()], combed: [false, false, false], clothes: [s.nothing.clone(), s.nothing.clone(), s.nothing.clone()]
         intent: intent.clone(), clock: random.next_float() * 10.0, level: 1, far_for: 0.0, taken: 0, real: 0.0, have_pose: false, since: 0, interval
         from: [], to: [], shown: []
     })
@@ -401,7 +416,7 @@ pub fn Crowd.style_for(mut c: Crowd, cutting: Cutting) -> u64 needs { be.gfx.Gpu
         let pattern = cut(s.m, s.sk, s.average, keep, s.indices[level], cutting)
         let rest: Vec<be.core.Vec3> = []
         if keep.is_empty() { rest = s.average.vertices.clone() } else { for k in keep { rest.push(s.average.vertices[k.to_u64()]) } }
-        rigs.push(cloth_rig(pattern, s.influence[level].0, s.influence[level].1, s.level_points[level], vertex_normals(rest, s.indices[level]))?)
+        rigs.push(cloth_rig(pattern, s.influence[level].0, s.influence[level].1, s.level_points[level], rest, vertex_normals(rest, s.indices[level]), cutting.hanging() is .Some(_), chest_of(s.m, s.average), s.sk.skins, s.sk.skins + s.flesh.pads.len())?)
         patterns.push(pattern)
     }
     c.shared.styles.push(Style { key, patterns, rigs })

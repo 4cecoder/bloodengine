@@ -1,0 +1,311 @@
+/// Flesh that follows its bones a little late, and muscles that thicken as they work. Every soft part of an adult has a joint of its own, a pad,
+/// which goes with the bone under it but on a damped spring. The skin and whatever is worn over it share their weights with the pad, so
+/// that both move together, on the card, at no cost for each vertex.
+///
+/// How quick limbs are is from measured soft-tissue vibration in running (about 15 to 23 Hz for thigh and calf, well damped); how far, and the
+/// trunk's figures, are chosen for people in ordinary supporting clothes: small, and gone in a few swings.
+namespace be.crowd
+
+/// What a pad is on: found on the average body, then measured on each person's own.
+priv struct Pad {
+    /// The skin joint it goes with, and the joint that is.
+    carrier: u32
+    joint: u64
+    /// Which vertices it moves, and how much of each.
+    vertices: Vec<u32>
+    shares: Vec<f32>
+    /// The way out of the body there, at rest.
+    out: be.core.Vec3
+    /// Swings a second, how much of critical its damping is, and how far it goes at most, in metres: for women and for men.
+    hertz: (f32, f32)
+    damping: f32
+    most: (f32, f32)
+    /// The joint whose bending works this muscle, and how much thicker it is when that is bent right up.
+    worked: Option<u32>
+    bulge: f32
+}
+
+struct Flesh { pads: Vec<Pad>, skins: u64 }
+
+/// Someone's own pads: where each is at rest and how it swings.
+struct Swaying {
+    middle: Vec<be.core.Vec3>
+    off: Vec<be.core.Vec3>
+    speed: Vec<be.core.Vec3>
+    was_at: Vec<be.core.Vec3>
+    was_going: Vec<be.core.Vec3>
+    /// How many frames running it has been moved for: it takes two to know how the bone speeds up.
+    frames: u32 = 0
+    /// Nobody under 18 has any.
+    adult: bool
+    man: bool
+    /// Every skin joint and then every pad, as the card takes them: now and in the picture before.
+    now: Vec<f32> = []
+    before: Vec<f32> = []
+}
+
+/// Faster than this, in metres a second squared, is a jump or a stumble of the clock.
+priv const HARDEST: f32 = 60.0
+
+/// The vertex that goes furthest `out` near `at`, looking along `out`.
+priv fn outermost(vertices: [be.core.Vec3], at: be.core.Vec3, out: be.core.Vec3, near: f32) -> be.core.Vec3 {
+    let best = at
+    let far: f32 = -9.0
+    for v in vertices {
+        let d = v.sub(at)
+        let along = d.dot(out)
+        if d.sub(out.scale(along)).length() > near || be.core.abs(along) > 0.22 { continue }
+        if along > far { far = along; best = v }
+    }
+    best
+}
+
+priv fn joint_place(m: be.human.Model, shape: be.human.Shape, name: str) -> be.core.Vec3 { shape.joints[m.joint(name) ?? 0] }
+
+fn Flesh.find(m: be.human.Model, sk: Skeleton, average: be.human.Shape) -> Flesh {
+    let f = Flesh { pads: [], skins: sk.skins }
+    let ahead = xyz(0.0, 0.0, 1.0)
+    let behind = xyz(0.0, 0.0, -1.0)
+    let v = average.vertices
+    let hips = joint_place(m, average, "hips")
+    f.add(m, sk, v, "spine_1", outermost(v, xyz(0.0, hips.y + 0.07, hips.z), ahead, 0.02), ahead, 0.11, (6.0, 6.5), 0.35, (0.007, 0.006), "", 0.0)
+    for (side, x) in [("left", 1.0f32), ("right", -1.0)] {
+        let shoulder = joint_place(m, average, "${side}_arm")
+        let elbow = joint_place(m, average, "${side}_elbow")
+        let hip = joint_place(m, average, "${side}_leg")
+        let knee = joint_place(m, average, "${side}_knee")
+        let foot = joint_place(m, average, "${side}_foot")
+        f.add(m, sk, v, "spine_3", outermost(v, xyz(x * 0.085, shoulder.y - 0.125, shoulder.z), ahead, 0.025), ahead, 0.085, (4.0, 9.0), 0.3, (0.018, 0.004), "", 0.0)
+        f.add(m, sk, v, "hips", outermost(v, xyz(x * 0.08, hip.y - 0.01, hip.z), behind, 0.025), behind, 0.105, (5.5, 7.0), 0.32, (0.012, 0.008), "", 0.0)
+        let thigh = hip.add(knee).scale(0.5)
+        f.add(m, sk, v, "${side}_leg", outermost(v, thigh, ahead, 0.02), ahead, 0.12, (14.0, 15.0), 0.22, (0.006, 0.005), "", 0.0)
+        f.add(m, sk, v, "${side}_leg", outermost(v, thigh, behind, 0.02), behind, 0.12, (13.0, 16.0), 0.22, (0.007, 0.005), "${side}_knee", 0.10)
+        f.add(m, sk, v, "${side}_knee", outermost(v, knee.add(foot.sub(knee).scale(0.27)), behind, 0.02), behind, 0.095, (18.0, 20.0), 0.2, (0.004, 0.004), "${side}_foot", 0.22)
+        let arm = shoulder.add(elbow.sub(shoulder).scale(0.52))
+        f.add(m, sk, v, "${side}_arm", outermost(v, arm, ahead, 0.02), ahead, 0.075, (9.0, 11.0), 0.25, (0.004, 0.003), "${side}_elbow", 0.24)
+        f.add(m, sk, v, "${side}_arm", outermost(v, arm, behind, 0.02), behind, 0.075, (8.0, 11.0), 0.25, (0.005, 0.003), "", 0.0)
+    }
+    f
+}
+
+priv fn Flesh.add(mut f: Flesh, m: be.human.Model, sk: Skeleton, v: [be.core.Vec3], name: str, at: be.core.Vec3, out: be.core.Vec3, reach: f32, hertz: (f32, f32), damping: f32, most: (f32, f32), bends: str, bulge: f32) {
+    let joint = m.joint(name) ?? return
+    let carrier = sk.carrier(joint) ?? return
+    if f.skins + f.pads.len() >= be.render.JOINTS { return }
+    let vertices: Vec<u32> = []
+    let shares: Vec<f32> = []
+    for i in 0..v.len() {
+        let d2 = v[i].sub(at)
+        let u = d2.dot(d2) / (reach * reach)
+        if u >= 1.0 { continue }
+        vertices.push(i.to_u32())
+        shares.push(0.9 * (1.0 - u) * (1.0 - u))
+    }
+    let worked: Option<u32> = .None
+    if m.joint(bends) is .Some(b) { if sk.carrier(b) is .Some(c) { worked = .Some(c.to_u32()) } }
+    f.pads.push(Pad { carrier: carrier.to_u32(), joint, vertices, shares, out, hertz, damping, most, worked, bulge })
+}
+
+/// Lets each vertex round a pad move with it, as far as it follows the bone that the pad is on. A pad's matrix holds only what it adds, so
+/// this takes nothing from the bones: with the pads still, every vertex is where they put it. `keep` names the vertices, or is empty for all.
+fn Flesh.share(f: Flesh, sk: Skeleton, keep: [u32], mut joints: Vec<u32>, mut weights: Vec<f32>) {
+    let slot: Vec<u32> = []
+    if keep.len() > 0 {
+        slot = Vec.filled(sk.vertices, 0)
+        for k in 0..keep.len() { slot[keep[k].to_u64()] = k.to_u32() + 1 }
+    }
+    let n = be.render.INFLUENCES
+    for p in 0..f.pads.len() {
+        let pad = f.pads[p]
+        for i in 0..pad.vertices.len() {
+            let v = pad.vertices[i].to_u64()
+            if keep.len() > 0 { if slot[v] == 0 { continue }; v = slot[v].to_u64() - 1 }
+            let held: f32 = 0.0
+            for k in 0..n {
+                let at = joints[v * n + k].to_u64()
+                if at < f.skins && sk.follow(at) == pad.joint { held += weights[v * n + k] }
+            }
+            if held > 0.0 { add_influence(f.skins, v, (f.skins + p).to_u32(), held * pad.shares[i], mut joints, mut weights) }
+        }
+    }
+}
+
+/// Gives vertex `v` one more thing to follow, that only adds: in an empty place, or in that of the bone it follows least, if it follows that by
+/// less than 0.03; the other bones take that over. Otherwise it goes without.
+fn add_influence(bones: u64, v: u64, joint: u32, weight: f32, mut joints: Vec<u32>, mut weights: Vec<f32>) {
+    let n = be.render.INFLUENCES
+    let place: u64 = 0
+    for k in 0..n { if weights[v * n + k] < weights[v * n + place] { place = k } }
+    let lost = weights[v * n + place]
+    if lost > 0.03 || (lost > 0.0 && joints[v * n + place].to_u64() >= bones) { return }
+    if lost > 0.0 {
+        for k in 0..n { if joints[v * n + k].to_u64() < bones { weights[v * n + k] = weights[v * n + k] / (1.0 - lost) } }
+    }
+    joints[v * n + place] = joint
+    weights[v * n + place] = weight
+}
+
+fn Swaying.of(f: Flesh, shape: be.human.Shape, adult: bool, man: bool) -> Swaying {
+    let n = f.pads.len()
+    let middle: Vec<be.core.Vec3> = []
+    for p in f.pads {
+        let sum = be.core.Vec3.ZERO
+        let all: f32 = 0.0
+        for i in 0..p.vertices.len() { sum = sum.add(shape.vertices[p.vertices[i].to_u64()].scale(p.shares[i])); all += p.shares[i] }
+        middle.push(if all > 0.0 { sum.scale(1.0 / all) } else { shape.joints[p.joint] })
+    }
+    let none: Vec<be.core.Vec3> = Vec.filled(n, be.core.Vec3.ZERO)
+    Swaying { middle, off: none.clone(), speed: none.clone(), was_at: none.clone(), was_going: none, adult, man }
+}
+
+/// How far joint `b` is bent from how it is at rest against joint `a`, in radians.
+priv fn bent(m: [f32], a: u32, b: u32) -> f32 {
+    let i = a.to_u64() * 12
+    let k = b.to_u64() * 12
+    let sum: f32 = 0.0
+    for row in 0..3u64 { for col in 0..3u64 { sum += m[i + row * 4 + col] * m[k + row * 4 + col] } }
+    let c = be.core.clamp(0.5 * (sum - 1.0), -1.0, 1.0)
+    be.core.atan2(std.f32.sqrt(be.core.max(1.0 - c * c, 0.0)), c)
+}
+
+/// The matrices to draw with: `posed` as it is and then the pads. `at` and `h` are where its owner stands and faces; `near` moves the pads, and
+/// otherwise they go stiffly with their bones.
+fn Swaying.follow(mut s: Swaying, f: Flesh, posed: [f32], at: be.core.Vec3, h: f32, dt: f32, near: bool) {
+    s.before = s.now.clone()
+    s.now = posed.to_vec()
+    let moves = near && s.adult && dt > 0.0
+    if !moves { s.frames = 0 }
+    for i in 0..f.pads.len() {
+        let p = f.pads[i]
+        let k = p.carrier.to_u64() * 12
+        let off = be.core.Vec3.ZERO
+        if moves {
+            let place = at.add(rotate_about_y(h, through(posed, p.carrier.to_u64(), s.middle[i], true)))
+            let going = if s.frames > 0 { place.sub(s.was_at[i]).scale(1.0 / dt) } else { be.core.Vec3.ZERO }
+            let push = if s.frames > 1 { going.sub(s.was_going[i]).scale(-1.0 / dt) } else { be.core.Vec3.ZERO }
+            if push.length() > HARDEST { push = push.scale(HARDEST / push.length()) }
+            s.was_at[i] = place
+            s.was_going[i] = going
+            if s.frames < 2 { s.off[i] = be.core.Vec3.ZERO; s.speed[i] = be.core.Vec3.ZERO }
+            let hertz = if s.man { p.hertz.1 } else { p.hertz.0 }
+            let most = if s.man { p.most.1 } else { p.most.0 }
+            let w = be.core.TAU * hertz
+            let steps = (be.core.min(dt, 0.05) / 0.003).ceil().to_u64()
+            let step = be.core.min(dt, 0.05) / steps.to_f32()
+            for _ in 0..steps {
+                // Flesh stiffens as it is stretched: twice as much at its furthest.
+                let far = s.off[i].length() / most
+                let a = push.sub(s.off[i].scale(w * w * (1.0 + far * far))).sub(s.speed[i].scale(2.0 * p.damping * w))
+                s.speed[i] = s.speed[i].add(a.scale(step))
+                s.off[i] = s.off[i].add(s.speed[i].scale(step))
+                let l = s.off[i].length()
+                if l > most { s.off[i] = s.off[i].scale(most / l); s.speed[i] = s.speed[i].scale(0.5) }
+            }
+            off = rotate_about_y(-h, s.off[i])
+        }
+        // Thicker outwards, about the inner end of the pad.
+        let thick: f32 = 0.0
+        if s.adult && p.worked is .Some(b) { thick = p.bulge * be.core.min(bent(posed, p.carrier, b) / 2.2, 1.0) }
+        let about = s.middle[i].dot(p.out) - 0.06
+        for row in 0..3u64 {
+            let r = xyz(posed[k + row * 4], posed[k + row * 4 + 1], posed[k + row * 4 + 2])
+            // What r (I + thick n n^T) v is more than r v, less that at `about`.
+            let along = r.dot(p.out) * thick
+            s.now.push(p.out.x * along)
+            s.now.push(p.out.y * along)
+            s.now.push(p.out.z * along)
+            s.now.push((if row == 0 { off.x } else if row == 1 { off.y } else { off.z }) - along * about)
+        }
+    }
+    if moves { s.frames = if s.frames < 2 { s.frames + 1 } else { 2 } }
+}
+
+test "flesh goes with its bones, swings a little and settles, and children have none" {
+    provide { std.sys.Host } {
+        let path = "assets/human/body.behuman"
+        if std.sys.Fs.exists(path)? {
+            let file = std.sys.Fs.read(path)?
+            let m = be.human.Model.load(file.clone())?
+            let sk = Skeleton.read(file)?
+            let shape = m.shape([])
+            let f = Flesh.find(m, sk, shape)
+            assert f.pads.len() == 15
+            let (plain_joints, plain_weights) = sk.influences([])
+            let (joints, weights) = sk.influences([])
+            f.share(sk, [], mut joints, mut weights)
+            let n = be.render.INFLUENCES
+            let most_share: Vec<f32> = Vec.filled(f.pads.len(), 0.0)
+            for v in 0..shape.vertices.len() {
+                let sum: f32 = 0.0
+                for k in 0..n {
+                    let w = weights[v * n + k]
+                    let at = joints[v * n + k].to_u64()
+                    if at < f.skins { sum += w }
+                    if at >= f.skins && w > 0.0 { most_share[at - f.skins] = be.core.max(most_share[at - f.skins], w) }
+                }
+                assert be.core.abs(sum - 1.0) < 0.001
+            }
+            for i in 0..f.pads.len() { dbg("pad $i of joint ${m.joint_names[f.pads[i].joint]}: ${f.pads[i].vertices.len()} vertices, share ${most_share[i]}") }
+            for w in most_share { assert w > 0.35 }
+            // Standing and mid stride, stiff: nothing is where it wasn't.
+            let turns: Vec<be.core.Vec3> = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+            turns[m.joint("left_leg") ?? 0] = xyz(-0.5, 0.0, 0.0)
+            turns[m.joint("right_leg") ?? 0] = xyz(0.35, 0.0, 0.0)
+            turns[m.joint("spine_2") ?? 0] = xyz(0.0, 0.15, 0.0)
+            turns[m.joint("left_arm") ?? 0] = xyz(0.4, 0.0, 0.0)
+            let posed: Vec<f32> = []
+            sk.matrices(m.parents, shape.joints, turns, be.core.Vec3.ZERO, mut posed)
+            let stiff = Swaying.of(f, shape, false, true)
+            stiff.follow(f, posed, be.core.Vec3.ZERO, 0.0, 1.0 / 60.0, true)
+            assert stiff.now.len() == (f.skins + f.pads.len()) * 12
+            let worst: f32 = 0.0
+            for v in 0..shape.vertices.len() {
+                let r = shape.vertices[v]
+                let (a, _) = be.render.skinned(plain_joints, plain_weights, posed, v, r, xyz(0.0, 1.0, 0.0))
+                let (b, _) = be.render.skinned(joints, weights, stiff.now, v, r, xyz(0.0, 1.0, 0.0))
+                worst = be.core.max(worst, a.sub(b).length())
+            }
+            dbg("stiff, the skin is off by $worst")
+            assert worst < 0.0005
+            for man in [false, true] {
+                let s = Swaying.of(f, shape, true, man)
+                let child = Swaying.of(f, shape, false, man)
+                let far: Vec<f32> = Vec.filled(f.pads.len(), 0.0)
+                for t in 0..360u64 {
+                    // A jog's bob, 2.8 steps a second, and then standing.
+                    let up = if t < 240 { 0.04 * be.core.abs(be.core.sin(be.core.PI * 2.8 * t.to_f32() / 60.0)) } else { 0.0 }
+                    s.follow(f, posed, xyz(0.0, up, t.to_f32() * 0.05), 0.7, 1.0 / 60.0, true)
+                    child.follow(f, posed, xyz(0.0, up, t.to_f32() * 0.05), 0.7, 1.0 / 60.0, true)
+                    for i in 0..f.pads.len() {
+                        let l = s.off[i].length()
+                        far[i] = be.core.max(far[i], l)
+                        assert l <= (if man { f.pads[i].most.1 } else { f.pads[i].most.0 }) + 0.0001
+                        assert child.off[i].length() == 0.0
+                        // A second and a half after the last step it's still.
+                        if t > 330 { assert l < 0.0006 }
+                    }
+                }
+                for i in 0..f.pads.len() { dbg("man $man pad $i swings ${far[i]}") }
+                for x in far { assert x > 0.0004 }
+            }
+            // An arm bent right up has a thicker upper arm in front.
+            turns[m.joint("left_elbow") ?? 0] = xyz(0.0, -2.0, 0.0)
+            sk.matrices(m.parents, shape.joints, turns, be.core.Vec3.ZERO, mut posed)
+            let s = Swaying.of(f, shape, true, true)
+            s.follow(f, posed, be.core.Vec3.ZERO, 0.0, 1.0 / 60.0, true)
+            let grown: f32 = 0.0
+            let arm = m.joint("left_arm") ?? 0
+            for i in 0..f.pads.len() {
+                if f.pads[i].joint != arm || f.pads[i].bulge == 0.0 { continue }
+                for x in f.pads[i].vertices {
+                    let v = x.to_u64()
+                    let (a, _) = be.render.skinned(plain_joints, plain_weights, posed, v, shape.vertices[v], xyz(0.0, 1.0, 0.0))
+                    let (b, _) = be.render.skinned(joints, weights, s.now, v, shape.vertices[v], xyz(0.0, 1.0, 0.0))
+                    grown = be.core.max(grown, a.sub(b).length())
+                }
+            }
+            dbg("a bent arm's muscle stands out by $grown")
+            assert grown > 0.005 && grown < 0.025
+        }
+    }
+}

@@ -63,7 +63,7 @@ pub fn street(m: be.human.Model, seed: i64) -> Street {
     Street { person, skirt, hair: be.human.hair_colour(id), dress: clothes.top == .Dress, cutting, print: clothes.print, edge: clothes.edge, cut, seed: id, colours: [inner, pants, feet.0, feet.1, if person.feminine { 0xe9dfe0 } else { 0xd9d6cf }, clothes.shirt] }
 }
 
-priv fn dyed(c: u32, roughness: f32) -> be.render.Material {
+fn dyed(c: u32, roughness: f32) -> be.render.Material {
     be.render.Material.srgb((c >> 16).to_f32()/255.0, ((c >> 8)&255).to_f32()/255.0, (c&255).to_f32()/255.0, roughness, 0.0)
 }
 
@@ -89,47 +89,6 @@ pub fn garments(c: Cutting, colours: [u32; 6], seed: u32, print: Print, edge: u3
     out
 }
 
-/// Batch the cards by tint so the number of draws is independent of strand count. The strands are made by the hair shader;
-/// the mesh carries, for every vertex, which way the strand runs and where on its ribbon the vertex is.
-priv fn haircut(s: Shared, p: Person, level: u64) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    let g = be.human.groom_coloured(s.m, p.neutral, p.look.person, p.look.cut, level, p.look.seed, p.look.hair)
-    if g.points.len() == 0 {
-        // Nobody to dress here (bald, and too far for brows): one triangle of no size, so that there is still a mesh.
-        let nothing = be.core.Vec3.ZERO
-        return be.render.Mesh.new([nothing, nothing, nothing], [be.core.Vec3.new(0.0, 1.0, 0.0), be.core.Vec3.new(0.0, 1.0, 0.0), be.core.Vec3.new(0.0, 1.0, 0.0)], [0, 1, 2], [be.render.Part { first: 0, count: 3, material: dyed(0x101010, 0.64), hair: .None }], false)?
-    }
-    let colours: Vec<u32> = []
-    for col in g.colours {
-        let found = for c in colours { if c == col { break true } } else { false }
-        if !found { colours.push(col) }
-    }
-    let indices: Vec<u32> = []
-    let parts: Vec<be.render.Part> = []
-    let cut = p.look.cut
-    let coily = cut == .Coily || cut == .Afro || cut == .Curly
-    let look = be.render.HairLook {
-        shine: if coily { 0.12 } else if cut == .Straight || cut == .Long { 0.55 } else { 0.35 }
-        grey: be.core.min(p.look.person.grey, 0.92)
-        curl: if coily { 0.9 } else if cut == .Wavy { 0.35 } else { 0.0 }
-        seed: (p.look.seed % 997).to_f32() / 997.0
-    }
-    for col in colours {
-        let first = indices.len().to_u32()
-        for i in 0..g.colours.len() {
-            if g.colours[i] == col { for k in 0..3u64 { indices.push(g.indices[i*3+k]) } }
-        }
-        parts.push(be.render.Part { first, count: indices.len().to_u32()-first, material: dyed(col, 0.64), hair: .Some(look) })
-    }
-    let data: Vec<f32> = Vec.with_capacity(g.points.len() * 12)
-    for i in 0..g.points.len() {
-        let f = g.fibres[i]
-        for x in [f.tangent.x, f.tangent.y, f.tangent.z, f.along, f.id.to_f32(), f.across, f.depth, f.kind, f.width, f.length, 0.0, 0.0] { data.push(x) }
-    }
-    let mesh = be.render.Mesh.new(g.points, g.normals, indices, parts, false)?
-    mesh.give_hair(data)?
-    mesh
-}
-
 priv fn joint_matrix(m: [f32], joint: u64) -> be.core.Float4x4 {
     let k = joint*12
     let r = be.core.Float3x3 {
@@ -138,40 +97,6 @@ priv fn joint_matrix(m: [f32], joint: u64) -> be.core.Float4x4 {
         c2: xyz(m[k+2], m[k+6], m[k+10])
     }
     be.core.Float4x4.from_rotation(r, xyz(m[k+3], m[k+7], m[k+11]))
-}
-
-priv struct Drape {
-    panel: Panel
-    solver: be.cloth.Quick
-    mesh: be.render.Mesh
-}
-
-/// The waist is rigid in hip space. Legs swing through it in that same frame.
-/// Keep the opaque trousers underneath, including during wide strides.
-priv fn drape(s: Shared, mut p: Person, dt: f32, active: bool) -> (be.render.Mesh, be.core.Float4x4) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    let hip = s.m.joint("hips") ?? 0
-    let pose = joint_matrix(p.shown, s.sk.skin_of(hip) ?? 0)
-    if p.drapes.is_empty() {
-        let panel = skirt_pattern(p.neutral.joints[hip], false)
-        let solver = panel.solver() catch { be.cloth.BadMesh { why } => fail be.gfx.GpuError { why } }
-        let part = be.render.Part { first: 0, count: panel.faces.len().to_u32(), material: if p.look.dress { p.wears[SHIRT] } else { p.wears[TROUSERS] } }
-        let mesh = be.render.Mesh.new(panel.points, vertex_normals(panel.points, panel.faces), panel.faces, [part], true)?
-        p.drapes.push(Drape { panel, solver, mesh })
-    }
-    if active {
-        let local = pose.inverse()
-        let joints = p.neutral.joints.clone()
-        for name in ["left_leg", "left_knee", "right_leg", "right_knee"] {
-            let j = s.m.joint(name) ?? continue
-            joints[j] = local.transform(through(p.shown, s.sk.skin_of(j) ?? continue, joints[j], true))
-        }
-        let gust = xyz(0.8, 0.0, -p.intent.speed*2.0)
-        p.drapes[0].solver.advance(p.drapes[0].panel.points, legs(s.m, joints), gust, dt)
-    }
-    let d = p.drapes[0]
-    let points = if active { d.solver.points } else { d.panel.points }
-    d.mesh.update(points, vertex_normals(points, d.panel.faces))?
-    (d.mesh.clone(), pose)
 }
 
 /// After the GPU has finished, discard cached levels too, including the
@@ -183,8 +108,8 @@ pub fn Crowd.free(mut c: Crowd, mut scene: be.render.Scene) needs { be.gfx.Gpu }
             if !c.people[i].have[level] { continue }
             c.people[i].meshes[level].free()
             c.people[i].clothes[level].free()
-            c.people[i].hair[level].free()
         }
+        for level in 0..LEVELS { if c.people[i].combed[level] { c.people[i].hair[level].free() } }
         if !c.people[i].drapes.is_empty() { c.people[i].drapes[0].mesh.free() }
     }
     for r in c.shared.rigs { r.free() }

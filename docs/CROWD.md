@@ -7,7 +7,7 @@ milestone is done. Try `blood run --release crowd_demo.main -- --people 20` on a
 
 The six campus walkers and the player share one crowd. Missing body assets leave the old block figures in place.
 The same seed picks a GNM resident, hair, shirt, trousers and shoes. Under-18s always wear the complete street outfit.
-Only some adults get an extra skirt, with the nearest twelve visible skirts using [Quick](CLOTH.md).
+Only some adults get an extra skirt, with the nearest twelve visible skirts moving as [cloth](CLOTH.md).
 Hair cards sit over a closed scalp surface, follow the head matrix and cast a shadow even in first person.
 The resident sampling uses the IBGE 2022 municipal counts in `engine/human/resident.blood` (SIDRA 9514 and 9605).
 The town uses the GNM identity basis directly. The separate people.benet projection is optional in tests.
@@ -76,6 +76,7 @@ round trees, posts, each other and the player, stop now and then, and one in thr
 sight. Not there yet: crossing the road, shops and doors to go to, sitting, phones, carrying things, being hit by a car, the
 promenade at Windsor.
 
+<<<<<<< HEAD
 ## The throng (`engine/render/throng.blood`, `engine/crowd/{bake,mob,gather}.blood`)
 
 A crowd of hundreds, with the present people kept for those who are near. Needs `assets/human/body_throng.belod`
@@ -106,3 +107,19 @@ sitter on the beach crouches or floats); towels, parasols, sunbeds, ball games, 
 (the beach has the street's wardrobe); sitting on benches, shops and doors to go into; changing from one cycle to another is a
 cut, not a blend; the far body has no face; the half-depth shading pass does not include the throng; lying people float a
 few centimetres; the hand-over runs one person a frame and has no test (it needs the card).
+=======
+## Flesh and muscle
+
+`flesh.blood` gives each adult 15 pads: belly, chest, seat, front and back of the thighs, calves, front and back of the upper arms. A pad is a
+joint more in the palette (`be.render.JOINTS` is 128 for them) whose matrix holds only what it adds to the bones: the swing of a damped spring, and
+the bulge of a muscle. The skin and any clothes over it follow it as well as their bones, so a new garment needs nothing done. Hamstrings, calves and biceps also thicken as the joint they work bends.
+
+| | Swings a second (women, men) | Furthest, mm (women, men) | From |
+|---|---|---|---|
+| Thigh | 13 to 14, 15 to 16 | 6 to 7, 5 | One runner's estimates of 15 to 21 Hz (ISB 2005 abstract), softened |
+| Calf | 18, 20 | 4, 4 | 7 to 40 Hz reported for the calf |
+| Belly, seat, chest, upper arm | 6, 5.5, 4, 8 to 9; 6.5, 7, 9, 11 | 7, 12, 18, 4 to 5; 6, 8, 4, 3 | Assumed: small, for people in supporting clothes |
+
+The test: the bones' weights still sum to 1; stiff pads leave the skin within 0.5 mm of where it was; nothing goes past its limit at a jog; all of it is under
+0.6 mm a second and a half after the last step; a bent arm's muscle stands out by 5 to 25 mm; nobody under 18 has any.
+>>>>>>> origin/main
