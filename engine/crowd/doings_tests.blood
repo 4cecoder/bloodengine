@@ -68,7 +68,7 @@ test "doings: a cup is never upside down, however far it is lifted" {
             assert be.core.abs(a.length() - 1.0) < 0.001
         }
         assert h.axis(0.0).y > 0.999
-        assert h.rim() > 0.05 && h.rim() < 0.16
+        assert h.rim() > 0.05 && h.rim() < 0.22
     }
 }
 
@@ -81,42 +81,326 @@ priv fn doings_kit() -> Option<(be.human.Model, be.life.Kit)> needs { std.sys.Fs
     .Some((m, kit))
 }
 
-test "doings: a drink stays within a centimetre of the hand and the rim comes within two of the mouth, over twenty people on a stool" {
+/// Everything one test needs of one person: the body, its grips, and where things are in the pose frame.
+priv struct Sitter { shape: be.human.Shape, body: be.ik.Body, legs: f32, grips: Vec<Grip>, floor: f32, rest: be.ik.Fk }
+
+priv fn sitter(m: be.human.Model, kit: be.life.Kit, seed: i64) -> Option<Sitter> fails { be.ik.NoJoint } {
+    let look = street(m, seed)
+    let shape = look.person.shape(m)
+    let body = be.ik.Body.new(m, shape)?
+    let floor: f32 = 9.0
+    for v in shape.vertices { floor = be.core.min(floor, v.y) }
+    let right = Grip.of(m, shape, false) ?? return .None
+    let left = Grip.of(m, shape, true) ?? return .None
+    .Some(Sitter { shape, body, legs: kit.lib.leg_ratio(m, shape), grips: [right, left], floor, rest: body.forward(be.anim.Pose.rest(body.joint_count())) })
+}
+
+/// A sitter's table or counter: how far its edge is ahead of the hips, its height, the seat and the hips above it.
+priv fn place_of(seed: u64, high: bool) -> (f32, f32, f32) {
+    if high { (0.2, 1.07, 0.78) } else { (0.36 + 0.25 * doing_unit(seed, 35), 0.735, 0.44) }
+}
+
+/// The skin's own places for a pose: the joints as the drawn body has them.
+priv fn drawn(m: be.human.Model, s: Sitter, pose: be.anim.Pose) -> Vec<be.human.Bone> { m.bones(s.shape, pose.rotations(), pose.root) }
+
+priv fn palm_of(m: be.human.Model, bones: [be.human.Bone], left: bool) -> be.core.Vec3 {
+    let hand = m.joint(if left { "left_hand" } else { "right_hand" }) ?? 0
+    let mid = m.joint(if left { "left_hand_middle_1" } else { "right_hand_middle_1" }) ?? 0
+    bones[hand].at.add(bones[mid].at.sub(bones[hand].at).scale(0.62))
+}
+
+/// How far a point is from a segment.
+priv fn off_segment(p: be.core.Vec3, a: be.core.Vec3, b: be.core.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let t = be.core.clamp(p.sub(a).dot(ab) / std.f32.max(ab.dot(ab), 1.0e-6), 0.0, 1.0)
+    p.sub(a.add(ab.scale(t))).length()
+}
+
+/// What a sitter's pose measures: trunk forward from upright, the worst foot off its floor or ring, the worst hand off what it should rest on
+/// (a thigh, a knee, the table or the counter, or a drink in it) and the least knee bend.
+@derive(Copy)
+priv struct Seen { lean: f32, feet: f32, hands: f32, knee: f32, hip_z: f32 }
+
+priv fn seen_of(m: be.human.Model, s: Sitter, pose: be.anim.Pose, sit: Sit, high: bool, edge: f32, top: f32, wave: bool) -> Seen {
+    let fk = s.body.forward(pose)
+    let bones = drawn(m, s, pose)
+    let v = fk.at[s.body.neck].sub(fk.at[s.body.hips])
+    let feet: f32 = 0.0
+    let knee: f32 = 9.0
+    for side in [be.ik.Side.Left, be.ik.Side.Right] {
+        let leg = s.body.leg(side)
+        let ankle = bones[leg.end].at.y - s.rest.at[leg.end].y
+        let toe = bones[s.body.toe(side)].at.y - s.rest.at[s.body.toe(side)].y
+        let on_ring = high && (sit.feet == 1 || (sit.feet == 2 && side is .Left) || (sit.feet == 3 && side is .Right))
+        // A foot is on the floor, or on the ring if it is that way or the legs are too short for the floor.
+        let want: f32 = if on_ring { FOOT_RING } else { 0.0 }
+        let miss = be.core.min(be.core.max(be.core.abs(ankle - want), be.core.abs(toe - want)), if high { be.core.max(be.core.abs(ankle - FOOT_RING), be.core.abs(toe - FOOT_RING)) } else { 9.0 })
+        feet = be.core.max(feet, miss)
+        let thigh = bones[leg.mid].at.sub(bones[leg.root].at)
+        let shin = bones[leg.end].at.sub(bones[leg.mid].at)
+        let bend = be.core.PI - be.core.acos(be.core.clamp(thigh.scale(-1.0).dot(shin) / (thigh.length() * shin.length()), -1.0, 1.0))
+        knee = be.core.min(knee, bend)
+    }
+    let hands: f32 = 0.0
+    let hip = bones[s.body.hips].at
+    for left in [false, true] {
+        let p = palm_of(m, bones, left)
+        let near: f32 = 9.0
+        for side in [be.ik.Side.Left, be.ik.Side.Right] {
+            let leg = s.body.leg(side)
+            near = be.core.min(near, off_segment(p, bones[leg.root].at, bones[leg.mid].at))
+        }
+        let table = be.core.abs(p.y - (s.floor + top))
+        if p.z > hip.z + edge - 0.03 { near = be.core.min(near, table) }
+        hands = be.core.max(hands, near)
+    }
+    Seen { lean: be.core.atan2(v.z, v.y), feet, hands, knee, hip_z: hip.z }
+}
+
+test "doings: seated at a table or a counter the trunk is upright or a little forward, the feet are on the floor or the ring, the hands on a thigh, a knee or the table, the knees bent on a stool, and no two ways alike, over twenty seeds" {
     provide { std.sys.Host } {
         let .Some((m, kit)) = doings_kit()? else { return }
         let limits = be.ik.Limits.human()
-        let reached: u64 = 0
+        let ways_chair: Vec<u64> = []
+        let ways_stool: Vec<u64> = []
+        let lo: f32 = 9.0
+        let hi: f32 = -9.0
+        let worst_feet: f32 = 0.0
         let worst_hand: f32 = 0.0
-        let worst_mouth: f32 = 0.0
-        for seed in 21..41i64 {
-            let look = street(m, seed)
-            let shape = look.person.shape(m)
-            let body = be.ik.Body.new(m, shape) catch { be.ik.NoJoint { name } => return }
-            let legs = kit.lib.leg_ratio(m, shape)
-            let base = perch_pose(kit, limits, body, shape, legs, 0.78, 0.1)
-            let held = Held { vessel: [Vessel.Beer, .Can, .Coconut, .Soda][seed.to_u64() % 4], left: seed % 5 == 0 }
-            let grip = Grip.of(m, shape, held.left) ?? return
-            for k in 0..=24u64 {
+        let least_knee: f32 = 9.0
+        for seed in 0..20u64 {
+            for high in [false, true] {
+                let s = sitter(m, kit, 21 + seed.to_i64() * 3 + (if high { 1 } else { 0 })) catch { be.ik.NoJoint { name } => return } ?? return
+                let sit = sit_for(seed * 2 + (if high { 1 } else { 0 }), high)
+                let (edge, top, seat) = place_of(seed, high)
+                let pose = perch_pose(kit, limits, s.body, s.shape, s.legs, seat, 0.1, sit, edge, top, s.grips, .None, 0.0, be.core.Vec3.ZERO)
+                let k = seen_of(m, s, pose, sit, high, edge, top, false)
+                lo = be.core.min(lo, k.lean)
+                hi = be.core.max(hi, k.lean)
+                worst_feet = be.core.max(worst_feet, k.feet)
+                worst_hand = be.core.max(worst_hand, k.hands)
+                if high { least_knee = be.core.min(least_knee, k.knee) }
+                let seen_way = for w in (if high { ways_stool } else { ways_chair }) { if w == sit.way { break true } } else { false }
+                if !seen_way { if high { ways_stool.push(sit.way) } else { ways_chair.push(sit.way) } }
+                assert k.lean > -0.02 && k.lean < 0.35 + 0.01
+                
+            }
+        }
+        std.sys.Stdio.eprintln("sitting: lean ${lo}..${hi} feet ${worst_feet} hands ${worst_hand} stool knee ${least_knee} ways ${ways_chair.len()} ${ways_stool.len()}")
+        assert worst_feet < 0.01
+        assert worst_hand < 0.13
+        assert least_knee > 0.35
+        assert ways_chair.len() >= 4 && ways_stool.len() >= 4
+        // And they look different: the trunk's lean is spread over more than 12 degrees.
+        assert hi - lo > 0.2
+    }
+}
+
+/// The middle of the drawn lips: the upper and lower lip's own vertices, as the skin has them in this pose.
+priv fn drawn_lips(m: be.human.Model, s: Sitter, pose: be.anim.Pose) -> be.core.Vec3 {
+    let upper = m.group("upper_lip") ?? return be.core.Vec3.ZERO
+    let lower = m.group("lower_lip") ?? return be.core.Vec3.ZERO
+    let mesh = m.pose(s.shape, pose.rotations(), pose.root)
+    let sum = be.core.Vec3.ZERO
+    let n: f32 = 0.0
+    for i in 0..mesh.len() { if m.in_group(i, upper) || m.in_group(i, lower) { sum = sum.add(mesh[i]); n += 1.0 } }
+    sum.scale(1.0 / n)
+}
+
+test "doings: a sip, from the table to the lips and back, brings the rim to the drawn mouth within a centimetre, keeps the vessel in the hand, and the fingers round it, over twenty drinkers" {
+    provide { std.sys.Host } {
+        let .Some((m, kit)) = doings_kit()? else { return }
+        let limits = be.ik.Limits.human()
+        let ks = knuckles(m)
+        let fist = kit.lib.sample(kit.lib.clip("Idle_Loop") ?? 0, 0.0, true)
+        let worst_rim: f32 = 0.0
+        let worst_rest: f32 = 0.0
+        let worst_hand: f32 = 0.0
+        let worst_fingers: f32 = 0.0
+        let reached: u64 = 0
+        for seed in 0..20u64 {
+            let high = seed % 2 == 1
+            let s = sitter(m, kit, 41 + seed.to_i64()) catch { be.ik.NoJoint { name } => return } ?? return
+            let sit = sit_for(seed, high)
+            let (edge, top, seat) = place_of(seed, high)
+            let held = Held { vessel: [Vessel.Beer, .Can, .Coconut, .Soda][seed % 4], left: seed % 5 == 0 }
+            let g = s.grips[if held.left { 1u64 } else { 0u64 }]
+            for k in [0u64, 4, 8, 12, 16, 20, 24] {
                 let lift = if k <= 12 { k.to_f32() / 12.0 } else { (24 - k).to_f32() / 12.0 }
-                let posed = drink_arm(body, limits, base, grip, held, lift)
-                // Where the skin's own joints put the palm, not the solver's: what is drawn.
-                let bones = m.bones(shape, posed.rotations(), posed.root)
-                let mid = m.joint(if held.left { "left_hand_middle_1" } else { "right_hand_middle_1" }) ?? return
-                let wrist = m.joint(if held.left { "left_hand" } else { "right_hand" }) ?? return
-                let palm = bones[wrist].at.add(bones[mid].at.sub(bones[wrist].at).scale(0.62))
-                let fk = body.forward(posed)
+                let pose = perch_pose(kit, limits, s.body, s.shape, s.legs, seat, 0.1, sit, edge, top, s.grips, .Some((held, lift)), 0.0, be.core.Vec3.ZERO)
+                loosen_holding(ks, mut pose, 0.0, seed.to_u32(), if held.left { 2 } else { 1 }, fist)
+                let bones = drawn(m, s, pose)
+                let palm = palm_of(m, bones, held.left)
+                let fk = s.body.forward(pose)
                 // The vessel is set down at the solver's palm; the hand drawn is the skin's.
-                worst_hand = be.core.max(worst_hand, grip.palm(fk).sub(palm).length())
+                worst_hand = be.core.max(worst_hand, g.palm(fk).sub(palm).length())
+                let axis = held.axis(lift)
                 if lift >= 0.999 {
-                    let rim = palm.add(held.axis(lift).scale(held.rim()))
-                    let lips = mouth_of(body, fk)
-                    worst_mouth = be.core.max(worst_mouth, rim.sub(lips).length())
+                    let rim = palm.add(axis.scale(held.rim()))
+                    worst_rim = be.core.max(worst_rim, rim.sub(drawn_lips(m, s, pose)).length())
                     reached += 1
+                }
+                if lift <= 0.001 {
+                    // At rest the vessel stands on the table or counter, or on the thigh: its base is within 3 cm of it.
+                    let base = palm.y - held.base()
+                    let on_table = be.core.abs(base - (s.floor + top)) < 0.03 && palm.z > fk.at[s.body.hips].z + edge - 0.03
+                    let on_thigh: f32 = 9.0
+                    for side in [be.ik.Side.Left, be.ik.Side.Right] {
+                        let leg = s.body.leg(side)
+                        on_thigh = be.core.min(on_thigh, off_segment(palm.sub(be.core.Vec3.new(0.0, held.base(), 0.0)), bones[leg.root].at, bones[leg.mid].at))
+                    }
+                    if !on_table { worst_rest = be.core.max(worst_rest, on_thigh) }
+                }
+                // The fingers: the last two joints of the four fingers are within a cup's radius and a finger's thickness of its axis.
+                let near: u64 = 0
+                for finger in ["index", "middle", "ring", "pinky"] {
+                    let name = "${if held.left { "left" } else { "right" }}_hand_${finger}_2"
+                    let j = m.joint(name) ?? return
+                    let from = bones[j].at.sub(palm)
+                    let along = from.dot(axis)
+                    let across = from.sub(axis.scale(along)).length()
+                    if across < held.radius() + 0.05 && be.core.abs(along) < 0.12 { near += 1 }
+                }
+                if near < 3 { worst_fingers += 1.0 }
+                // And they are closed: each of the four fingers is bent over 30 degrees at its first two joints.
+                for finger in ["index", "middle", "ring", "pinky"] {
+                    for part in ["1", "2"] {
+                        let jj = m.joint("${if held.left { "left" } else { "right" }}_hand_${finger}_${part}") ?? return
+                        if joint_bend(pose, jj) < 30.0 { worst_fingers += 1.0 }
+                    }
                 }
             }
         }
+        std.sys.Stdio.eprintln("sip: rim to drawn lips ${worst_rim} hand ${worst_hand} resting ${worst_rest} fingers off ${worst_fingers} reached ${reached}")
         assert reached == 20
         assert worst_hand < 0.01
-        assert worst_mouth < 0.02
+        assert worst_rim < 0.01
+        assert worst_rest < 0.1
+        assert worst_fingers < 0.5
     }
 }
+
+test "doings: neighbours at a bar take turns to speak, never two at once, everybody speaks, the one who speaks is looked at, and turning keeps within what a body does" {
+    for group in 0..20u64 {
+        for n in [2u64, 3] {
+            let spoke: Vec<u64> = Vec.filled(n, 0)
+            let changes: u64 = 0
+            let last: u64 = 99
+            for k in 0..1200u64 {
+                let w = speaker_at(group * 7 + 1, n, k.to_f32() * 0.1)
+                assert w < n
+                spoke[w] += 1
+                if w != last && last != 99 { changes += 1 }
+                last = w
+            }
+            for w in 0..n { assert spoke[w] > 100 }
+            assert changes >= 10
+        }
+    }
+    // Looking at somebody to the side: the head and a part of the trunk turn the whole way, the trunk no more than 20 degrees.
+    for k in -12..=12i64 {
+        let bearing = k.to_f32() * 0.1
+        let (trunk, head) = attend(bearing)
+        assert be.core.abs(trunk) <= 0.35 + 0.0001 && be.core.abs(head) <= 1.0 + 0.0001
+        assert be.core.abs(trunk + head - bearing) < 0.0001
+        assert trunk * bearing >= 0.0
+    }
+    // A hand talks a few centimetres' worth: never more than 15 cm from where it rests.
+    for k in 0..200u64 { assert gesture(k, k.to_f32() * 0.37, 1.0).length() < 0.16 }
+    assert gesture(3, 1.0, 0.0).length() == 0.0
+}
+
+test "doings: the street at 14:00 has at least five doings among the people within 60 m, from one function of the seed and the hour" {
+  provide { std.sys.Host } {
+    let wardrobe: Vec<Wardrobe> = []
+    for i in 0..64u32 { wardrobe.push(Wardrobe { bucket: 2 + i % 6, tone: 0.3, skin: 0xc8a080, hair: 0x211916, top: 0xf0eee6 + i, bottom: 0x3a5476, shoes: 0x1f2a44, edge: 0xf4efe2, design: i % 6 }) }
+    let variants: Vec<Vec<u32>> = []
+    for b in 0..8u32 { variants.push([b * 2, b * 2 + 1]) }
+    let strides: Vec<f32> = []
+    for i in 1..=21u64 { strides.push(1.12 + 0.34 * 0.2 * i.to_f32()) }
+    let fewest: u64 = 99
+    for world in 0..20i64 {
+        let m = Mob.new(world, wardrobe, variants, Vec.filled<f32>(16, 1.0), Vec.filled<u32>(16, 7), Vec.filled<u64>(16, 5), strides)
+        m.hour = 14.0
+        for _ in 0..600u64 { m.step(1.0 / 60.0, be.core.Vec3.new(0.0, 0.0, 0.0), be.core.Vec3.new(1.0, 0.0, 0.0), 60, street_strip, flat_ground) }
+        let seen: Vec<Act> = []
+        let people: u64 = 0
+        for a in m.agents {
+            if !a.on || a.at.length() > 60.0 { continue }
+            people += 1
+            let have = for s in seen { if s == a.act { break true } } else { false }
+            if !have { seen.push(a.act) }
+        }
+        fewest = std.num.min(fewest, seen.len())
+        assert people >= 8
+        assert seen.len() >= 5
+    }
+    std.sys.Stdio.eprintln("street: fewest doings in 60 m over 20 worlds ${fewest}")
+    // A function of the seed and the hour and of nothing else.
+    let none: [u64; 7] = [0; 7]
+    for seed in 0..50u64 { assert street_act(seed, 14.0, true, none) == street_act(seed, 14.0, true, none) }
+    // Children carry no phone.
+    for seed in 0..400u64 { assert street_act(seed, 14.0, false, none) != .Phone && street_act(seed, 14.0, false, [0, 0, 0, 90, 0, 0, 0]) != .Phone }
+    // What the street has plenty of is made less: with nothing but strollers about, nobody else strolls.
+    let more: u64 = 0
+    for seed in 0..400u64 { if street_act(seed, 14.0, true, [90, 0, 0, 0, 0, 0, 0]) != .Stroll { more += 1 } }
+    assert more > 380
+  }
+}
+
+/// A street 4 m wide along x between walls, like the street before the hotel with its axis turned.
+priv fn street_strip(x: f32, z: f32) -> u32 { if z > -2.0 && z < 2.0 { GROUND_PAVEMENT } else { GROUND_WALL } }
+priv fn flat_ground(x: f32, z: f32) -> f32 { 0.0 }
+
+test "doings: walkers go both ways along the street, each at least a quarter of them, over twenty worlds" {
+  provide { std.sys.Host } {
+    let wardrobe: Vec<Wardrobe> = []
+    for i in 0..64u32 { wardrobe.push(Wardrobe { bucket: 2 + i % 6, tone: 0.3, skin: 0xc8a080, hair: 0x211916, top: 0xf0eee6 + i, bottom: 0x3a5476, shoes: 0x1f2a44, edge: 0xf4efe2, design: i % 6 }) }
+    let variants: Vec<Vec<u32>> = []
+    for b in 0..8u32 { variants.push([b * 2, b * 2 + 1]) }
+    let strides: Vec<f32> = []
+    for i in 1..=21u64 { strides.push(1.12 + 0.34 * 0.2 * i.to_f32()) }
+    for world in 0..20i64 {
+        let m = Mob.new(world, wardrobe, variants, Vec.filled<f32>(16, 1.0), Vec.filled<u32>(16, 7), Vec.filled<u64>(16, 5), strides)
+        let east: u64 = 0
+        let west: u64 = 0
+        for k in 0..1800u64 {
+            m.step(1.0 / 60.0, be.core.Vec3.new(0.0, 0.0, 0.0), be.core.Vec3.new(1.0, 0.0, 0.0), 250, street_strip, flat_ground)
+            if k < 900 || k % 300 != 0 { continue }
+            for a in m.agents {
+                if !a.on || a.at.length() > 60.0 || a.doing != .Walk || a.speed < 0.4 { continue }
+                if be.core.sin(a.heading) > 0.0 { east += 1 } else { west += 1 }
+            }
+        }
+        assert east + west >= 60
+        assert east * 4 >= east + west && west * 4 >= east + west
+    }
+}
+  }
+
+test "doings: somebody who leans stands a hand's breadth from a wall of a building with their back to it and tipped back, never in the open, over twenty worlds" {
+  provide { std.sys.Host } {
+    let wardrobe: Vec<Wardrobe> = []
+    for i in 0..64u32 { wardrobe.push(Wardrobe { bucket: 2 + i % 6, tone: 0.3, skin: 0xc8a080, hair: 0x211916, top: 0xf0eee6 + i, bottom: 0x3a5476, shoes: 0x1f2a44, edge: 0xf4efe2, design: i % 6 }) }
+    let variants: Vec<Vec<u32>> = []
+    for b in 0..8u32 { variants.push([b * 2, b * 2 + 1]) }
+    let strides: Vec<f32> = []
+    for i in 1..=21u64 { strides.push(1.12 + 0.34 * 0.2 * i.to_f32()) }
+    let leaners: u64 = 0
+    for world in 0..20i64 {
+        let m = Mob.new(world, wardrobe, variants, Vec.filled<f32>(16, 1.0), Vec.filled<u32>(16, 7), Vec.filled<u64>(16, 5), strides)
+        for _ in 0..300u64 { m.step(1.0 / 60.0, be.core.Vec3.new(0.0, 0.0, 0.0), be.core.Vec3.new(1.0, 0.0, 0.0), 60, street_strip, flat_ground) }
+        for a in m.agents {
+            if !a.on || a.act != .Lean || a.lean <= 0.0 { continue }
+            leaners += 1
+            // The wall is at z = 2 or z = -2, whichever is nearer; they face away from it.
+            let to_wall: f32 = if a.at.z > 0.0 { 1.0 } else { -1.0 }
+            let gap = 2.0 - be.core.abs(a.at.z)
+            assert gap > 0.15 && gap < 0.45
+            assert be.core.cos(a.heading) * to_wall < -0.9
+            assert a.lean > 0.1
+        }
+    }
+    assert leaners >= 20
+}
+  }

@@ -2,9 +2,9 @@
 /// Every choice here is one function of a seed (and the hour and weather), so the same person does the same on every machine.
 namespace be.crowd
 
-/// What is held: a glass of beer, a soft drink in a glass, a can, a green coconut with a straw.
+/// What is held: a glass of beer, a soft drink in a glass, a can, a green coconut with a straw; and in the street a phone, or a bag by its handles.
 @derive(Copy, Eq)
-pub enum Vessel { Beer, Soda, Can, Coconut }
+pub enum Vessel { Beer, Soda, Can, Coconut, Phone, Bag }
 
 @derive(Copy)
 pub struct Held {
@@ -83,11 +83,20 @@ pub fn sip_at(seed: u64, t: f32) -> Sip {
     Sip { lift: 0.0, stage: 0 }
 }
 
-/// Metres from where the hand holds it to the rim.
-pub fn Held.rim(h: Held) -> f32 { match h.vessel { .Beer => 0.085, .Soda => 0.075, .Can => 0.075, .Coconut => 0.105 } }
+/// Metres from where the hand holds it to the rim, or to the tip of the straw.
+pub fn Held.rim(h: Held) -> f32 { match h.vessel { .Beer => 0.085, .Soda => 0.075, .Can => 0.075, .Coconut => 0.205, .Phone => 0.09, .Bag => 0.02 } }
+
+/// Metres from where the hand holds it down to its base, which is what stands on a table.
+pub fn Held.base(h: Held) -> f32 { match h.vessel { .Beer => 0.045, .Soda => 0.04, .Can => 0.052, .Coconut => 0.095, .Phone => 0.07, .Bag => 0.3 } }
 
 /// The most it is tipped to drink, in radians.
-pub fn Held.tilt(h: Held) -> f32 { match h.vessel { .Beer => 0.75, .Soda => 0.7, .Can => 0.9, .Coconut => 1.0 } }
+pub fn Held.tilt(h: Held) -> f32 { match h.vessel { .Beer => 0.75, .Soda => 0.7, .Can => 0.9, .Coconut => 0.3, .Phone => 1.0, .Bag => 0.0 } }
+
+/// Its widest radius, in metres.
+pub fn Held.radius(h: Held) -> f32 { match h.vessel { .Beer => 0.038, .Soda => 0.034, .Can => 0.033, .Coconut => 0.072, .Phone => 0.035, .Bag => 0.09 } }
+
+/// How far up the hand is while it is carried and not drunk from: a phone is read at the chest, a bag hangs.
+pub fn Held.carried(h: Held) -> f32 { match h.vessel { .Phone => 0.34, _ => 0.0 } }
 
 /// The vessel's own up, base to rim, in the body's frame (+z ahead), when it is `lift` of the way to the mouth: it tips back towards the face.
 pub fn Held.axis(h: Held, lift: f32) -> be.core.Vec3 {
@@ -96,68 +105,230 @@ pub fn Held.axis(h: Held, lift: f32) -> be.core.Vec3 {
 }
 
 /// Where somebody's hand holds a vessel: the wrist joint, and where the palm is from it at rest (the way to the middle finger's base, a
-/// little over half).
+/// little over half). `lips` is the middle of the drawn mouth (the upper and lower lip's own vertices) from the head joint, at rest.
 @derive(Copy)
-pub struct Grip { pub hand: u64, pub off: be.core.Vec3 }
+pub struct Grip { pub hand: u64, pub off: be.core.Vec3, pub lips: be.core.Vec3 }
 
 pub fn Grip.of(m: be.human.Model, shape: be.human.Shape, left: bool) -> Option<Grip> {
     let side = if left { "left" } else { "right" }
     let hand = m.joint("${side}_hand") ?? return .None
     let mid = m.joint("${side}_hand_middle_1") ?? return .None
-    .Some(Grip { hand, off: shape.joints[mid].sub(shape.joints[hand]).scale(0.62) })
+    let head = m.joint("head") ?? return .None
+    let upper = m.group("upper_lip") ?? return .None
+    let lower = m.group("lower_lip") ?? return .None
+    let sum = be.core.Vec3.ZERO
+    let n: f32 = 0.0
+    for i in 0..shape.vertices.len() {
+        if m.in_group(i, upper) || m.in_group(i, lower) { sum = sum.add(shape.vertices[i]); n += 1.0 }
+    }
+    if n < 3.0 { return .None }
+    .Some(Grip { hand, off: shape.joints[mid].sub(shape.joints[hand]).scale(0.62), lips: sum.scale(1.0 / n).sub(shape.joints[head]) })
 }
 
 /// Where the palm is, from the forward kinematics.
 pub fn Grip.palm(g: Grip, fk: be.ik.Fk) -> be.core.Vec3 { fk.at[g.hand].add(be.ik.rotate(fk.turns[g.hand], g.off)) }
 
-/// Where the lips are: below the middle of the eyes, in the head's own frame (an estimate, from the eye joints; the face has no lip joint).
-pub fn mouth_of(body: be.ik.Body, fk: be.ik.Fk) -> be.core.Vec3 {
-    let eyes = fk.at[body.left_eye].add(fk.at[body.right_eye]).scale(0.5)
-    let up = be.ik.rotate(fk.turns[body.head], be.ik.UP)
+/// Where the lips are: the middle of the drawn mouth, carried by the head, and a hair proud of it so that a rim touches and does not sink in.
+pub fn mouth_of(body: be.ik.Body, fk: be.ik.Fk, g: Grip) -> be.core.Vec3 {
     let ahead = be.ik.rotate(fk.turns[body.head], be.core.Vec3.new(0.0, 0.0, 1.0))
-    eyes.sub(up.scale(0.068)).add(ahead.scale(0.02))
+    fk.at[body.head].add(be.ik.rotate(fk.turns[body.head], g.lips)).add(ahead.scale(0.006))
 }
 
-/// The pose with the drink `lift` of the way from held in front of the chest to the lips, the head going back as it does. The arm is solved
-/// to put the palm where the rim would meet the lips, again and again until the palm the skin has is where it was wanted.
-pub fn drink_arm(body: be.ik.Body, limits: be.ik.Limits, pose: be.anim.Pose, g: Grip, h: Held, lift: f32) -> be.anim.Pose {
+/// Puts the palm at `goal` (the wrist solved for again and again until the palm the skin has is there), in place.
+pub fn put_palm(body: be.ik.Body, limits: be.ik.Limits, mut pose: be.anim.Pose, mut fk: be.ik.Fk, side: be.ik.Side, g: Grip, goal: be.core.Vec3, pole: be.core.Vec3) {
+    let limb = body.arm(side)
+    let wrist = goal.sub(be.ik.rotate(fk.turns[g.hand], g.off))
+    for _ in 0..4 {
+        body.solve(limits, mut pose, mut fk, limb, be.ik.Goal { at: wrist, pole: .Some(pole) })
+        wrist = wrist.add(goal.sub(g.palm(fk)))
+    }
+}
+
+/// The pose with the drink `lift` of the way from where it rests (`rest`, a palm place; without one, held in front of the chest) to the
+/// lips, the head going back as it does. The arm is solved to put the palm where the rim would meet the lips, again and again until the
+/// palm the skin has is where it was wanted. A phone is read, head down, and a bag hangs from the hand at the side.
+pub fn drink_arm(body: be.ik.Body, limits: be.ik.Limits, pose: be.anim.Pose, g: Grip, h: Held, lift: f32, rest: Option<be.core.Vec3>) -> be.anim.Pose {
     let side = if h.left { be.ik.Side.Left } else { be.ik.Side.Right }
     let out = be.ik.copy(pose)
     let fk = body.forward(out)
-    let back = -0.3 * be.core.smoothstep(0.25, 1.0, lift) * (if h.vessel == .Coconut { 1.4 } else { 1.0 })
+    let back = -0.3 * be.core.smoothstep(0.25, 1.0, lift) * (if h.vessel == .Coconut { -0.5 } else { 1.0 })
+    if h.vessel == .Phone { back = 0.5 }
     for j in [body.neck, body.head] { body.turn_to(mut out, mut fk, j, be.ik.mul(be.ik.about(be.ik.RIGHT, back * 0.5), fk.turns[j])) }
     let arm = body.arm(side)
     let sx: f32 = if fk.at[arm.root].x > 0.0 { 1.0 } else { -1.0 }
-    let held_low = fk.at[arm.root].add(be.core.Vec3.new(sx * 0.07, -0.34, 0.27))
-    let at_lips = mouth_of(body, fk).sub(h.axis(lift).scale(h.rim()))
-    let palm_goal = held_low.add(at_lips.sub(held_low).scale(be.core.clamp(lift, 0.0, 1.0)))
-    let wrist = palm_goal.sub(be.ik.rotate(fk.turns[g.hand], g.off))
+    let held_low = rest ?? fk.at[arm.root].add(be.core.Vec3.new(sx * 0.07, -0.34, 0.27))
+    if h.vessel == .Bag {
+        held_low = fk.at[arm.root].add(be.core.Vec3.new(sx * 0.1, -(arm.upper + arm.lower) * 0.93, 0.03))
+    }
+    let up = if h.vessel == .Bag { 0.0 } else { lift }
+    let at_lips = mouth_of(body, fk, g).sub(h.axis(up).scale(h.rim()))
+    let palm_goal = held_low.add(at_lips.sub(held_low).scale(be.core.clamp(up, 0.0, 1.0)))
     let pole = be.core.Vec3.new(sx * 0.6, -0.7, -0.5)
     let made = be.ik.copy(out)
-    for _ in 0..5 {
-        made = be.ik.reach(body, limits, out, side, be.ik.Goal { at: wrist, pole: .Some(pole) }, 1.0)
-        wrist = wrist.add(palm_goal.sub(g.palm(body.forward(made))))
-    }
+    let fk2 = body.forward(made)
+    put_palm(body, limits, mut made, mut fk2, side, g, palm_goal, pole)
     made
 }
 
-/// Somebody sitting on a stool or a high chair: the low chair's pose, sat up, with the hands on the lap.
-pub fn perch_pose(kit: be.life.Kit, limits: be.ik.Limits, body: be.ik.Body, shape: be.human.Shape, legs: f32, seat: f32, hip: f32) -> be.anim.Pose {
-    let pose = chair_pose(kit, limits, body, shape, legs, seat, hip)
+/// How somebody sits. `way` numbers the kinds (0 to 3 on a chair at a table, 4 to 7 on a stool at the counter) and the rest is what makes
+/// each one: how far the trunk is forward, how far apart the feet are, how far they are drawn back, which foot is ahead, which are on the
+/// foot ring, and where the hands rest.
+@derive(Copy)
+pub struct Sit {
+    pub way: u64 = 0
+    /// The trunk forward from upright, in radians.
+    pub lean: f32 = 0.05
+    /// Each foot's distance from the middle line, and how far both are drawn back under the seat (or put ahead, below 0).
+    pub apart: f32 = 0.1
+    pub back: f32 = 0.0
+    /// The right foot ahead by this, the left back by as much.
+    pub stagger: f32 = 0.0
+    /// 0 both feet on the floor, 1 both on the ring, 2 the left on the ring, 3 the right.
+    pub feet: u64 = 0
+    /// 0 both hands on the thighs, 1 both on the table or counter, 2 the right on it and the left on the thigh, 3 the other way, 4 on the knees.
+    pub hands: u64 = 0
+}
+
+/// The height of a stool's foot ring above the floor, to the top of its bar.
+pub const FOOT_RING: f32 = 0.3
+
+/// How the person who is `seed` sits, on a stool (`high`) or a chair at a table: eight ways, four to each, each with its own measures.
+pub fn sit_for(seed: u64, high: bool) -> Sit {
+    let u = doing_unit(seed, 31)
+    let v = doing_unit(seed, 32)
+    let w = doing_unit(seed, 33)
+    let way: u64 = (u * 4.0).floor().to_u64()
+    way = std.num.min(way, 3) + (if high { 4 } else { 0 })
+    match way {
+        0 => Sit { way, lean: 0.03 + 0.05 * v, apart: 0.09 + 0.04 * w, back: 0.0, hands: 0 }
+        1 => Sit { way, lean: 0.26 + 0.07 * v, apart: 0.1, back: 0.1 + 0.06 * w, hands: 1 }
+        2 => Sit { way, lean: 0.1 + 0.08 * v, apart: 0.1, back: 0.0, stagger: 0.07 + 0.05 * w, hands: if v < 0.5 { 2 } else { 3 } }
+        3 => Sit { way, lean: 0.29 + 0.04 * v, apart: 0.17 + 0.05 * w, back: 0.05, hands: 4 }
+        4 => Sit { way, lean: 0.05 + 0.08 * v, apart: 0.14, feet: 1, hands: 0 }
+        5 => Sit { way, lean: 0.12 + 0.08 * v, apart: 0.13, feet: if v < 0.5 { 2 } else { 3 }, back: 0.06, hands: if v < 0.5 { 2 } else { 3 } }
+        6 => Sit { way, lean: 0.25 + 0.07 * v, apart: 0.15, back: 0.12 + 0.05 * w, feet: 0, hands: 1 }
+        _ => Sit { way, lean: 0.2 + 0.1 * v, apart: 0.12, feet: 1, back: 0.0, hands: 1 }
+    }
+}
+
+/// Where someone's hands rest, the place for a palm: on a thigh a little above the knee, on the table or counter in front of them, or on a knee.
+/// `kind`: 0 thigh, 1 surface, 4 knee; `out` is +1 for the right of the body.
+pub fn rest_place(fk: be.ik.Fk, body: be.ik.Body, side: be.ik.Side, kind: u64, floor: f32, edge: f32, top: f32) -> be.core.Vec3 {
+    let leg = body.leg(side)
+    let out: f32 = if fk.at[leg.root].x > 0.0 { 1.0 } else { -1.0 }
+    if kind == 1 {
+        // As far onto the table as the arm reaches comfortably (nine tenths of its length from the shoulder), and on it, else on the thigh.
+        let arm = body.arm(side)
+        let sh = fk.at[arm.root]
+        let y = floor + top + 0.02
+        let x = out * 0.16
+        let room = 0.9 * (arm.upper + arm.lower)
+        let flat = room * room - (y - sh.y) * (y - sh.y) - (x - sh.x) * (x - sh.x)
+        let z = fk.at[body.hips].z + edge + 0.14
+        if flat > 0.0 { z = be.core.min(z, sh.z + std.f32.sqrt(flat)) } else { z = 0.0 }
+        if z > fk.at[body.hips].z + edge + 0.0 { return be.core.Vec3 { x, y, z } }
+    }
+    if kind == 4 { return fk.at[leg.mid].add(be.core.Vec3.new(0.0, 0.1, -0.03)) }
+    let a = fk.at[leg.root]
+    let b = fk.at[leg.mid]
+    a.add(b.sub(a).scale(0.6)).add(be.core.Vec3.new(0.0, 0.1, 0.0))
+}
+
+/// Which place the hand of `side` rests on in this way of sitting: 0, 1 or 4 (see `rest_place`).
+pub fn Sit.rests(s: Sit, side: be.ik.Side) -> u64 {
+    match s.hands {
+        0 => 0
+        1 => 1
+        2 => if side is .Right { 1 } else { 0 }
+        3 => if side is .Left { 1 } else { 0 }
+        _ => 4
+    }
+}
+
+/// Somebody sitting on a stool or a chair at a table: the sitting clip, the hips set on the seat, the trunk upright or forward by `sit.lean`
+/// and turned by `twist` (towards whom they talk to), the legs put with the feet flat on the floor or the stool's ring, and the hands on the
+/// thighs, the knees, or the table or counter `edge` metres ahead of the hips and `top` high (a hand never hangs). `drink` is what is held and
+/// how far it is lifted, `wave` a hand's small movement while it talks.
+pub fn perch_pose(kit: be.life.Kit, limits: be.ik.Limits, body: be.ik.Body, shape: be.human.Shape, legs: f32, seat: f32, hip: f32, sit: Sit, edge: f32, top: f32, grips: [Grip], drink: Option<(Held, f32)>, twist: f32, wave: be.core.Vec3) -> be.anim.Pose {
+    let n = body.joint_count()
+    let rest = body.forward(be.anim.Pose.rest(n))
+    let floor: f32 = 9.0
+    for v in shape.vertices { floor = be.core.min(floor, v.y) }
+    let pose = match kit.lib.clip("Sitting_Idle_Loop") { .Some(i) => kit.lib.sample(i, 0.0, true).stride(legs), .None => be.anim.Pose.rest(n) }
     let fk = body.forward(pose)
-    let up = be.ik.about(be.ik.RIGHT, 0.1)
-    for j in [body.spine_1, body.spine_2, body.spine_3] { body.turn_to(mut pose, mut fk, j, be.ik.mul(up, fk.turns[j])) }
-    let hips = fk.at[body.hips]
+    let h = fk.at[body.hips]
+    pose.root = pose.root.add(be.core.Vec3 { x: -h.x, y: floor + seat + hip - h.y, z: -h.z })
+    fk = body.forward(pose)
+    // The trunk: forward by the way's lean (whatever the clip held), twisted to face whoever they talk to, the head kept level.
+    for _ in 0..2 {
+        let v = fk.at[body.neck].sub(fk.at[body.hips])
+        let d = sit.lean - be.core.atan2(v.z, v.y)
+        for j in [body.spine_1, body.spine_2, body.spine_3] { body.turn_to(mut pose, mut fk, j, be.ik.mul(be.ik.about(be.ik.RIGHT, d / 3.0), fk.turns[j])) }
+    }
+    for j in [body.spine_1, body.spine_2, body.spine_3] { body.turn_to(mut pose, mut fk, j, be.ik.mul(be.ik.about(be.ik.UP, twist / 3.0), fk.turns[j])) }
+    for j in [body.neck, body.head] { body.turn_to(mut pose, mut fk, j, be.ik.mul(be.ik.about(be.ik.RIGHT, -sit.lean * 0.4), fk.turns[j])) }
+    // A drink being lifted tips the head back (a phone's head is down: not here).
+    let lift: f32 = 0.0
+    let held = Held {}
+    if drink is .Some(d) { held = d.0; lift = d.1 }
+    if lift > 0.0 {
+        let back = -0.3 * be.core.smoothstep(0.25, 1.0, lift) * (if held.vessel == .Coconut { -0.5 } else { 1.0 })
+        for j in [body.neck, body.head] { body.turn_to(mut pose, mut fk, j, be.ik.mul(be.ik.about(be.ik.RIGHT, back * 0.5), fk.turns[j])) }
+    }
+    let high = seat > 0.6
+    let hip_at = fk.at[body.hips]
     for side in [be.ik.Side.Left, be.ik.Side.Right] {
-        let limb = body.arm(side)
-        let out: f32 = if fk.at[limb.root].x > 0.0 { 1.0 } else { -1.0 }
-        body.solve(limits, mut pose, mut fk, limb, be.ik.Goal { at: be.core.Vec3 { x: out * 0.27, y: hips.y + 0.13, z: hips.z + 0.3 }, pole: .Some(be.core.Vec3 { x: out, y: -0.3, z: -0.4 }) })
+        let limb = body.leg(side)
+        let root = fk.at[limb.root]
+        let ground = rest.at[limb.end].y
+        let out: f32 = if root.x > 0.0 { 1.0 } else { -1.0 }
+        let ahead: f32 = if out > 0.0 { sit.stagger } else { -sit.stagger }
+        let on_ring = sit.feet == 1 || (sit.feet == 2 && side is .Left) || (sit.feet == 3 && side is .Right)
+        let goal = be.core.Vec3 { x: hip_at.x + out * sit.apart, y: ground, z: 0.0 }
+        if high {
+            let floor_z = hip_at.z + 0.1 - sit.back + (if sit.feet == 0 { 0.0 } else { 0.1 })
+            // Short legs do not reach the floor from a stool with the knee bent: they use the ring.
+            let floor_far = std.f32.sqrt((root.y - ground) * (root.y - ground) + (floor_z - root.z) * (floor_z - root.z))
+            if on_ring || floor_far > 0.93 * (limb.upper + limb.lower) {
+                goal.y = ground + FOOT_RING
+                goal.z = hip_at.z + 0.22 - 0.5 * sit.back
+            } else {
+                goal.z = floor_z
+            }
+        } else {
+            // The thigh runs about level and the shin comes down: the foot is a thigh's length ahead of the hip, less what is drawn back.
+            let knee_y = root.y + limb.upper * 0.02
+            let drop = std.f32.min(knee_y - ground, limb.lower * 0.98)
+            let reach = limb.upper * 0.99 + std.f32.sqrt(std.f32.max(limb.lower * limb.lower - drop * drop, 0.0001))
+            goal.z = hip_at.z + reach - sit.back + ahead
+        }
+        // The foot stays flat, as it stands.
+        body.solve(limits, mut pose, mut fk, limb, be.ik.Goal { at: goal, pole: .Some(be.core.Vec3 { x: out * 0.35, y: 0.1, z: 1.0 }), turn: .Some(be.anim.Quat.IDENTITY) })
+    }
+    if grips.len() < 2 { return pose }
+    for side in [be.ik.Side.Left, be.ik.Side.Right] {
+        let g = grips[if side is .Left { 1u64 } else { 0u64 }]
+        let arm = body.arm(side)
+        let out: f32 = if fk.at[arm.root].x > 0.0 { 1.0 } else { -1.0 }
+        let kind = sit.rests(side)
+        let spot = rest_place(fk, body, side, kind, floor, edge, top)
+        let pole = be.core.Vec3 { x: out * 0.7, y: -0.5, z: -0.5 }
+        let holding = held.left == (side is .Left) && drink is .Some(_)
+        if holding {
+            // The vessel stands on what the hand rests on; between sips the hand keeps it there, and lifting is from there to the lips.
+            let at_lips = mouth_of(body, fk, g).sub(held.axis(lift).scale(held.rim()))
+            let on = spot.add(be.core.Vec3.new(0.0, held.base() - 0.02, 0.0))
+            let goal = on.add(at_lips.sub(on).scale(be.core.clamp(lift, 0.0, 1.0)))
+            put_palm(body, limits, mut pose, mut fk, side, g, goal, pole)
+        } else {
+            put_palm(body, limits, mut pose, mut fk, side, g, spot.add(wave), pole)
+        }
     }
     pose
 }
 
 /// The number of a vessel in `Shared.vessels`.
-pub fn Vessel.index(v: Vessel) -> u64 { match v { .Beer => 0, .Soda => 1, .Can => 2, .Coconut => 3 } }
+pub fn Vessel.index(v: Vessel) -> u64 { match v { .Beer => 0, .Soda => 1, .Can => 2, .Coconut => 3, .Phone => 4, .Bag => 5 } }
 
 /// A solid of revolution about the y axis from a profile of (radius, height) points, listed from the top down.
 pub fn lathe(profile: [(f32, f32)], segs: u32) -> (Vec<be.core.Vec3>, Vec<be.core.Vec3>, Vec<u32>) {
@@ -199,7 +370,143 @@ pub fn vessel_meshes() -> Vec<be.render.Mesh> needs { be.gfx.Gpu } fails { be.gf
     let out: Vec<be.render.Mesh> = []
     for k in 0..4u64 {
         let (ps, ns, ix) = lathe(shapes[k], 14)
-        out.push(be.render.Mesh.new(ps, ns, ix, [be.render.Part { first: 0, count: ix.len().to_u32(), material: stuff[k] }], false)?)
+        let parts: Vec<be.render.Part> = [be.render.Part { first: 0, count: ix.len().to_u32(), material: stuff[k] }]
+        if k == 3 {
+            // Drunk through a straw, which stands out of the cut top.
+            let (sp, sn, si) = lathe([(0.0, 0.205), (0.0035, 0.205), (0.0035, 0.09), (0.0, 0.09)], 8)
+            let (base, first) = (ps.len().to_u32(), ix.len().to_u32())
+            for q in sp { ps.push(q) }
+            for q in sn { ns.push(q) }
+            for q in si { ix.push(base + q) }
+            parts.push(be.render.Part { first, count: si.len().to_u32(), material: be.render.Material.srgb(0.9, 0.88, 0.82, 0.5, 0.0) })
+        }
+        out.push(be.render.Mesh.new(ps, ns, ix, parts, false)?)
     }
+    // A phone: a thin slab, its middle a little above the palm so that it stands out of the fingers at the top.
+    let (ps, ns, ix) = slab(0.035, 0.072, 0.0045, 0.03)
+    out.push(be.render.Mesh.new(ps, ns, ix, [be.render.Part { first: 0, count: ix.len().to_u32(), material: be.render.Material.srgb(0.05, 0.05, 0.06, 0.15, 0.3) }], false)?)
+    // A paper carrier bag hanging from its handle at the hand.
+    let (ps, ns, ix) = lathe([(0.0, 0.0), (0.012, 0.0), (0.085, -0.03), (0.09, -0.04), (0.08, -0.33), (0.0, -0.335)], 14)
+    out.push(be.render.Mesh.new(ps, ns, ix, [be.render.Part { first: 0, count: ix.len().to_u32(), material: be.render.Material.srgb(0.78, 0.66, 0.46, 0.8, 0.0) }], false)?)
+    out
+}
+
+/// A box of half sizes `hx`, `hy`, `hz` about (0, `cy`, 0), each face with its own normals.
+pub fn slab(hx: f32, hy: f32, hz: f32, cy: f32) -> (Vec<be.core.Vec3>, Vec<be.core.Vec3>, Vec<u32>) {
+    let ps: Vec<be.core.Vec3> = []
+    let ns: Vec<be.core.Vec3> = []
+    let ix: Vec<u32> = []
+    let faces = [(0.0f32, 0.0f32, 1.0f32), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, -1.0, 0.0)]
+    for f in faces {
+        let n = be.core.Vec3.new(f.0, f.1, f.2)
+        // Two edge directions across the face.
+        let u = if f.1 != 0.0 { be.core.Vec3.new(1.0, 0.0, 0.0) } else { be.core.Vec3.new(0.0, 1.0, 0.0) }
+        let w = n.cross(u)
+        let base = ps.len().to_u32()
+        for (a, b) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let c = u.scale(a).add(w.scale(b))
+            ps.push(be.core.Vec3.new(n.x * hx + (if f.0 != 0.0 { 0.0 } else { c.x * hx }), cy + n.y * hy + (if f.1 != 0.0 { 0.0 } else { c.y * hy }), n.z * hz + (if f.2 != 0.0 { 0.0 } else { c.z * hz })))
+            ns.push(n)
+        }
+        for v in [0u32, 1, 2, 0, 2, 3] { ix.push(base + v) }
+        for v in [0u32, 2, 1, 0, 3, 2] { ix.push(base + v) }
+    }
+    (ps, ns, ix)
+}
+
+// ---- Talking: neighbours turn to each other and take turns ----
+
+/// Who of `n` (2 or 3) neighbours is speaking `t` seconds in: turns of two to eight seconds, each group with its own lengths, and in a group
+/// of three the order goes round one way or the other; nobody speaks twice running.
+pub fn speaker_at(group: u64, n: u64, t: f32) -> u64 {
+    if n < 2 { return 0 }
+    let total: f32 = 0.0
+    for k in 0..8u64 { total += 2.0 + 6.0 * doing_unit(group, 60 + k) }
+    let rounds = be.core.floor(t / total)
+    let x = t - rounds * total
+    let k: u64 = 0
+    for i in 0..8u64 {
+        let len = 2.0 + 6.0 * doing_unit(group, 60 + i)
+        if x < len { break }
+        x -= len
+        k += 1
+    }
+    k = std.num.min(k, 7)
+    let turn = rounds.to_u64() * 8 + k
+    let step: u64 = if n == 2 || doing_unit(group, 58) < 0.5 { 1 } else { n - 1 }
+    ((doing_unit(group, 59) * n.to_f32()).floor().to_u64() + turn * step) % n
+}
+
+/// How a person turns to someone at `bearing` radians from where their chest faces (positive towards their right): the trunk takes a part of
+/// it, up to 0.35, and the head the rest, up to 1.0.
+pub fn attend(bearing: f32) -> (f32, f32) {
+    let trunk = be.core.clamp(bearing * 0.4, -0.35, 0.35)
+    let head = be.core.clamp(bearing - trunk, -1.0, 1.0)
+    (trunk, head)
+}
+
+/// The small movement of a free hand while its owner speaks, as a move of where the hand rests: `amount` 0 to 1 is how much they say with
+/// their hands (their own, from the seed), and it is a few centimetres up and forward, not waving.
+pub fn gesture(seed: u64, t: f32, amount: f32) -> be.core.Vec3 {
+    if amount <= 0.0 { return be.core.Vec3.ZERO }
+    let a = 0.5 + 0.5 * doing_unit(seed, 70)
+    let ph = 6.2832 * doing_unit(seed, 71)
+    let lift = 0.5 + 0.5 * be.core.sin(t * (2.4 + doing_unit(seed, 72)) + ph)
+    be.core.Vec3.new(0.03 * be.core.sin(t * 1.7 + ph), amount * a * 0.12 * lift, amount * a * 0.07 * lift)
+}
+
+// ---- What people do in the street ----
+
+/// What somebody does on the pavement: walks, walks with a bag, looks at a phone, waits, leans on a wall or a post, stops to talk with
+/// somebody, or has a drink in the hand (a can, a coconut) and sips as they walk or stand.
+@derive(Copy, Eq)
+pub enum Act { Stroll, Bag, Phone, Wait, Lean, Chat, Drink }
+
+/// The place of an act in lists of seven.
+pub fn Act.number(a: Act) -> u64 { match a { .Stroll => 0, .Bag => 1, .Phone => 2, .Wait => 3, .Lean => 4, .Chat => 5, .Drink => 6 } }
+
+/// The share of the street that each act has when nothing has been made yet, in the order of `Act`: three in ten stroll, the rest share the
+/// stops, the street being busier with stops at lunch and in the afternoon than early or late (see `street_act`).
+pub fn act_shares(hour: f32) -> [f32; 7] {
+    let stops: f32 = if hour >= 11.0 && hour < 18.0 { 1.0 } else { 0.7 }
+    // Order: stroll, bag, phone, wait, lean, chat, drink.
+    [1.0 - stops * 0.70, stops * 0.12, stops * 0.12, stops * 0.10, stops * 0.08, stops * 0.14, stops * 0.14]
+}
+
+/// One function of the seed, the hour and what the street has made so far (`seen`: how many of each act, in the order of `Act`) for what a
+/// person does, and of nothing else: an act the street has few of is the likelier, so that neighbours differ and everything can be seen
+/// among a few dozen people. Children carry no phone.
+pub fn street_act(seed: u64, hour: f32, adult: bool, seen: [u64]) -> Act {
+    let share = act_shares(hour)
+    let total: f32 = 7.0
+    for k in 0..7u64 { total += seen[k].to_f32() }
+    let weights: Vec<f32> = []
+    let sum: f32 = 0.0
+    for k in 0..7u64 {
+        // How much of what is expected has been made already: over 1 is too many, under 1 too few.
+        let q = (seen[k].to_f32() + 7.0 * share[k] + 0.0001) / (total * share[k] + 0.0001)
+        let w = if k == 2 && !adult { 0.0 } else { share[k] / (q * q) }
+        weights.push(w)
+        sum += w
+    }
+    let r = doing_unit(seed, 81) * sum
+    let acts = [Act.Stroll, .Bag, .Phone, .Wait, .Lean, .Chat, .Drink]
+    for k in 0..7u64 {
+        if r < weights[k] { return acts[k] }
+        r -= weights[k]
+    }
+    .Stroll
+}
+
+/// Whether somebody who walks goes one way along the street (`true`) or the other: from the seed, half and half.
+pub fn street_way(seed: u64) -> bool { doing_unit(seed, 82) < 0.5 }
+
+/// Somebody leaning back on a wall: the pelvis and trunk tipped back by `lean` and the head brought up again, the hips a little back with them.
+pub fn lean_back(body: be.ik.Body, pose: be.anim.Pose, lean: f32) -> be.anim.Pose {
+    let out = be.ik.copy(pose)
+    let fk = body.forward(out)
+    body.turn_to(mut out, mut fk, body.hips, be.ik.mul(be.ik.about(be.ik.RIGHT, -lean), fk.turns[body.hips]))
+    for j in [body.neck, body.head] { body.turn_to(mut out, mut fk, j, be.ik.mul(be.ik.about(be.ik.RIGHT, lean * 0.4), fk.turns[j])) }
+    out.root = out.root.add(be.core.Vec3.new(0.0, 0.0, -0.9 * be.core.sin(lean)))
     out
 }

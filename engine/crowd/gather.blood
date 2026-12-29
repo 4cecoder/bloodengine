@@ -110,20 +110,20 @@ pub fn Gathering.pin(mut g: Gathering, kind: u64, cycle: u32, at: be.core.Vec3, 
 }
 
 /// Somebody at a bar (see `Mob.perched`): whoever `who` is, they hold what `vessel_for` gives somebody of their age at this hour.
-pub fn Gathering.perch(mut g: Gathering, at: be.core.Vec3, heading: f32, high: f32, who: u64, hour: f32, seed: u64) -> u64 {
+pub fn Gathering.perch(mut g: Gathering, at: be.core.Vec3, heading: f32, high: f32, who: u64, hour: f32, seed: u64, edge: f32, top: f32) -> u64 {
     let adult = g.mob.wardrobe_of(who).bucket >= 2
-    g.mob.perched(at, heading, high, who, vessel_for(seed, hour, adult), seed)
+    g.mob.perched(at, heading, high, who, vessel_for(seed, hour, adult), seed, edge, top)
 }
 
 /// Seats somebody at a bar place `key` unless somebody is there already. Whether it did.
-pub fn Gathering.bar_at(mut g: Gathering, key: u64, at: be.core.Vec3, heading: f32, high: f32, hour: f32) -> bool {
+pub fn Gathering.bar_at(mut g: Gathering, key: u64, at: be.core.Vec3, heading: f32, high: f32, hour: f32, edge: f32, top: f32) -> bool {
     let kept: Vec<(u64, u64)> = []
     for (id, who) in g.bar {
         if id != key { kept.push((id, who)); continue }
         if who < g.mob.agents.len() && g.mob.agents[who].on && g.mob.agents[who].holds && g.mob.agents[who].sip_seed == key { return false }
     }
     g.bar = kept
-    let who = g.perch(at, heading, high, key * 31 + 5, hour, key)
+    let who = g.perch(at, heading, high, key * 31 + 5, hour, key, edge, top)
     g.bar.push((key, who))
     true
 }
@@ -186,6 +186,57 @@ priv fn Gathering.dress(g: Gathering, mut crowd: Crowd, k: u64, a: Agent, dt: f3
     }
 }
 
+/// What somebody at a bar does with their neighbours: those of the same bar within 2 m (two at most) turn their heads and some of their
+/// trunks to the one who speaks, and the one who speaks to whoever they are with, each with a free hand moving a little as they say it.
+priv fn Gathering.chat(g: Gathering, i: u64, a: Agent, mut it: Intent) {
+    let near: Vec<(f32, u64)> = []
+    for j in 0..g.mob.agents.len() {
+        if j == i { continue }
+        let o = g.mob.agents[j]
+        if !o.on || o.seat < 3 { continue }
+        let d = o.at.sub(a.at)
+        d.y = 0.0
+        if d.length() < 2.0 { near.push((d.length(), j)) }
+    }
+    if near.is_empty() { return }
+    near.sort_by_key({ p => (p.0 * 1000.0).to_i64() })
+    let members: Vec<(u64, u64)> = [(a.sip_seed, i)]
+    for k in 0..std.num.min(near.len(), 2) { members.push((g.mob.agents[near[k].1].sip_seed, near[k].1)) }
+    members.sort_by_key({ p => p.0.to_i64() })
+    let group: u64 = 0
+    let mine: u64 = 0
+    for k in 0..members.len() { group = group * 31 + members[k].0 % 100003; if members[k].1 == i { mine = k } }
+    let n = members.len()
+    let speaker = speaker_at(group, n, g.clock)
+    // The one who speaks looks at whoever is next to them in turn, the rest at the one who speaks.
+    let target = if speaker == mine { members[(mine + 1 + (be.core.floor(g.clock / 9.0).to_u64() % (n - 1))) % n].1 } else { members[speaker].1 }
+    let t = g.mob.agents[target]
+    let to = t.at.sub(a.at)
+    let bearing = be.core.deltaangle(a.heading, be.core.atan2(to.x, to.z))
+    let (trunk, _) = attend(bearing)
+    it.twist = trunk
+    it.looking = true
+    it.look = t.at.add(be.core.Vec3.new(0.0, t.perch + 0.78, 0.0))
+    if speaker == mine { it.wave = gesture(a.sip_seed, g.clock, 0.4 + 0.6 * doing_unit(a.sip_seed, 73)) }
+}
+
+/// Where somebody in the street looks: the one who waits turns their head to the road and back now and then, the one who leans watches it;
+/// somebody who talks looks at whoever they talk with.
+priv fn Gathering.watch(g: Gathering, i: u64, a: Agent, mut it: Intent) {
+    if a.seat != 0 { return }
+    if a.doing == .Talk && a.with != NO_AGENT && a.with < g.mob.agents.len() && g.mob.agents[a.with].on {
+        it.looking = true
+        it.look = g.mob.agents[a.with].at.add(be.core.Vec3.new(0.0, 1.55, 0.0))
+        return
+    }
+    if a.doing != .Stand || a.act == .Phone { return }
+    if a.act == .Wait || a.act == .Lean {
+        let yaw = a.heading + 1.1 * be.core.sin(0.3 * g.clock + doing_unit(a.sip_seed, 74) * 6.0) + (if a.act == .Lean { be.core.PI } else { 0.0 })
+        it.looking = true
+        it.look = a.at.add(be.core.Vec3.new(be.core.sin(yaw) * 8.0, 1.5, be.core.cos(yaw) * 8.0))
+    }
+}
+
 /// Moves everyone on by `dt` and sends them to the card. `shadows` is how far from `eye` people cast shadows, in metres (0 for none).
 /// Whoever is within `HAND_IN` is given a body of `crowd`'s own, and the small one is dithered away over a few frames; on the way out it is the other way round.
 pub fn Gathering.frame(mut g: Gathering, mut crowd: Crowd, dt: f32, eye: be.core.Vec3, ahead: be.core.Vec3, want: u64, shadows: f32, ground: (f32, f32) -> u32, height: (f32, f32) -> f32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
@@ -237,8 +288,17 @@ pub fn Gathering.frame(mut g: Gathering, mut crowd: Crowd, dt: f32, eye: be.core
                 it.speed = if cycle == CYCLE_STAND { 0.0 } else { a.speed }
                 if cycle >= CYCLE_TALK { it.clip = g.sources[cycle.to_u64()].clip }
                 if g.sources[cycle.to_u64()].special == SPECIAL_CHAIR { it.seat = LOW_SEAT; it.seat_hip = g.lifts[a.variant.to_u64()][cycle.to_u64()] }
-                if a.seat == 3 { it.seat = a.perch; it.seat_hip = g.lifts[a.variant.to_u64()][CYCLE_CHAIR.to_u64()] }
-                if a.holds { it.held = a.held; it.sip = sip_at(a.sip_seed, g.clock).lift }
+                if a.seat == 3 {
+                    it.seat = a.perch
+                    it.seat_hip = g.lifts[a.variant.to_u64()][CYCLE_CHAIR.to_u64()]
+                    it.sit = a.sit
+                    it.edge = a.edge
+                    it.top = a.top
+                    g.chat(i, a, mut it)
+                }
+                if a.holds { it.held = a.held; it.sip = if a.seat >= 3 || a.act == .Drink { sip_at(a.sip_seed, g.clock).lift } else { a.held.carried() } }
+                it.lean = a.lean
+                g.watch(i, a, mut it)
                 if g.sources[cycle.to_u64()].special == SPECIAL_LYING { it.at.y += g.lifts[a.variant.to_u64()][cycle.to_u64()] }
                 crowd.set(g.pool[a.slot].id, it)
                 g.handed += 1

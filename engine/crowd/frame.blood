@@ -152,6 +152,9 @@ priv fn make_mesh(s: Shared, q: Quality, mut p: Person, level: u64) -> be.render
     be.render.Mesh.posed(s.rigs[level], at, vertex_normals(at, l.indices), parts_of(s, q, p, level), s.palette, 0, false)?
 }
 
+/// A pose whose hands are in a fist, from the library's idle clip.
+priv fn fist_of(kit: be.life.Kit) -> be.anim.Pose { kit.lib.sample(kit.lib.clip("Idle_Loop") ?? 0, 0.0, true) }
+
 /// A skin joint's matrix as the card has it, on a point.
 priv fn through(m: [f32], joint: u64, v: be.core.Vec3, point: bool) -> be.core.Vec3 {
     let k = joint * 12
@@ -167,9 +170,30 @@ priv fn through(m: [f32], joint: u64, v: be.core.Vec3, point: bool) -> be.core.V
 priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Vec3, terrain: bool, ground: (be.core.Vec3) -> f32) {
     let kit = s.kit
     if p.intent.seat >= 0.0 {
-        let seated = if p.intent.seat > 0.3 { perch_pose(kit, s.limits, p.body, p.neutral, p.legs, p.intent.seat, p.intent.seat_hip) } else { chair_pose(kit, s.limits, p.body, p.neutral, p.legs, p.intent.seat, p.intent.seat_hip) }
-        if p.intent.sip >= 0.0 && p.grips.len() == 2 { seated = drink_arm(p.body, s.limits, seated, p.grips[if p.intent.held.left { 1u64 } else { 0u64 }], p.intent.held, p.intent.sip) }
-        s.sk.matrices(s.m.parents, p.neutral.joints, seated.rotations(), seated.root, mut p.to)
+        let holding: u64 = if p.intent.sip >= 0.0 && p.grips.len() == 2 { if p.intent.held.left { 2 } else { 1 } } else { 0 }
+        let drink: Option<(Held, f32)> = if holding != 0 { .Some((p.intent.held, p.intent.sip)) } else { .None }
+        let seated = if p.intent.seat > 0.3 {
+            perch_pose(kit, s.limits, p.body, p.neutral, p.legs, p.intent.seat, p.intent.seat_hip, p.intent.sit, p.intent.edge, p.intent.top, p.grips, drink, p.intent.twist, p.intent.wave)
+        } else {
+            let low = chair_pose(kit, s.limits, p.body, p.neutral, p.legs, p.intent.seat, p.intent.seat_hip)
+            if holding != 0 { low = drink_arm(p.body, s.limits, low, p.grips[if p.intent.held.left { 1u64 } else { 0u64 }], p.intent.held, p.intent.sip, .None) }
+            low
+        }
+        loosen_holding(s.knuckles, mut seated, 0.0, p.look.seed, holding, fist_of(kit))
+        let turns = seated.rotations()
+        let root = seated.root
+        if near {
+            // Their head turns to whom they talk to, but not while the drink is at their lips.
+            let target: Option<be.core.Vec3> = if p.intent.looking { .Some(rotate_about_y(-p.intent.heading, p.intent.look.sub(p.intent.at))) } else { .None }
+            let weight = if p.intent.sip >= 0.0 { 1.0 - be.core.smoothstep(0.0, 0.25, p.intent.sip) } else { 1.0 }
+            let watching = be.ik.look_at(p.body, s.limits, seated, mut p.gaze, target, dt, weight)
+            turns = watching.rotations()
+            root = watching.root
+            let glance = p.life.eyes().rotation()
+            turns[p.body.left_eye] = turns[p.body.left_eye].add(glance)
+            turns[p.body.right_eye] = turns[p.body.right_eye].add(glance)
+        }
+        s.sk.matrices(s.m.parents, p.neutral.joints, turns, root, mut p.to)
         return
     }
     let base = if p.intent.clip != NO_CLIP {
@@ -189,11 +213,12 @@ priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Ve
     if p.intent.clip == NO_CLIP { placed = p.motion.pose(p.body,s.limits,p.neutral.joints,placed) } else { p.motion = be.movement.State.new() }
     if p.intent.clip == NO_CLIP {
         let speed = p.life.ground_speed()
-        loosen(s.knuckles, mut placed, speed, p.look.seed)
+        loosen_holding(s.knuckles, mut placed, speed, p.look.seed, if p.intent.sip >= 0.0 && p.grips.len() == 2 { if p.intent.held.left { 2u64 } else { 1u64 } } else { 0u64 }, fist_of(kit))
+        if p.intent.lean > 0.0 { placed = lean_back(p.body, placed, p.intent.lean) }
         // A runner's elbows go out as they will.
         if near { be.ik.hang_arms(p.body, mut placed, p.wrists, 1.0 - be.core.smoothstep(1.8, 3.0, speed)) }
     }
-    if p.intent.sip >= 0.0 && p.grips.len() == 2 && p.intent.clip == NO_CLIP { placed = drink_arm(p.body, s.limits, placed, p.grips[if p.intent.held.left { 1u64 } else { 0u64 }], p.intent.held, p.intent.sip) }
+    if p.intent.sip >= 0.0 && p.grips.len() == 2 && p.intent.clip == NO_CLIP { placed = drink_arm(p.body, s.limits, placed, p.grips[if p.intent.held.left { 1u64 } else { 0u64 }], p.intent.held, p.intent.sip, .None) }
     let climbing = p.intent.climb.kind != 0
     let falling = p.intent.air.active() || climbing
     if climbing { placed = p.intent.climb.pose(p.body,s.limits,p.neutral.joints,placed) }
