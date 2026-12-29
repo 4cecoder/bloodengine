@@ -216,6 +216,8 @@ priv fn say(line: str) needs { std.sys.Stdio } {
 /// Every line in turn, until one fails: 0 when all held, 1 if not.
 fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio, std.sys.Fs } fails { be.gfx.GpuError, std.sys.IoError } {
     let spared: Vec<str> = []
+    // What was drawn, and threw shadows, before something was left out.
+    let kept: Vec<(bool, bool)> = []
     let sighted = true
     let lamps_on = true
     let lasting = false
@@ -332,12 +334,14 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
             }
             continue
         }
-        if ws[0] == "shot" || ws[0] == "time" {
+        if ws[0] == "shot" || ws[0] == "time" || ws[0] == "film" {
             if ws.len() < 2 { say("$line: FAILED $l: needs a file, or a number of frames"); return 1 }
             if eyes.len() == 0 { eyes.push(renderer(s.width, s.height, true)?); shown.push(show(s.town, s.kit, false)?); if embody(s.player, s.town.pool.people, s.town.rounds)? is .Some(me) { shown[0].self_.push(me) } }
             eyes[0].scale(if eyes[0].still { s.inner * DRAWN } else { s.inner })?
             shown[0].sighted = sighted
             shown[0].lamps_on = lamps_on
+            shown[0].scene.restore(kept)
+            kept.clear()
             shown[0].follow(s.town, s.player.body.at, s.player.fly)?
             // Without the last one's air the whole sky is drawn at once, as a picture on its own needs.
             if !lasting { shown[0].scene.air = .None }
@@ -345,8 +349,32 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
             shown[0].scene.probe = s.probe
             shown[0].lit(s.town, s.day)
             // "without ..." leaves things out of pictures as it does of timings.
+            kept = shown[0].scene.kept()
             if !spared.is_empty() { shown[0].scene.spare(spared) }
             let camera = shown[0].see(s.player, 0.0)
+            // "film FILE 12 3 walk 3 90": 12 pictures, one every 3 sixtieths of a second, of the player going, from 3 m at 90 degrees as "body" has it.
+            if ws[0] == "film" {
+                let way: str = if ws.len() > 4 { ws[4].clone() } else { "walk" }
+                let every = be.core.max(number(ws, 3, 3.0), 1.0).to_u64()
+                let count = number(ws, 2, 12.0).to_u64()
+                // Half a second to get into step.
+                for k in 0..30 + count * every {
+                    let _ = s.act([way.clone(), "0.0167"])
+                    shown[0].follow(s.town, s.player.body.at, s.player.fly)?
+                    camera = shown[0].see(s.player, 0.0)
+                    camera.yaw = s.player.yaw + number(ws, 6, 90.0) * be.core.PI / 180.0
+                    camera.pitch = 0.0
+                    camera.fov_y = 0.7
+                    camera.distance = be.core.max(number(ws, 5, 3.0), 0.2)
+                    camera.target = s.player.body.at.add(be.core.Vec3.new(0.0, number(ws, 7, 0.9), 0.0))
+                    shown[0].embodied(s.town, s.player, camera, s.width, s.height, true, DT)?
+                    if k == 0 && !s.town.land.is_empty() { shown[0].settle(s.town.land[0], camera.position())? }
+                    eyes[0].frame(shown[0].scene, camera)?
+                    if k >= 30 && (k - 30) % every == 0 { eyes[0].save_png("${ws[1]}-${100 + (k - 30) / every}.png")? }
+                }
+                say("$line: $l: ${s.state()}")
+                continue
+            }
             // A distance after the file's name looks over the player's shoulder from that far.
             // "face" and so many metres looks back at the player from ahead.
             // "time against N face D" is timed from there too, so that the head is in the picture.
@@ -478,6 +506,7 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                     let bare = k % 4 == 1 || k % 4 == 2
                     shown[0].lit(s.town, s.day)
                     if !bare { shown[0].scene.lawn = lawn.clone(); shown[0].scene.sea = sea.clone(); shown[0].scene.rivers = rivers.clone(); shown[0].scene.lamps = lamps.clone() }
+                    shown[0].scene.restore(kept)
                     shown[0].scene.spare(if bare { spared } else { nothing })
                     eyes[0].frame(shown[0].scene, camera)?
                     be.gfx.Gpu.finish()
@@ -510,18 +539,31 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
 const PROBE_UNSOLID: u32 = 5
 
 /// Leaves parts out of the picture, to see what each costs: "without shade lawn" and then "time 60". It lasts until the next "without".
+/// Which things are drawn, and which throw shadows: `spare` changes that, and `restore` puts it back.
+priv fn be.render.Scene.kept(s: be.render.Scene) -> Vec<(bool, bool)> {
+    let out: Vec<(bool, bool)> = []
+    for o in s.objects { out.push((o.visible, o.casts_shadow)) }
+    out
+}
+
+priv fn be.render.Scene.restore(mut s: be.render.Scene, kept: [(bool, bool)]) {
+    for k in 0..std.num.min(kept.len(), s.objects.len()) { s.objects[k].visible = kept[k].0; s.objects[k].casts_shadow = kept[k].1 }
+}
+
 priv fn be.render.Scene.spare(mut s: be.render.Scene, parts: [str]) {
     s.soft_shade = true
+    s.hides = true
     s.atlas = true
     s.edges = true
     if s.probe == PROBE_UNSOLID { s.probe = 0 }
-    for o in 0..s.objects.len() { s.objects[o].visible = true }
     let flags: u64 = 0
     for p in parts {
         if p.starts_with("seaf") { flags += (std.num.parse_f64(p[4..p.len()]) ?? 0.0).to_u64(); continue }
         match p {
             "shade" => { s.soft_shade = false }
             "lamps" => { s.lamps.clear() }
+            // Draws what is behind other things as well.
+            "hiding" => { s.hides = false }
             // Draws all that's solid with the shader that may leave pixels out, as it once was.
             "solid" => { s.probe = PROBE_UNSOLID }
             "lawn" => { s.lawn = .None }

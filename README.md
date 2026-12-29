@@ -47,7 +47,7 @@ blood run --release viewer.main         # Opens a window with someone walking: d
 | `apps/` | Runnable demos (`apps/plants_demo` draws every plant to a picture, offscreen) |
 | `tools/golden` | Runs Cheetah's C code to generate the tests the port must pass |
 | `tools/human` | Builds the human models from Google's weights, and the tests from Google's code |
-| `tools/anim` | Fits Quaternius's CC0 clips to the body |
+| `tools/anim` | Fits Quaternius's CC0 clips and Carnegie Mellon's recorded walks and runs to the body |
 | `tools/life` | Makes the test data for `engine/life`, and draws its pictures |
 | `apps/town` | The hospital and its campus, to walk about in, with a script to play it by: see [docs/HARNESS.md](docs/HARNESS.md) |
 | `tools/live` | Plays the game and puts each saved change into it while it runs: see [docs/LIVE.md](docs/LIVE.md) |

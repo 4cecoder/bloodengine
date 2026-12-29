@@ -175,3 +175,11 @@ A room has an even light (`Scene.room_light`), and the six lamps nearest the vie
 `lamp_light` in the shaders). They come from the buildings' own `.Lamp` blocks (`apps/town/lamps.blood`), are kept to the room's box so that
 nothing shines through a wall, throw no shadows, and fade out before they are dropped for a nearer one. `lamps 0` in a script puts them
 out; `without lamps` and `time against 60` say what they cost.
+
+## What is hidden
+
+What stands wholly behind other things isn't drawn (`engine/render/hidden.blood`). The small depth picture is boiled down to 96 by 60
+tiles, each with the farthest depth in it, and the card hands them over a picture or two later (`Gpu.fetch`, `Gpu.fetched`); nobody waits.
+A thing is left out if its box, let out by as far as the eye has come since and 25 cm more, is beyond every tile it covers. What the older
+picture didn't show is always drawn. People need `Object.about`, for the card poses them and their mesh doesn't know where they are.
+Shadows and the environment cube are drawn whole. `without hiding` in a script draws everything, to compare pictures or time.

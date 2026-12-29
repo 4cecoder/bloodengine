@@ -31,6 +31,7 @@ everything held and 1 if not.
 | `clock HOURS` | Sets the time of day, 0 to 24 |
 | `sky COVER SHEET VEIL` | Holds the clouds at an amount from 0 to 1: heaps, sheets, high wisps |
 | `heard` | What each foot came down on since last asked, `!` for a landing |
+| `film FILE N EVERY WAY D TURN` | N pictures, FILE-100.png and on, one every EVERY sixtieths of a second, of the player going (`walk`, `jog`, `run`, `sprint`), from D metres at TURN degrees: 0 behind, 90 their right |
 | `shot FILE BACK` | A picture over the player's shoulder, from BACK metres or the nearest wall |
 | `plan STYLE FILE` | Save a local place file for brick, colonial, barra or shop. |
 | `thing NAME METRES N` | In front of the Nth nearest thing of that name (a scan of `apps/town/things.blood`, or an alley model such as `pole`), looking at it |

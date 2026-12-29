@@ -326,6 +326,34 @@ int bg_texture_read(int ix, void *out, int n) {
 
 // Fills a texture's smaller sizes from its biggest. Between passes only.
 static void need_cb(void);
+
+// Small pictures handed over later: the copy is part of the frame being drawn, and nobody waits for it.
+#define FETCHES 4
+static id<MTLBuffer> fetch_buf[FETCHES];
+static int fetch_size[FETCHES], fetch_ticket[FETCHES], fetch_last;
+static _Atomic int fetch_done[FETCHES];   // the ticket whose copy is whole
+int bg_fetch(int ix) {
+    BgTex *t = gettex(ix);
+    if (!t || t.tex.sampleCount > 1 || enc) return 0;
+    int ticket = fetch_last + 1, k = ticket % FETCHES, n = t.w * t.h * bpp(t.fmt);
+    if (fetch_ticket[k] && fetch_done[k] != fetch_ticket[k] && fetch_done[k] != -fetch_ticket[k]) return 0;  // the card is still at that one
+    need_cb();
+    if (!cb) return 0;
+    if (fetch_size[k] < n) { fetch_buf[k] = [dev newBufferWithLength:n options:MTLResourceStorageModeShared]; fetch_size[k] = n; }
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl copyFromTexture:t.tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.w, t.h, 1)
+               toBuffer:fetch_buf[k] destinationOffset:0 destinationBytesPerRow:t.w * bpp(t.fmt) destinationBytesPerImage:n];
+    [bl endEncoding];
+    fetch_last = ticket; fetch_ticket[k] = ticket;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { fetch_done[k] = c.status == MTLCommandBufferStatusError ? -ticket : ticket; }];
+    return ticket;
+}
+int bg_fetched(int ticket, void *out, int n) {
+    int k = ticket % FETCHES;
+    if (ticket <= 0 || fetch_ticket[k] != ticket || fetch_done[k] != ticket || n > fetch_size[k]) return 0;
+    memcpy(out, fetch_buf[k].contents, n);
+    return 1;
+}
 int bg_mipmaps(int ix) {
     BgTex *t = gettex(ix);
     if (!t || t.tex.mipmapLevelCount < 2) { fail(@"no smaller sizes to make"); return 0; }

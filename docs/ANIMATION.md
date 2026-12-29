@@ -11,9 +11,18 @@ let pose = walk.layer(jab, upper, 1.0).stride(legs)
 let vertices = body.pose(shape, pose.rotations(), pose.root)
 ```
 
-`assets/anim/ual.beanim` holds 85 clips from Quaternius's free Universal Animation Library 1 and 2, CC0.
+`assets/anim/ual.beanim` holds 85 clips from Quaternius's free Universal Animation Library 1 and 2, CC0, and 18 from Carnegie Mellon's.
 `tools/anim/build.sh` downloads and rebuilds it. `blood run --release anim_demo.main` writes a walk, and a walk with
 punches, to `out/`.
+
+## Walking and running
+
+People walk and run in recordings of real people: 18 loops cut from Carnegie Mellon's motion capture library by
+`tools/anim/mocap.py`, in three personal styles (`ClipNames.style`), each from a stroll at 1 m/s to a run at 3 to 4 m/s, and
+then the drawn sprint. `Gaits.mix` blends the two nearest a speed. `be.movement` plays them by the ground covered
+(`Gaits.stride`), so a foot stays where it lands, and keeps the recording's own hips, heel strike, push off the toes and
+arms. It moves a foot only to hold it in place through a turn. Creeping, crawling, standing and going sideways or back
+have feet that are put down by rule. `film` in [HARNESS.md](HARNESS.md) takes the pictures to judge it by.
 
 ## IK
 
