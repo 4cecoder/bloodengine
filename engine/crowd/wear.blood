@@ -34,12 +34,12 @@ pub enum Fit { Tight, Easy, Loose }
 
 /// What one person wears, as far as the pattern goes. Colours are not part of it.
 @derive(Copy)
-pub struct Cutting { pub top: TopCut, pub bottom: BottomCut, pub top_fit: Fit, pub bottom_fit: Fit, pub coat: bool, pub bra: bool, pub shoe: Shoes = .Trainer }
+pub struct Cutting { pub top: TopCut, pub bottom: BottomCut, pub top_fit: Fit, pub bottom_fit: Fit, pub coat: bool, pub bra: bool, pub shoe: Shoes = .Trainer, pub regata: bool = false }
 
 pub fn Cutting.key(c: Cutting) -> u64 {
     let t: u64 = match c.top { .Tee => 0, .Long => 1, .Vest => 2, .Crop => 3, .Elbow => 4, .Bare => 5, .Dress => 6 }
     let b: u64 = match c.bottom { .Short => 0, .Knee => 1, .Long => 2, .Brief => 3 }
-    t + 7 * (b + 4 * (fit_number(c.top_fit) + 3 * (fit_number(c.bottom_fit) + 3 * ((if c.coat { 1 } else { 0 }) + 2 * ((if c.bra { 1 } else { 0 }) + 2 * (match c.shoe { .Trainer => 0u64, .Flip => 1, .Sandal => 2 }))))))
+    t + 7 * (b + 4 * (fit_number(c.top_fit) + 3 * (fit_number(c.bottom_fit) + 3 * ((if c.coat { 1 } else { 0 }) + 2 * ((if c.bra { 1 } else { 0 }) + 2 * (match c.shoe { .Trainer => 0u64, .Flip => 1, .Sandal => 2 } + 3 * (if c.regata { 1 } else { 0 })))))))
 }
 
 priv fn fit_number(f: Fit) -> u64 { match f { .Tight => 0, .Easy => 1, .Loose => 2 } }
@@ -136,10 +136,11 @@ priv fn joint_at(m: be.human.Model, s: be.human.Shape, name: str) -> be.core.Vec
 priv fn fit_scale(f: Fit) -> f32 { match f { .Tight => 0.3, .Easy => 1.0, .Loose => 1.4 } }
 
 /// How far inside a vest's armhole a place is: the side seam below the armpit, then a curve that meets the side seam at about 30 degrees and the strap's edge square, in to the strap's outer edge.
-priv fn vest_hole(p: be.core.Vec3, t: Tape) -> f32 {
-    let side = be.core.abs(t.shoulder[0].x) - 0.03
-    let strap = 0.115
-    let pit = t.neck.y - 0.12
+priv fn vest_hole(p: be.core.Vec3, t: Tape, regata: bool) -> f32 {
+    let side = be.core.abs(t.shoulder[0].x) - (if regata { 0.04 } else { 0.03 })
+    let strap = 0.11
+    // A man's regata is cut away to mid-chest; a woman's tank to just under the arm.
+    let pit = t.neck.y - (if regata { 0.19 } else { 0.12 })
     let top = t.neck.y - 0.02
     let v = be.core.saturate((p.y - pit) / (top - pit))
     let across = side - (side - strap) * (1.0 - (1.0 - v) * (1.0 - v))
@@ -147,10 +148,12 @@ priv fn vest_hole(p: be.core.Vec3, t: Tape) -> f32 {
 }
 
 /// How far clear of a vest's neckline a place is: below the scoop, or outside the strap's inner edge. Deeper in front than behind.
-priv fn vest_scoop(p: be.core.Vec3, t: Tape) -> f32 {
-    let half = 0.075
+priv fn vest_scoop(p: be.core.Vec3, t: Tape, regata: bool) -> f32 {
+    // Straps: a regata's are 6 cm wide with a round neck 7 cm below the collarbone notch (4.5 cm under the neck joint); a tank's are 2.5 cm with a deeper scoop.
+    let half = if regata { 0.058 } else { 0.095 }
     let x = be.core.abs(p.x)
-    let depth = 0.045 + 0.065 * be.core.smoothstep(-0.04, 0.05, p.z - t.neck.z)
+    let front = if regata { 0.095 } else { 0.11 }
+    let depth = 0.045 + (front - 0.045) * be.core.smoothstep(-0.04, 0.05, p.z - t.neck.z)
     let edge = t.neck.y - 0.02 - depth * std.f32.sqrt(be.core.max(0.0, 1.0 - (x / be.core.max(half, x)) * (x / be.core.max(half, x))))
     // Cloth where it is below the scoop or outside the strap's inner edge: a rounded union, so the two meet without a corner.
     let below = edge - p.y
@@ -171,7 +174,7 @@ priv fn inside(g: u64, z: Zone, p: be.core.Vec3, t: Tape, c: Cutting) -> (f32, b
         let hem_y = if coat { t.knee + 0.10 } else if top == .Crop { t.chest - 0.12 } else if top == .Dress { t.hips.y - 0.24 } else { t.hips.y - 0.11 }
         if z == .Thigh { return (p.y - hem_y, up.neg()) }
         if z == .Arm || z == .Forearm {
-            if top == .Vest || top == .Dress { return (vest_hole(p, t), be.core.Vec3.new(0.0, 0.0, 0.0)) }
+            if top == .Vest || top == .Dress { return (vest_hole(p, t, c.regata), be.core.Vec3.new(0.0, 0.0, 0.0)) }
             let side: u64 = if (p.x > 0.0) == (t.shoulder[0].x > 0.0) { 0 } else { 1 }
             let upper = t.elbow[side].sub(t.shoulder[side])
             let lower = t.wrist[side].sub(t.elbow[side])
@@ -190,8 +193,8 @@ priv fn inside(g: u64, z: Zone, p: be.core.Vec3, t: Tape, c: Cutting) -> (f32, b
         let low = p.y - hem_y
         let edge = if collar < low { (collar, slope) } else { (low, up.neg()) }
         if vest {
-            let hole = vest_hole(p, t)
-            let scoop = vest_scoop(p, t)
+            let hole = vest_hole(p, t, c.regata)
+            let scoop = vest_scoop(p, t, c.regata)
             let worst = be.core.min(hole, scoop)
             if worst < edge.0 { return (worst, if hole < scoop { be.core.Vec3.new(if p.x > 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0) } else { up }) }
         }
@@ -763,7 +766,7 @@ test "open edges run smoothly, for every cut, garment and level of body" {
         // The sharpest turn along an open edge, at each level: 0 for a straight line, 1 for a right angle, 2 for turning right back.
         let worst: Vec<f32> = [0.0, 0.0, 0.0]
         let checked: u64 = 0
-        // A vest's 4 cm straps are two or three points wide on the coarse bodies, which can only fold them over: held to a looser bound.
+        // A tank's 2.5 cm straps are one or two points wide, and a regata's on the coarse bodies are two or three, which can only fold them over: held to a looser bound. The regata at the finest level is held to the strict one.
         let straps: f32 = 0.0
         for level in 0..simpler.len() + 1 {
             let keep: Vec<u32> = if level == 0 { [] } else { simpler[level - 1].keep.clone() }
@@ -771,8 +774,8 @@ test "open edges run smoothly, for every cut, garment and level of body" {
             let skin: Vec<be.core.Vec3> = []
             if level == 0 { skin = average.vertices.clone() } else { for k in keep { skin.push(average.vertices[k.to_u64()]) } }
             let normals = vertex_normals(skin, indices)
-            for (top, bottom, coat) in [(TopCut.Vest, BottomCut.Knee, false), (TopCut.Tee, BottomCut.Short, false), (TopCut.Long, BottomCut.Long, true), (TopCut.Crop, BottomCut.Brief, false), (TopCut.Elbow, BottomCut.Knee, false)] {
-                let c = Cutting { top, bottom, top_fit: .Loose, bottom_fit: .Loose, coat, bra: true }
+            for (top, bottom, coat, regata) in [(TopCut.Vest, BottomCut.Knee, false, false), (TopCut.Vest, BottomCut.Short, false, true), (TopCut.Tee, BottomCut.Short, false, false), (TopCut.Long, BottomCut.Long, true, false), (TopCut.Crop, BottomCut.Brief, false, false), (TopCut.Elbow, BottomCut.Knee, false, false)] {
+                let c = Cutting { top, bottom, top_fit: .Loose, bottom_fit: .Loose, coat, bra: true, regata }
                 let p = cut(m, sk, average, keep, indices, c)
                 let at = p.sew(skin, normals)
                 for v in 0..p.shoes {
@@ -784,7 +787,7 @@ test "open edges run smoothly, for every cut, garment and level of body" {
                     // Points that a hem has brought together have no direction.
                     if into.length() < 0.002 || on.length() < 0.002 { continue }
                     let turn = 1.0 - into.normalize().dot(on.normalize())
-                    if level > 0 && top == .Vest { straps = be.core.max(straps, turn) } else { worst[level] = be.core.max(worst[level], turn) }
+                    if (level > 0 || !regata) && top == .Vest { straps = be.core.max(straps, turn) } else { worst[level] = be.core.max(worst[level], turn) }
                     checked += 1
                 }
             }
@@ -1110,6 +1113,36 @@ test "a vest has straps, a scooped neck and round armholes, not a straight bib" 
         for i in 0..40u64 {
             let down = 0.02 + i.to_f32() * 0.003
             assert be.core.abs(vest_at(t, c, 0.0, down, 0.10) - vest_at(t, c, 0.0, down + 0.001, 0.10)) < 0.01
+        }
+    }
+}
+
+test "a man's regata has straps 5 to 7 cm wide and a round neck 6 to 8 cm under the collarbone notch; a woman's tank has straps 2 to 3 cm and a deeper scoop" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("assets/human/body.behuman")? { return }
+        let file = std.sys.Fs.read("assets/human/body.behuman")?
+        let m = be.human.Model.load(file.clone())?
+        let sk = Skeleton.read(file)?
+        let average = m.shape([])
+        let (_, _, t) = measure(m, sk, average, [], true)
+        let man = Cutting { top: .Vest, bottom: .Long, top_fit: .Easy, bottom_fit: .Easy, coat: false, bra: false, regata: true }
+        let woman = Cutting { top: .Vest, bottom: .Long, top_fit: .Easy, bottom_fit: .Easy, coat: false, bra: true }
+        let notch = 0.045
+        for (c, narrow, wide, shallow, deep) in [(man, 0.05f32, 0.07f32, 0.06f32, 0.08f32), (woman, 0.02f32, 0.03f32, 0.08f32, 0.12f32)] {
+            // Width of the cloth across the top of the shoulder, to the millimetre.
+            let cloth: f32 = 0.0
+            let over_shoulder = false
+            for i in 0..250u64 {
+                let x = i.to_f32() * 0.001
+                if vest_at(t, c, x, 0.025, 0.0) > 0.0 { cloth += 0.001; if x > 0.06 && x < 0.1 { over_shoulder = true } }
+            }
+            assert cloth >= narrow && cloth <= wide
+            assert over_shoulder
+            // The neck, down the middle at the front: how far under the notch the cloth begins.
+            let down: f32 = 0.0
+            for i in 0..300u64 { let d = i.to_f32() * 0.001; if vest_at(t, c, 0.0, d, 0.10) > 0.0 { down = d; break } }
+            let under = down - notch
+            assert under >= shallow && under <= deep
         }
     }
 }

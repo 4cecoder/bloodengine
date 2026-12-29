@@ -9,5 +9,6 @@ Seeds 21 to 32 (the coordinator's sheet `who N`) are the fixed sheet so far. A c
 | 0 | Shorts all one length, like cycling shorts | one hem height for every fit | picture | knee + 16.5 cm | knee + 23 (tight), 14 (easy), 7 cm (loose) |
 | 0 | Trousers like tights | leg ease 1 to 2.4 cm | picture | 1.0 to 2.4 cm | 1.2 to 4.2 cm towards the ankle |
 | 1 | Vest straps folded on the coarse bodies | a 4 cm strap is two or three points wide | "open edges run smoothly": fine body under 0.5, vest straps on coarse bodies under 2.1 | 1.95 | within bound |
+| 1 | A man's vest read as a woman's strapless top (founder) | one vest cut for everyone | "a man's regata has straps 5 to 7 cm wide ...": strap width, cloth over the shoulder top, neck depth under the notch, for both cuts | one cut, men's vests barred | man: 6.5 cm straps, neck 7 cm under the notch, armhole to mid-chest; woman: 2.5 cm straps, 10 cm scoop; men may wear it again |
 
 Not yet fixed: hoops and dots stretching over the stomach, white on white hem bite (seed 21), tops flare like bells at the hem (the swing tube in `shirt.blood`, not mine to change: the test for the swing needs 4 mm of trail and the shirt's hem ease is what gives it), shoes as black hooves, collar thickness, glasses, women's swimwear and sundresses, the critic rounds themselves.
