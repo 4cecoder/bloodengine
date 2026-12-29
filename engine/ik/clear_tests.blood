@@ -1,0 +1,86 @@
+/// Hands and arms stay out of their own body: moved out by the shortest way, smoothly, and round the front.
+namespace be.ik.tests
+
+priv fn cl_model() -> be.human.Model needs { std.sys.Fs } fails { std.sys.IoError, be.human.BadModel } {
+    be.human.Model.load(std.sys.Fs.read("engine/human/fixtures/body.behuman")?)?
+}
+
+/// The arm of someone standing at rest, with its hand taken to `goal`.
+priv fn cl_reach(b: be.ik.Body, limits: be.ik.Limits, goal: be.core.Vec3, side: be.ik.Side) -> be.anim.Pose {
+    let pose = be.anim.Pose.rest(b.joint_count())
+    let fk = b.forward(pose)
+    b.solve(limits, mut pose, mut fk, b.arm(side), be.ik.Goal { at: goal, pole: .Some(be.core.Vec3.new(0.0, -0.3, -1.0)), turn: .None })
+    pose
+}
+
+test "clear: a hand taken into the belly or the thigh is brought out, and one already clear is left exactly as it was" {
+    provide { std.sys.Host } {
+        let m = cl_model()?
+        let limits = be.ik.Limits.human()
+        for seed in [3i64, 8, 13] {
+            let shape = m.shape(m.random_identity(mut be.core.Random.seeded(seed), 0.8))
+            let b = be.ik.Body.new(m, shape)?
+            let clear = be.ik.Clear.measure(m, b, shape, 0.01)
+            let rest = b.forward(be.anim.Pose.rest(b.joint_count()))
+            let belly = rest.at[b.spine_1].add(be.core.Vec3.new(0.02, 0.0, 0.03))
+            let thigh = rest.at[b.left_leg.root].add(rest.at[b.left_leg.mid].sub(rest.at[b.left_leg.root]).scale(0.4))
+            for goal in [belly, thigh] {
+                let pose = cl_reach(b, limits, goal, be.ik.Side.Right)
+                let before = b.forward(pose)
+                clear.reset()
+                clear.apply(b, limits, mut pose, 1.0 / 30.0, 0)
+                let after = b.forward(pose)
+                assert clear.inside(b, after, 1) < 0.002
+                // It was in the body, and it moved out (the hand's goal was inside).
+                assert after.at[b.right_arm.end].sub(before.at[b.right_arm.end]).length() > 0.01
+                // The elbow never bends past what it can.
+                let u = after.at[b.right_arm.mid].sub(after.at[b.right_arm.root])
+                let f = after.at[b.right_arm.end].sub(after.at[b.right_arm.mid])
+                assert be.core.degrees(be.core.acos(be.core.clamp(u.dot(f) / (u.length() * f.length()), -1.0, 1.0))) < 146.0
+            }
+            // Hanging at the sides, clear of everything: nothing changes.
+            let hang = be.anim.Pose.rest(b.joint_count())
+            let same = be.ik.copy(hang)
+            clear.reset()
+            clear.apply(b, limits, mut hang, 1.0 / 30.0, 0)
+            for j in 0..b.joint_count() { assert hang.turns[j].same_turn(same.turns[j], 0.0001) }
+        }
+    }
+}
+
+test "clear: a hand that crosses the body from one side to the other goes round the front, never through, and never faster than 4 m/s" {
+    provide { std.sys.Host } {
+        let m = cl_model()?
+        let limits = be.ik.Limits.human()
+        let shape = m.shape(m.random_identity(mut be.core.Random.seeded(5), 0.8))
+        let b = be.ik.Body.new(m, shape)?
+        let clear = be.ik.Clear.measure(m, b, shape, 0.01)
+        let rest = b.forward(be.anim.Pose.rest(b.joint_count()))
+        let side = be.ik.Side.Right
+        let y = rest.at[b.spine_1].y
+        let from_ = be.core.Vec3.new(0.25, y, 0.02)
+        let to = be.core.Vec3.new(-0.25, y, 0.02)
+        let last = be.core.Vec3.ZERO
+        let worst: f32 = 0.0
+        let nearest_front: f32 = -9.0
+        let crossing: f32 = 9.0
+        let steps = 45u64
+        for i in 0..steps + 1 {
+            let t = i.to_f32() / steps.to_f32()
+            // The clip's hand goes straight through: 0.5 m in 1.5 s.
+            let goal = from_.add(to.sub(from_).scale(t))
+            let pose = cl_reach(b, limits, goal, side)
+            clear.apply(b, limits, mut pose, 1.0 / 30.0, 0)
+            let fk = b.forward(pose)
+            assert clear.inside(b, fk, 1) < 0.003
+            let hand = fk.at[b.right_arm.end]
+            if i > 0 { worst = be.core.max(worst, hand.sub(last).length() * 30.0) }
+            last = hand
+            // In the middle of the crossing the hand is in front of the body, past the trunk's own front.
+            // Where it crosses the middle, it is in front of the body, past the trunk's own front.
+            if be.core.abs(hand.x) < crossing { crossing = be.core.abs(hand.x); nearest_front = hand.z - rest.at[b.spine_1].z }
+        }
+        assert worst < 4.0
+        assert nearest_front > 0.1
+    }
+}
