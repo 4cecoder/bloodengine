@@ -6,7 +6,7 @@
 namespace be.crowd
 
 /// How many bodies, and how many wardrobe entries to draw colours and prints from.
-pub const THRONG_BODIES: u64 = 16
+pub const THRONG_BODIES: u64 = 28
 pub const THRONG_WARDROBE: u64 = 192
 /// The simpler body's levels in the file.
 priv const NEAR_LEVEL: u64 = 0
@@ -86,14 +86,16 @@ priv fn Baker.pattern(mut b: Baker, level: u64, cutting: Cutting) -> Pattern {
     let key = cutting.key()
     for i in 0..b.patterns.len() { if b.patterns[i].0 == level && b.patterns[i].1 == key { return b.patterns[i].2.clone() } }
     let keep = b.levels[level].keep.clone()
-    let p = cut(b.m, b.sk, b.average, keep, b.indices[level], cutting)
+    let p = cut_crisp(b.m, b.sk, b.average, keep, b.indices[level], cutting)
     b.patterns.push((level, key, p.clone()))
     p
 }
 
 /// What part a skin vertex is: hair on the crown (and at the back, for long hair), a shoe on a foot that wears a closed one, skin otherwise.
-priv fn skin_part(b: Baker, level: u64, v: u64, at: be.core.Vec3, shape: be.human.Shape, cutting: Cutting, haircut: be.human.Cut) -> u32 {
+priv fn skin_part(b: Baker, level: u64, v: u64, at: be.core.Vec3, shape: be.human.Shape, cutting: Cutting, haircut: be.human.Cut, beard: bool) -> u32 {
     let eye = shape.joints[b.m.joint("left_eye") ?? 0]
+    // A trimmed beard: the jaw and chin, and the cheeks below the eyes' line, painted in the hair's colour.
+    if beard && b.covers[level].head[v] && at.y < eye.y - 0.062 && at.y > eye.y - 0.19 && at.z > eye.z - 0.085 && !(at.y > eye.y - 0.095 && be.core.abs(at.x) < 0.03 && at.z > eye.z + 0.05) { return be.render.PART_HAIR }
     if b.covers[level].head[v] && haircut != .Bald {
         let short = haircut == .Buzz || haircut == .Fade
         if short {
@@ -132,7 +134,7 @@ priv fn Baker.dress(mut b: Baker, level: u64, shape: be.human.Shape, look: Stree
             if map[k] == none {
                 map[k] = out.bits.len().to_u32()
                 let (j, w) = strongest(inf.0, inf.1, k)
-                let part = if pass == 1 { be.render.PART_WHITE } else { skin_part(b, level, k, skin[k], shape, look.cutting, look.cut) }
+                let part = if pass == 1 { be.render.PART_WHITE } else { skin_part(b, level, k, skin[k], shape, look.cutting, look.cut, look.beard) }
                 out.bits.push(Bit { at: skin[k], part, normal: normals[k], joints: j, weights: w })
             }
             out.indices.push(map[k])
@@ -143,21 +145,110 @@ priv fn Baker.dress(mut b: Baker, level: u64, shape: be.human.Shape, look: Stree
     let sewn = pattern.sew(skin, normals)
     pattern.hang(mut sewn, look.seed)
     let cloth_normals = vertex_normals(sewn, pattern.indices)
-    let cmap: Vec<u32> = Vec.filled(pattern.from.len(), none)
-    for (g, part) in [(SHIRT, be.render.PART_TOP), (TROUSERS, be.render.PART_BOTTOM), (OUTER, be.render.PART_COAT)] {
+    let swim = look.cutting.top == .Bare || look.cutting.bottom == .Brief
+    for (g, part) in [(UNDER, be.render.PART_UNDER), (TROUSERS, be.render.PART_BOTTOM), (SHIRT, be.render.PART_TOP), (OUTER, be.render.PART_COAT)] {
         if g == OUTER && !look.cutting.coat { continue }
-        let (first, count) = pattern.parts[g]
-        for i in 0..count.to_u64() {
-            let v = pattern.indices[first.to_u64() + i].to_u64()
-            if cmap[v] == none {
-                cmap[v] = out.bits.len().to_u32()
-                let (j, w) = strongest(inf.0, inf.1, pattern.from[v].to_u64())
-                out.bits.push(Bit { at: sewn[v], part, normal: cloth_normals[v], joints: j, weights: w })
+        if g == UNDER && !swim { continue }
+        if g == SHIRT && look.cutting.top == .Bare { continue }
+        if g == TROUSERS && look.cutting.bottom == .Brief { continue }
+        // Cut along the hem, neckline and cuffs where they are straight, standing a little off the body like a turned edge.
+        let inside = pattern.insides(b.m, b.sk, shape, l.keep, look.cutting, g, sewn)
+        let t = pattern.trim(g, inside, sewn, cloth_normals, if g == UNDER { 0.0005 } else { 0.0025 })
+        let base = out.bits.len().to_u32()
+        for i in 0..t.at.len() {
+            let (j, w) = strongest(inf.0, inf.1, t.from[i].to_u64())
+            out.bits.push(Bit { at: t.at[i], part, normal: t.normals[i], joints: j, weights: w })
+        }
+        for i in t.indices { out.indices.push(base + i) }
+    }
+    if level == NEAR_LEVEL { b.headwear(mut out, shape, look, inf) }
+    out
+}
+
+priv const HAIR_CARDS: bool = false
+
+/// Hair with some volume, a cap or a hat, and sunglasses: bound to the head.
+priv fn Baker.headwear(mut b: Baker, mut out: Making, shape: be.human.Shape, look: Street, inf: (Vec<u32>, Vec<f32>)) {
+    let head = b.sk.skin_of(b.m.joint("head") ?? 0) ?? 0
+    let bound = [head, 0, 0, 0]
+    let w1: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    let eye = shape.joints[b.m.joint("left_eye") ?? 0]
+    let skull = shape.joints[b.m.joint("head") ?? 0]
+    // Hair with volume (cards from the groom) is not switched on: its flat strips look like fins from the side.
+    if HAIR_CARDS && look.cut != .Bald {
+        let g = be.human.groom_coloured(b.m, shape, look.person, look.cut, 2, look.seed, 0x808080)
+        let base = out.bits.len().to_u32()
+        for i in 0..g.points.len() { out.bits.push(Bit { at: g.points[i], part: be.render.PART_HAIR, normal: g.normals[i], joints: bound, weights: w1 }) }
+        for i in g.indices { out.indices.push(base + i) }
+    }
+    // The skull as the hair sees it.
+    let centre = be.core.Vec3.new(skull.x, eye.y - 0.006, eye.z - 0.076)
+    let height: f32 = 0.09
+    let wide: f32 = 0.077
+    for v in 0..shape.vertices.len() {
+        let q = shape.vertices[v]
+        if q.y > eye.y + 0.006 && q.y < eye.y + 0.2 && be.core.abs(q.z - centre.z) < 0.13 { wide = be.core.max(wide, be.core.abs(q.x - centre.x)); height = be.core.max(height, q.y - centre.y) }
+    }
+    if look.cap || look.hat {
+        let part = be.render.PART_COAT
+        let rings: u64 = 5
+        let sides: u64 = 14
+        let theta_end: f32 = 1.05
+        let lift: f32 = if look.hat { 0.020 } else { 0.012 }
+        let first = out.bits.len().to_u32()
+        for j in 0..=rings {
+            let th = theta_end * j.to_f32() / rings.to_f32()
+            for i in 0..sides {
+                let a = be.core.TAU * i.to_f32() / sides.to_f32()
+                let dir = be.core.Vec3.new(be.core.sin(th) * be.core.cos(a) * (wide + lift), be.core.cos(th) * (height + lift), be.core.sin(th) * be.core.sin(a) * (0.115 + lift))
+                let n = be.core.Vec3.new(dir.x / ((wide + lift) * (wide + lift)), dir.y / ((height + lift) * (height + lift)), dir.z / ((0.115 + lift) * (0.115 + lift))).normalize()
+                out.bits.push(Bit { at: centre.add(dir), part, normal: n, joints: bound, weights: w1 })
             }
-            out.indices.push(cmap[v])
+        }
+        let row = sides.to_u32()
+        for j in 0..rings {
+            for i in 0..sides {
+                let a0 = first + (j * sides + i).to_u32()
+                let a1 = first + (j * sides + (i + 1) % sides).to_u32()
+                for q in [a0, a0 + row, a1, a1, a0 + row, a1 + row] { out.indices.push(q) }
+            }
+        }
+        // The brim: a flat peak at the front for a cap, all round for a hat.
+        let edge = first + (rings * sides).to_u32()
+        let reach: f32 = if look.hat { 0.105 } else { 0.075 }
+        let outer = out.bits.len().to_u32()
+        for i in 0..sides {
+            let a = be.core.TAU * i.to_f32() / sides.to_f32()
+            let at = out.bits[edge.to_u64() + i].at
+            let front = be.core.sin(a)
+            let far = if look.hat { reach } else { reach * be.core.saturate((front - 0.2) / 0.8) }
+            let push = be.core.Vec3.new(be.core.cos(a) * far * 0.9, -0.008 * far / reach, be.core.sin(a) * far)
+            out.bits.push(Bit { at: at.add(push), part, normal: be.core.Vec3.new(0.0, 1.0, 0.0), joints: bound, weights: w1 })
+        }
+        for i in 0..sides {
+            let a0 = edge + i.to_u32()
+            let a1 = edge + ((i + 1) % sides).to_u32()
+            let b0 = outer + i.to_u32()
+            let b1 = outer + ((i + 1) % sides).to_u32()
+            for q in [a0, b0, a1, a1, b0, b1, a0, a1, b0, a1, b1, b0] { out.indices.push(q) }
         }
     }
-    out
+    if look.shades {
+        let dark = be.render.PART_DARK
+        let first = out.bits.len().to_u32()
+        let steps: u64 = 8
+        for i in 0..=steps {
+            let x = -0.068 + 0.136 * i.to_f32() / steps.to_f32()
+            let z = eye.z + 0.043 - 4.2 * x * x
+            for y in [eye.y + 0.016, eye.y - 0.014] {
+                out.bits.push(Bit { at: be.core.Vec3.new(skull.x + x, y, z), part: dark, normal: be.core.Vec3.new(x * 4.0, 0.0, 1.0).normalize(), joints: bound, weights: w1 })
+            }
+        }
+        for i in 0..steps {
+            let a = first + (i * 2).to_u32()
+            for q in [a, a + 1, a + 2, a + 2, a + 1, a + 3, a, a + 2, a + 1, a + 2, a + 3, a + 1] { out.indices.push(q) }
+        }
+    }
 }
 
 /// A person to be drawn and posed: no card needed.
@@ -364,29 +455,10 @@ pub fn bucket_of(age: u32, feminine: bool) -> u32 {
     a * 2 + (if feminine { 1 } else { 0 })
 }
 
-/// Seeds of `THRONG_BODIES` people who stand for the street: two for each age and sex, in different clothes where there are any, none
-/// in a skirt (which the throng has no cloth for), and each fully dressed.
+/// Seeds of the bodies baked (see `kinds`), each dressed in its outfit and cut of hair.
 pub fn pick_bodies(m: be.human.Model) -> Vec<i64> {
-    let found: Vec<Vec<i64>> = []
-    let keys: Vec<Vec<u64>> = []
-    for _ in 0..8u64 { found.push([]); keys.push([]) }
-    let seed: i64 = 3000
-    while seed < 7000 {
-        let look = street(m, seed)
-        seed += 1
-        if look.skirt || look.cutting.bottom == .Brief { continue }
-        // Adults are fit to begin with: the baked bodies are lean or average, never heavy.
-        if look.person.age >= 18 && (look.person.weight > 0.2 || look.person.weight < -0.7) { continue }
-        let k = bucket_of(look.person.age, look.person.feminine).to_u64()
-        if found[k].len() >= 2 { continue }
-        let key = look.cutting.key()
-        // The second of a kind wears something other than the first, if it can be found in a while.
-        if found[k].len() == 1 && keys[k][0] == key && seed < 3000 + 600 { continue }
-        found[k].push(seed - 1)
-        keys[k].push(key)
-    }
     let out: Vec<i64> = []
-    for k in 0..8u64 { for s in found[k] { out.push(s) } }
+    for k in kinds() { out.push(k.seed()) }
     out
 }
 
@@ -446,9 +518,11 @@ pub fn chair_pose(kit: be.life.Kit, limits: be.ik.Limits, body: be.ik.Body, shap
         let hip = fk.at[limb.root]
         let ground = rest.at[limb.end].y
         let dy = hip.y - ground
-        let length = limb.upper + limb.lower
-        let reach = std.f32.sqrt(std.f32.max(length * length - dy * dy, 0.01)) * 0.95
-        let out: f32 = if hip.x > 0.0 { 0.07 } else { -0.07 }
+        // The thigh rises a little from the hip to the knee, and the shin comes down to the sand: the knee bends about 110 degrees, the foot flat.
+        let knee_y = hip.y + limb.upper * 0.2
+        let drop = std.f32.min(knee_y - ground, limb.lower * 0.98)
+        let reach = limb.upper * 0.98 + std.f32.sqrt(std.f32.max(limb.lower * limb.lower - drop * drop, 0.0001))
+        let out: f32 = if hip.x > 0.0 { 0.05 } else { -0.05 }
         body.solve(limits, mut pose, mut fk, limb, be.ik.Goal { at: be.core.Vec3 { x: hip.x + out, y: ground, z: hip.z + reach }, pole: .Some(be.core.Vec3 { x: out * 3.0, y: 1.0, z: 0.0 }) })
     }
     for side in [be.ik.Side.Left, be.ik.Side.Right] {

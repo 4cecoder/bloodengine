@@ -79,6 +79,8 @@ pub struct Agent {
     pub waist: f32 = 1.0
     pub hip: f32 = 1.0
     pub depth: f32 = 1.0
+    /// How much they sweat, 0 to 1.
+    pub sweat: f32 = 0.0
     pub look: Wardrobe = Wardrobe { bucket: 0, tone: 0.5, skin: 0xc8a080, hair: 0x211916, top: 0xf0eee6, bottom: 0x3a5476, shoes: 0x1f2a44, edge: 0xf4efe2, design: 0 }
     /// Where and how they were a frame ago, for motion.
     pub was_at: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: -1000.0, z: 0.0 }
@@ -210,6 +212,9 @@ pub struct Mob {
     priv wardrobe: Vec<Wardrobe>
     priv variants: Vec<Vec<u32>>
     priv legs: Vec<f32>
+    /// For each baked body, where its outfit is worn (`PLACE_STREET` and the others) and which outfit it is.
+    priv places: Vec<u32>
+    priv outfits: Vec<u64>
     priv tick: u64
     /// How readily people stand on grass, against pavement and sand.
     pub open_share: f32 = 0.03
@@ -226,18 +231,45 @@ pub struct Mob {
 }
 
 /// `wardrobe` is who there can be, `variants` for each of its buckets the bodies that fit, and `legs` how long each body's legs are.
-pub fn Mob.new(seed: i64, wardrobe: [Wardrobe], variants: [Vec<u32>], legs: [f32]) -> Mob {
-    Mob { agents: [], decided: 0, live: 0, grid: Grid.build([]), ids: [], dice: be.core.Random.seeded(seed), wardrobe: wardrobe.to_vec(), variants: variants.to_vec(), legs: legs.to_vec(), tick: 0, seen: [0; 4], memo_keys: Vec.filled(MEMO, -1), memo_kinds: Vec.filled(MEMO, 0), looked: 0, held: 0.0, ahead_hold: false }
+pub fn Mob.new(seed: i64, wardrobe: [Wardrobe], variants: [Vec<u32>], legs: [f32], places: [u32], outfits: [u64]) -> Mob {
+    Mob { agents: [], decided: 0, live: 0, grid: Grid.build([]), ids: [], dice: be.core.Random.seeded(seed), wardrobe: wardrobe.to_vec(), variants: variants.to_vec(), legs: legs.to_vec(), places: places.to_vec(), outfits: outfits.to_vec(), tick: 0, seen: [0; 4], memo_keys: Vec.filled(MEMO, -1), memo_kinds: Vec.filled(MEMO, 0), looked: 0, held: 0.0, ahead_hold: false }
 }
 
 pub fn Mob.wardrobe_of(m: Mob, i: u64) -> Wardrobe { m.wardrobe[i % m.wardrobe.len()] }
+
+/// The baked body for someone of this wardrobe entry where `mask` says (`PLACE_*`), `r` choosing among those that do: any, if none does.
+priv fn Mob.choose(m: Mob, bucket: u32, mask: u32, r: u64) -> u32 {
+    let all = m.variants[bucket.to_u64()].clone()
+    let fit: Vec<u32> = []
+    for k in all { if m.places[k.to_u64()] & mask != 0 { fit.push(k) } }
+    if fit.is_empty() { fit = all }
+    fit[r % fit.len()]
+}
+
+/// Which wardrobe bucket (an age and sex) a baked body belongs to.
+pub fn Mob.bucket_of(m: Mob, kind: u64) -> u32 {
+    for b in 0..m.variants.len() { for k in m.variants[b] { if k.to_u64() == kind { return b.to_u32() } } }
+    0
+}
+
+/// The colours of a body's outfit, as `who` has them: the wardrobe entry with the clothes' colours put right.
+pub fn Mob.dressed(m: Mob, w: Wardrobe, kind: u32, who: u64) -> Wardrobe {
+    let c = palette_of(m.outfits[kind.to_u64()], who)
+    let out = w
+    out.top = c.top
+    out.bottom = c.bottom
+    out.shoes = c.shoes
+    out.edge = c.edge
+    out.design = c.design
+    out
+}
 
 /// Sets somebody down at a seat: `at` is the ground under the hips, `heading` the way they face, `seat` 1 for a low chair or 2 for a cloth,
 /// and `who` which of the wardrobe they are. They stay as they are until they are far off.
 pub fn Mob.seat(mut m: Mob, at: be.core.Vec3, heading: f32, seat: u32, who: u64) -> u64 {
     let w = m.wardrobe[who % m.wardrobe.len()]
-    let options = m.variants[w.bucket.to_u64()].clone()
-    let a = Agent { on: true, at, heading, variant: options[who / 7 % options.len()], look: w, fixed: true, seat, doing: if seat == 2 { .Lie } else { .Sit } }
+    let variant = m.choose(w.bucket, PLACE_BEACH, who / 7)
+    let a = Agent { on: true, at, heading, variant, look: m.dressed(w, variant, who), fixed: true, seat, doing: if seat == 2 { .Lie } else { .Sit } }
     a.wish = heading
     a.speed = 0.0
     a.phase = (who % 97).to_f32() / 97.0
@@ -245,6 +277,7 @@ pub fn Mob.seat(mut m: Mob, at: be.core.Vec3, heading: f32, seat: u32, who: u64)
     a.was_heading = heading
     a.was_phase = a.phase
     a = m.build(a)
+    a.sweat = 0.15 + 0.4 * m.dice.next_float()
     let i = m.free_slot()
     m.agents[i] = a
     m.live += 1
@@ -324,22 +357,22 @@ priv fn Mob.build(mut m: Mob, agent: Agent) -> Agent {
     let d2 = m.dice.next_float()
     let d3 = m.dice.next_float()
     let d4 = m.dice.next_float()
-    a.scale = if adult { (if feminine { 0.94 } else { 0.95 }) + 0.12 * (0.5 * m.dice.next_float() + 0.5 * m.dice.next_float()) } else { 0.97 + 0.06 * d1 }
+    a.scale = if adult { 0.97 + 0.06 * (0.5 * m.dice.next_float() + 0.5 * m.dice.next_float()) } else { 0.97 + 0.06 * d1 }
     if adult {
+        // The bodies baked are already a man's or a woman's, lean: this only draws how toned, how solid or how heavy.
         if r < 0.78 {
-            // Lean, toned, athletic or muscular: broad shoulders over a narrow waist, in the degree each has.
-            a.shoulder = if feminine { mob_span(0.95, 1.04, d1) } else { mob_span(1.0, 1.14, d1) }
-            a.waist = if feminine { mob_span(0.84, 0.95, d2) } else { mob_span(0.86, 0.97, d2) }
-            a.hip = if feminine { mob_span(1.0, 1.1, d3) } else { mob_span(0.94, 1.02, d3) }
-            a.depth = mob_span(0.92, 1.02, d4)
+            a.shoulder = if feminine { mob_span(0.98, 1.03, d1) } else { mob_span(1.0, 1.07, d1) }
+            a.waist = mob_span(0.95, 1.0, d2)
+            a.hip = if feminine { mob_span(1.0, 1.04, d3) } else { mob_span(0.97, 1.01, d3) }
+            a.depth = mob_span(0.96, 1.02, d4)
         } else if r < 0.96 {
-            a.shoulder = if feminine { mob_span(0.97, 1.05, d1) } else { mob_span(0.98, 1.06, d1) }
-            a.waist = if feminine { mob_span(0.97, 1.08, d2) } else { mob_span(1.0, 1.12, d2) }
-            a.hip = if feminine { mob_span(1.04, 1.14, d3) } else { mob_span(0.98, 1.06, d3) }
-            a.depth = mob_span(1.0, 1.1, d4)
+            a.shoulder = mob_span(0.99, 1.04, d1)
+            a.waist = if feminine { mob_span(1.05, 1.12, d2) } else { mob_span(1.06, 1.14, d2) }
+            a.hip = mob_span(1.02, 1.08, d3)
+            a.depth = mob_span(1.04, 1.10, d4)
         } else {
-            a.shoulder = mob_span(1.0, 1.08, d1)
-            a.waist = mob_span(1.18, 1.32, d2)
+            a.shoulder = mob_span(1.0, 1.06, d1)
+            a.waist = mob_span(1.22, 1.34, d2)
             a.hip = mob_span(1.08, 1.16, d3)
             a.depth = mob_span(1.12, 1.22, d4)
         }
@@ -353,14 +386,15 @@ priv fn Mob.build(mut m: Mob, agent: Agent) -> Agent {
 
 priv fn Mob.person(mut m: Mob, at: be.core.Vec3, ground_kind: u32, height: f32) -> Agent {
     let w = m.wardrobe[(m.dice.next() % m.wardrobe.len().to_u32()).to_u64()]
-    let options = m.variants[w.bucket.to_u64()].clone()
-    let variant = options[(m.dice.next() % options.len().to_u32()).to_u64()]
-    let a = Agent { on: true, at: be.core.Vec3.new(at.x, height, at.z), heading: m.dice.next_float() * be.core.TAU, variant, look: w }
+    let mask: u32 = if ground_kind == GROUND_SAND { PLACE_BEACH | PLACE_RUN } else { PLACE_STREET | PLACE_RUN }
+    let variant = m.choose(w.bucket, mask, m.dice.next().to_u64())
+    let a = Agent { on: true, at: be.core.Vec3.new(at.x, height, at.z), heading: m.dice.next_float() * be.core.TAU, variant, look: m.dressed(w, variant, m.dice.next().to_u64()) }
     a.wish = a.heading
     a = m.build(a)
+    a.sweat = be.core.clamp(0.2 + 0.5 * m.dice.next_float(), 0.0, 1.0)
     a.pace = 0.85 + 0.45 * m.dice.next_float()
     a.phase = m.dice.next_float()
-    if m.dice.next_float() < 0.06 { a.pace = 2.7 }
+    if m.dice.next_float() < 0.06 { a.pace = 2.7; a.sweat = 0.9 }
     a.speed = a.pace
     let roll = m.dice.next_float()
     if ground_kind == GROUND_SAND {
