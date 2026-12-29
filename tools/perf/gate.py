@@ -7,13 +7,16 @@
 Counts (draws, triangles, memory, bytes sent) are the same on every run, so they are held to `slack` over the last accepted ones.
 `work` is millions of instructions a frame: unlike time, it does not change with how fast or hot the processor runs. Times (the processor's
 and the card's) are only judged against the accepted build, run in turns with this one.
+Even so the count moves with the state of the machine: one binary took 43 and, some hours later and short of memory, 52. So the last build
+that passed is kept, with what it took; when `work` is over, it is run again, and the limits move by as much as its own numbers did.
 `goals` are where the numbers have to get to (60 pictures a second); missing one is said, and is not a failure until it is met once.
 """
-import json, pathlib, re, subprocess, sys
+import json, pathlib, re, shutil, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 FILE = HERE / "budgets.json"
+KEPT = pathlib.Path.home() / ".cache" / "bloodengine"
 COUNTS = ["draws", "triangles", "held_mb", "sent_kb"]
 WORK = ["work", "work_slow", "work_worst"]
 TIMES = ["cpu_ms", "card_ms"]
@@ -75,6 +78,22 @@ def judge(now, limits, before=None):
     return bad
 
 
+def drift(then, again):
+    """How much more work the same build takes now than when it was kept: by scene and count, never under 1 nor over 1.4."""
+    return {n: {k: min(max(again[n][k] / then[n][k], 1.0), 1.4) for k in WORK} for n in again if n in then}
+
+
+def moved(limits, by):
+    scenes = {n: {k: v * by.get(n, {}).get(k, 1.0) for k, v in one.items() if not isinstance(v, str)} for n, one in limits["scenes"].items()}
+    return {**limits, "scenes": scenes}
+
+
+def keep(binary, now):
+    KEPT.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(binary, KEPT / "accepted")
+    (KEPT / "accepted.json").write_text(json.dumps(now))
+
+
 def table(now):
     keys = WORK + ["card_ms", "cpu_ms", "cpu_slow_ms", "cpu_worst_ms", "first_ms", "crowd_job", "crowd_job_ms", "worst_stage", "worst_frame"] + COUNTS + [k + "_ms" for k in ("simulation", "follow", "rooms", "crowd", "encoding")]
     rows = [["", *now]] + [[k, *(str(now[n].get(k, "")) for n in now)] for k in keys]
@@ -94,6 +113,11 @@ def test():
     assert judge({}, limits) == ["street: not measured"]
     assert read("3: MEASURE beach frames=60 size=1x2 cpu_ms=4.5 worst_stage=crowd\nother") == {"beach": {"frames": 60.0, "size": "1x2", "cpu_ms": 4.5, "worst_stage": "crowd"}}
     assert best([{"a": {"cpu_ms": 3, "draws": 5}}, {"a": {"cpu_ms": 2, "draws": 6}}]) == {"a": {"cpu_ms": 2, "draws": 6}}
+    # The same build takes a fifth more than it did: a build as good as it passes, and one a tenth worse does not.
+    by = drift({"street": one}, {"street": {**one, "work": 60}})
+    assert by["street"] == {"work": 1.2, "work_slow": 1.0, "work_worst": 1.0}
+    assert judge({"street": {**one, "work": 61}}, moved(limits, by)) == [] and len(judge({"street": {**one, "work": 67}}, moved(limits, by))) == 1
+    assert drift({"street": one}, {"street": {**one, "work": 40}})["street"]["work"] == 1.0
     print("ok: the gate's own rules")
 
 
@@ -126,8 +150,15 @@ def main(args):
             if got[k] > goal:
                 print(f"goal not met yet: {name} {k} {got[k]:.1f}, goal {goal}")
     bad = judge(now, limits, before)
+    slower = {}
+    if any(f": {k} " in b for b in bad for k in WORK) and (KEPT / "accepted.json").exists():
+        slower = drift(json.loads((KEPT / "accepted.json").read_text()), run(KEPT / "accepted"))
+        print("the machine, by the last build that passed:", ", ".join(f"{n} x{v['work']:.2f}" for n, v in slower.items()))
+        bad = judge(now, moved(limits, slower), before)
     if bad:
         sys.exit("PERFORMANCE GATE FAILED\n  " + "\n  ".join(bad))
+    if not slower and not before:
+        keep(args[0], now)
     print("performance gate passed")
 
 

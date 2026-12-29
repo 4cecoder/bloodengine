@@ -38,16 +38,16 @@ fn building_lamps(all: [be.place.Storey], built: [be.place.Building]) -> Vec<be.
 }
 
 /// The `be.render.LAMPS` nearest to `eye`, each fading out before it is dropped for a nearer one, so that none goes out at a step.
-fn lamps_near(all: [be.render.Lamp], eye: be.core.Vec3) -> Vec<be.render.Lamp> {
+fn lamps_near(all: [be.render.Lamp], eye: be.core.Vec3, reach: f32 = 24.0) -> Vec<be.render.Lamp> {
     let near: Vec<(f32, u64)> = []
     for i in 0..all.len() {
         let d = all[i].at.sub(eye)
         // One on another floor counts as far off.
         let far = std.f32.sqrt(d.x * d.x + d.z * d.z + 6.0 * d.y * d.y)
-        if far < 24.0 { near.push((far, i)) }
+        if far < reach { near.push((far, i)) }
     }
     near.sort_by_key({ p => (p.0 * 1000.0).to_i64() })
-    let edge: f32 = if near.len() > be.render.LAMPS { near[be.render.LAMPS].0 } else { 24.0 }
+    let edge: f32 = if near.len() > be.render.LAMPS { near[be.render.LAMPS].0 } else { reach }
     let out: Vec<be.render.Lamp> = []
     for (far, i) in near {
         if out.len() == be.render.LAMPS { break }
@@ -56,4 +56,88 @@ fn lamps_near(all: [be.render.Lamp], eye: be.core.Vec3) -> Vec<be.render.Lamp> {
         out.push(l)
     }
     out
+}
+
+/// How far off a street's lamps are looked for, and how far each one's light goes before it's lost in the night.
+const STREET_REACH: f32 = 110.0
+const STREET_SPILL: f32 = 26.0
+
+/// A town lights the streets that people use: posts stand by the kerb this far apart, within `POSTED` of the place, wherever the power
+/// poles, which carry lamps of their own, leave a gap.
+const POST_GAP: f32 = 27.0
+const POSTED: f32 = 260.0
+
+/// Where posts stand and which way their arms reach, over the road.
+fn Landscape.lamp_posts(l: Landscape) -> Vec<(be.core.Vec3, f32)> {
+    let out: Vec<(be.core.Vec3, f32)> = []
+    let poles: Vec<be.core.Vec3> = []
+    for p in l.alleys.points { if p.use_ == .Lamp && p.at.x.abs() < POSTED + 40.0 && p.at.z.abs() < POSTED + 40.0 { poles.push(p.at) } }
+    let n = (2.0 * POSTED / 9.0).to_u64()
+    for i in 0..n * n {
+        let (x, z) = (((i % n).to_f32() + 0.5) * 9.0 - POSTED, ((i / n).to_f32() + 0.5) * 9.0 - POSTED)
+        let w = l.world(x, z)
+        // From a place beside the road, straight to its kerb.
+        if l.inside(x, z) || l.paving.contact(w.x, w.z) == .Some(0) { continue }
+        let best: f32 = 9.0
+        let way = (0.0f32, 0.0f32)
+        for k in 0..16u64 {
+            let a = be.core.TAU * k.to_f32() / 16.0
+            let (c, s) = (be.core.cos(a), be.core.sin(a))
+            for r in 1..18u64 {
+                let d = 0.5 * r.to_f32()
+                if d >= best { break }
+                if l.paving.contact(w.x + c * d, w.z + s * d) == .Some(0) { best = d; way = (c, s); break }
+            }
+        }
+        if best >= 9.0 { continue }
+        // The foot 60 cm behind the kerb, on the walk or its verge.
+        let foot = l.local(be.core.Vec3.new(w.x + way.0 * (best - 0.6), 0.0, w.z + way.1 * (best - 0.6)))
+        let ahead = l.local(be.core.Vec3.new(w.x + way.0 * best, 0.0, w.z + way.1 * best))
+        let at = be.core.Vec3.new(foot.x, l.footing(foot.x, foot.z, 0.0), foot.z)
+        let q = l.world(at.x, at.z)
+        if l.inside(at.x, at.z) || l.paving.contact(q.x, q.z) == .Some(0) { continue }
+        let near = false
+        for p in out { if (p.0.x - at.x) * (p.0.x - at.x) + (p.0.z - at.z) * (p.0.z - at.z) < POST_GAP * POST_GAP { near = true; break } }
+        for p in poles { if (p.x - at.x) * (p.x - at.x) + (p.z - at.z) * (p.z - at.z) < POST_GAP * POST_GAP { near = true; break } }
+        if !near { out.push((at, be.core.atan2(ahead.z - foot.z, ahead.x - foot.x))) }
+    }
+    out
+}
+
+/// The posts themselves.
+fn posts(all: [(be.core.Vec3, f32)]) -> Vec<be.place.Block> {
+    let one: Vec<be.place.Block> = []
+    be.place.street_lamp(mut one)
+    let out: Vec<be.place.Block> = []
+    for (at, turn) in all { for b in one { out.push(b.moved(at.x, at.y, at.z, turn)) } }
+    out
+}
+
+/// The lamps along the streets, on posts and power poles, which light the road and whoever passes under them.
+fn Landscape.street_lamps(l: Landscape) -> Vec<be.render.Lamp> {
+    let out: Vec<be.render.Lamp> = []
+    let spill = be.core.Vec3.new(STREET_SPILL, 12.0, STREET_SPILL)
+    for p in l.alleys.points {
+        if p.use_ != .Lamp { continue }
+        out.push(be.render.Lamp { at: p.at, low: p.at.sub(spill), high: p.at.add(spill), strength: 18.0, down: true })
+    }
+    for (foot, turn) in l.posts {
+        let at = foot.add(be.core.Vec3.new(0.95 * be.core.cos(turn), 4.93, 0.95 * be.core.sin(turn)))
+        out.push(be.render.Lamp { at, low: at.sub(spill), high: at.add(spill), strength: 9.0, down: true })
+    }
+    out
+}
+
+test "at night the street before the hotel has lamps by the kerb, high enough to walk under and none in the road" {
+    provide { std.sys.Host } {
+        let t = Town.read(Files { place: std.sys.Fs.read_text("assets/world/windsor.txt")?, grounds: std.sys.Fs.read_text("assets/world/windsor_graded.txt")?, front: "", materials: "" }, "")?
+        t.connect()?
+        let l = t.land[0]
+        let all = l.street_lamps()
+        let near = lamps_near(all.view_of(), be.core.Vec3.new(-11.0, 1.6, 48.0), 45.0)
+        if near.len() < 2 { std.sys.Stdio.eprintln("posts ${l.posts.len()}, near ${near.len()}") }
+        assert near.len() >= 2
+        for (at, _) in l.posts { let w = l.world(at.x, at.z); assert l.paving.contact(w.x, w.z) != .Some(0) }
+        for i in near { assert i.at.y - l.height(i.at.x, i.at.z) > 3.0 }
+    }
 }
