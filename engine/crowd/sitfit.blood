@@ -39,31 +39,39 @@ pub fn furniture(kind: u64, edge: f32) -> Furniture {
 /// The parts of the skin, told apart once for a person at rest by which bone each vertex is nearest: 1 trunk and pelvis, 2 thigh, 3 shin
 /// and foot, 4 upper arm, 5 forearm, 6 hand, 0 the rest (the head).
 pub fn skin_classes(m: be.human.Model, body: be.ik.Body, shape: be.human.Shape) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = shape.vertices.len()
+    let segs = skin_segments(body)
+    let hands = [m.group("left_hand") ?? 0, m.group("right_hand") ?? 0]
+    for i in 0..n { out.push(skin_class(m, segs, hands, shape, i)) }
+    out
+}
+
+/// The bones the skin's classes go by, as (start, end, class), at rest.
+pub fn skin_segments(body: be.ik.Body) -> Vec<(be.core.Vec3, be.core.Vec3, u8)> {
     let rest = body.forward(be.anim.Pose.rest(body.joint_count()))
-    let a: Vec<be.core.Vec3> = []
-    let b: Vec<be.core.Vec3> = []
-    let k: Vec<u8> = []
-    a.push(rest.at[body.hips]); b.push(rest.at[body.neck]); k.push(1)
+    let out: Vec<(be.core.Vec3, be.core.Vec3, u8)> = []
+    out.push((rest.at[body.hips], rest.at[body.neck], 1))
     for side in [be.ik.Side.Left, be.ik.Side.Right] {
         let leg = body.leg(side)
         let arm = body.arm(side)
-        a.push(rest.at[leg.root]); b.push(rest.at[leg.mid]); k.push(2)
-        a.push(rest.at[leg.mid]); b.push(rest.at[leg.end]); k.push(3)
-        a.push(rest.at[leg.end]); b.push(rest.at[body.toe(side)]); k.push(3)
-        a.push(rest.at[arm.root]); b.push(rest.at[arm.mid]); k.push(4)
-        a.push(rest.at[arm.mid]); b.push(rest.at[arm.end]); k.push(5)
-    }
-    let hands = [m.group("left_hand") ?? 0, m.group("right_hand") ?? 0]
-    let out: Vec<u8> = []
-    for i in 0..shape.vertices.len() {
-        let v = shape.vertices[i]
-        let best: f32 = 9.0
-        let c: u8 = 0
-        for s in 0..a.len() { let d = seg_distance(v, a[s], b[s]); if d < best { best = d; c = k[s] } }
-        if m.in_group(i, hands[0]) || m.in_group(i, hands[1]) { c = 6 }
-        out.push(c)
+        out.push((rest.at[leg.root], rest.at[leg.mid], 2))
+        out.push((rest.at[leg.mid], rest.at[leg.end], 3))
+        out.push((rest.at[leg.end], rest.at[body.toe(side)], 3))
+        out.push((rest.at[arm.root], rest.at[arm.mid], 4))
+        out.push((rest.at[arm.mid], rest.at[arm.end], 5))
     }
     out
+}
+
+/// The class of vertex `i` (see `skin_classes`).
+pub fn skin_class(m: be.human.Model, segs: [(be.core.Vec3, be.core.Vec3, u8)], hands: [u64], shape: be.human.Shape, i: u64) -> u8 {
+    if m.in_group(i, hands[0]) || m.in_group(i, hands[1]) { return 6 }
+    let v = shape.vertices[i]
+    let best: f32 = 9.0
+    let c: u8 = 0
+    for sg in segs { let d = seg_distance(v, sg.0, sg.1); if d < best { best = d; c = sg.2 } }
+    c
 }
 
 /// How far a point is from a segment.
@@ -205,56 +213,164 @@ pub fn seat_low(zone: [u8], mesh: [be.core.Vec3]) -> (f32, f32) {
     (butt, thigh)
 }
 
-/// Where a fit has got to: one step of it is done a frame at a time (`fit_step`), so that nobody who sits down costs a frame more than a pose.
+/// What is fitted to a person at a seat: the hip joint's height over it, how far chair and person are pulled towards the table (negative:
+/// out), how much further the knees are spread and the feet drawn back (negative: put forward) than their way of sitting has them.
+@derive(Copy)
+pub struct SitFit { pub hip: f32, pub pull: f32, pub spread: f32, pub draw: f32 }
+
+pub fn SitFit.at(hip: f32) -> SitFit { SitFit { hip, pull: 0.0, spread: 0.0, draw: 0.0 } }
+
+/// The ways of sitting that are tried, in the order of how little they change the way someone sits: the pull, the knee spread and the draw.
+priv const PULLS: [f32; 7] = [0.0, -0.03, 0.03, -0.06, -0.09, -0.13, -0.18]
+
+priv const SPREADS: [f32; 4] = [0.0, 0.04, 0.08, 0.13]
+priv const DRAWS: [f32; 5] = [0.0, 0.06, 0.12, 0.2, -0.08]
+
+/// How badly a measure breaks the rules of a seat, in metres summed, 0 when it keeps them all: thighs 1.5 cm clear of the table's underside, no
+/// leg through it, a post or the chair's back, the belly 3 to 12 cm from the edge. A counter has no underside and no posts.
+pub fn SitMeasure.breaks(k: SitMeasure) -> f32 {
+    let out: f32 = 0.0
+    if k.clear < 8.0 { out += be.core.max(0.0, 0.015 - k.clear) }
+    out += k.leg_in + k.post_in + k.back_in
+    if k.belly < 8.0 { out += be.core.max(0.0, 0.03 - k.belly) + be.core.max(0.0, k.belly - 0.12) }
+    out
+}
+
+/// Where a fit has got to: it is made a step a frame (`fit_step`), so that nobody who sits down costs a frame more than a pose.
 pub struct FitState {
-    /// The vertices of the buttocks, told apart on the first step.
+    /// The buttocks' vertices, and the vertices of what must clear the furniture (legs, trunk, arms) with their classes, found in the first steps.
     pub zone: Vec<u64>
+    pub parts: Vec<u64>
+    pub classes: Vec<u8>
     pub floor: f32
-    /// The height tried next, the best tried and how far it missed.
-    pub hip: f32
-    pub at: f32
+    /// The fit so far, and the candidate tried (`k` of them).
+    pub fit: SitFit
+    pub try_hip: f32
     pub best: f32
-    pub step: u64
+    pub at: f32
+    pub k: u64
+    pub cost: f32
+    pub chosen: SitFit
+    /// The pull that would put the belly 7.5 cm from the table's edge, from the probe: the candidates' pulls are round it.
+    pub base: f32
+    /// 0 finding the skin, 1 the hips' height, 2 candidates, 3 the hips again for the one chosen, 4 done.
+    pub phase: u64
     pub scan: u64
+    pub step: u64
     pub done: bool
 }
 
-pub fn FitState.new() -> FitState { FitState { zone: [], floor: 0.0, hip: 0.1, at: 0.1, best: 9.0, step: 0, scan: 0, done: false } }
+pub fn FitState.new() -> FitState {
+    FitState { zone: [], parts: [], classes: [], floor: 0.0, fit: SitFit.at(0.1), try_hip: 0.1, best: 9.0, at: 0.1, k: 0, cost: 1.0e9, chosen: SitFit.at(0.1), base: 0.0, phase: 0, scan: 0, step: 0, done: false }
+}
 
-/// One step towards the height of the hip joint over the seat of `f` at which this person, sitting this way (`sit`), has the lowest buttock
-/// skin `PRESS` into it: the pose is made, the buttocks' skin measured, and the hips moved by the miss. The legs reach down to the floor from
-/// wherever the hips are, so it takes a few steps (three or four, ten at most, after a first that only finds the skin to measure); the best height tried is the answer, `st.at`.
+/// The fit as it stands (the best hips' height so far, and the candidate chosen once there is one).
+pub fn FitState.now(st: FitState) -> SitFit { SitFit { hip: st.at, pull: st.chosen.pull, spread: st.chosen.spread, draw: st.chosen.draw } }
+
+/// One step towards the fit of this person, sitting this way (`sit`), at the seat and table of `f`. Phase 0 takes a sixteenth of the vertices
+/// a step to find the buttocks' skin and the skin to keep clear of the furniture (every fifth vertex of the legs, trunk and arms, and the
+/// hands). Phase 1 moves the hips until the lowest buttock skin is `PRESS` into the seat (the legs reach down to the floor from wherever the
+/// hips are, so it takes a few steps, ten at most; the best is kept). Phase 2 tries one way of sitting a step, from the least change on,
+/// and keeps the one that breaks the fewest rules (`SitMeasure.breaks`), and that with the least change if equal. Phase 3 sets the hips again
+/// for it. A counter takes only the pull.
 pub fn fit_step(mut st: FitState, kit: be.life.Kit, m: be.human.Model, limits: be.ik.Limits, body: be.ik.Body, shape: be.human.Shape, legs: f32, f: Furniture, sit: Sit) {
     if st.done { return }
-    // First the skin to measure is found, a sixteenth of the vertices a step.
-    if st.scan < 16 {
+    if st.phase == 0 {
         let n = shape.vertices.len()
         let hip = shape.joints[body.hips]
         if st.scan == 0 {
             st.floor = 9.0
             for v in shape.vertices { st.floor = be.core.min(st.floor, v.y) }
         }
+        let segs = skin_segments(body)
+        let hands = [m.group("left_hand") ?? 0, m.group("right_hand") ?? 0]
         for i in (n * st.scan / 16)..(n * (st.scan + 1) / 16) {
             let o = shape.vertices[i].sub(hip)
             if o.y > -0.26 && o.y < 0.02 && be.core.abs(o.x) < 0.25 && o.z < 0.02 && o.z > -0.22 { st.zone.push(i) }
+            if i % 5 == 0 {
+                let c = skin_class(m, segs, hands, shape, i)
+                if c != 0 { st.parts.push(i); st.classes.push(c) }
+            }
         }
         st.scan += 1
+        if st.scan == 16 {
+            st.phase = 1
+        }
         return
     }
-    let pose = perch_pose(kit, limits, body, shape, legs, f.seat, st.hip, sit, f.edge, f.top, [], .None, 0.0, be.core.Vec3.ZERO)
+    let cur = SitFit { hip: st.try_hip, pull: st.chosen.pull, spread: st.chosen.spread, draw: st.chosen.draw }
+    if st.phase == 2 {
+        // Candidate k: pull, spread and draw by its place in the list.
+        let np = PULLS.len()
+        let ns = SPREADS.len()
+        let nd = DRAWS.len()
+        if st.k > np * ns * nd {
+            st.phase = 3
+            st.try_hip = st.at
+            st.best = 9.0
+            st.step = 0
+            return
+        }
+        // The first step only looks at how far the belly is from the table's edge, to say how far the pull should be.
+        if st.k == 0 {
+            let pose = perch_fitted(kit, limits, body, shape, legs, f.seat, SitFit.at(st.at), sit, f.edge, f.top, [], .None, 0.0, be.core.Vec3.ZERO)
+            let mesh = m.pose_some(shape, pose.rotations(), pose.root, st.parts)
+            let k0 = measure_sit(st.classes, mesh, body.forward(pose).at[body.hips], f, st.floor)
+            st.base = if k0.belly < 8.0 { be.core.clamp(k0.belly - 0.075, -0.1, 0.3) } else { 0.0 }
+            st.k = 1
+            return
+        }
+        let j = st.k - 1
+        let c = SitFit { hip: st.at, pull: st.base + PULLS[j % np], spread: SPREADS[(j / np) % ns], draw: DRAWS[j / (np * ns)] }
+        // Tables that are not there (a counter) are only pulled.
+        if f.table == 0 && (c.spread != 0.0 || c.draw != 0.0) { st.k += 1; return }
+        let pose = perch_fitted(kit, limits, body, shape, legs, f.seat, c, sit, f.edge, f.top, [], .None, 0.0, be.core.Vec3.ZERO)
+        let mesh = m.pose_some(shape, pose.rotations(), pose.root, st.parts)
+        let hips = body.forward(pose).at[body.hips]
+        let nearer = f
+        nearer.edge = f.edge - c.pull
+        let k = measure_sit(st.classes, mesh, hips, nearer, st.floor)
+        let cost = k.breaks() * 1000.0 + 0.2 * be.core.abs(c.pull - st.base) + 0.1 * c.spread + 0.1 * be.core.abs(c.draw)
+        if cost < st.cost { st.cost = cost; st.chosen = c }
+        st.k += 1
+        return
+    }
+    let pose = perch_fitted(kit, limits, body, shape, legs, f.seat, cur, sit, f.edge, f.top, [], .None, 0.0, be.core.Vec3.ZERO)
     let mesh = m.pose_some(shape, pose.rotations(), pose.root, st.zone)
     let low: f32 = 9.0
     for p in mesh { low = be.core.min(low, p.y) }
     let miss = (st.floor + f.seat - PRESS) - low
-    if be.core.abs(miss) < st.best { st.best = be.core.abs(miss); st.at = st.hip }
+    if be.core.abs(miss) < st.best { st.best = be.core.abs(miss); st.at = st.try_hip }
     st.step += 1
-    if be.core.abs(miss) < 0.0007 || st.step >= 11 || low > 8.0 { st.done = true; return }
-    st.hip += miss
+    if be.core.abs(miss) < 0.0007 || st.step >= 10 || low > 8.0 {
+        if st.phase == 1 { st.phase = 2; st.k = 0 } else { st.done = true }
+        return
+    }
+    st.try_hip += miss
 }
 
 /// The whole fit at once, for what is baked and for tests.
-pub fn fit_hip(kit: be.life.Kit, m: be.human.Model, limits: be.ik.Limits, body: be.ik.Body, shape: be.human.Shape, legs: f32, f: Furniture, sit: Sit) -> f32 {
+pub fn fit_all(kit: be.life.Kit, m: be.human.Model, limits: be.ik.Limits, body: be.ik.Body, shape: be.human.Shape, legs: f32, f: Furniture, sit: Sit) -> SitFit {
     let st = FitState.new()
     while !st.done { fit_step(mut st, kit, m, limits, body, shape, legs, f, sit) }
+    st.now()
+}
+
+/// Only the hips' height, with nothing else changed: the fit of what is baked.
+pub fn fit_hip(kit: be.life.Kit, m: be.human.Model, limits: be.ik.Limits, body: be.ik.Body, shape: be.human.Shape, legs: f32, f: Furniture, sit: Sit) -> f32 {
+    let st = FitState.new()
+    // Without a table there is nothing to clear: the way of sitting is kept.
+    let g = f
+    g.table = 0
+    st.phase = 1
+    let n = shape.vertices.len()
+    let hip = shape.joints[body.hips]
+    st.floor = 9.0
+    for v in shape.vertices { st.floor = be.core.min(st.floor, v.y) }
+    for i in 0..n {
+        let o = shape.vertices[i].sub(hip)
+        if o.y > -0.26 && o.y < 0.02 && be.core.abs(o.x) < 0.25 && o.z < 0.02 && o.z > -0.22 { st.zone.push(i) }
+    }
+    while st.phase == 1 { fit_step(mut st, kit, m, limits, body, shape, legs, g, sit) }
     st.at
 }
