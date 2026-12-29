@@ -1,4 +1,4 @@
-/// Getting about: idle, walk, jog and sprint clips, blended and played so that feet stay where they land.
+/// Getting about: standing, walks and runs, blended and played so that feet stay where they land.
 namespace be.life
 
 /// A clip is missing, or isn't one that can be walked in.
@@ -16,12 +16,10 @@ priv struct Cycle {
     marker: f32
 }
 
-/// The clips for the speeds, with what they say about themselves.
+/// The clips for the speeds: standing, then every walk and run there is, slowest first.
 pub struct Gaits {
     idle: Cycle
-    walk: Cycle
-    jog: Cycle
-    sprint: Cycle
+    goes: Vec<Cycle>
 }
 
 /// How fast, in metres a second, a loop of the clip goes.
@@ -65,32 +63,51 @@ priv fn cycle_of(lib: be.anim.Library, m: be.human.Model, shape: be.human.Shape,
     Cycle { clip, duration, travel, marker: if marker < 0.0 { marker + 1.0 } else { marker } }
 }
 
-pub struct ClipNames { pub idle: str, pub walk: str, pub jog: str, pub sprint: str }
+pub struct ClipNames { pub idle: str, pub goes: Vec<str> }
+
+/// How many ways of walking and running there are: three people's, from a stroll to a run.
+pub const STYLES: u64 = 3
+
+/// The clips of one way of walking and running, 0 to `STYLES`: each has its own arms, hips and length of step.
+pub fn ClipNames.style(style: u64) -> ClipNames {
+    let goes: Vec<str> = match style % STYLES {
+        0 => ["A_Walk_1", "A_Walk_2", "A_Walk_3", "A_Walk_4", "A_Run_1", "A_Run_2", "A_Run_3", "Sprint_Loop"]
+        1 => ["B_Walk_1", "B_Walk_2", "B_Walk_3", "B_Run_1", "B_Run_2", "B_Run_3", "Sprint_Loop"]
+        _ => ["C_Walk_1", "C_Walk_2", "C_Walk_3", "C_Run_1", "C_Run_2", "A_Run_3", "Sprint_Loop"]
+    }
+    ClipNames { idle: "Idle_Loop", goes }
+}
 
 /// The clips for each speed, by name.
 pub fn Gaits.find(lib: be.anim.Library, m: be.human.Model, shape: be.human.Shape, names: ClipNames) -> Gaits fails { NoGait } {
-    let g = Gaits {
-        idle: cycle_of(lib, m, shape, names.idle, false)?, walk: cycle_of(lib, m, shape, names.walk, true)?
-        jog: cycle_of(lib, m, shape, names.jog, true)?, sprint: cycle_of(lib, m, shape, names.sprint, true)?
+    let goes: Vec<Cycle> = []
+    for name in names.goes { goes.push(cycle_of(lib, m, shape, name, true)?) }
+    if goes.is_empty() { fail NoGait { why: "no clip to walk in" } }
+    for i in 1..goes.len() {
+        if !(goes[i - 1].speed() < goes[i].speed()) { fail NoGait { why: "${names.goes[i]} is no faster than the clip before it" } }
     }
-    if !(g.walk.speed() < g.jog.speed() && g.jog.speed() < g.sprint.speed()) { fail NoGait { why: "walk, jog and sprint aren't in order of speed" } }
-    g
+    Gaits { idle: cycle_of(lib, m, shape, names.idle, false)?, goes }
 }
 
+/// How many clips there are to go in, not counting the one for standing.
+pub fn Gaits.count(g: Gaits) -> u64 { g.goes.len() }
+
+/// How fast the clip in a slot goes, in metres a second as the clips' body does, and how far in a loop: the
+/// stride, two steps. Slot 0 is standing, 1 the slowest walk.
+pub fn Gaits.speed_of(g: Gaits, slot: u64) -> f32 { if slot == 0 { 0.0 } else { g.goes[slot - 1].speed() } }
+pub fn Gaits.stride_of(g: Gaits, slot: u64) -> f32 { if slot == 0 { 0.0 } else { g.goes[slot - 1].travel.z } }
+
 /// The fastest speed, for the body the clips are made for.
-pub fn Gaits.top_speed(g: Gaits) -> f32 { g.sprint.speed() * OVERSPEED }
+pub fn Gaits.top_speed(g: Gaits) -> f32 { g.speed_of(g.count()) * OVERSPEED }
 
-/// How fast the walk, jog and sprint go, in metres a second, as the clips' body does.
-pub fn Gaits.walk_speed(g: Gaits) -> f32 { g.walk.speed() }
-pub fn Gaits.jog_speed(g: Gaits) -> f32 { g.jog.speed() }
-pub fn Gaits.sprint_speed(g: Gaits) -> f32 { g.sprint.speed() }
+/// How far a loop goes at a speed, for the clips' body: whoever turns the ground covered into a place in the step by this
+/// has feet that stay where they land.
+pub fn Gaits.stride(g: Gaits, speed: f32) -> f32 {
+    let v = std.f32.max(speed, 0.2)
+    v / g.mix(v).loops
+}
 
-/// How far a loop of the walk, jog and sprint goes: the stride.
-pub fn Gaits.walk_stride(g: Gaits) -> f32 { g.walk.travel.z }
-pub fn Gaits.jog_stride(g: Gaits) -> f32 { g.jog.travel.z }
-pub fn Gaits.sprint_stride(g: Gaits) -> f32 { g.sprint.travel.z }
-
-/// What to play: two clips, 0 idle to 3 sprint, how much of the second, and how many loops a second.
+/// What to play: two slots, 0 for standing and then the clips in order of speed, how much of the second, and how many loops a second.
 @derive(Copy)
 pub struct Mix {
     pub first: u64
@@ -104,23 +121,22 @@ pub struct Mix {
 /// `speed` in a second: the mix's stride is the clips' strides mixed in the same way.
 pub fn Gaits.mix(g: Gaits, speed: f32) -> Mix {
     let v = sane(speed, 0.0, g.top_speed())
-    let walk = g.walk.speed()
-    let jog = g.jog.speed()
-    let sprint = g.sprint.speed()
+    let walk = g.speed_of(1)
     if v < walk {
         // Slower than a walk: a walk that's at least half as fast as it was made, and less of it still.
         let rate = std.f32.max(v / walk, SLOWEST)
-        return Mix { first: 0, second: 1, amount: v / (rate * walk), loops: rate / g.walk.duration }
+        return Mix { first: 0, second: 1, amount: std.f32.min(v / (rate * walk), 1.0), loops: rate / g.goes[0].duration }
     }
-    if v < jog {
-        let a = (v - walk) / (jog - walk)
-        return Mix { first: 1, second: 2, amount: a, loops: v / (g.walk.travel.z + (g.jog.travel.z - g.walk.travel.z) * a) }
+    for slot in 1..g.count() {
+        let slow = g.speed_of(slot)
+        let fast = g.speed_of(slot + 1)
+        if v < fast {
+            let a = (v - slow) / (fast - slow)
+            return Mix { first: slot, second: slot + 1, amount: a, loops: v / (g.stride_of(slot) + (g.stride_of(slot + 1) - g.stride_of(slot)) * a) }
+        }
     }
-    if v < sprint {
-        let a = (v - jog) / (sprint - jog)
-        return Mix { first: 2, second: 3, amount: a, loops: v / (g.jog.travel.z + (g.sprint.travel.z - g.jog.travel.z) * a) }
-    }
-    Mix { first: 3, second: 3, amount: 0.0, loops: v / g.sprint.travel.z }
+    let last = g.count()
+    Mix { first: last, second: last, amount: 0.0, loops: v / g.stride_of(last) }
 }
 
 /// Where someone is in going about: how fast, and where in the step.
@@ -147,9 +163,7 @@ pub fn Gait.step(mut g: Gait, gaits: Gaits, wanted: f32, legs: f32) {
     if g.idle >= gaits.idle.duration { g.idle -= gaits.idle.duration }
 }
 
-priv fn Gaits.cycle_at(g: Gaits, slot: u64) -> Cycle {
-    if slot == 0 { g.idle } else if slot == 1 { g.walk } else if slot == 2 { g.jog } else { g.sprint }
-}
+priv fn Gaits.cycle_at(g: Gaits, slot: u64) -> Cycle { if slot == 0 { g.idle } else { g.goes[slot - 1] } }
 
 /// The pose, in place: the hips go up and down and sway as they do in the clips, but don't move on.
 pub fn Gait.pose(g: Gait, gaits: Gaits, lib: be.anim.Library, legs: f32) -> be.anim.Pose {
