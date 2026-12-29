@@ -1,0 +1,261 @@
+/// What is in a glass: how much, how high it stands, how it lies when the glass is tipped, how it sloshes, and how it goes down. All of it is a plain
+/// function of the vessel, the person's seed and the time, so near and far people and every machine agree, and nothing is kept between frames.
+///
+/// Numbers: a sip is 15 to 41 ml. Single swallows of thin liquids are about 20 ml for women and 26 ml for men (Adnerhill, Ekberg & Groher, "Determining
+/// normal bolus size for thin liquids", Dysphagia 4, 1989), children swallow less (about 10 to 15 ml, scaled by size), and a gulp is up to 1.5 times a sip. Drawing through a
+/// straw is 5 to 8 ml a second. These are from memory of the papers and have not been checked against them again.
+namespace be.crowd
+
+/// How the drink gets to the mouth: the vessel tipped to the lips, or a straw drawn on with the vessel nearly upright.
+@derive(Copy, Eq)
+pub enum Way { Rim, Straw }
+
+/// The inside of a vessel from its bottom up as (radius, height) about its axis, in the vessel's own frame (grip at the origin).
+pub fn inner(v: Vessel) -> Vec<(f32, f32)> {
+    match v {
+        .Beer => [(0.0, -0.0315), (0.030, -0.0315), (0.0325, -0.025), (0.0345, 0.02), (0.0362, 0.075), (0.0355, 0.085)]
+        .Soda => [(0.0, -0.0315), (0.0270, -0.0315), (0.0290, -0.028), (0.0312, 0.0), (0.0322, 0.066), (0.0316, 0.075)]
+        .Can => [(0.0, -0.046), (0.0300, -0.046), (0.0322, -0.040), (0.0322, 0.05), (0.0300, 0.063)]
+        .Coconut => [(0.0, -0.09), (0.035, -0.08), (0.055, -0.055), (0.063, -0.02), (0.062, 0.03), (0.05, 0.07), (0.028, 0.092)]
+        _ => [(0.0, 0.0), (0.01, 0.01)]
+    }
+}
+
+pub fn profile_top(v: Vessel) -> f32 { let p = inner(v); p[p.len() - 1].1 }
+pub fn profile_bottom(v: Vessel) -> f32 { inner(v)[0].1 }
+
+/// How high a full vessel is filled, from the grip, and the beer's head above it.
+pub fn full_level(v: Vessel) -> f32 { match v { .Beer => 0.058, .Soda => 0.066, .Can => 0.058, _ => -0.035 } }
+pub const HEAD: f32 = 0.0185;
+
+/// The radius inside at a height.
+pub fn bore(v: Vessel, y: f32) -> f32 {
+    let p = inner(v)
+    if y <= p[0].1 { return p[0].0 }
+    for i in 0..p.len() - 1 {
+        if y <= p[i + 1].1 && p[i + 1].1 - p[i].1 > 1.0e-7 { return p[i].0 + (p[i + 1].0 - p[i].0) * (y - p[i].1) / (p[i + 1].1 - p[i].1) }
+    }
+    p[p.len() - 1].0
+}
+
+/// Millilitres below height `y` when the vessel stands upright.
+pub fn volume_below(v: Vessel, y: f32) -> f32 {
+    let p = inner(v)
+    let sum: f32 = 0.0
+    for i in 0..p.len() - 1 {
+        if y <= p[i].1 { break }
+        let top = be.core.min(y, p[i + 1].1)
+        let r1 = p[i].0
+        let r2 = bore(v, top)
+        sum += be.core.PI * (top - p[i].1) * (r1 * r1 + r1 * r2 + r2 * r2) / 3.0
+    }
+    sum * 1.0e6
+}
+
+pub fn full_ml(v: Vessel) -> f32 { volume_below(v, full_level(v)) }
+
+/// How high `ml` millilitres stand, upright.
+pub fn level_for(v: Vessel, ml: f32) -> f32 {
+    let lo = profile_bottom(v)
+    let hi = profile_top(v)
+    for _ in 0..30u64 {
+        let mid = 0.5 * (lo + hi)
+        if volume_below(v, mid) < ml { lo = mid } else { hi = mid }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Millilitres below the plane u.p = d, `u` the world's up in the vessel's frame: each slice of the vessel is a circle cut by a line.
+pub fn volume_tilted(v: Vessel, u: be.core.Vec3, d: f32) -> f32 {
+    let lo = profile_bottom(v)
+    let hi = profile_top(v)
+    let n: u64 = 64
+    let dy = (hi - lo) / n.to_f32()
+    let rho = std.f32.sqrt(u.x * u.x + u.z * u.z)
+    // Upright, the plane is a level and the profile's own integral is exact.
+    if rho < 0.02 { return volume_below(v, d / u.y) }
+    let sum: f32 = 0.0
+    for i in 0..n {
+        let y = lo + dy * (i.to_f32() + 0.5)
+        let r = bore(v, y)
+        let c = if rho < 1.0e-6 { if u.y * y <= d { 1.0e3 } else { -1.0e3 } } else { (d - u.y * y) / rho }
+        let area = if c >= r { be.core.PI * r * r } else if c <= -r { 0.0 } else { r * r * be.core.acos(be.core.clamp(-c / r, -1.0, 1.0)) + c * std.f32.sqrt(be.core.max(r * r - c * c, 0.0)) }
+        sum += area * dy
+    }
+    sum * 1.0e6
+}
+
+/// Where the level plane sits (its offset along `u`) so that `ml` lie below it.
+pub fn plane_offset(v: Vessel, u: be.core.Vec3, ml: f32) -> f32 {
+    let lo: f32 = -0.3
+    let hi: f32 = 0.3
+    for _ in 0..28u64 {
+        let mid = 0.5 * (lo + hi)
+        if volume_tilted(v, u, mid) < ml { lo = mid } else { hi = mid }
+    }
+    0.5 * (lo + hi)
+}
+
+/// The lowest point of the rim measured along `u`.
+pub fn rim_low(v: Vessel, u: be.core.Vec3) -> f32 {
+    let rho = std.f32.sqrt(u.x * u.x + u.z * u.z)
+    u.y * profile_top(v) - rho * bore(v, profile_top(v))
+}
+
+/// How far the vessel is tipped, in radians, when the surface of `ml` millilitres (and the head on a beer) just reaches the rim at the lips: the
+/// most it is tipped, and no more, so that nothing is poured over the rim before.
+pub fn lips_tilt(v: Vessel, ml: f32) -> f32 {
+    let head: f32 = if v == .Beer { HEAD * be.core.clamp(ml / full_ml(v) * 3.0, 0.0, 1.0) } else { 0.0 }
+    let r = bore(v, level_for(v, ml))
+    let eff = ml + be.core.PI * r * r * head * 1.0e6
+    let lo: f32 = 0.0
+    let hi: f32 = 1.45
+    for _ in 0..16u64 {
+        let a = 0.5 * (lo + hi)
+        let u = be.core.Vec3.new(be.core.sin(a), be.core.cos(a), 0.0)
+        if plane_offset(v, u, eff) < rim_low(v, u) { lo = a } else { hi = a }
+    }
+    0.5 * (lo + hi)
+}
+
+/// The numbers of a person's drink at an instant.
+@derive(Copy)
+pub struct Drinking {
+    /// How far the vessel is lifted, 0 low to 1 at the lips, and the stage of the sip as in `Sip`.
+    pub lift: f32
+    pub stage: u64
+    /// Millilitres left, and which glass it is (a new one after each is finished).
+    pub ml: f32
+    pub gen: u64
+    /// The beer's head, in metres.
+    pub foam: f32
+}
+
+/// A sip's size in ml: men 24, women 20, children 14, each person a little off that, a gulp (every fifth) half as much again.
+pub fn sip_ml(seed: u64, h: Held, k: u64, woman: bool) -> f32 {
+    let base: f32 = if h.child { 14.0 } else if woman { 20.0 } else { 24.0 }
+    let gulp: f32 = if (k + (seed % 5)) % 5 == 4 { 1.5 } else { 1.0 }
+    be.core.min(base * (0.85 + 0.3 * doing_unit(seed, 205)) * gulp, 41.0)
+}
+
+/// What a draw on a straw is, as ml a second and seconds.
+pub fn draw_of(seed: u64) -> (f32, f32) { (5.0 + 3.0 * doing_unit(seed, 206), 1.0 + 3.0 * doing_unit(seed, 216)) }
+
+/// How far a straw's top stands above the grip.
+pub fn straw_top(v: Vessel) -> f32 { match v { .Coconut => 0.205, _ => 0.105 } }
+
+/// Whether somebody is a woman, from the seed (half are).
+pub fn woman_of(seed: u64) -> bool { doing_unit(seed, 230) < 0.5 }
+
+/// Millilitres drunk by `c` whole cycles and the part `f` of the next one's draw.
+priv fn drunk(seed: u64, h: Held, c: u64, f: f32) -> f32 {
+    if h.straw {
+        let (rate, secs) = draw_of(seed)
+        return rate * secs * (c.to_f32() + f)
+    }
+    let w = woman_of(seed)
+    let r = seed % 5
+    let plain = sip_ml(seed, h, (5 - r) % 5, w)
+    let gulp = sip_ml(seed, h, (9 - r) % 5, w)
+    let gulps = (c + r) / 5
+    plain * (c - gulps).to_f32() + gulp * gulps.to_f32() + sip_ml(seed, h, c, w) * f
+}
+
+/// Where a person's drink is at `t` seconds. A cycle is one sip (or draw) and the pauses round it; the glass is finished after enough of them, stands
+/// empty for 3 to 6 cycles, and then there is a new one. The volume drops only while the vessel is at the lips (stage 2).
+pub fn drink_at(seed: u64, h: Held, t: f32) -> Drinking {
+    let full = full_ml(h.vessel)
+    let mult = 1.0 + (doing_unit(seed, 210) * 2.99).floor()
+    let period = (16.0 + 16.0 * doing_unit(seed, 11)) * mult
+    let up = 0.8 + 0.5 * doing_unit(seed, 13)
+    let (rate, secs) = draw_of(seed)
+    let stay = if h.straw { secs } else { 0.6 + 1.0 * doing_unit(seed, 14) }
+    let down = 0.9 + 0.5 * doing_unit(seed, 15)
+    let per_cycle = if h.straw { rate * secs } else { sip_ml(seed, h, (5 - seed % 5) % 5, woman_of(seed)) }
+    let need = (full / per_cycle).ceil().to_u64() + 1
+    let rest = 3 + (doing_unit(seed, 232) * 4.0).floor().to_u64()
+    let span = need + rest
+    let x = t + period * doing_unit(seed, 12) + period * (doing_unit(seed, 231) * span.to_f32()).floor()
+    let n = (x / period).floor().to_u64()
+    let gen = n / span
+    let c = n % span
+    let into = x - period * n.to_f32()
+    let f = be.core.clamp((into - up) / stay, 0.0, 1.0)
+    let before = drunk(seed, h, c, 0.0)
+    let left_at_start = full - before
+    let live = c < need && left_at_start > 0.0
+    let lift: f32 = 0.0
+    let stage: u64 = 0
+    if live {
+        if into < up { lift = be.core.smoothstep(0.0, 1.0, into / up); stage = 1 }
+        else if into < up + stay { lift = 1.0; stage = 2 }
+        else if into < up + stay + down { lift = 1.0 - be.core.smoothstep(0.0, 1.0, (into - up - stay) / down); stage = 3 }
+    }
+    let ml = if live { be.core.max(full - drunk(seed, h, c, f), 0.0) } else { be.core.max(full - drunk(seed, h, c, 0.0), 0.0) }
+    if c >= need { ml = 0.0 }
+    let age = (c.to_f32() + f) / need.to_f32()
+    let foam: f32 = if h.vessel == .Beer { HEAD * (1.0 - 0.9 * be.core.clamp(age, 0.0, 1.0)) } else { 0.0 }
+    Drinking { lift, stage, ml, gen, foam }
+}
+
+/// The liquid's own slosh: a spring in x and one in z (angles of the surface from level, in radians) driven by how the hand accelerates, with a natural
+/// frequency that falls as the vessel widens and damping that takes it down inside about a second and a half.
+@derive(Copy)
+pub struct Slosh { pub x: f32 = 0.0, pub z: f32 = 0.0, pub vx: f32 = 0.0, pub vz: f32 = 0.0 }
+
+/// Natural frequency in hertz for a vessel of this radius: 4 Hz for a thin glass down to about 2.2 for a coconut.
+pub fn slosh_hz(radius: f32) -> f32 { be.core.clamp(0.9 / std.f32.sqrt(radius + 0.04) * 0.55 + 0.4, 2.0, 4.0) }
+
+/// One step of `dt`: `ax` and `az` are the hand's acceleration in m/s^2 (the surface leans against it).
+pub fn Slosh.step(s: Slosh, dt: f32, ax: f32, az: f32, radius: f32) -> Slosh {
+    let w = be.core.TAU * slosh_hz(radius)
+    // Critical damping ratio 0.35: amplitude falls to 2% in about 1.4 s at 3 Hz.
+    let zeta: f32 = 0.45
+    let out = s
+    let k: f32 = 0.5
+    let sub = 4u64
+    let h = dt / sub.to_f32()
+    for _ in 0..sub {
+        out.vx += (-w * w * out.x - 2.0 * zeta * w * out.vx - k * ax) * h
+        out.vz += (-w * w * out.z - 2.0 * zeta * w * out.vz - k * az) * h
+        out.x = be.core.clamp(out.x + out.vx * h, -0.5, 0.5)
+        out.z = be.core.clamp(out.z + out.vz * h, -0.5, 0.5)
+    }
+    out
+}
+
+/// The liquid's body in the vessel's frame, for `ml` millilitres with the world's up at `u` in that frame: the inside outline turned about the axis, every
+/// point above the level plane pressed down onto it (that makes the surface), plus the head of foam as a band on top, `foam` thick. The colours are for
+/// a beer or a cola.
+pub fn liquid_shape(v: Vessel, u: be.core.Vec3, ml: f32, foam: f32) -> VesselShape {
+    let out = VesselShape { points: [], normals: [], indices: [], runs: [] }
+    let d = plane_offset(v, u, ml)
+    let rows: Vec<(f32, f32)> = [(0.0, profile_top(v)), (bore(v, profile_top(v)), profile_top(v))]
+    let p = inner(v)
+    let i = p.len() - 1
+    while i > 0 { i -= 1; rows.push((p[i].0, p[i].1)); }
+    let colour = if v == .Beer { be.render.Material.srgb(0.78, 0.5, 0.1, 0.12, 0.0) } else { be.render.Material.srgb(0.32, 0.17, 0.08, 0.1, 0.0) }
+    liquid_add(mut out, rows, u, d, -1.0e3, colour)
+    if foam > 0.0005 {
+        let d2 = plane_offset(v, u, ml + be.core.PI * bore(v, level_for(v, ml)) * bore(v, level_for(v, ml)) * foam * 1.0e6)
+        liquid_add(mut out, rows, u, d2, d, be.render.Material.srgb(0.93, 0.9, 0.8, 0.85, 0.0))
+    }
+    out
+}
+
+priv fn liquid_add(mut out: VesselShape, rows: [(f32, f32)], u: be.core.Vec3, d: f32, floor_d: f32, material: be.render.Material) {
+    let (ps, ns, ix) = lathe(rows, 20)
+    let first = out.indices.len().to_u32()
+    let base = out.points.len().to_u32()
+    for k in 0..ps.len() {
+        let q = ps[k]
+        let n = ns[k]
+        let s = u.dot(q)
+        if s > d { q = q.sub(u.scale(s - d)); n = u }
+        else if s < floor_d { q = q.add(u.scale(floor_d - s)); n = u.scale(-1.0) }
+        out.points.push(q)
+        out.normals.push(n)
+    }
+    for q in ix { out.indices.push(base + q) }
+    out.runs.push((first, out.indices.len().to_u32() - first, material))
+}
