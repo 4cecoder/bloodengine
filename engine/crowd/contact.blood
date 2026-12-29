@@ -132,10 +132,10 @@ pub fn GraspKind.resting(k: GraspKind) -> f32 { match k { .Pinch => 0.35, .Later
 
 /// One finger as a chain of three capsules, at rest, in the world of the shape: its four points (joints and the tip), the world axis each of its three joints closes
 /// about and how far it turns at a full share (the clips' fist), and its skin's radius round each segment.
-pub struct Chain { pub p: [be.core.Vec3; 5], pub axis: [be.core.Vec3; 3], pub turn: [f32; 3], pub r: [f32; 3], pub joint: [u64; 3] }
+pub struct Chain { pub p: [be.core.Vec3; 5], pub axis: [be.core.Vec3; 3], pub turn: [f32; 3], pub r: [f32; 3], pub joint: [u64; 3], pub extra: Vec<(u64, be.core.Vec3)> }
 
 /// The hand's five chains, thumb first, and what the thumb swings about.
-pub struct Fingers { pub chains: Vec<Chain>, pub swing: be.core.Vec3, pub local: be.core.Vec3 }
+pub struct Fingers { pub chains: Vec<Chain>, pub thumb_moves: Vec<bool>, pub swing: be.core.Vec3, pub local: be.core.Vec3 }
 
 priv fn quat_turn(q: be.anim.Quat, v: be.core.Vec3) -> be.core.Vec3 { be.ik.rotate(q, v) }
 
@@ -150,6 +150,8 @@ pub fn Fingers.of(m: be.human.Model, shape: be.human.Shape, g: Grip, fist: be.an
     // Which finger segment each skin vertex of the hand is nearest, for the capsules' radii.
     let sums: Vec<f32> = Vec.filled(15, 0.0)
     let counts: Vec<f32> = Vec.filled(15, 0.0)
+    let tops: Vec<f32> = Vec.filled(15, 0.0)
+    let far: Vec<(f32, be.core.Vec3, u64)> = []
     for i in 0..shape.vertices.len() {
         if !m.in_group(i, group) { continue }
         let v = shape.vertices[i]
@@ -165,7 +167,44 @@ pub fn Fingers.of(m: be.human.Model, shape: be.human.Shape, g: Grip, fist: be.an
             let d = v.sub(a).sub(ab.scale(be.core.min(t, 1.0))).length()
             if d < best { best = d; at = p }
         }
-        if at < 15 { sums[at] += best; counts[at] += 1.0 }
+        if at < 15 { sums[at] += best; counts[at] += 1.0; tops[at] = std.f32.max(tops[at], best) }
+    }
+    // Which thumb segment each skin vertex goes with, by what moves it: turning the root moves segments 0 to 2, the next joint 1 and 2, the last only 2.
+    let moved: Vec<Vec<be.core.Vec3>> = []
+    for j in 0..3u64 {
+        let turns: Vec<be.core.Vec3> = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+        turns[joints[j]] = all[joints[j]].scale(0.5)
+        moved.push(m.pose(shape, turns, be.core.Vec3.ZERO))
+    }
+    for i in 0..shape.vertices.len() {
+        if !m.in_group(i, group) { continue }
+        let v = shape.vertices[i]
+        if v.sub(shape.joints[joints[0]]).length() > 0.09 { continue }
+        let m0 = moved[0][i].sub(v).length() > 0.001
+        let m1 = moved[1][i].sub(v).length() > 0.001
+        let m2 = moved[2][i].sub(v).length() > 0.001
+        let seg: u64 = if m2 { 2 } else if m1 { 1 } else if m0 { 0 } else { 99 }
+        if seg == 99 { continue }
+        let a0 = shape.joints[joints[seg]]
+        let ab = (if seg < 2 { shape.joints[joints[seg + 1]] } else { a0.add(a0.sub(shape.joints[joints[1]]).scale(0.9)) }).sub(a0)
+        let t = be.core.clamp(v.sub(a0).dot(ab) / std.f32.max(ab.dot(ab), 1.0e-9), 0.0, 1.0)
+        far.push((v.sub(a0.add(ab.scale(t))).length(), v, seg))
+    }
+    // The thumb's skin bulges out of its capsules (the mound at its root above all): its three outermost skin points on each segment, spread apart, are tested too.
+    let outliers: Vec<(u64, be.core.Vec3)> = []
+    for seg in 0..3u64 {
+        let got: Vec<be.core.Vec3> = []
+        for _ in 0..2u64 {
+            let top: f32 = 0.0
+            let at: u64 = 999
+            for i in 0..far.len() {
+                if far[i].2 != seg { continue }
+                let near = false
+                for o in got { if o.sub(far[i].1).length() < 0.012 { near = true } }
+                if !near && far[i].0 > top { top = far[i].0; at = i }
+            }
+            if at < 999 { got.push(far[at].1); outliers.push((seg, far[at].1)) }
+        }
     }
     for f in 0..5u64 {
         let p: [be.core.Vec3; 5] = [be.core.Vec3.ZERO; 5]
@@ -183,21 +222,23 @@ pub fn Fingers.of(m: be.human.Model, shape: be.human.Shape, g: Grip, fist: be.an
             turns[j] = rot
             let t = m.bones(shape, turns, be.core.Vec3.ZERO)[j].turn
             axis[q] = be.ik.unit(be.core.Vec3.new(t.z.y - t.y.z, t.x.z - t.z.x, t.y.x - t.x.y), g.across)
-            if counts[f * 3 + q] > 5.0 { r[q] = 1.08 * sums[f * 3 + q] / counts[f * 3 + q] }
+            if counts[f * 3 + q] > 5.0 { let mean = sums[f * 3 + q] / counts[f * 3 + q]; r[q] = mean + 0.6 * (tops[f * 3 + q] - mean) }
         }
         let end = m.joint("${side}_hand_${["thumb", "index", "middle", "ring", "pinky"][f]}_4")
         p[3] = match end { .Some(e) => shape.joints[e], .None => p[2].add(p[2].sub(p[1]).scale(0.8)) }
         p[4] = p[3].add(p[3].sub(p[2]).scale(0.35))
-        chains.push(Chain { p, axis, turn, r, joint: jj })
+        chains.push(Chain { p, axis, turn, r, joint: jj, extra: if f == 0 { outliers.clone() } else { [] } })
     }
     let swing = be.ik.unit(g.face, be.core.Vec3.ZERO)
     if g.face.cross(g.across).dot(g.front) > 0.0 { swing = swing.scale(-1.0) }
-    .Some(Fingers { chains, swing, local: in_joint_frame(m, shape, joints[0], swing) })
+    let thumb_moves: Vec<bool> = []
+    for i in 0..shape.vertices.len() { thumb_moves.push(moved[0][i].sub(shape.vertices[i]).length() > 0.008) }
+    .Some(Fingers { chains, thumb_moves, swing, local: in_joint_frame(m, shape, joints[0], swing) })
 }
 
-/// A finger's points when its joints are closed by shares `s0`, `s1` of the fist's turn and the last joint by two thirds of the middle's plus `s2` more, after the thumb's root has swung by `psi` about `swing` (0 for the fingers).
-pub fn Chain.pose(c: Chain, s0: f32, s1: f32, s2: f32, swing: be.core.Vec3, psi: f32) -> [be.core.Vec3; 5] {
-    let out: [be.core.Vec3; 5] = [c.p[0]; 5]
+/// A finger's four segments' turns, when its joints are closed by shares `s0`, `s1` of the fist's turn and the last joint by two thirds of the middle's plus `s2` more,
+/// after the thumb's root has swung by `psi` about `swing` (0 for the fingers).
+pub fn Chain.turns(c: Chain, s0: f32, s1: f32, s2: f32, swing: be.core.Vec3, psi: f32) -> [be.anim.Quat; 3] {
     let r0 = if psi != 0.0 { be.ik.about(swing, psi) } else { be.anim.Quat.IDENTITY }
     let a0 = be.ik.rotate(r0, c.axis[0])
     let r1 = be.ik.mul(be.ik.about(a0, s0 * c.turn[0]), r0)
@@ -205,10 +246,17 @@ pub fn Chain.pose(c: Chain, s0: f32, s1: f32, s2: f32, swing: be.core.Vec3, psi:
     let r2 = be.ik.mul(be.ik.about(a1, s1 * c.turn[1]), r1)
     let a2 = be.ik.rotate(r2, c.axis[2])
     let r3 = be.ik.mul(be.ik.about(a2, (0.667 * s1 + s2) * c.turn[2]), r2)
-    out[1] = c.p[0].add(be.ik.rotate(r1, c.p[1].sub(c.p[0])))
-    out[2] = out[1].add(be.ik.rotate(r2, c.p[2].sub(c.p[1])))
-    out[3] = out[2].add(be.ik.rotate(r3, c.p[3].sub(c.p[2])))
-    out[4] = out[3].add(be.ik.rotate(r3, c.p[4].sub(c.p[3])))
+    [r1, r2, r3]
+}
+
+/// The segments' ends: where the joints and the tip are.
+pub fn Chain.pose(c: Chain, s0: f32, s1: f32, s2: f32, swing: be.core.Vec3, psi: f32) -> [be.core.Vec3; 5] {
+    let r = c.turns(s0, s1, s2, swing, psi)
+    let out: [be.core.Vec3; 5] = [c.p[0]; 5]
+    out[1] = c.p[0].add(be.ik.rotate(r[0], c.p[1].sub(c.p[0])))
+    out[2] = out[1].add(be.ik.rotate(r[1], c.p[2].sub(c.p[1])))
+    out[3] = out[2].add(be.ik.rotate(r[2], c.p[3].sub(c.p[2])))
+    out[4] = out[3].add(be.ik.rotate(r[2], c.p[4].sub(c.p[3])))
     out
 }
 
@@ -256,11 +304,19 @@ priv fn Chain.close_one(c: Chain, mut f: Field, s0: f32, s1: f32, which: u64, fr
 
 priv fn Chain.gap_at(c: Chain, mut f: Field, s0: f32, s1: f32, x: f32, which: u64, from: u64, swing: be.core.Vec3, psi: f32) -> f32 {
     let pts = if which == 0 { c.pose(x, 0.0, 0.0, swing, psi) } else if which == 1 { c.pose(s0, x, 0.0, swing, psi) } else { c.pose(s0, s1, x, swing, psi) }
-    c.gap(mut f, pts, from)
+    let best = c.gap(mut f, pts, from)
+    if c.extra.is_empty() { return best }
+    let r = c.turns(if which == 0 { x } else { s0 }, if which == 1 { x } else if which == 2 { s1 } else { 0.0 }, if which == 2 { x } else { 0.0 }, swing, psi)
+    let low = best
+    for e in c.extra {
+        if e.0 < from { continue }
+        low = std.f32.min(low, f.dist(pts[e.0].add(be.ik.rotate(r[e.0], e.1.sub(c.p[e.0])))))
+    }
+    low
 }
 
 /// The skin comes this near before a finger stops, in metres: a hair short of touching: the capsules are a little smaller than the skin at a fingertip.
-priv const AIM: f32 = 0.0008
+priv const AIM: f32 = 0.0
 
 /// What a solve gives: for each finger the closing of its first joint and of its middle joint (the last follows the middle), and the thumb's swing.
 pub struct Solved { pub shares: [f32; 15], pub swing: f32, pub kind: GraspKind, pub evals: u64, pub tip: [f32; 5] }
@@ -289,20 +345,20 @@ pub fn Fingers.solve(fi: Fingers, mut f: Field, kind: GraspKind) -> Solved {
     }
     if on[0] {
         let c = fi.chains[0]
-        // The thumb's swing, a direct solve: the least angle about the palm's normal that takes it clear of the object by 4 mm with the joints open (the same secant step
+        // The thumb's swing, a direct solve: the least angle about the palm's normal that takes it clear of the object by 1.5 mm (its mound is not all in its capsules) with the joints open (the same secant step
         // on the swing as on the joints), and at least the angle towards the middle of the fingers' tips, so that it comes round the other side.
         let psi: f32 = 0.0
         let g0 = c.gap_at(mut f, 0.0, 0.0, 0.0, 0, 0, fi.swing, 0.0)
-        if g0 < 0.004 {
+        if g0 < 0.0015 {
             let lo: f32 = 0.0
             let hi: f32 = 2.2
             let glo = g0
             let ghi = c.gap_at(mut f, 0.0, 0.0, 0.0, 0, 0, fi.swing, hi)
             for _ in 0..6u64 {
-                if ghi <= 0.004 { break }
-                let x = lo + (hi - lo) * (0.004 - glo) / std.f32.max(ghi - glo, 1.0e-5)
+                if ghi <= 0.0015 { break }
+                let x = lo + (hi - lo) * (0.0015 - glo) / std.f32.max(ghi - glo, 1.0e-5)
                 let gx = c.gap_at(mut f, 0.0, 0.0, 0.0, 0, 0, fi.swing, x)
-                if gx < 0.004 { lo = x; glo = gx } else { hi = x; ghi = gx }
+                if gx < 0.0015 { lo = x; glo = gx } else { hi = x; ghi = gx }
             }
             psi = hi
         }
