@@ -106,7 +106,8 @@ priv fn Flesh.add(mut f: Flesh, m: be.human.Model, sk: Skeleton, v: [be.core.Vec
     f.pads.push(Pad { carrier: carrier.to_u32(), joint, vertices, shares, out, hertz, damping, most, worked, bulge })
 }
 
-/// Gives each pad its share of the vertices round it, taken from the bone it goes with. `keep` names the vertices, or is empty for all.
+/// Lets each vertex round a pad move with it, as far as it follows the bone that the pad is on. A pad's matrix holds only what it adds, so
+/// this takes nothing from the bones: with the pads still, every vertex is where they put it. `keep` names the vertices, or is empty for all.
 fn Flesh.share(f: Flesh, sk: Skeleton, keep: [u32], mut joints: Vec<u32>, mut weights: Vec<f32>) {
     let slot: Vec<u32> = []
     if keep.len() > 0 {
@@ -119,31 +120,29 @@ fn Flesh.share(f: Flesh, sk: Skeleton, keep: [u32], mut joints: Vec<u32>, mut we
         for i in 0..pad.vertices.len() {
             let v = pad.vertices[i].to_u64()
             if keep.len() > 0 { if slot[v] == 0 { continue }; v = slot[v].to_u64() - 1 }
-            let moved: f32 = 0.0
+            let held: f32 = 0.0
             for k in 0..n {
-                let w = weights[v * n + k]
                 let at = joints[v * n + k].to_u64()
-                if w <= 0.0 || at >= f.skins || sk.follow(at) != pad.joint { continue }
-                moved += w * pad.shares[i]
-                weights[v * n + k] = w * (1.0 - pad.shares[i])
+                if at < f.skins && sk.follow(at) == pad.joint { held += weights[v * n + k] }
             }
-            if moved <= 0.0 { continue }
-            // Its own place: an empty one, or the least's, whose share it takes over.
-            let place: u64 = 0
-            for k in 0..n { if weights[v * n + k] < weights[v * n + place] { place = k } }
-            joints[v * n + place] = (f.skins + p).to_u32()
-            weights[v * n + place] = weights[v * n + place] + moved
-            // The card stops at nothing, but tests and shadows like the ones that count first.
-            while place > 0 && weights[v * n + place] > weights[v * n + place - 1] {
-                let (a, b) = (joints[v * n + place], weights[v * n + place])
-                joints[v * n + place] = joints[v * n + place - 1]
-                weights[v * n + place] = weights[v * n + place - 1]
-                joints[v * n + place - 1] = a
-                weights[v * n + place - 1] = b
-                place -= 1
-            }
+            if held > 0.0 { add_influence(f.skins, v, (f.skins + p).to_u32(), held * pad.shares[i], mut joints, mut weights) }
         }
     }
+}
+
+/// Gives vertex `v` one more thing to follow, that only adds: in an empty place, or in that of the bone it follows least, if it follows that by
+/// less than 0.03; the other bones take that over. Otherwise it goes without.
+fn add_influence(bones: u64, v: u64, joint: u32, weight: f32, mut joints: Vec<u32>, mut weights: Vec<f32>) {
+    let n = be.render.INFLUENCES
+    let place: u64 = 0
+    for k in 0..n { if weights[v * n + k] < weights[v * n + place] { place = k } }
+    let lost = weights[v * n + place]
+    if lost > 0.03 || (lost > 0.0 && joints[v * n + place].to_u64() >= bones) { return }
+    if lost > 0.0 {
+        for k in 0..n { if joints[v * n + k].to_u64() < bones { weights[v * n + k] = weights[v * n + k] / (1.0 - lost) } }
+    }
+    joints[v * n + place] = joint
+    weights[v * n + place] = weight
 }
 
 fn Swaying.of(f: Flesh, shape: be.human.Shape, adult: bool, man: bool) -> Swaying {
@@ -210,17 +209,15 @@ fn Swaying.follow(mut s: Swaying, f: Flesh, posed: [f32], at: be.core.Vec3, h: f
         let about = s.middle[i].dot(p.out) - 0.06
         for row in 0..3u64 {
             let r = xyz(posed[k + row * 4], posed[k + row * 4 + 1], posed[k + row * 4 + 2])
-            // r (I + thick n n^T) v, less what that adds at `about`.
+            // What r (I + thick n n^T) v is more than r v, less that at `about`.
             let along = r.dot(p.out) * thick
-            let q = r.add(p.out.scale(along))
-            s.now.push(q.x)
-            s.now.push(q.y)
-            s.now.push(q.z)
-            s.now.push(posed[k + row * 4 + 3] - along * about + (if row == 0 { off.x } else if row == 1 { off.y } else { off.z }))
+            s.now.push(p.out.x * along)
+            s.now.push(p.out.y * along)
+            s.now.push(p.out.z * along)
+            s.now.push((if row == 0 { off.x } else if row == 1 { off.y } else { off.z }) - along * about)
         }
     }
     if moves { s.frames = if s.frames < 2 { s.frames + 1 } else { 2 } }
-    if s.before.len() != s.now.len() { s.before = s.now.clone() }
 }
 
 test "flesh goes with its bones, swings a little and settles, and children have none" {
@@ -242,8 +239,8 @@ test "flesh goes with its bones, swings a little and settles, and children have 
                 let sum: f32 = 0.0
                 for k in 0..n {
                     let w = weights[v * n + k]
-                    sum += w
                     let at = joints[v * n + k].to_u64()
+                    if at < f.skins { sum += w }
                     if at >= f.skins && w > 0.0 { most_share[at - f.skins] = be.core.max(most_share[at - f.skins], w) }
                 }
                 assert be.core.abs(sum - 1.0) < 0.001
@@ -269,7 +266,7 @@ test "flesh goes with its bones, swings a little and settles, and children have 
                 worst = be.core.max(worst, a.sub(b).length())
             }
             dbg("stiff, the skin is off by $worst")
-            assert worst < 0.006
+            assert worst < 0.0005
             for man in [false, true] {
                 let s = Swaying.of(f, shape, true, man)
                 let child = Swaying.of(f, shape, false, man)
