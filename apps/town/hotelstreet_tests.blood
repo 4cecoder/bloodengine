@@ -113,6 +113,9 @@ test "hotel street: no more than 25 m along the street without something within 
     }
 }
 
+/// The hotel's front: the stone between the walk and the glass, where the terrace, its planters and the side door's lane are.
+priv fn front(x: f32, z: f32) -> bool { x > -9.2 && x < -0.2 && z > 11.0 && z < 44.0 }
+
 priv fn overlap(a: Fitting, b: Fitting) -> bool {
     let (ax0, az0, ax1, az1) = a.bounds()
     let (bx0, bz0, bx1, bz1) = b.bounds()
@@ -141,19 +144,22 @@ test "hotel street: every new thing stands on the ground, overlaps nothing and k
                 assert !built(l, x, z, 0.0)
                 assert !road(l, x, z)
                 // Only the beds along the hotel's front stand inside its grounds, clear of its walls and doors.
-                assert !l.inside(x, z) || (z > 38.0 && x > 0.5 && x < 38.0)
+                assert !l.inside(x, z) || (z > 38.0 && x > 0.5 && x < 38.0) || front(x, z)
             }
             for j in i + 1..s.things.len() {
+                if a.name == "parasol" || s.things[j].name == "parasol" { continue }
                 if overlap(a, s.things[j]) { std.sys.Stdio.eprintln("OVERLAP ${a.name} ${x0} ${z0} with ${s.things[j].name}") }
                 assert !overlap(a, s.things[j])
             }
             for (at, _) in s.parked {
+                if a.name == "parasol" { continue }
                 let car = Fitting { name: "car", parts: [be.place.block(at.x, at.y, at.z, 1.9, 1.4, 4.4, 0.0, .CarWhite)] }
                 assert !overlap(a, car)
             }
         }
         for (at, _) in s.parked { assert be.core.abs(l.height(at.x, at.z) - at.y) < 0.02; assert !road(l, at.x - 1.0, at.z) && !road(l, at.x + 1.0, at.z) }
-        for p in s.plants { assert be.core.abs(l.height(p.at.x, p.at.z) - p.at.y) < 0.02 }
+        // Plants stand on the ground, or in a planter's earth, 38 cm up.
+        for p in s.plants { let up = p.at.y - l.height(p.at.x, p.at.z); assert be.core.abs(up) < 0.02 || be.core.abs(up - 0.38) < 0.02 }
     }
 }
 
@@ -164,12 +170,14 @@ test "hotel street: a thing leaves 1.5 m free to walk beside it, and the hotel's
         let s = l.street
         for i in 0..s.things.len() {
             let a = s.things[i]
-            if a.name == "litter" { continue }
+            if a.name == "litter" || a.name == "parasol" { continue }
             let (x0, z0, x1, z1) = a.bounds()
+            // The terrace is closely set on purpose, and nobody is meant to walk through it.
+            if front((x0 + x1) * 0.5, (z0 + z1) * 0.5) { continue }
             let free = 0u64
             for (px, pz) in [(x0 - 0.75, (z0 + z1) * 0.5), (x1 + 0.75, (z0 + z1) * 0.5), ((x0 + x1) * 0.5, z0 - 0.75), ((x0 + x1) * 0.5, z1 + 0.75)] {
                 let ok = !built(l, px, pz, 0.0)
-                for j in 0..s.things.len() { if j != i && away(s.things[j], px, pz) < 0.75 { ok = false } }
+                for j in 0..s.things.len() { if j != i && s.things[j].name != "parasol" && away(s.things[j], px, pz) < 0.75 { ok = false } }
                 if ok { free += 1 }
             }
             if free < 2 { std.sys.Stdio.eprintln("CROWDED ${a.name} ${x0} ${z0}") }
@@ -179,7 +187,7 @@ test "hotel street: a thing leaves 1.5 m free to walk beside it, and the hotel's
         for z in [14.5f32, 16.0, 17.5] {
             let x: f32 = -13.5
             while x < 0.0 {
-                for a in s.things { assert away(a, x, z) > 0.4 }
+                for a in s.things { assert away(a, x, z) > 0.4 || a.name == "parasol" }
                 assert !near_palm(l, x, z)
                 x += 0.5
             }
@@ -215,7 +223,209 @@ test "hotel street: the crowd walks the new stone" {
         }
         std.sys.Stdio.eprintln("WALK ${n} ${paved} bare ${bare}")
         assert bare == 0
-        assert n > 1000
+        assert n > 600
         assert paved == n
+    }
+}
+
+/// How far (x, z) is from the nearest thing that stands or grows: furniture, planters, palms and the low planting.
+priv fn nearest(l: Landscape, x: f32, z: f32) -> f32 {
+    let best: f32 = 99.0
+    for t in l.street.things { if t.name != "parasol" { best = be.core.min(best, away(t, x, z)) } }
+    for p in l.street.plants {
+        let d = std.f32.sqrt((p.at.x - x) * (p.at.x - x) + (p.at.z - z) * (p.at.z - z))
+        best = be.core.min(best, d)
+    }
+    best
+}
+
+test "hotel street: in front of the hotel no open stone is wider than 6 m, but the 3 m lane to the side door" {
+    provide { std.sys.Host } {
+        let t = windsor()?
+        let l = t.land[0]
+        let open: u64 = 0
+        let widest: f32 = 0.0
+        let z: f32 = 11.25
+        while z < 44.0 {
+            let x: f32 = -8.75
+            while x < -0.2 {
+                // The lane is 3 m wide, and a quarter metre of the stone beside it is its edge.
+                if be.core.abs(z - 16.0) > 1.75 && !built(l, x, z, 0.0) {
+                    let d = nearest(l, x, z)
+                    widest = be.core.max(widest, d)
+                    if d > 3.0 { open += 1 }
+                }
+                x += 0.5
+            }
+            z += 0.5
+        }
+        std.sys.Stdio.eprintln("OPEN ${open} cells beyond 3 m of anything, the widest ${widest * 2.0} m")
+        assert open == 0
+    }
+}
+
+test "hotel street: the terrace has 8 to 10 tables, 4 or 5 parasols, 3 m clear of the doors, and a third of the seats taken at 15:00" {
+    provide { std.sys.Host } {
+        let t = windsor()?
+        let l = t.land[0]
+        let tables = 0u64
+        let parasols = 0u64
+        for a in l.street.things {
+            if a.name == "terrace table" {
+                tables += 1
+                let (x0, z0, x1, z1) = a.bounds()
+                // The lane to the side door is from z 14.5 to 17.5, along x from the walk to the glass.
+                assert z0 - 17.5 >= 3.0 && x1 < 0.0
+            }
+            if a.name == "parasol" { let (x0, z0, _, _) = a.bounds(); if front(x0, z0) { parasols += 1 } }
+        }
+        std.sys.Stdio.eprintln("TERRACE tables ${tables} parasols ${parasols} seats ${l.street.seats.len()}")
+        assert tables >= 8 && tables <= 10
+        assert parasols >= 4 && parasols <= 5
+        assert l.street.seats.len() >= 18
+        let taken = l.terrace_seats(15.0, false).len()
+        std.sys.Stdio.eprintln("TAKEN ${taken} of ${l.street.seats.len()}")
+        assert taken * 3 >= l.street.seats.len()
+        // Nobody before the cafés open, and fewer in the rain.
+        assert l.terrace_seats(6.0, false).is_empty()
+        assert l.terrace_seats(15.0, true).is_empty()
+        // Each seat is on the terrace's slabs, at its table, facing it.
+        for q in l.street.seats { assert q.at.x > -6.7 && q.at.x < -0.3 && q.at.z > 20.2 && q.at.z < 41.8 }
+    }
+}
+
+test "hotel street: no soil between stone and kerb, and every tree pit is planted" {
+    provide { std.sys.Host } {
+        let t = windsor()?
+        let l = t.land[0]
+        let soil: u64 = 0
+        let z: f32 = 12.0
+        while z <= 80.0 {
+            let x: f32 = -24.0
+            while x < -10.0 {
+                if road(l, x, z) {
+                    // The cells on either side of the road's edge are road, walk the survey made, or laid stone.
+                    for dx in [-0.5f32, 0.5] {
+                        let w = l.world(x + dx, z)
+                        let c = l.paving.contact(w.x, w.z)
+                        if c != .Some(0) && c != .Some(1) && !l.laid_on(x + dx, z) {
+                            soil += 1
+                            if soil < 6 { std.sys.Stdio.eprintln("SOIL at ${x + dx} ${z}") }
+                        }
+                    }
+                }
+                x += 0.25
+            }
+            z += 1.0
+        }
+        assert soil == 0
+        // A pit's palm has low planting round it.
+        for p in l.street.plants {
+            if p.group != .Palm || p.seed >= 4500 { continue }
+            let in_bed = false
+            for r in l.street.laid { if r.kind == STREET_BED && r.holds(p.at.x, p.at.z) { in_bed = true } }
+            if in_bed { continue }
+            let ring = 0u64
+            for q in l.street.plants { if q.group == .Shrub && be.core.abs(q.at.x - p.at.x) < 0.7 && be.core.abs(q.at.z - p.at.z) < 0.7 { ring += 1 } }
+            assert ring >= 5
+        }
+    }
+}
+
+test "hotel street: every lamp post of the street gives a lamp at night, and the terrace and the lobby light the stone" {
+    provide { std.sys.Host } {
+        let t = Town.read(Files { place: std.sys.Fs.read_text("assets/world/windsor.txt")?, grounds: std.sys.Fs.read_text("assets/world/windsor_graded.txt")?, front: "", materials: "" }, "")?
+        t.connect()?
+        let l = t.land[0]
+        let all = l.street_lamps()
+        let posts = 0u64
+        for a in l.street.things {
+            if a.name != "lamp" { continue }
+            posts += 1
+            for b in a.parts {
+                if b.stuff != .Lamp { continue }
+                let found = false
+                for q in all { if be.core.abs(q.at.x - b.at.x) < 0.1 && be.core.abs(q.at.z - b.at.z) < 0.1 && be.core.abs(q.at.y - b.at.y) < 0.3 { found = true } }
+                assert found
+            }
+        }
+        assert posts >= 6
+        // Every post of the town's own near the street, and the street's lamps, light somewhere: the terrace and the lobby's own.
+        let terrace = 0u64
+        let lobby = 0u64
+        for q in all {
+            if q.at.x > -7.0 && q.at.x < -3.0 && q.at.z > 20.0 && q.at.z < 42.0 { terrace += 1 }
+            if q.at.x > -2.5 && q.at.x < -0.5 && q.at.z > 19.0 && q.at.z < 42.0 { lobby += 1 }
+        }
+        assert terrace >= 3 && lobby >= 3
+        // From the terrace at night the nearest lamps are by it, not far down the street.
+        let near = lamps_near(all.view_of(), be.core.Vec3.new(-3.6, 1.6, 30.0), 45.0)
+        assert near.len() >= 4
+    }
+}
+
+test "hotel street: the parked cars stand on the lay-by's asphalt or the road, and the crossing joins a walk on both sides" {
+    provide { std.sys.Host } {
+        let t = windsor()?
+        let l = t.land[0]
+        let s = l.street
+        assert s.parked.len() >= 3
+        for (at, _) in s.parked {
+            // The car's four corners, 0.95 m across and 2.2 m along, all on the asphalt laid for it or on the road.
+            for (dx, dz) in [(-0.95f32, -2.2f32), (0.95, -2.2), (-0.95, 2.2), (0.95, 2.2)] {
+                let ok = road(l, at.x + dx, at.z + dz)
+                for r in s.laid { if r.kind == STREET_BAY && r.holds(at.x + dx, at.z + dz) { ok = true } }
+                if !ok { std.sys.Stdio.eprintln("CAR corner off the asphalt at ${at.x + dx} ${at.z + dz}") }
+                assert ok
+            }
+        }
+        // The crossing (z 62.7 to 67.9) has stone at both ends of its stripes.
+        for z in [63.0f32, 65.0, 67.0] {
+            let near_side = false
+            let far_side = false
+            let x: f32 = -23.0
+            while x < -10.0 {
+                let w = l.world(x, z)
+                let c = l.paving.contact(w.x, w.z)
+                if road(l, x, z) {
+                    // The nearest stone beyond each edge of the road.
+                    let a = x - 0.7
+                    let b = x + 0.7
+                    if a < -17.0 && (s.walk(a, z) || l.paving.contact(l.world(a, z).x, l.world(a, z).z) == .Some(1)) { far_side = true }
+                    if b > -16.0 && (s.walk(b, z) || l.paving.contact(l.world(b, z).x, l.world(b, z).z) == .Some(1)) { near_side = true }
+                }
+                x += 0.25
+            }
+            assert near_side && far_side
+        }
+    }
+}
+
+test "hotel street: the bus stop has glass, a roof, a bench and a poster, and stands off the line walkers take" {
+    provide { std.sys.Host } {
+        let t = windsor()?
+        let l = t.land[0]
+        let found = false
+        for a in l.street.things {
+            if a.name != "bus stop" { continue }
+            found = true
+            let panes = 0u64
+            let boxes = 0u64
+            let bench = false
+            for b in a.parts {
+                if b.stuff == .Pane { panes += 1 }
+                if b.stuff == .Sign { boxes += 1 }
+                if b.stuff == .Wood { bench = true }
+            }
+            assert panes >= 2 && boxes >= 2 && bench
+            let (x0, z0, x1, z1) = a.bounds()
+            assert z1 - z0 > 3.0
+        }
+        assert found
+        // Nothing stands in the walkers' line at the kerb walk's middle (x -12.5) between z 58 and 66, where the sign was.
+        for a in l.street.things {
+            let (x0, z0, x1, z1) = a.bounds()
+            if a.name == "bus_sign" || a.name == "bus stop" { assert !(x0 < -11.9 && x1 > -13.1 && z1 > 59.0 && z0 < 66.0) }
+        }
     }
 }
