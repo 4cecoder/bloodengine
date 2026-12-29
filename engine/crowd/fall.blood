@@ -1,0 +1,147 @@
+/// How long hair hangs. Hair is made once, on a head that is upright over an upright body. What grows on the head goes with the head; what falls from
+/// it below the ears hangs straight down wherever the head tips, swings a little with some damping, and lies on the neck, the shoulders and the back
+/// instead of going through them. The bending itself is the card's (`fallen` in shaders.blood), so a picture, a shadow and a blur agree.
+namespace be.crowd
+
+/// The pendulum: how fast hair swings back (its length hangs about 20 cm: 7 radians a second) and how soon it stops (0 never to 1 without a swing).
+priv const SWING: f32 = 7.0
+priv const DAMPED: f32 = 0.45
+/// The furthest it swings from hanging straight down, as a slope.
+priv const SWUNG: f32 = 0.55
+
+/// A part of the body that hair lies on: between two joints, set off from each, with its radius at rest.
+@derive(Copy)
+priv struct Prop { a: u64, b: u64, off_a: be.core.Vec3, off_b: be.core.Vec3, r: f32 }
+
+struct Fall {
+    priv props: Vec<Prop>
+    /// Above this height at rest hair is the head's; from there it takes `blend` metres to hang freely.
+    priv hinge: f32
+    priv blend: f32
+    /// Only hair further back than this hangs (a tail), or any at all.
+    priv behind: f32
+    /// Where the hair's foot is and how it moves, level, in metres for each metre of hair.
+    priv lag: be.core.Vec3
+    priv speed: be.core.Vec3
+    priv was: be.core.Vec3
+    priv went: be.core.Vec3
+    priv begun: bool
+}
+
+/// The radius of the body about the line from `a` to `b`: what nine tenths of the skin round the middle of it is outside of.
+priv fn girth_about(v: [be.core.Vec3], a: be.core.Vec3, b: be.core.Vec3, most: f32) -> f32 {
+    let way = b.sub(a)
+    let long = way.dot(way)
+    let all: Vec<i64> = []
+    for p in v {
+        let t = p.sub(a).dot(way) / long
+        if t < 0.1 || t > 0.9 { continue }
+        let d = p.sub(a.add(way.scale(t))).length()
+        if d < most { all.push((d * 100000.0).to_i64()) }
+    }
+    if all.len() < 10 { return 0.0 }
+    all.sort_by_key({ k => k })
+    all[all.len() / 10].to_f32() / 100000.0
+}
+
+/// How the hair of this cut hangs on this shape; none for hair that doesn't fall.
+fn Fall.of(m: be.human.Model, shape: be.human.Shape, cut: be.human.Cut) -> Option<Fall> {
+    let tail = cut == .Ponytail
+    if !tail && cut != .Long && cut != .Waves { return .None }
+    let k = skull_of(m, shape)
+    let neck = m.joint("neck") ?? return .None
+    let head = m.joint("head") ?? return .None
+    let chest = m.joint("spine_3") ?? return .None
+    let left = m.joint("left_arm") ?? return .None
+    let right = m.joint("right_arm") ?? return .None
+    let j = shape.joints
+    let none = be.core.Vec3.ZERO
+    let props: Vec<Prop> = []
+    props.push(Prop { a: neck, b: head, off_a: none, off_b: none, r: girth_about(shape.vertices, j[neck], j[head], 0.11) })
+    props.push(Prop { a: left, b: right, off_a: none, off_b: none, r: girth_about(shape.vertices, j[left], j[right], 0.12) })
+    // The upper back: a bar across it at the height of the shoulder blades.
+    let across = be.core.Vec3.new((j[left].x - j[right].x) * 0.28, 0.0, 0.0)
+    let mid = j[left].add(j[right]).scale(0.5).add(be.core.Vec3.new(0.0, -0.09, 0.0))
+    let back: f32 = 9.0
+    for v in shape.vertices { if be.core.abs(v.y - mid.y) < 0.02 && be.core.abs(v.x - mid.x) < 0.07 { back = be.core.min(back, v.z) } }
+    let deep: f32 = 0.09
+    let at = be.core.Vec3.new(mid.x, mid.y, back + deep)
+    props.push(Prop { a: chest, b: chest, off_a: at.add(across).sub(j[chest]), off_b: at.sub(across).sub(j[chest]), r: deep })
+    let rear: f32 = 9.0
+    for v in shape.vertices { if v.y > k.eye.y - 0.02 && v.y < k.eye.y + 0.08 { rear = be.core.min(rear, v.z) } }
+    .Some(Fall { props, hinge: if tail { k.eye.y + 0.045 } else { k.eye.y + 0.02 }, blend: if tail { 0.035 } else { 0.06 }, behind: if tail { rear - 0.012 } else { 9.0 }, lag: none, speed: none, was: none, went: none, begun: false })
+}
+
+/// Moves the hair on by `dt`, for a head whose place in the world is `head`.
+fn Fall.swing(mut f: Fall, head: be.core.Float4x4, middle: be.core.Vec3, dt: f32) {
+    let at = head.transform(middle)
+    if !f.begun || at.sub(f.was).length() > 1.0 || dt <= 0.0 { f.begun = true; f.was = at; f.went = be.core.Vec3.ZERO; f.lag = be.core.Vec3.ZERO; f.speed = be.core.Vec3.ZERO; return }
+    let went = at.sub(f.was).scale(1.0 / dt)
+    // What the head gains in speed the hair's foot loses, for a moment; no more of it than a brisk turn gives, as a hitch in a frame is no shove.
+    let gain = went.sub(f.went)
+    gain.y = 0.0
+    let shove = gain.length()
+    if shove > 0.6 { gain = gain.scale(0.6 / shove) }
+    f.was = at
+    f.went = went
+    f.speed = f.speed.sub(gain.scale(1.0 / 0.2))
+    // In steps short enough for the spring to stay calm at any frame rate.
+    let left = be.core.min(dt, 0.1)
+    while left > 0.0 {
+        let h = be.core.min(left, 1.0 / 120.0)
+        f.speed = f.speed.add(f.lag.scale(-SWING * SWING * h)).scale(1.0 / (1.0 + 2.0 * DAMPED * SWING * h))
+        f.lag = f.lag.add(f.speed.scale(h))
+        left -= h
+    }
+    let far = f.lag.length()
+    if far > SWUNG { f.lag = f.lag.scale(SWUNG / far) }
+}
+
+/// What the card needs to bend the hair (`Fall` in shaders.blood), in the head's own rest place: `posed` holds the skin joints' matrices, `head` the
+/// head's among them, `down` the world's down as the body has it, and `lag` likewise.
+fn Fall.constants(f: Fall, sk: Skeleton, rest: [be.core.Vec3], posed: [f32], head: u64, heading: f32) -> Vec<f32> {
+    let m = joint_matrix(posed, head)
+    let origin = be.core.Vec3.new(m.c3.x, m.c3.y, m.c3.z)
+    let ax = be.core.Vec3.new(m.c0.x, m.c0.y, m.c0.z)
+    let ay = be.core.Vec3.new(m.c1.x, m.c1.y, m.c1.z)
+    let az = be.core.Vec3.new(m.c2.x, m.c2.y, m.c2.z)
+    // As the body has it: up along the hair, from its foot to its head; ahead as the head looks.
+    let (s, c) = (be.core.sin(heading), be.core.cos(heading))
+    let lag = be.core.Vec3.new(f.lag.x * c - f.lag.z * s, 0.0, f.lag.x * s + f.lag.z * c)
+    let up = be.core.Vec3.new(-lag.x, 1.0, -lag.z).normalize()
+    let side = ax.sub(up.scale(ax.dot(up)))
+    side = if side.length() < 0.2 { be.core.Vec3.new(1.0, 0.0, 0.0) } else { side.normalize() }
+    let ahead = side.cross(up)
+    // A rest offset d goes to side d.x + up d.y + ahead d.z in the body, and from there into the head's rest place by its transpose.
+    let out: Vec<f32> = []
+    let last = [f.hinge, f.blend, f.behind]
+    let axes = [ax, ay, az]
+    for r in 0..3u64 { for x in [axes[r].dot(side), axes[r].dot(up), axes[r].dot(ahead), last[r]] { out.push(x) } }
+    for p in f.props {
+        for (j, off) in [(p.a, p.off_a), (p.b, p.off_b)] {
+            let q = through(posed, sk.carrier(j) ?? 0, rest[j].add(off), true).sub(origin)
+            for x in [q.dot(ax), q.dot(ay), q.dot(az), p.r + 0.004] { out.push(x) }
+        }
+    }
+    out
+}
+
+/// What the card does with a point of hair, here for tests: the same as `fallen` in shaders.blood.
+fn fallen(p: be.core.Vec3, f: [f32]) -> be.core.Vec3 {
+    let w = be.core.smoothstep(0.0, f[7], f[3] - p.y) * (1.0 - be.core.smoothstep(f[11] - 0.012, f[11] + 0.012, p.z))
+    if w <= 0.0 { return p }
+    let d = be.core.Vec3.new(0.0, p.y - f[3], 0.0)
+    let q = be.core.Vec3.new(p.x + f[0] * d.x + f[1] * d.y + f[2] * d.z, f[3] + f[4] * d.x + f[5] * d.y + f[6] * d.z, p.z + f[8] * d.x + f[9] * d.y + f[10] * d.z)
+    q = p.lerp(q, be.core.Vec3.splat(w))
+    for i in 0..3u64 {
+        let k = 12 + i * 8
+        let a = be.core.Vec3.new(f[k], f[k + 1], f[k + 2])
+        let ab = be.core.Vec3.new(f[k + 4], f[k + 5], f[k + 6]).sub(a)
+        let c = a.add(ab.scale(be.core.clamp(q.sub(a).dot(ab) / be.core.max(ab.dot(ab), 0.000001), 0.0, 1.0)))
+        let o = q.sub(c)
+        let l = be.core.max(o.length(), 0.0001)
+        let (r, soft) = (f[k + 3], 0.02f32)
+        if l < r + soft { q = c.add(o.scale((r + soft * (l / (r + soft)) * (l / (r + soft))) / l)) }
+    }
+    q
+}

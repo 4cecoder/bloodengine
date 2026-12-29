@@ -90,6 +90,7 @@ pub struct Renderer {
     priv present: be.gfx.Pipeline
     priv sky: be.gfx.Pipeline
     priv shadow: be.gfx.Pipeline
+    priv shadow_hair: be.gfx.Pipeline
     priv lit: be.gfx.Pipeline
     priv lit_cut: be.gfx.Pipeline
     priv city: be.gfx.Pipeline
@@ -418,6 +419,13 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
     shadow.cull = .Back
     shadow.strides = [12]
     shadow.attributes = [be.gfx.Attribute { kind: .Float3, offset: 0, buffer: 0 }]
+    let shadow_hair = be.gfx.PipelineDesc.new(MSL, "vs_shadow_hair", "")
+    shadow_hair.depth_format = .Some(.Depth32f)
+    shadow_hair.depth = .Less
+    shadow_hair.depth_write = true
+    shadow_hair.cull = .None
+    shadow_hair.strides = [12]
+    shadow_hair.attributes = shadow.attributes.clone()
     // Posed meshes: rest place and normal, then the rig's weights, joints and skin points (72 bytes a vertex), then the
     // matrices, which are a buffer of their own and not a vertex attribute.
     let posed_source = "$MSL$SKIN_MSL$POSED_MSL"
@@ -508,7 +516,7 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
         half_depth: be.gfx.NONE_TEXTURE, shade_raw: be.gfx.NONE_TEXTURE, shades: be.gfx.NONE_TEXTURE
         shade_pass: be.gfx.Gpu.pipeline(shade_pass)?, smooth_pass: be.gfx.Gpu.pipeline(smooth_pass)?
         tiles: be.gfx.Gpu.texture(TILES_X, TILES_Y, .R32f, true, true, 1)?, tiles_pass: be.gfx.Gpu.pipeline(tiles_pass)?
-        sky: be.gfx.Gpu.pipeline(sky)?, shadow: be.gfx.Gpu.pipeline(shadow)?
+        sky: be.gfx.Gpu.pipeline(sky)?, shadow: be.gfx.Gpu.pipeline(shadow)?, shadow_hair: be.gfx.Gpu.pipeline(shadow_hair)?
         foliage: be.gfx.Gpu.pipeline(foliage)?
         scan: be.gfx.Gpu.pipeline(scan)?, scan_shadow: be.gfx.Gpu.pipeline(scan_shadow)?
         lit: be.gfx.Gpu.pipeline(lit)?, lit_cut: be.gfx.Gpu.pipeline(lit_cut)?, city: be.gfx.Gpu.pipeline(city)?, city_cut: be.gfx.Gpu.pipeline(city_cut)?, paint: be.gfx.Gpu.pipeline(paint)?, paint_posed: be.gfx.Gpu.pipeline(paint_posed)?, floor: be.gfx.Gpu.pipeline(floor)?, grass: be.gfx.Gpu.pipeline(grass)?, sward: be.gfx.Gpu.pipeline(sward)?, glass: be.gfx.Gpu.pipeline(glass)?, river: be.gfx.Gpu.pipeline(river)?, sea: be.gfx.Gpu.pipeline(sea)?, eye: be.gfx.Gpu.pipeline(eye)?, skin: be.gfx.Gpu.pipeline(skin)?, hair_atlas: grain, grain
@@ -789,7 +797,15 @@ pub fn Renderer.weigh(r: Renderer, scene: Scene, camera: Camera) -> Vec<(u64, u6
 priv fn model_constants(o: Object) -> Vec<f32> {
     let out: Vec<f32> = []
     push_matrix(mut out, o.model)
+    push_fall(mut out, o)
     out
+}
+
+/// How hair hangs, after its place: hair that doesn't has a hinge lower than any hair.
+priv fn push_fall(mut out: Vec<f32>, o: Object) {
+    if !o.hairy() { return }
+    if o.fall is .Some(f) { for x in f { out.push(x) }; return }
+    for i in 0..36u64 { out.push(if i == 3 { -1000.0 } else { 0.0 }) }
 }
 
 /// Where a thing stands from the eye, for a shader that doesn't take the eye away itself: the camera's matrix wants places from there.
@@ -822,14 +838,16 @@ priv fn Renderer.soft_shade(mut r: Renderer, scene: Scene, seen: [bool], consts:
     for i in 0..scene.objects.len() {
         if !seen[i] { continue }
         let o = scene.objects[i]
-        let want: u8 = if o.mesh.is_posed() { 1 } else { 0 }
+        let want: u8 = if o.mesh.is_posed() { 1 } else if o.mesh.is_hair() { 3 } else { 0 }
         if set != want {
-            be.gfx.Gpu.set_pipeline(if want == 1 { r.shadow_posed } else { r.shadow })
+            be.gfx.Gpu.set_pipeline(if want == 1 { r.shadow_posed } else if want == 3 { r.shadow_hair } else { r.shadow })
             be.gfx.Gpu.set_bias(0.0, 0.0)
             be.gfx.Gpu.vertex_constants(0, eye)
             set = want
         }
-        be.gfx.Gpu.vertex_constants(1, from_eye(o.model, from_.eye))
+        let place = from_eye(o.model, from_.eye)
+        push_fall(mut place, o)
+        be.gfx.Gpu.vertex_constants(1, place)
         o.draw(from_, .Shadow)
     }
     if scene.throng is .Some(t) { t.draw_depth(r.throng, consts) }
@@ -1029,9 +1047,10 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
         if !shut && o.casts_shadow && in_near(o, consts) { close.push(i); continue }
         if !shut && o.casts_shadow && in_view(o, consts, 32, true) {
             let posed = if o.shadow is .Some(sm) { sm.is_posed() } else { o.mesh.is_posed() }
-            let want: u8 = if posed { 1 } else { 0 }
+            let hair = if o.shadow is .Some(sm) { sm.is_hair() } else { o.mesh.is_hair() }
+            let want: u8 = if posed { 1 } else if hair { 3 } else { 0 }
             if shadow_set != want {
-                be.gfx.Gpu.set_pipeline(if posed { r.shadow_posed } else { r.shadow })
+                be.gfx.Gpu.set_pipeline(if posed { r.shadow_posed } else if hair { r.shadow_hair } else { r.shadow })
                 shadow_set = want
             }
             be.gfx.Gpu.vertex_constants(1, model_constants(o))
@@ -1061,9 +1080,10 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
         for i in close {
             let o = scene.objects[i]
             let posed = if o.shadow is .Some(sm) { sm.is_posed() } else { o.mesh.is_posed() }
-            let want: u8 = if posed { 1 } else { 0 }
+            let hair = if o.shadow is .Some(sm) { sm.is_hair() } else { o.mesh.is_hair() }
+            let want: u8 = if posed { 1 } else if hair { 3 } else { 0 }
             if shadow_set != want {
-                be.gfx.Gpu.set_pipeline(if posed { r.shadow_posed } else { r.shadow })
+                be.gfx.Gpu.set_pipeline(if posed { r.shadow_posed } else if hair { r.shadow_hair } else { r.shadow })
                 be.gfx.Gpu.vertex_constants(0, fine)
                 shadow_set = want
             }
