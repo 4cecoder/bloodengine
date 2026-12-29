@@ -7,7 +7,7 @@ milestone is done. Try `blood run --release crowd_demo.main -- --people 20` on a
 
 The six campus walkers and the player share one crowd. Missing body assets leave the old block figures in place.
 The same seed picks a GNM resident, hair, shirt, trousers and shoes. Under-18s always wear the complete street outfit.
-Only some adults get an extra skirt, with the nearest twelve visible skirts using [Quick](CLOTH.md).
+Only some adults get an extra skirt, with the nearest twelve visible skirts moving as [cloth](CLOTH.md).
 Hair cards sit over a closed scalp surface, follow the head matrix and cast a shadow even in first person.
 The resident sampling uses the IBGE 2022 municipal counts in `engine/human/resident.blood` (SIDRA 9514 and 9605).
 The town uses the GNM identity basis directly. The separate people.benet projection is optional in tests.
