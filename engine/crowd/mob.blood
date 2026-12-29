@@ -10,6 +10,8 @@ pub const GROUND_BLOCKED: u32 = 0
 pub const GROUND_PAVEMENT: u32 = 1
 pub const GROUND_SAND: u32 = 2
 pub const GROUND_GRASS: u32 = 3
+/// The inside of a building: nobody may stand there, as with `GROUND_BLOCKED`, and it is a wall that somebody may lean on.
+pub const GROUND_WALL: u32 = 4
 
 /// The cycles baked for each kind of body, in the order of the matrices in `be.render.ThrongKind`.
 pub const CYCLE_STAND: u32 = 0
@@ -97,6 +99,15 @@ pub struct Agent {
     pub holds: bool = false
     pub held: Held = Held {}
     pub sip_seed: u64 = 0
+    /// How they sit (seat 3), the table's or counter's edge ahead of the hips and its height, and what they do in the street (`street_act`).
+    pub sit: Sit = Sit {}
+    pub edge: f32 = 0.0
+    pub top: f32 = 0.0
+    pub act: Act = .Stroll
+    /// Their own seed, from which what they do and which side they give way to come.
+    pub own: u64 = 0
+    /// Leaning back on a wall, in radians.
+    pub lean: f32 = 0.0
     pub slot: u64 = NO_AGENT
     pub fade: f32 = 1.0
 }
@@ -248,11 +259,15 @@ pub struct Mob {
     priv looked: u64
     priv held: f32
     priv ahead_hold: bool
+    /// How many of each street act there are among the people near the one being made, in the order of `Act`, for `street_act`.
+    priv made: [u64; 7]
+    /// The hour of the day, 0 to 24, as the last census had it: what people in the street do follows it.
+    pub hour: f32 = 14.0
 }
 
 /// `wardrobe` is who there can be, `variants` for each of its buckets the bodies that fit, and `legs` how long each body's legs are.
 pub fn Mob.new(seed: i64, wardrobe: [Wardrobe], variants: [Vec<u32>], legs: [f32], places: [u32], outfits: [u64], strides: [f32]) -> Mob {
-    Mob { agents: [], decided: 0, live: 0, grid: Grid.build([]), ids: [], dice: be.core.Random.seeded(seed), wardrobe: wardrobe.to_vec(), variants: variants.to_vec(), legs: legs.to_vec(), places: places.to_vec(), outfits: outfits.to_vec(), strides: strides.to_vec(), tick: 0, seen: [0; 4], memo_keys: Vec.filled(MEMO, -1), memo_kinds: Vec.filled(MEMO, 0), looked: 0, held: 0.0, ahead_hold: false }
+    Mob { agents: [], decided: 0, live: 0, grid: Grid.build([]), ids: [], dice: be.core.Random.seeded(seed), wardrobe: wardrobe.to_vec(), variants: variants.to_vec(), legs: legs.to_vec(), places: places.to_vec(), outfits: outfits.to_vec(), strides: strides.to_vec(), tick: 0, seen: [0; 4], memo_keys: Vec.filled(MEMO, -1), memo_kinds: Vec.filled(MEMO, 0), looked: 0, held: 0.0, ahead_hold: false, made: [0; 7] }
 }
 
 pub fn Mob.wardrobe_of(m: Mob, i: u64) -> Wardrobe { m.wardrobe[i % m.wardrobe.len()] }
@@ -306,10 +321,10 @@ pub fn Mob.seat(mut m: Mob, at: be.core.Vec3, heading: f32, seat: u32, who: u64)
 
 /// Sets somebody at a bar: `at` is the ground under the hips (or the feet, standing), `high` the height of the stool or chair (0 to stand), and
 /// `who` which of the wardrobe they are. They hold `held` and sip from it by `sip_seed`. They stay as they are until they are far off.
-pub fn Mob.perched(mut m: Mob, at: be.core.Vec3, heading: f32, high: f32, who: u64, held: Held, sip_seed: u64) -> u64 {
+pub fn Mob.perched(mut m: Mob, at: be.core.Vec3, heading: f32, high: f32, who: u64, held: Held, sip_seed: u64, edge: f32, top: f32) -> u64 {
     let w = m.wardrobe[who % m.wardrobe.len()]
     let variant = m.choose(w.bucket, PLACE_STREET, who / 7)
-    let a = Agent { on: true, at, heading, variant, look: m.dressed(w, variant, who), fixed: true, seat: if high > 0.0 { 3 } else { 4 }, perch: high, holds: true, held, sip_seed, doing: if high > 0.0 { .Sit } else { .Stand } }
+    let a = Agent { on: true, at, heading, variant, look: m.dressed(w, variant, who), fixed: true, seat: if high > 0.0 { 3 } else { 4 }, perch: high, holds: true, held, sip_seed, edge, top, sit: sit_for(sip_seed, high > 0.6), doing: if high > 0.0 { .Sit } else { .Stand } }
     a.wish = heading
     a.was_at = at
     a.was_heading = heading
@@ -335,6 +350,12 @@ priv fn mob_way(h: f32) -> be.core.Vec3 { be.core.Vec3.new(be.core.sin(h), 0.0, 
 
 /// What the ground is at a place, asked of `ground` once for each metre square for a while.
 priv fn Mob.kind(mut m: Mob, ground: (f32, f32) -> u32, x: f32, z: f32) -> u32 {
+    let k = m.kind_raw(ground, x, z)
+    if k == GROUND_WALL { GROUND_BLOCKED } else { k }
+}
+
+/// As `kind`, with the inside of buildings told apart from other ground nobody can stand on.
+priv fn Mob.kind_raw(mut m: Mob, ground: (f32, f32) -> u32, x: f32, z: f32) -> u32 {
     let key = be.core.floor(x).to_i64() * 1000003 + be.core.floor(z).to_i64()
     let at = (key * 2654435761).to_u64() & (MEMO - 1)
     if m.memo_keys[at] == key { return m.memo_kinds[at].to_u32() }
@@ -357,10 +378,10 @@ priv fn Mob.free(mut m: Mob, ground: (f32, f32) -> u32, at: be.core.Vec3, h: f32
 }
 
 /// The turn nearest to the way wanted that is free.
-priv fn Mob.steer(mut m: Mob, ground: (f32, f32) -> u32, at: be.core.Vec3, h: f32) -> Option<f32> {
+priv fn Mob.steer(mut m: Mob, ground: (f32, f32) -> u32, at: be.core.Vec3, h: f32, side: f32) -> Option<f32> {
     for far in [2.4f32, 0.8] {
         for off in [0.0f32, -0.2, 0.2, -0.45, 0.45, -0.8, 0.8, -1.2, 1.2, -1.6, 1.6, -2.2, 2.2, 3.14] {
-            if m.free(ground, at, h + off, far) { return .Some(h + off) }
+            if m.free(ground, at, h + off * side, far) { return .Some(h + off * side) }
         }
     }
     .None
@@ -448,10 +469,27 @@ priv fn Mob.person(mut m: Mob, at: be.core.Vec3, ground_kind: u32, height: f32) 
             a.rest = 60.0 + 200.0 * m.dice.next_float()
             if m.dice.next_float() < 0.4 { a.pace = 3.0; a.speed = 3.0 } else { a.pace = 1.0; a.speed = 0.0 }
         }
-    } else if roll < 0.06 {
-        a.doing = .Stand
-        a.rest = 8.0 + 30.0 * m.dice.next_float()
-        a.speed = 0.0
+    } else {
+        // The street: what they do is one function of their seed and the hour.
+        let own = m.dice.next().to_u64() * 7919 + a.variant.to_u64()
+        a.own = own
+        a.act = street_act(own, m.hour, w.bucket >= 2, m.made)
+        if a.act == .Bag { a.holds = true; a.held = Held { vessel: .Bag, left: doing_unit(own, 83) < 0.3 }; a.sip_seed = own }
+        if a.act == .Phone { a.holds = true; a.held = Held { vessel: .Phone, left: doing_unit(own, 83) < 0.2 }; a.sip_seed = own }
+        if a.act == .Drink {
+            // Not a glass of beer in the street: a can, a coconut or a soft drink, and a walker takes it along.
+            let h = vessel_for(own, m.hour, w.bucket >= 2)
+            if h.vessel == .Beer { h.vessel = .Soda }
+            a.holds = true
+            a.held = h
+            a.sip_seed = own
+            if doing_unit(own, 84) < 0.5 { a.doing = .Stand; a.rest = 15.0 + 40.0 * m.dice.next_float(); a.speed = 0.0 }
+        }
+        if a.act == .Phone || a.act == .Wait || a.act == .Lean || a.act == .Chat {
+            a.doing = .Stand
+            a.rest = 12.0 + 50.0 * m.dice.next_float()
+            a.speed = 0.0
+        }
     }
     a.was_at = a.at
     a.was_heading = a.heading
@@ -463,6 +501,34 @@ priv fn Mob.free_slot(mut m: Mob) -> u64 {
     for i in 0..m.agents.len() { if !m.agents[i].on && m.agents[i].slot == NO_AGENT { return i } }
     m.agents.push(Agent {})
     m.agents.len() - 1
+}
+
+/// Puts somebody who leans against whatever wall or post is within three and a half metres: their back to it, a hand's breadth off, facing away.
+/// Where there is none they wait instead.
+priv fn Mob.lean_on_wall(mut m: Mob, p: Agent, ground: (f32, f32) -> u32, height: (f32, f32) -> f32) -> Agent {
+    let a = p
+    let best: f32 = 9.0
+    let way: f32 = 0.0
+    for k in 0..16u64 {
+        let h = 0.3927 * k.to_f32()
+        let d: f32 = 0.0
+        while d < 3.5 {
+            let q = a.at.add(mob_way(h).scale(d))
+            if m.kind_raw(ground, q.x, q.z) == GROUND_WALL { break }
+            d += 0.05
+        }
+        if d < 3.5 && d < best { best = d; way = h }
+    }
+    if best >= 9.0 { a.act = .Wait; return a }
+    let to = a.at.add(mob_way(way).scale(best - 0.34))
+    if m.kind(ground, to.x, to.z) == GROUND_BLOCKED { a.act = .Wait; return a }
+    a.at = be.core.Vec3.new(to.x, height(to.x, to.z), to.z)
+    a.was_at = a.at
+    a.heading = way + be.core.PI
+    a.wish = a.heading
+    a.was_heading = a.heading
+    a.lean = 0.12
+    a
 }
 
 /// Adds one person where they may stand: returns whether it was done.
@@ -479,7 +545,18 @@ priv fn Mob.arrive(mut m: Mob, eye: be.core.Vec3, ahead: be.core.Vec3, ground: (
     if !anywhere && r < SPAWN_FRONT && off.dot(ahead) > 0.0 { return false }
     // Not on top of somebody.
     for j in m.grid.near(at, 0.6) { if m.agents[m.ids[j]].on { return false } }
+    // What the people within 45 m do already: a new one does something else by preference (`street_act`).
+    m.made = [0; 7]
+    for o in m.agents { if o.on && o.seat == 0 && o.at.sub(at).lengthsq() < 2025.0 { m.made[o.act.number()] += 1 } }
     let p = m.person(at, kind, height(at.x, at.z))
+    // Somebody who comes into being far ahead of the viewer is already on their way here, mostly: that is what keeps the street's two
+    // directions both in view, since nobody is made where they would be seen to appear.
+    if !anywhere && kind == GROUND_PAVEMENT && off.dot(ahead) > 0.0 && p.doing == .Walk && m.dice.next_float() < 0.85 {
+        p.heading = be.core.atan2(-off.x, -off.z)
+        p.wish = p.heading
+        p.was_heading = p.heading
+    }
+    if p.act == .Lean { p = m.lean_on_wall(p, ground, height) }
     let i = m.free_slot()
     m.agents[i] = p
     m.live += 1
@@ -495,12 +572,14 @@ priv fn Mob.arrive(mut m: Mob, eye: be.core.Vec3, ahead: be.core.Vec3, ground: (
             q.speed = p.speed
             q.doing = .Walk
             q.rest = 0.0
+            q.act = .Stroll
+            q.holds = false
             let k = m.free_slot()
             q.with = i
             m.agents[k] = q
             m.live += 1
         }
-    } else if p.doing == .Stand && kind != GROUND_PAVEMENT || p.doing == .Stand && m.dice.next_float() < 0.5 {
+    } else if p.doing == .Stand && (kind == GROUND_SAND || p.act == .Chat) {
         let face = mob_way(p.heading)
         let at2 = at.add(face.scale(1.0))
         if m.kind(ground, at2.x, at2.z) != GROUND_BLOCKED {
@@ -509,6 +588,9 @@ priv fn Mob.arrive(mut m: Mob, eye: be.core.Vec3, ahead: be.core.Vec3, ground: (
             q.wish = q.heading
             q.doing = .Talk
             q.speed = 0.0
+            q.act = .Chat
+            q.holds = false
+            q.lean = 0.0
             q.rest = p.rest
             let k = m.free_slot()
             q.with = i
@@ -530,6 +612,8 @@ priv fn Mob.decide(mut m: Mob, i: u64, dt: f32, near: bool, ground: (f32, f32) -
         if w.rest <= 0.0 {
             w.doing = .Walk
             w.speed = 0.0
+            w.lean = 0.0
+            if w.act != .Bag && w.act != .Drink { w.holds = false; w.act = .Stroll }
             w.pace = 1.05 + 0.5 * m.dice.next_float()
             w.wish = m.dice.next_float() * be.core.TAU
             w.with = NO_AGENT
@@ -582,7 +666,7 @@ priv fn Mob.decide(mut m: Mob, i: u64, dt: f32, near: bool, ground: (f32, f32) -
         if go.length() > 0.05 { want = be.core.atan2(go.x, go.z) }
     }
     // Not into a wall: the way nearest to this that is free.
-    if m.steer(ground, w.at, want) is .Some(a) { want = a } else if w.doing == .Walk {
+    if m.steer(ground, w.at, want, if street_way(w.own) { 1.0 } else { -1.0 }) is .Some(a) { want = a } else if w.doing == .Walk {
         w.doing = .Stand
         w.rest = 0.8
         w.wish = w.heading + 3.0
@@ -670,10 +754,12 @@ pub fn Mob.census(mut m: Mob, hour: f32, eye: be.core.Vec3, ground: (f32, f32) -
     for _ in 0..looks {
         let a = m.dice.next_float() * be.core.TAU
         let r = 200.0 * std.f32.sqrt(m.dice.next_float())
-        m.seen[ground(eye.x + be.core.sin(a) * r, eye.z + be.core.cos(a) * r).to_u64()] += 1
+        let k = ground(eye.x + be.core.sin(a) * r, eye.z + be.core.cos(a) * r).to_u64()
+        m.seen[if k >= 4 { 0 } else { k }] += 1
         m.looked += 1
     }
     if m.looked > 6000 { for k in 0..4u64 { m.seen[k] = m.seen[k] / 2 }; m.looked = m.looked / 2 }
+    m.hour = hour
     if m.looked == 0 { return 0 }
     let area = be.core.PI * 200.0 * 200.0
     let total: f32 = 0.0
