@@ -11,7 +11,7 @@ pub const PILE:f32=0.036
 priv const SHADE:f32=0.0016
 priv const STEP:f32=0.006
 
-pub struct Guide { pub root:be.core.Vec3,pub edge:f32,pub side:f32,pub at:Vec<be.core.Vec3>,pub out:Vec<be.core.Vec3>,pub pile:Vec<f32>,pub length:f32 }
+pub struct Guide { pub root:be.core.Vec3,pub edge:f32,pub lock:u64,pub side:f32,pub at:Vec<be.core.Vec3>,pub out:Vec<be.core.Vec3>,pub pile:Vec<f32>,pub length:f32 }
 
 /// How high above the skin the outermost hair lies, in cells of 16 mm.
 priv struct Tall { h:Vec<f32>,lo:be.core.Vec3 }
@@ -67,10 +67,28 @@ priv fn Bush.root(b:Bush,s:Shape,skin:[be.core.Vec3],k:Scalp,mut rng:be.core.Ran
     }
 }
 
+/// A big lock: hair that has come to lie together and goes its own way, over and under its neighbours.
+@derive(Copy)
+priv struct Sweep { at:be.core.Vec3,side:f32,turn:f32,phase:f32,rise:f32,longer:f32 }
+
+priv fn sweeps(b:Bush,s:Shape,skin:[be.core.Vec3],k:Scalp,mut rng:be.core.Random) -> Vec<Sweep> {
+    let out:Vec<Sweep>=[]
+    for _ in 0..600u64 {
+        let r=b.root(s,skin,k,mut rng)
+        let turn=rng.next_float()*2.0-1.0
+        let phase=rng.next_float()*2.0-1.0
+        let rise=rng.next_float()
+        let more=rng.next_float()
+        let free=for q in out { if q.at.sub(r.at).length()<0.036 { break false } } else { true }
+        if free { out.push(Sweep {at:r.at,side:k.side_of(r.at),turn:0.34*turn,phase:0.9*phase,rise:0.0045*rise,longer:0.022*(more-0.5)}) }
+    }
+    out
+}
+
 /// The height the scissors cut at, for hair hanging at `p`: a line round the shoulders, a little lower at the back.
 priv fn cut_height(k:Scalp,p:be.core.Vec3,longer:f32) -> f32 { k.e.y-0.122-0.004*be.core.smoothstep(-0.06,-0.14,p.z-k.e.z)-longer }
 
-priv fn walk(f:SkinField,k:Scalp,r:Seedling,longer:f32,bump:f32) -> Guide {
+priv fn walk(f:SkinField,k:Scalp,r:Seedling,own:Sweep,lock:u64,longer:f32,bump:f32) -> Guide {
     let side=k.side_of(r.at)
     let at=r.at
     let near=f.at(at)
@@ -81,23 +99,34 @@ priv fn walk(f:SkinField,k:Scalp,r:Seedling,longer:f32,bump:f32) -> Guide {
     let crossed:f32=0.0
     let gone:f32=0.0
     let left:f32=0.0
-    let lift=0.0045*be.core.smoothstep(0.35,0.95,r.n.y)*be.core.smoothstep(0.0,0.02,r.inside)
+    // Roots stand up before the hair falls: most beside the parting and round the whorl, where it has the furthest to turn.
+    let beside=if side==0.0 { 0.0 } else { be.core.smoothstep(0.035,0.004,be.core.abs(k.from_part(r.at))) }
+    let whorl=be.core.smoothstep(0.050,0.010,r.at.sub(k.crown).length())
+    let lift=(0.003+0.005*be.core.max(beside,whorl))*be.core.smoothstep(0.10,0.75,r.n.y)*be.core.smoothstep(0.002,0.018,r.inside)
+    // The hair that frames the face: back from the forehead, then in round the cheek.
+    let frame=be.core.smoothstep(0.045,0.010,r.inside)*be.core.smoothstep(-0.060,-0.030,r.at.z-k.e.z)
     let end=cut_height(k,at,longer)
     let lain:f32=0.0
     while gone<0.50 && at.y>end && lain<0.006 {
         let scalp=near.d<0.028 && f.haired(at)>0.0
         let t=if scalp { k.flow(at,near.out,side) } else { v3_down(near) }
+        let across=near.out.cross(t)
+        let away=if across.length()>0.01 { across.normalize() } else { be.core.Vec3.ZERO }
+        t=t.add(away.scale(own.turn*be.core.cos(own.phase+gone*13.0)*be.core.smoothstep(0.02,0.09,gone)))
+        let low=k.e.y-at.y
+        let round=0.42*be.core.smoothstep(0.035,0.095,low)-0.30*be.core.smoothstep(0.05,-0.02,low)*be.core.smoothstep(0.01,0.04,gone)
+        t=t.add(be.core.Vec3.new(0.0,0.0,frame*round)).normalize()
         v=blend(v,t,if scalp { 0.35 } else { 0.42 }).normalize()
         at=at.add(v.scale(STEP))
         gone+=STEP
         near=f.at(at)
         if scalp { crossed+=STEP } else { left+=STEP }
         let clothes=0.010*be.core.smoothstep(k.e.y-0.110,k.e.y-0.135,at.y)
-        let pile=PILE*crossed+bump*be.core.smoothstep(0.0,0.03,gone)
+        let pile=PILE*crossed+bump*be.core.smoothstep(0.0,0.03,gone)+own.rise*be.core.smoothstep(0.02,0.08,gone)
         // Past the hairline hair lies loosely on the skin: a flat lock would cut into a round cheek.
         // On the slope above the temples hair stands off, bridging from the top of the head to its widest part instead of following the skull in.
-        let slope=0.0052*be.core.smoothstep(0.004,0.040,r.inside)*be.core.smoothstep(0.02,0.35,near.out.y)*be.core.smoothstep(0.95,0.60,near.out.y)*be.core.smoothstep(0.0,0.05,gone)
-        let h=0.0012+slope+0.0045*be.core.smoothstep(0.0,0.03,left)+pile+lift*(1.0-be.core.exp(-gone/0.02))+clothes
+        let slope=0.0085*be.core.smoothstep(0.004,0.040,r.inside)*be.core.smoothstep(0.02,0.35,near.out.y)*be.core.smoothstep(0.95,0.60,near.out.y)*be.core.smoothstep(0.0,0.05,gone)
+        let h=0.0012+slope+0.0045*be.core.smoothstep(0.0,0.03,left)+pile+lift*(1.0-be.core.exp(-gone/0.012))*(0.25+0.75*be.core.smoothstep(-0.05,0.45,near.out.y))+clothes
         if near.d<h {
             at=at.add(near.out.scale(h-near.d))
             let inward=v.dot(near.out)
@@ -120,7 +149,7 @@ priv fn walk(f:SkinField,k:Scalp,r:Seedling,longer:f32,bump:f32) -> Guide {
         }
     }
     // Evenly spaced: what the movement of hair needs.
-    let g=Guide {root:r.at,edge:r.inside,side,at:[],out:[],pile:[],length:0.0}
+    let g=Guide {root:r.at,edge:r.inside,lock,side,at:[],out:[],pile:[],length:0.0}
     let run:Vec<f32>=[0.0]
     for i in 1..raw.len() { g.length+=raw[i].sub(raw[i-1]).length(); run.push(g.length) }
     let i:u64=0
@@ -151,6 +180,7 @@ pub fn long_guides(m:Model,s:Shape,skin:[be.core.Vec3],f:SkinField,k:Scalp,seed:
     let guides:Vec<Guide>=[]
     let b=bush(m,s,k,0.001)
     if b.tris.is_empty() { return guides }
+    let locks=sweeps(b,s,skin,k,mut rng)
     let longer=0.014*(((seed/5)%9).to_f32()/8.0-0.35)
     for _ in 0..14000u64 {
         let r=b.root(s,skin,k,mut rng)
@@ -161,7 +191,13 @@ pub fn long_guides(m:Model,s:Shape,skin:[be.core.Vec3],f:SkinField,k:Scalp,seed:
         let gap=if r.inside<0.012 { 0.0058f32 } else { 0.0074 }
         let free=for g in guides { if g.root.sub(r.at).length()<gap { break false } } else { true }
         if !free { continue }
-        guides.push(walk(f,k,r,longer+0.010*(u-0.5)-0.030*v*v*v*v,0.0022*v))
+        let lock:u64=0
+        let least:f32=9.0
+        for i in 0..locks.len() {
+            let d=locks[i].at.sub(r.at).length()+(if locks[i].side*k.side_of(r.at)<0.0 { 1.0 } else { 0.0 })+0.010*rng.next_float()
+            if d<least { least=d; lock=i }
+        }
+        guides.push(walk(f,k,r,locks[lock],lock,longer+locks[lock].longer+0.016*(u-0.5)-0.030*v*v*v*v,0.0022*v))
     }
     guides
 }
@@ -192,9 +228,9 @@ priv fn Groom.undercoat(mut g:Groom,m:Model,s:Shape,skin:[be.core.Vec3],k:Scalp,
             let i=t[q].to_u64()
             let v=s.vertices[i]
             // `length` carries the distance from the parting, 1 more than it is, for the line of skin that shows there.
-            let part=if k.side_of(v)==0.0 { 0.05 } else { k.from_part(v) }
+            let part=if k.side_of(v)==0.0 { 0.05 } else { k.from_part(v)/k.part_open(v) }
             let ik=ink(i.to_u32(),0.97,1.0,0.0004,1.0+part,base)
-            g.vert(v.add(skin[i].scale(0.0005)),skin[i],k.flow(v,skin[i],k.side_of(v)),be.core.clamp(1.0-k.inside[i]/0.018,0.0,1.3),0.0,0.0,ik)
+            g.vert(v.add(skin[i].scale(0.0005)),skin[i],k.flow(v,skin[i],k.side_of(v)),be.core.clamp(1.0-k.inside[i]/0.024,0.0,1.3),0.0,0.0,ik)
             g.indices.push(first+q.to_u32())
         }
         g.colours.push(base)
@@ -217,7 +253,7 @@ priv fn Groom.lock(mut g:Groom,c:Guide,tall:Tall,sunk:f32,w:f32,points:u64,id:u3
         let dir=across.scale(be.core.cos(roll)).add(o.scale(be.core.sin(roll)))
         let pile=be.core.lerp(c.pile[i],c.pile[i+1],u)
         // At the hairline a lock gathers from a few hairs, and is no wider than they are.
-        let gather=be.core.lerp(be.core.lerp(0.35,1.0,be.core.smoothstep(0.0,0.10,t)),1.0,be.core.smoothstep(0.004,0.022,c.edge))
+        let gather=be.core.lerp(be.core.smoothstep(0.02,0.16,t),1.0,be.core.smoothstep(0.004,0.022,c.edge))
         g.strip(p,dir.scale(0.5*w*gather*(1.0-0.25*t*t*t)),o,ahead,shown,t,ink(id,tall.lit(p,pile-0.7*sunk),0.0,w,c.length,base))
     }
 }
@@ -241,14 +277,14 @@ pub fn Groom.tresses(mut g:Groom,m:Model,s:Shape,p:Resident,seed:u32,lod:u64,bas
         let every:u64=if lod==1 { 1 } else { be.core.max(guides.len().to_f32()/60.0,1.0).to_u64() }
         for i in 0..guides.len() {
             let roll=0.4*(rng.next_float()-0.5)
-            if i%every==0 { g.lock(guides[i],tall,0.0008,if lod==1 { 0.018 } else { 0.055 },if lod==1 { 9 } else { 5 },i.to_u32()*64+63,roll,base) }
+            if i%every==0 { g.lock(guides[i],tall,0.0008,if lod==1 { 0.018 } else { 0.055 },if lod==1 { 9 } else { 5 },guides[i].lock.to_u32()*65536+i.to_u32()*64+63,roll,base) }
         }
         return
     }
     for i in 0..guides.len() {
-        g.lock(guides[i],tall,0.0008,0.013*(0.75+0.5*rng.next_float()),TRESS_POINTS,i.to_u32()*64+63,0.5*(rng.next_float()-0.5),base)
+        g.lock(guides[i],tall,0.0008,0.013*(0.75+0.5*rng.next_float()),TRESS_POINTS,guides[i].lock.to_u32()*65536+i.to_u32()*64+63,0.5*(rng.next_float()-0.5),base)
         // A wider one under it closes the gaps between locks with more hair, not with paint.
-        g.lock(guides[i],tall,0.0022,0.021,TRESS_POINTS/2,i.to_u32()*64+62,0.2*(rng.next_float()-0.5),base)
+        g.lock(guides[i],tall,0.0022,0.021,TRESS_POINTS/2,guides[i].lock.to_u32()*65536+i.to_u32()*64+62,0.2*(rng.next_float()-0.5),base)
     }
     let b=bush(m,s,k,-0.002)
     for i in 0..TRESSES {
@@ -256,10 +292,13 @@ pub fn Groom.tresses(mut g:Groom,m:Model,s:Shape,p:Resident,seed:u32,lod:u64,bas
         let chance=rng.next_float()
         let part=be.core.abs(k.from_part(r.at))
         let side=k.side_of(r.at)
-        let dense=be.core.smoothstep(-0.003,0.015,r.inside)*(if side!=0.0 && part<0.0012 { 0.3 } else { 1.0 })
+        // The first centimetre thins out, unevenly.
+        let ragged=r.inside+0.005*wander(r.at.x*260.0+r.at.z*190.0,r.at.y*230.0)
+        let dense=be.core.smoothstep(-0.003,0.014,ragged)*(if side!=0.0 && part<0.0008 { 0.4 } else { 1.0 })
         if chance>dense { continue }
         g.tress(guides,f,k,tall,r,side,mut rng,i.to_u32()%62,base)
     }
+    let edge=bush(m,s,k,-0.005)
     // Short hairs that stand off the crown and the parting: broken ones, and new ones growing in.
     for i in 0..1100u64 {
         let r=b.root(s,skin,k,mut rng)
@@ -280,8 +319,40 @@ pub fn Groom.tresses(mut g:Groom,m:Model,s:Shape,p:Resident,seed:u32,lod:u64,bas
             g.strip(at,be.core.Vec3.ZERO,r.n,dir,t,t,ink(200000+i.to_u32(),1.0,6.0,0.00013*(1.0-0.5*t),long*(1.0+rise)+pile+0.001,base))
         }
     }
+    // Hairs that fall over the parting to the other side, and close it here and there.
+    for i in 0..900u64 {
+        let r=b.root(s,skin,k,mut rng)
+        let side=k.side_of(r.at)
+        let long=0.018+0.030*rng.next_float()
+        let lean=0.9*(rng.next_float()-0.5)
+        let clump=wander(r.at.z*170.0,21.0)
+        if side==0.0 || r.inside<0.004 || be.core.abs(k.from_part(r.at))>0.007 || clump<0.0 { continue }
+        let way=k.flow(r.at,r.n,-side)
+        let dir=way.add(r.n.cross(way).scale(lean)).normalize()
+        for q in 0..6u64 {
+            let t=q.to_f32()/5.0
+            let at=f.on_skin(r.at.add(dir.scale(long*t))).add(r.n.scale(0.0008+0.0055*be.core.smoothstep(0.0,0.45,t)))
+            g.strip(at,be.core.Vec3.ZERO,r.n,dir,t,t,ink(205000+i.to_u32(),0.8,6.0,0.00018*(1.0-0.5*t),long+0.008,base))
+        }
+    }
+    // Baby hairs at the temples: fine, curved, lying forward and down on the skin.
+    for i in 0..9000u64 {
+        let r=edge.root(s,skin,k,mut rng)
+        let long=0.008+0.020*rng.next_float()*rng.next_float()
+        let bend=1.6*(rng.next_float()-0.3)
+        let chance=rng.next_float()
+        if r.inside< -0.004 || r.inside>0.006 || be.core.abs(r.at.x-k.e.x)<0.038 || r.at.z<k.e.z-0.050 || r.at.y<k.e.y || chance>0.55 { continue }
+        let way=k.flow(r.at,r.n,k.side_of(r.at))
+        let across=r.n.cross(way)
+        let at=r.at
+        for q in 0..6u64 {
+            let t=q.to_f32()/5.0
+            let dir=way.scale(be.core.cos(bend*t)).add(across.scale(be.core.sin(bend*t)))
+            if q>0 { at=f.on_skin(at.add(dir.scale(long*0.2))) }
+            g.strip(at.add(r.n.scale(0.0003+0.0010*t)),be.core.Vec3.ZERO,r.n,dir,t,0.0,ink(90000+i.to_u32(),0.9,6.0,0.00009*(1.0-0.7*t),long,base))
+        }
+    }
     // The hairline's own hairs: fine, short, lying along the growth.
-    let edge=bush(m,s,k,-0.005)
     for i in 0..26000u64 {
         let r=edge.root(s,skin,k,mut rng)
         let chance=rng.next_float()
@@ -309,20 +380,23 @@ priv fn Groom.tress(mut g:Groom,guides:[Guide],f:SkinField,k:Scalp,tall:Tall,r:S
         if guides[i].side*side<0.0 { continue }
         let q=guides[i].root.sub(r.at)
         let d=q.dot(q)
+        if d>0.0009 { continue }
         if d<gap[0] { gap[2]=gap[1]; near[2]=near[1]; gap[1]=gap[0]; near[1]=near[0]; gap[0]=d; near[0]=i }
         else if d<gap[1] { gap[2]=gap[1]; near[2]=near[1]; gap[1]=d; near[1]=i }
         else if d<gap[2] { gap[2]=d; near[2]=i }
     }
     let w:[f32;3]=[0.0,0.0,0.0]
     let sum:f32=0.0
-    for c in 0..3u64 { w[c]=if gap[c]<0.0006 { 1.0/(gap[c]+0.000002) } else { 0.0 }; sum+=w[c] }
+    for c in 0..3u64 { w[c]=if gap[c]<0.0006 && guides[near[c]].lock==guides[near[0]].lock { 1.0/(gap[c]+0.000002) } else { 0.0 }; sum+=w[c] }
     if sum<=0.0 { return }
     let own=near[0]
     let stray=rng.next_float()<0.12
     let turn=rng.next_float()*be.core.TAU
     let disc=0.0055*std.f32.sqrt(rng.next_float())
     let up=0.0022*rng.next_float()
-    let short=if stray { 0.70+0.34*rng.next_float() } else { 1.0-0.13*rng.next_float()*rng.next_float() }
+    // 1 a centimetre inside the hairline, 0 at it: hairs there are finer and shorter.
+    let grown=be.core.smoothstep(-0.001,0.010,r.inside)
+    let short=(if stray { 0.70+0.34*rng.next_float() } else { 1.0-0.13*rng.next_float()*rng.next_float() })*be.core.lerp(0.30+0.70*rng.next_float(),1.0,grown)
     let sway=0.002+0.007*rng.next_float()
     let phase=rng.next_float()*be.core.TAU
     let pull=if stray { 0.0f32 } else { 0.30+0.50*rng.next_float() }
@@ -369,6 +443,6 @@ priv fn Groom.tress(mut g:Groom,guides:[Guide],f:SkinField,k:Scalp,tall:Tall,r:S
         if q>0 { run+=pts[q].sub(pts[q-1]).length() }
         let t=run/total
         let ahead=if q+1<TRESS_POINTS { pts[q+1].sub(pts[be.core.max(q.to_f32()-1.0,0.0).to_u64()]) } else { pts[q].sub(pts[q-1]) }
-        g.strip(pts[q],be.core.Vec3.ZERO,outs[q],ahead,t,t,ink(own.to_u32()*64+id,tall.lit(pts[q],piles[q])*be.core.lerp(1.0,be.core.lerp(0.22,1.0,up/0.0022),loose_at(t)),6.0,(if stray { 0.00016 } else { 0.00032 })*(1.0-0.45*t*t*t),total,base))
+        g.strip(pts[q],be.core.Vec3.ZERO,outs[q],ahead,t,t,ink(guides[own].lock.to_u32()*65536+own.to_u32()*64+id,tall.lit(pts[q],piles[q])*be.core.lerp(1.0,be.core.lerp(0.22,1.0,up/0.0022),loose_at(t)),6.0,(if stray { 0.00016 } else { 0.00032 })*be.core.lerp(0.40,1.0,grown)*(1.0-0.45*t*t*t),total,base))
     }
 }

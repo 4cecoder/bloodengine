@@ -98,7 +98,7 @@ float strand_edge(float x, float i, float id) {
 // The chance a layer is seen by, from 0 to 1. In a steady picture each pixel steps by the golden ratio every frame, which fills the range evenly in a few
 // frames, where fresh noise never settles; a number of the strand's own keeps strands over one another from all being taken at once.
 float hair_dice(float2 p, float id, constant Frame& f) {
-    return fract(ign(p) + 0.754877 * fract(id * 0.569840) + 0.618034 * round(f.still.x / 5.588238));
+    return fract(ign(p) + 0.754877 * fract(fmod(id, 65536.0) * 0.569840) + 0.618034 * round(f.still.x / 5.588238));
 }
 
 fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant HairMat& m [[buffer(1)]],
@@ -172,7 +172,8 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
         float grain = noise2(in.local.xz * 900.0 + in.local.y * 700.0);
         cov = saturate(depth) * thin * (in.size.x > 0.0 ? 0.88 + 0.24 * grain : mix(0.20 + 1.6 * grain, 1.0, thin * thin * thin));
         // Along the parting the skin shows: `size.y` is one more than the distance from it (nothing when it is less than a half).
-        if (in.size.y > 0.5) cov *= smoothstep(0.0002, 0.0021, abs(in.size.y - 1.0) + 0.0022 * (k - 0.42));
+        // It is skin in the shade of the hair on either side, darkened by the stumps of roots, and never bare.
+        if (in.size.y > 0.5) cov *= max(smoothstep(0.0001, 0.0016, abs(in.size.y - 1.0) + 0.0022 * (k - 0.42)), 0.30 + 0.75 * smoothstep(0.45, 0.8, grain));
         strand = 11.0;
         ago = 0.2;
     } else if (single) {
@@ -257,20 +258,23 @@ fragment HairOut fs_hair(HairVOut in [[stage_in]], constant Frame& f [[buffer(0)
     float3 sky_r = reflect(-v, np);
     float sheen = hair_fresnel(saturate(dot(np, v))) * (0.8 + 1.7 * shine) * (0.45 + 1.1 * h2) * (1.0 - 0.45 * curl);
     float3 sky_c = ambient_at(in.world, sky_r, f);
-    sky += mix(sky_c, float3(dot(sky_c, float3(0.3, 0.6, 0.1))), 0.7) * sheen * (brow ? 0.4 : 1.0);
+    sky += mix(sky_c, float3(dot(sky_c, float3(0.3, 0.6, 0.1))) * float3(1.03, 1.0, 0.95), 0.85) * sheen * (brow ? 0.4 : 1.0);
     // The broad white band of a dark head under an open sky (Kajiya and Kay 1989): the sky above taken as one light, a highlight where the strand
     // is square to the half-way direction, moved a little for each strand so that they glint one by one.
-    // (Strands of one lock, 64 numbers to a lock, are turned alike, so that a lock takes the light or leaves it as one.)
+    // (Strands of one guide, 64 numbers to it, are turned alike, and those of a big lock, 65536 numbers, too: a lock takes the light or leaves it as one.)
     float own = single && !brow ? hash21(float2(floor(id / 64.0), seed * 37.0 + 2.0)) : 0.5;
-    float3 up_l = normalize(float3(0.15, 1.0, 0.1));
+    float lock = single && !brow ? hash21(float2(floor(id / 65536.0), seed * 23.0 + 4.0)) : 0.5;
+    // Its middle is not overhead: what a hanging strand mirrors to the eye is the open sky behind the one who looks.
+    float3 back = float3(v.x, 0.0, v.z);
+    float3 up_l = normalize(back / max(length(back), 0.2) * 0.85 + float3(0.0, 0.62, 0.0));
     float3 hh = normalize(up_l + v);
-    float sth = clamp(dot(t, hh) + 0.16 * (h1 - 0.5) + 0.22 * (own - 0.5), -1.0, 1.0);
-    float kk = pow(sqrt(max(1.0 - sth * sth, 0.0)), 110.0);
+    float sth = clamp(dot(t, hh) + 0.16 * (h1 - 0.5) + 0.16 * (own - 0.5) + 0.26 * (lock - 0.5), -1.0, 1.0);
+    float kk = pow(sqrt(max(1.0 - sth * sth, 0.0)), 70.0);
     // The paint under the hair has no strands of its own to glint: its band is the head's roundness taken by the same light, broken up by grain.
     if (kind == 1.0) kk = pow(saturate(dot(nh, hh)), 40.0) * (0.25 + 0.7 * noise2(in.local.xz * 1100.0 + in.local.y * 900.0) + 0.5 * noise2(in.local.xz * 260.0 + in.local.y * 200.0));
     float3 sky_up = ambient_at(in.world, up_l, f);
     float3 neutral = float3(dot(sky_up, float3(0.3, 0.6, 0.1))) * float3(1.0, 0.97, 0.93);   // the cuticle has no colour of its own
-    neutral = mix(neutral, sky_up, 0.4);
+    neutral = mix(neutral, sky_up, 0.12);
     float3 band_hl = neutral * kk * (0.25 + 0.5 * shine) * (single && !brow ? 0.15 + 3.0 * h2 * h2 : 0.5 + h2) * (brow ? 0.3 : (kind == 1.0 ? 0.6 : 1.0)) * mix(0.6, 1.0, ao) * (1.0 - 0.5 * curl);
     float3 c = ((diff + spec) * sun + amb * (0.8 + 0.2 * saturate(ndl)) + sky) * root * inner + band_hl * mix(0.5, 1.0, inner) * mix(0.5, 1.0, root);
     c = fog(c, in.world, f, heaven);
