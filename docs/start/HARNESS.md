@@ -35,6 +35,7 @@ everything held and 1 if not.
 | `shot FILE BACK` | A picture over the player's shoulder, from BACK metres or the nearest wall |
 | `plan STYLE FILE` | Save a local place file for brick, colonial, barra or shop. |
 | `thing NAME METRES N` | In front of the Nth nearest thing of that name (a scan of `apps/town/things.blood`, or an alley model such as `pole`), looking at it |
+| `bicycles METRES N` | So far from the Nth nearest rack of bicycles along the front, looking at it |
 | `atworld X Z HEIGHT` | Stand at survey coordinates, HEIGHT metres above the map |
 | `streetmesh FILE` | Export the drawn terrain and paving triangles around the observer for the [street checks](../game/STREETS.md) |
 | `streetdrive` | Time 600 CPU terrain and paving steps east at 70 m/s, without GPU upload |
