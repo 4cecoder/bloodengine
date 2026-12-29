@@ -25,10 +25,12 @@ static void fail(NSString *s) { strlcpy(err, s.UTF8String, sizeof err); if (gete
 // Resources live in tables; the id is the index.
 @interface BgBuf : NSObject
 @property NSArray<id<MTLBuffer>> *slots;
-@property int dynamic;
+@property int dynamic; @property long *wrote; @property long blocks;
 @property long born;
 @end
-@implementation BgBuf @end
+@implementation BgBuf
+- (void)dealloc { free(_wrote); }
+@end
 @interface BgTex : NSObject
 @property id<MTLTexture> tex;
 @property int fmt, w, h;
@@ -173,20 +175,40 @@ void bg_close(void) { hold(0); if (win) { [win orderOut:nil]; win = nil; } }
 // ---- resources ----
 // What has been asked of the card since the start (`bg_stats`).
 static double tally_draws, tally_triangles, tally_sent, tally_held;
+// With BG_TALLY set, how many draws and triangles each pass had a frame is printed at the end: which pass the triangles go to.
+static struct { char name[32]; double draws, triangles; } by_pass[64];
+static int passes, tallying = -1;
+static void print_passes(void) {
+    double n = frame_no ? (double)frame_no : 1;
+    for (int i = 0; i < passes; i++) fprintf(stderr, "PASS %-24s draws=%.0f triangles=%.0f\n", by_pass[i].name, by_pass[i].draws / n, by_pass[i].triangles / n);
+}
+static void tally_pass(const char *name, double triangles) {
+    if (tallying < 0) { tallying = getenv("BG_TALLY") != NULL; if (tallying) atexit(print_passes); }
+    if (!tallying) return;
+    int i = 0;
+    while (i < passes && strcmp(by_pass[i].name, name)) i++;
+    if (i == 64) return;
+    if (i == passes) { strlcpy(by_pass[i].name, name, sizeof by_pass[i].name); passes++; }
+    by_pass[i].draws++; by_pass[i].triangles += triangles;
+}
+// `dynamic`: 1 has a copy for each frame that may be under way; 2 one more, so that the last picture's can still be read while the next is written.
 int bg_buffer(int size, int dynamic) {
+    int copies = dynamic == 2 ? FRAMES + 1 : dynamic ? FRAMES : 1;
     if (!bg_init() || size <= 0) { fail(@"bad buffer size"); return 0; }
     NSMutableArray *a = [NSMutableArray new];
-    for (int i = 0; i < (dynamic ? FRAMES : 1); i++) {
+    for (int i = 0; i < copies; i++) {
         id<MTLBuffer> b = [dev newBufferWithLength:size options:MTLResourceStorageModeShared];
         if (!b) { fail(@"out of memory for buffer"); return 0; }
         [a addObject:b];
     }
-    tally_held += (double)size * (dynamic ? FRAMES : 1);
+    tally_held += (double)size * copies;
     BgBuf *o = [BgBuf new]; o.slots = a; o.dynamic = dynamic; o.born = (long)frame_no;
+    // Which frame each stretch that starts at a multiple of 256 bytes was last written in, for each copy: see bg_set_vertices_before.
+    if (dynamic == 2) { o.blocks = size / 256 + 1; o.wrote = calloc((size_t)o.blocks * copies, sizeof(long)); }
     return add(bufs, o);
 }
 
-static id<MTLBuffer> slot(int ix) { BgBuf *b = bufs[ix]; return b.slots[b.dynamic ? frame_no % FRAMES : 0]; }
+static id<MTLBuffer> slot(int ix) { BgBuf *b = bufs[ix]; return b.slots[frame_no % b.slots.count]; }
 static BgBuf *getbuf(int ix) { return ix > 0 && ix < (int)bufs.count && [bufs[ix] isKindOfClass:BgBuf.class] ? bufs[ix] : nil; }
 static BgTex *gettex(int ix) { return ix > 0 && ix < (int)texs.count && [texs[ix] isKindOfClass:BgTex.class] ? texs[ix] : nil; }
 static BgPipe *getpipe(int ix) { return ix > 0 && ix < (int)pipes.count && [pipes[ix] isKindOfClass:BgPipe.class] ? pipes[ix] : nil; }
@@ -198,6 +220,7 @@ int bg_buffer_write(int ix, int offset, const void *data, int n) {
     tally_sent += n;
     // What's written in the frame a buffer is made in is there in all frames after it.
     if (b.dynamic && b.born == (long)frame_no) { for (id<MTLBuffer> one in b.slots) memcpy((char *)one.contents + offset, data, n); return 1; }
+    if (b.wrote && offset % 256 == 0) b.wrote[(frame_no % b.slots.count) * b.blocks + offset / 256] = (long)frame_no + 1;
     memcpy((char *)slot(ix).contents + offset, data, n);
     return 1;
 }
@@ -494,6 +517,15 @@ void bg_set_pipeline(int ix) {
     [enc setDepthStencilState:p.depth];
     [enc setCullMode:p.cull == 0 ? MTLCullModeNone : p.cull == 1 ? MTLCullModeBack : MTLCullModeFront];
 }
+// The same stretch as the picture before had it: from the copy that was written then, or this picture's own if it wasn't written then.
+// (For a buffer of kind 2.)
+void bg_set_vertices_before(int idx, int ix, int offset) {
+    BgBuf *b = getbuf(ix);
+    if (!enc || idx < 0 || idx > 3 || !b) return;
+    long last = (long)frame_no - 1, k = last < 0 ? 0 : last % (long)b.slots.count;
+    int was = b.wrote && last >= 0 && offset % 256 == 0 && b.wrote[k * b.blocks + offset / 256] == last + 1;
+    [enc setVertexBuffer:(was ? b.slots[k] : slot(ix)) offset:offset atIndex:idx];
+}
 void bg_set_vertices(int idx, int ix, int offset) { if (enc && idx >= 0 && idx < 4 && getbuf(ix)) [enc setVertexBuffer:slot(ix) offset:offset atIndex:idx]; }
 // stage 0 vertex, 1 fragment. Vertex constants start at index 4: 0 to 3 are vertex buffers.
 void bg_set_uniforms(int stage, int idx, const void *data, int n) {
@@ -512,12 +544,14 @@ void bg_set_viewport(int x, int y, int w, int h) {
 void bg_instances(int index, int count, int copies) {
     if (!enc || !getbuf(index) || copies <= 0 || count <= 0) return;
     tally_draws++; tally_triangles += (double)count / 3 * copies;
+    tally_pass(label, (double)count / 3 * copies);
     [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32
                    indexBuffer:slot(index) indexBufferOffset:0 instanceCount:copies];
 }
 void bg_draw(int index, int first, int count) {
     if (!enc) return;
     tally_draws++; tally_triangles += (double)count / 3;
+    tally_pass(label, (double)count / 3);
     if (index) [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32 indexBuffer:slot(index) indexBufferOffset:first * 4];
     else [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count];
 }
