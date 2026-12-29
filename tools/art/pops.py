@@ -4,7 +4,7 @@
 Walks the eye along straight ways with the world stopped (the script never runs `wait` or `time`, so people, traffic, clock and wind stand
 still), a picture every STEP metres. Then, for each picture B between A (before) and C (after), every 8x8 block of the half-size pictures
 (16x16 px at full size) is matched to A and to C after a small motion search. A pop is a block that matches one neighbour well and the other
-badly: the picture changed at once there and stayed so. Blocks next to each other are joined; what comes out is listed with where it is, how
+badly: the picture changed at once there and stayed so. Only the middle of the picture counts (not the outer quarters, nor the lowest third), where parallax stays within the search. Blocks next to each other are joined; what comes out is listed with where it is, how
 big (full-size pixels), how strong and at which step, and a sheet of the 12 worst with before/after crops is saved as worst.png.
 Run with /opt/homebrew/bin/python3.11 (needs numpy and Pillow). Prints one `POPS` line: pops of 24x24 px or more per 100 m walked."""
 import json, pathlib, subprocess, sys
@@ -26,7 +26,7 @@ def take(binary, out, name, metres, step, size, runner):
     n = int(metres / step) + 1
     done = 0
     while done < n:
-        part = min(60, n - done)
+        part = min(30, n - done)
         lines = ["lasting 1", "clock 16.6", "throng 0", f"look {yaw} 0"]
         for i in range(done, done + part):
             lines += [f"at {x + dx * step * i:.3f} {y} {z + dz * step * i:.3f}", f"shot {out}/{name}-{1000 + i}.png"]
@@ -88,12 +88,17 @@ def analyse(out, name, n, step):
         for side, bad, good in (("in", ea, ec), ("out", ec, ea)):
             # Changed at once against one neighbour, and settled against the other.
             mask = (bad > HIGH) & (good < LOW) & (bad - good > FLAT)
+            # Only the middle: the sides and the near ground sweep by faster than the search reaches, and are not pops.
+            h_, w_ = mask.shape
+            mask[:, :w_ // 4] = False
+            mask[:, w_ - w_ // 4:] = False
+            mask[h_ * 2 // 3:, :] = False
             for comp in components(mask):
                 rows, cols = [p[0] for p in comp], [p[1] for p in comp]
                 h, w = (max(rows) - min(rows) + 1) * BLOCK * 2, (max(cols) - min(cols) + 1) * BLOCK * 2
                 s = float(np.mean([bad[p] - good[p] for p in comp]))
-                pops.append({"route": name, "step": i, "metres": round(i * step, 2), "side": side, "x": min(cols) * BLOCK * 2, "y": min(rows) * BLOCK * 2,
-                             "w": w, "h": h, "strength": round(s, 1), "px": len(comp) * (BLOCK * 2) ** 2,
+                pops.append({"route": name, "step": int(i), "metres": round(i * step, 2), "side": side, "x": int(min(cols)) * BLOCK * 2, "y": int(min(rows)) * BLOCK * 2,
+                             "w": int(w), "h": int(h), "strength": round(s, 1), "px": len(comp) * (BLOCK * 2) ** 2,
                              "from": i - 1 if side == "in" else i, "to": i if side == "in" else i + 1})
     return pops
 
