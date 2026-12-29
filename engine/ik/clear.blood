@@ -47,6 +47,8 @@ pub struct Clear {
     priv eb: Vec<be.core.Vec3>
     /// Whether the last frame had anything to do, and the metres a second a correction may change by.
     pub speed: f32 = 3.0
+    /// How many goes at pushing an arm out a frame: few for the near, whose arms are carried from frame to frame; many for baked ones.
+    pub passes: u64 = 2
     /// Set until the first pose after `reset`: there is nothing to be continuous with yet.
     priv fresh: bool = true
 }
@@ -167,7 +169,10 @@ pub fn Clear.measure(m: be.human.Model, b: Body, shape: be.human.Shape, cloth: f
         let lo_z: f32 = 9.0
         let hi_z: f32 = -9.0
         let count: u64 = 0
-        for v in parts[C_TRUNK] {
+        // At the hips the upper thighs are the sides of the pelvis.
+        let pool: Vec<be.core.Vec3> = parts[C_TRUNK].clone()
+        if j == b.hips && dy > -0.05 { for v in parts[C_THIGH] { pool.push(v) }; for v in parts[C_THIGH + 1] { pool.push(v) } }
+        for v in pool {
             if be.core.abs(v.y - h) > 0.03 { continue }
             lo_x = be.core.min(lo_x, v.x); hi_x = be.core.max(hi_x, v.x)
             lo_z = be.core.min(lo_z, v.z); hi_z = be.core.max(hi_z, v.z)
@@ -229,6 +234,8 @@ pub fn Clear.measure(m: be.human.Model, b: Body, shape: be.human.Shape, cloth: f
         for f in ["index", "pinky"] {
             if m.joint("$pre${f}_1") is .Some(j1) { more.push(Cap { joint: hand, a: be.core.Vec3.ZERO, b: rest[j1].sub(rest[hand]), r: pr }) }
         }
+        // The ball of the thumb is fuller than the thumb.
+        if m.joint("${pre}thumb_1") is .Some(j1) { more.push(Cap { joint: hand, a: be.core.Vec3.ZERO, b: rest[j1].sub(rest[hand]), r: pr * 1.15 }) }
         for f in ["thumb", "index", "middle", "ring", "pinky"] {
             let ids: Vec<u64> = []
             for n in ["1", "2", "3", "4"] { if m.joint("$pre${f}_$n") is .Some(j) { ids.push(j) } }
@@ -236,7 +243,7 @@ pub fn Clear.measure(m: be.human.Model, b: Body, shape: be.human.Shape, cloth: f
             // Tips stick out a little past the last joint.
             let end = rest[ids[3]].add(rest[ids[3]].sub(rest[ids[2]]).scale(0.5))
             let fr = near_girth(parts[C_FINGER + own], rest[ids[0]], end, 0.025, 0.012)
-            more.push(Cap { joint: ids[0], a: be.core.Vec3.ZERO, b: rest[ids[1]].sub(rest[ids[0]]), r: fr })
+            more.push(Cap { joint: ids[0], a: be.core.Vec3.ZERO, b: rest[ids[1]].sub(rest[ids[0]]), r: if f == "thumb" { fr * 1.3 } else { fr } })
             more.push(Cap { joint: ids[1], a: be.core.Vec3.ZERO, b: end.sub(rest[ids[1]]), r: fr })
         }
         arms.push(ArmClear {
@@ -366,8 +373,10 @@ priv fn Clear.out_of(c: Clear, p: be.core.Vec3, r: f32, behind: bool, skip: bool
 /// The way out of the other arm for a ball.
 priv fn Clear.out_of_arm(c: Clear, fk: Fk, other: u64, p: be.core.Vec3, r: f32) -> be.core.Vec3 {
     // Only an arm that is in reach of the ball needs looking at.
-    let reach = c.arms[other].upper.b.length() + c.arms[other].fore.b.length() + 0.25 + r
-    if p.sub(fk.at[c.arms[other].upper.joint]).length() > reach { return be.core.Vec3.ZERO }
+    let near = 0.4 + r
+    let wr = fk.at[c.arms[other].palm.joint]
+    let el = fk.at[c.arms[other].fore.joint]
+    if p.sub(wr).length() > near && p.sub(el).length() > near && p.sub(wr.add(el).scale(0.5)).length() > near { return be.core.Vec3.ZERO }
     let o = ArmShape { upper: c.arms[other].upper, fore: c.arms[other].fore, palm: c.arms[other].palm, fingers: c.arms[other].fingers }
     let best = be.core.Vec3.ZERO
     for cap in [o.upper, o.fore, o.palm] {
@@ -441,14 +450,39 @@ priv fn Body.shift_arm(b: Body, limits: Limits, mut pose: be.anim.Pose, mut fk: 
 /// Where the arm was last: for the person's left, 0, and right, 1.
 priv fn Body.side_of(b: Body, k: u64) -> Side { if k == 0 { Side.Left } else { Side.Right } }
 
+/// Whether an arm is plainly clear of everything: a few points of it (elbow, middle of the forearm, middle of the palm, tip of the fingers) with room to spare.
+priv fn Clear.arm_free(c: Clear, fk: Fk, k: u64) -> bool {
+    let e = spot(fk, c.arms[k].fore.joint, c.arms[k].fore.a)
+    let w = spot(fk, c.arms[k].fore.joint, c.arms[k].fore.b)
+    let pa = spot(fk, c.arms[k].palm.joint, c.arms[k].palm.a)
+    let pb = spot(fk, c.arms[k].palm.joint, c.arms[k].palm.b)
+    let tip = spot(fk, c.arms[k].fingers.joint, c.arms[k].fingers.b)
+    let behind = c.arms[k].behind
+    if c.out_of(e, 0.09, behind, false).length() > 0.0 { return false }
+    if c.out_of(e.add(w).scale(0.5), 0.07, behind, false).length() > 0.0 { return false }
+    if c.out_of(pa.add(pb).scale(0.5), 0.13, behind, false).length() > 0.0 { return false }
+    if c.out_of(tip, 0.1, behind, false).length() > 0.0 { return false }
+    if c.out_of_arm(fk, 1 - k, w, 0.1).length() > 0.0 { return false }
+    c.out_of_arm(fk, 1 - k, tip, 0.1).length() == 0.0
+}
+
 /// The last step on a pose: arms out of the body. `hold` says whose hand has a drink at the lips (1 right, 2 left: they may touch the face), `dt` the seconds since
-/// the last time this was done for this person. Needs the pose's own arms: it changes only arm joints.
+/// the last time this was done for this person. It changes only arm joints.
+/// Each arm keeps how far it was moved last time: that is where this time starts, eased back a little (the correction goes when the raw pose no longer needs it),
+/// then it is pushed out of whatever it is still in, in `passes` goes (a few more if it is still in), so that it comes right over frames and never jumps.
 pub fn Clear.apply(mut c: Clear, b: Body, limits: Limits, mut pose: be.anim.Pose, dt: f32, hold: u64) {
     let fk = b.forward(pose)
     c.refresh(fk)
     for k in 0..2u64 {
         let l = b.arm(b.side_of(k))
         let skip = (hold == 1 && k == 1) || (hold == 2 && k == 0)
+        let had = c.arms[k].off_hand.length() + c.arms[k].off_elbow.length()
+        if had < 1.0e-4 && !skip && c.arm_free(fk, k) {
+            c.arms[k].off_hand = be.core.Vec3.ZERO
+            c.arms[k].off_elbow = be.core.Vec3.ZERO
+            c.remember(fk, k)
+            continue
+        }
         let w0 = fk.at[l.end]
         let e0 = fk.at[l.mid]
         let turn0 = fk.turns[l.end]
@@ -456,53 +490,41 @@ pub fn Clear.apply(mut c: Clear, b: Body, limits: Limits, mut pose: be.anim.Pose
             // Nothing to go on: an arm that starts behind the middle of the trunk is behind it.
             let mid = c.rings.len() / 2
             c.arms[k].behind = w0.sub(c.cen[mid]).dot(c.ez[mid]) < 0.0
-        }
-        let (de, dw) = c.arm_out(b, fk, k, skip)
-        let had = c.arms[k].off_hand.length() + c.arms[k].off_elbow.length()
-        if de.length() + dw.length() < SLACK && had < 1.0e-4 {
             c.arms[k].off_hand = be.core.Vec3.ZERO
             c.arms[k].off_elbow = be.core.Vec3.ZERO
-            c.remember(fk, k)
-            continue
         }
-        // Where it needs to be to be clear, from this pose.
-        let want_w = w0.add(dw)
-        let want_e = e0.add(de)
-        for _ in 0..14u64 {
-            b.shift_arm(limits, mut pose, mut fk, l, want_w, want_e, turn0)
+        // Last time's correction, eased back at a walking pace.
+        let step = c.speed * std.f32.max(dt, 1.0e-4)
+        let off_w = c.arms[k].off_hand.movetowards(be.core.Vec3.ZERO, step)
+        let off_e = c.arms[k].off_elbow.movetowards(be.core.Vec3.ZERO, step)
+        let want_w = w0.add(off_w)
+        let want_e = e0.add(off_e)
+        if off_w.length() + off_e.length() > 1.0e-5 { b.shift_arm(limits, mut pose, mut fk, l, want_w, want_e, turn0) }
+        let most = if c.fresh { 14u64 } else { c.passes }
+        let done: u64 = 0
+        for pass in 0..most + 6 {
             let (e2, w2) = c.arm_out(b, fk, k, skip)
-            if e2.length() + w2.length() < SLACK { break }
+            let size = e2.length() + w2.length()
+            if size < SLACK { break }
+            // The first goes are the ones that count; past them only an arm that is still well in goes on.
+            if pass >= most && size < 0.003 { break }
             want_w = fk.at[l.end].add(w2).add(e2.scale(0.5))
             want_e = fk.at[l.mid].add(e2)
+            b.shift_arm(limits, mut pose, mut fk, l, want_w, want_e, turn0)
         }
-        // The change comes and goes at a walking pace, and never a jump: what is let go of eases back out, what is new comes in at once only as far as it must.
-        let target_w = fk.at[l.end].sub(w0)
-        let target_e = fk.at[l.mid].sub(e0)
-        let step = if c.fresh { 9.0 } else { c.speed * std.f32.max(dt, 1.0e-4) }
-        let off_w = c.arms[k].off_hand.movetowards(target_w, step)
-        let off_e = c.arms[k].off_elbow.movetowards(target_e, step)
-        if off_w.sub(target_w).length() + off_e.sub(target_e).length() > 1.0e-5 {
-            want_w = w0.add(off_w)
-            want_e = e0.add(off_e)
-            for _ in 0..14u64 {
-                b.shift_arm(limits, mut pose, mut fk, l, want_w, want_e, turn0)
+        // No quicker a change than a hand can make, if staying clear allows it (the correction is never let go in the body).
+        if !c.fresh {
+            let go_w = fk.at[l.end].sub(w0).sub(c.arms[k].off_hand)
+            let go_e = fk.at[l.mid].sub(e0).sub(c.arms[k].off_elbow)
+            let cap = 3.5 * std.f32.max(dt, 1.0e-4)
+            if go_w.length() > cap || go_e.length() > cap {
+                let done_w = fk.at[l.end]
+                let done_e = fk.at[l.mid]
+                let slow_w = c.arms[k].off_hand.add(if go_w.length() > cap { go_w.scale(cap / go_w.length()) } else { go_w })
+                let slow_e = c.arms[k].off_elbow.add(if go_e.length() > cap { go_e.scale(cap / go_e.length()) } else { go_e })
+                b.shift_arm(limits, mut pose, mut fk, l, w0.add(slow_w), e0.add(slow_e), turn0)
                 let (e2, w2) = c.arm_out(b, fk, k, skip)
-                if e2.length() + w2.length() < SLACK { break }
-                want_w = fk.at[l.end].add(w2).add(e2.scale(0.5))
-                want_e = fk.at[l.mid].add(e2)
-            }
-            // Easing didn't get clear (a long way round): what is needed comes first.
-            let (e3, w3) = c.arm_out(b, fk, k, skip)
-            if e3.length() + w3.length() > 0.0015 {
-                want_w = w0.add(target_w)
-                want_e = e0.add(target_e)
-                for _ in 0..14u64 {
-                    b.shift_arm(limits, mut pose, mut fk, l, want_w, want_e, turn0)
-                    let (e2, w2) = c.arm_out(b, fk, k, skip)
-                    if e2.length() + w2.length() < SLACK { break }
-                    want_w = fk.at[l.end].add(w2).add(e2.scale(0.5))
-                    want_e = fk.at[l.mid].add(e2)
-                }
+                if e2.length() + w2.length() > 0.003 { b.shift_arm(limits, mut pose, mut fk, l, done_w, done_e, turn0) }
             }
         }
         c.arms[k].off_hand = fk.at[l.end].sub(w0)
