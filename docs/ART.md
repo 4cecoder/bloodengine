@@ -46,8 +46,8 @@ the sheet after it. `docs/REALISM.md` has the methods.
 
 | View | Worst thing now |
 |---|---|
-| Street, afternoon | A bare lawn fills the middle; nothing happens on it |
-| Street, night | Black grass, evenly lit walls; no pools of light |
+| Street, afternoon | A café terrace with guests, planters, a Portuguese-stone band and a real bus stop now stand on the hotel front (`apps/town/hotelstreet.blood`); the plants are too bright and ferny, and the far wall of the neighbour is blank |
+| Street, night | Terrace and lobby throw light on the stone, but the street itself is still dim between posts; plants stay bright green |
 | Face | Smooth balloon shirt, blank look |
 | Person | Same, and stands like a doll |
 | Beach | Empty; the parasol's shade is a hard disc |

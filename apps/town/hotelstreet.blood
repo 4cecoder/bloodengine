@@ -1,0 +1,559 @@
+/// The street beside the hotel as one finished place (local frame of the hotel's plan, x east and z towards the sea): a wide calçada
+/// of Portuguese stone from the kerb walk to the hotel's front, planted beds with clipped hedges and palms in place of open lawn, tree
+/// pits, benches, bins, a bus stop, a snack stand with parasols, a bike rack, bollards, utility boxes, lamps, cars in a lay-by, a
+/// crossing and the road's centre line. Laid pieces are draped on the ground like the plots' (`PlotSet`); what stands is boxes that
+/// walkers meet and the plants go in the grove's tiles. All of it comes from this file, so that it is the same for everyone.
+namespace town
+
+/// Kinds of laid piece (the index of `Sheet.paved`): stone slabs, a stone band, a lay-by, a bed, paint.
+const STREET_SLAB: u64 = 8
+const STREET_BAND: u64 = 10
+const STREET_BAY: u64 = 0
+const STREET_GREEN: u64 = 7
+const STREET_PLAIN: u64 = 18
+const STREET_BED: u64 = 6
+const STREET_PAINT: u64 = 5
+
+@derive(Copy)
+struct Laid { kind: u64, x0: f32, z0: f32, x1: f32, z1: f32, walk: bool }
+
+/// One thing that stands: a name for people, and its boxes where they stand.
+struct Fitting { name: str, parts: Vec<be.place.Block> }
+
+struct HotelStreet {
+    laid: Vec<Laid> = []
+    things: Vec<Fitting> = []
+    plants: Vec<be.land.Plant> = []
+    /// Cars left in the lay-by: where each stands and which way it points.
+    parked: Vec<(be.core.Vec3, f32)> = []
+    /// Places at the café terrace's tables, in the plan's frame.
+    seats: Vec<TableSeat> = []
+    /// What hangs above people's heads (string lights and their poles): drawn, never in anybody's way.
+    overhead: Vec<be.place.Block> = []
+    /// Lamps that are not on posts: where, how strongly, how far.
+    lights: Vec<(be.core.Vec3, f32, f32)> = []
+}
+
+/// A place at a terrace table: where the hips go, which way the face points (0 is +z, a positive turn towards +x), the table it is at.
+@derive(Copy)
+struct TableSeat { at: be.core.Vec3, heading: f32, table: u64, edge: f32 }
+
+/// Whether anyone sits at table `n` at `hour`: most by day, fewer at night, none before ten or after eleven.
+fn table_taken(n: u64, hour: f32, wet: bool) -> bool {
+    let share: f32 = if wet || hour < 10.0 || hour >= 23.0 { 0.0 } else if hour < 12.0 { 0.2 } else if hour < 18.0 { 0.3 } else { 0.6 }
+    let u = ((n * 7 + 3) % 11).to_f32() / 11.0
+    u < share
+}
+
+fn Laid.holds(r: Laid, x: f32, z: f32) -> bool { x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1 }
+
+/// Whether people may walk there: slabs and the lay-by's apron, not the beds.
+fn HotelStreet.walk(s: HotelStreet, x: f32, z: f32) -> bool {
+    for r in s.laid { if r.walk && r.holds(x, z) { return true } }
+    false
+}
+
+/// Whether the ground there is laid with stone or planted: no lawn, no wild trees.
+fn HotelStreet.covers(s: HotelStreet, x: f32, z: f32) -> bool {
+    for r in s.laid { if r.kind != STREET_PAINT && r.holds(x, z) { return true } }
+    false
+}
+
+/// The footprint of the boxes of a thing, as the box that holds them all: x0, z0, x1, z1.
+fn Fitting.bounds(t: Fitting) -> (f32, f32, f32, f32) {
+    let x0: f32 = 1.0e9
+    let z0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    let z1: f32 = -1.0e9
+    for b in t.parts {
+        let a = b.axes()
+        let u = a[0].scale(b.size.x * 0.5)
+        let v = a[2].scale(b.size.z * 0.5)
+        for (s, q) in [(1.0f32, 1.0f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            let px = b.at.x + u.x * s + v.x * q
+            let pz = b.at.z + u.z * s + v.z * q
+            x0 = be.core.min(x0, px)
+            z0 = be.core.min(z0, pz)
+            x1 = be.core.max(x1, px)
+            z1 = be.core.max(z1, pz)
+        }
+    }
+    (x0, z0, x1, z1)
+}
+
+/// What stands in one group of the street's furniture: drawn by itself, with shadows or not, and plainer or gone from afar.
+struct Chunk { blocks: Vec<be.place.Block>, casts: bool, small: bool }
+
+priv fn class_of(n: str) -> u64 {
+    if n == "parasol" || n == "bus stop" || n == "snack stand" { return 0 }
+    if n == "litter" || n == "bollard" || n == "bike rack" || n == "cabinet" { return 2 }
+    1
+}
+
+priv fn chunk_add(mut out: Vec<Chunk>, mut at: Map<u64, u64>, b: be.place.Block, class: u64) {
+    let key = (((b.at.x / 24.0).floor().to_i32() + 100).to_u64() * 1000 + ((b.at.z / 24.0).floor().to_i32() + 100).to_u64()) * 3 + class
+    let k = at.get(key) ?? out.len()
+    if k == out.len() { out.push(Chunk { blocks: [], casts: class == 0, small: class == 2 }); at.insert(key, k) }
+    out[k].blocks.push(b)
+}
+
+/// What stands, in groups of a stretch of 24 m each, so that what is out of sight is not drawn. Each stretch is up to three objects:
+/// what is big enough to throw a shadow worth having, the rest of the still furniture, and the small things (litter, bollards, racks,
+/// cabinets) that are not drawn at all beyond 40 m.
+fn HotelStreet.chunks(s: HotelStreet) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    let at: Map<u64, u64> = Map.new()
+    for t in s.things { let c = class_of(t.name); for b in t.parts { chunk_add(mut out, mut at, b, c) } }
+    for b in s.overhead { chunk_add(mut out, mut at, b, 1) }
+    out
+}
+
+fn HotelStreet.blocks(s: HotelStreet) -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    for t in s.things { for b in t.parts { out.push(b) } }
+    out
+}
+
+priv fn hedge_ring(x0: f32, z0: f32, x1: f32, z1: f32) -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    let t: f32 = 0.5
+    let i: f32 = 0.2
+    out.push(be.place.block((x0 + x1) * 0.5, 0.0, z0 + i + t * 0.5, x1 - x0 - 2.0 * i, 0.75, t, 0.0, .Leaf))
+    out.push(be.place.block((x0 + x1) * 0.5, 0.0, z1 - i - t * 0.5, x1 - x0 - 2.0 * i, 0.75, t, 0.0, .Leaf))
+    out.push(be.place.block(x0 + i + t * 0.5, 0.0, (z0 + z1) * 0.5, t, 0.75, z1 - z0 - 2.0 * i - 2.0 * t, 0.0, .Leaf))
+    out.push(be.place.block(x1 - i - t * 0.5, 0.0, (z0 + z1) * 0.5, t, 0.75, z1 - z0 - 2.0 * i - 2.0 * t, 0.0, .Leaf))
+    out
+}
+
+
+/// A café chair of cane on a steel frame, facing +x.
+priv fn chair() -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    for (x, z) in [(-0.18f32, -0.18f32), (0.18, -0.18), (-0.18, 0.18), (0.18, 0.18)] { out.push(be.place.block(x, 0.0, z, 0.028, 0.42, 0.028, 0.0, .Metal).as(.Drum)) }
+    out.push(be.place.block(0.0, 0.42, 0.0, 0.42, 0.04, 0.42, 0.0, .Cane))
+    out.push(be.place.block(-0.2, 0.46, 0.0, 0.03, 0.4, 0.4, 0.0, .Cane))
+    out
+}
+
+/// A round café table and its chairs, `n` of them from angle `a0`; the places for those who sit go in `seats`.
+priv fn HotelStreet.table_set(mut s: HotelStreet, l: Landscape, x: f32, z: f32, n: u64, a0: f32, id: u64) {
+    let parts: Vec<be.place.Block> = []
+    parts.push(be.place.block(0.0, 0.0, 0.0, 0.4, 0.03, 0.4, 0.0, .Metal).as(.Drum))
+    parts.push(be.place.block(0.0, 0.03, 0.0, 0.05, 0.67, 0.05, 0.0, .Metal).as(.Drum))
+    parts.push(be.place.block(0.0, 0.70, 0.0, 0.8, 0.035, 0.8, 0.0, .PaintWhite).as(.Drum))
+    parts.push(be.place.block(0.12, 0.735, 0.06, 0.07, 0.09, 0.07, 0.0, .Ceramic).as(.Drum))
+    parts.push(be.place.block(-0.14, 0.735, -0.1, 0.06, 0.2, 0.06, 0.0, .ShadeGreen).as(.Drum))
+    let far: f32 = 0.66
+    for k in 0..n {
+        let a = a0 + be.core.TAU * k.to_f32() / n.to_f32() + (if n == 2 { 0.5 * be.core.PI * k.to_f32() } else { 0.0 })
+        for b in chair() { parts.push(b.moved(far * be.core.cos(a), 0.0, far * be.core.sin(a), a + be.core.PI)) }
+        let hx = x + (far + 0.16) * be.core.cos(a)
+        let hz = z + (far + 0.16) * be.core.sin(a)
+        s.seats.push(TableSeat { at: be.core.Vec3.new(hx, l.height(hx, hz), hz), heading: be.core.atan2(-be.core.cos(a), -be.core.sin(a)), table: id, edge: far - 0.26 })
+    }
+    s.stand(l, "terrace table", parts, x, z, 0.0)
+}
+
+/// A square cream parasol on its pole, its edge hung with a valance.
+priv fn square_parasol() -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    out.push(be.place.block(0.0, 0.0, 0.0, 0.5, 0.1, 0.5, 0.0, .Concrete).as(.Drum))
+    out.push(be.place.block(0.0, 0.1, 0.0, 0.05, 2.1, 0.05, 0.0, .PaintSilver).as(.Drum))
+    out.push(be.place.block(0.0, 2.2, 0.0, 2.4, 0.04, 2.4, 0.0, .Outside).as(.Soft(0.02)))
+    out.push(be.place.block(0.0, 2.24, 0.0, 0.9, 0.12, 0.9, 0.0, .Outside).as(.Soft(0.03)))
+    for q in [-1.17f32, 1.17] {
+        out.push(be.place.block(q, 2.08, 0.0, 0.06, 0.14, 2.4, 0.0, .Outside))
+        out.push(be.place.block(0.0, 2.08, q, 2.4, 0.14, 0.06, 0.0, .Outside))
+    }
+    out
+}
+
+/// A long raised planter of stone, its rim at seat height, filled up to just under it with ground cover.
+priv fn planter(x0: f32, z0: f32, x1: f32, z1: f32) -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    let w: f32 = 0.3
+    let cx = (x0 + x1) * 0.5
+    let cz = (z0 + z1) * 0.5
+    out.push(be.place.block(cx, 0.0, z0 + w * 0.5, x1 - x0, 0.42, w, 0.0, .Concrete))
+    out.push(be.place.block(cx, 0.0, z1 - w * 0.5, x1 - x0, 0.42, w, 0.0, .Concrete))
+    out.push(be.place.block(x0 + w * 0.5, 0.0, cz, w, 0.42, z1 - z0 - 2.0 * w, 0.0, .Concrete))
+    out.push(be.place.block(x1 - w * 0.5, 0.0, cz, w, 0.42, z1 - z0 - 2.0 * w, 0.0, .Concrete))
+    // The cap people sit on, wider than the wall.
+    out.push(be.place.block(cx, 0.42, cz, x1 - x0 + 0.06, 0.05, 0.36, 0.0, .Granite).as(.Box)) 
+    out.push(be.place.block(cx, 0.0, cz, x1 - x0 - 2.0 * w + 0.02, 0.38, z1 - z0 - 2.0 * w + 0.02, 0.0, .Leaf))
+    out
+}
+
+/// A bus stop's shelter, its open side at +x towards the road: glass back and ends, a roof, a bench, and two lit poster boxes.
+priv fn bus_stop() -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    for (x, z) in [(-0.7f32, -1.7f32), (0.7, -1.7), (-0.7, 1.7), (0.7, 1.7)] { out.push(be.place.block(x, 0.0, z, 0.08, 2.45, 0.08, 0.0, .PaintSilver).as(.Drum)) }
+    out.push(be.place.block(0.0, 2.45, 0.0, 1.7, 0.07, 3.8, 0.0, .PaintSilver).rising(0.0))
+    out.push(be.place.block(0.86, 2.4, 0.0, 0.05, 0.16, 3.8, 0.0, .PaintBlue))
+    // The back: glass, and at the north end a poster box lit from within, with its artwork on both faces.
+    out.push(be.place.block(-0.7, 0.12, -0.55, 0.02, 2.25, 2.3, 0.0, .Pane))
+    out.push(be.place.block(-0.7, 0.1, 1.05, 0.12, 2.3, 1.2, 0.0, .Sign))
+    for fx in [-0.765f32, -0.635] {
+        out.push(be.place.block(fx, 0.35, 1.05, 0.012, 1.8, 0.95, 0.0, .PaintBlue))
+        out.push(be.place.block(fx - 0.001, 0.55, 1.05, 0.013, 0.28, 0.95, 0.0, .Yellow))
+        out.push(be.place.block(fx - 0.001, 1.05, 1.05, 0.013, 0.12, 0.95, 0.0, .ShadeRed))
+        out.push(be.place.block(fx - 0.001, 1.4, 0.9, 0.013, 0.5, 0.5, 0.0, .PaintWhite))
+    }
+    // The ends: glass to the south, another poster to the north.
+    out.push(be.place.block(0.0, 0.12, -1.74, 1.3, 2.25, 0.02, 0.0, .Pane))
+    out.push(be.place.block(0.0, 0.1, 1.77, 1.3, 2.3, 0.1, 0.0, .Sign))
+    for fz in [1.826f32] {
+        out.push(be.place.block(0.0, 0.35, fz, 1.05, 1.8, 0.012, 0.0, .PaintRed))
+        out.push(be.place.block(0.0, 0.7, fz + 0.001, 1.05, 0.5, 0.013, 0.0, .Yellow))
+        out.push(be.place.block(-0.2, 1.35, fz + 0.001, 0.4, 0.4, 0.013, 0.0, .PaintWhite).as(.Box))
+    }
+    out.push(be.place.block(0.0, 2.38, 0.0, 1.4, 0.04, 3.2, 0.0, .Lamp))
+    for b in be.place.furniture("bench") { out.push(b.moved(-0.28, 0.0, -0.6, 0.0)) }
+    out
+}
+
+/// A rack of five hoops for bicycles, its row along z.
+priv fn bike_rack() -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    for i in 0..5u64 {
+        let z = (i.to_f32() - 2.0) * 0.6
+        out.push(be.place.block(0.0, 0.78, z, 0.04, 0.04, 0.5, 0.0, .Metal).as(.Rod))
+        for q in [-0.25f32, 0.25] { out.push(be.place.block(0.0, 0.0, z + q, 0.04, 0.8, 0.04, 0.0, .Metal).as(.Drum)) }
+    }
+    out
+}
+
+priv fn bollard() -> Vec<be.place.Block> {
+    [be.place.block(0.0, 0.0, 0.0, 0.16, 0.85, 0.16, 0.0, .Concrete).as(.Drum), be.place.block(0.0, 0.62, 0.0, 0.17, 0.07, 0.17, 0.0, .Yellow).as(.Drum)]
+}
+
+/// A green utility cabinet on a plinth.
+priv fn cabinet() -> Vec<be.place.Block> {
+    [be.place.block(0.0, 0.0, 0.0, 0.62, 0.12, 0.4, 0.0, .Concrete), be.place.block(0.0, 0.12, 0.0, 0.56, 1.2, 0.34, 0.0, .ShadeGreen), be.place.block(0.285, 0.5, 0.0, 0.012, 0.5, 0.26, 0.0, .Trim)]
+}
+
+/// A snack and news stand, its counter at +x: a cream box under a red awning with a poster on its side and a rack of papers.
+priv fn snack_stand() -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    out.push(be.place.block(-0.2, 0.0, 0.0, 2.0, 2.3, 1.5, 0.0, .Plaster))
+    out.push(be.place.block(0.95, 0.0, 0.0, 0.1, 0.9, 1.7, 0.0, .Plaster))
+    out.push(be.place.block(0.95, 0.9, 0.0, 0.5, 0.05, 1.8, 0.0, .Wood))
+    out.push(be.place.block(0.75, 2.3, 0.0, 1.5, 0.05, 2.2, 0.0, .ShadeRed).rising(-0.22))
+    for z in [-0.9f32, 0.9] { out.push(be.place.block(1.05, 0.9, z, 0.05, 1.3, 0.05, 0.0, .Metal).as(.Drum)) }
+    out.push(be.place.block(0.0, 1.0, 0.76, 0.9, 1.1, 0.015, 0.0, .Sign))
+    out.push(be.place.block(0.0, 0.2, -0.76, 0.8, 0.7, 0.015, 0.0, .Yellow))
+    out.push(be.place.block(0.95, 0.95, 0.5, 0.3, 0.3, 0.3, 0.0, .PaintBlue))
+    out
+}
+
+/// A few bits of litter by a bench or a bin: a cup, a wrapper, a bottle.
+priv fn litter(seed: u64) -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    out.push(be.place.block(0.0, 0.0, 0.0, 0.08, 0.11, 0.08, 0.0, .Sheet).as(.Drum))
+    out.push(be.place.block(0.22, 0.0, 0.12, 0.14, 0.012, 0.1, 0.5 + seed.to_f32(), .Plastic))
+    if seed % 2 == 0 { out.push(be.place.block(-0.18, 0.0, 0.2, 0.2, 0.06, 0.06, 1.1 + seed.to_f32(), .Plastic).as(.Drum)) }
+    out
+}
+
+priv fn HotelStreet.stand(mut s: HotelStreet, l: Landscape, name: str, parts: [be.place.Block], x: f32, z: f32, turn: f32) {
+    let t = Fitting { name: name.clone(), parts: [] }
+    // Each box rests on the ground under itself, so that a long thing on a slope neither floats nor sinks.
+    for b in parts {
+        let m = b.moved(x, 0.0, z, turn)
+        m.at.y += l.height(m.at.x, m.at.z)
+        t.parts.push(m)
+    }
+    s.things.push(t)
+}
+
+priv fn HotelStreet.put(mut s: HotelStreet, l: Landscape, name: str, x: f32, z: f32, turn: f32) { s.stand(l, name, be.place.furniture(name), x, z, turn) }
+
+priv fn HotelStreet.lay(mut s: HotelStreet, kind: u64, x0: f32, z0: f32, x1: f32, z1: f32, walk: bool) { s.laid.push(Laid { kind, x0, z0, x1, z1, walk }) }
+
+/// A tree pit: a palm with a ring of low planting round it, no bare square.
+priv fn HotelStreet.palm(mut s: HotelStreet, l: Landscape, x: f32, z: f32, seed: u64, pit: bool) {
+    s.plants.push(be.land.Plant { group: .Palm, at: be.core.Vec3.new(x, l.height(x, z), z), turn: (seed % 628).to_f32() * 0.01, height: 7.0 + (seed / 7 % 5).to_f32() * 0.9, diameter: 0.34, seed: 4100 + seed })
+    if pit {
+        s.lay(STREET_GREEN, x - 0.8, z - 0.8, x + 0.8, z + 0.8, false)
+        for k in 0..7u64 {
+            let a = be.core.TAU * k.to_f32() / 7.0
+            s.shrub_k(l, x + 0.55 * be.core.cos(a), z + 0.55 * be.core.sin(a), seed + k, if k % 3 == 0 { 4 } else { 1 }, 0.0)
+        }
+    }
+}
+
+/// A palm in a raised planter, thin and light to draw (`species` in grove.blood).
+priv fn HotelStreet.planter_palm(mut s: HotelStreet, l: Landscape, x: f32, z: f32, seed: u64, rise: f32) {
+    s.plants.push(be.land.Plant { group: .Palm, at: be.core.Vec3.new(x, l.height(x, z) + rise, z), turn: (seed % 628).to_f32() * 0.01, height: 5.0 + (seed / 7 % 4).to_f32() * 0.8, diameter: 0.22, seed: 4500 + seed % 400 })
+}
+
+/// A low plant of kind `k` (0 and 4 heliconia, 1 and 3 bromeliad, 2 philodendron, 5 sword fern), `rise` above the ground.
+priv fn HotelStreet.shrub_k(mut s: HotelStreet, l: Landscape, x: f32, z: f32, seed: u64, k: u64, rise: f32) {
+    let height: f32 = match k { 0 | 4 => 1.0 + (seed % 4).to_f32() * 0.12, 2 => 1.2, 5 => 0.55, _ => 0.5 }
+    s.plants.push(be.land.Plant { group: .Shrub, at: be.core.Vec3.new(x, l.height(x, z) + rise, z), turn: (seed % 628).to_f32() * 0.01, height, diameter: 0.0, seed: 5100 + (seed / 6) * 6 + k })
+}
+
+priv fn HotelStreet.shrub(mut s: HotelStreet, l: Landscape, x: f32, z: f32, seed: u64) {
+    s.shrub_k(l, x, z, seed, seed % 6, 0.0)
+}
+
+/// A bed with its hedge, a palm or two and shrubs in rows between.
+priv fn HotelStreet.bed(mut s: HotelStreet, l: Landscape, x0: f32, z0: f32, x1: f32, z1: f32, palms: u64, seed: u64) {
+    s.lay(STREET_BED, x0, z0, x1, z1, false)
+    s.stand(l, "bed", hedge_ring(x0, z0, x1, z1), 0.0, 0.0, 0.0)
+    let n = ((x1 - x0 - 1.8) / 1.9).floor().to_u64()
+    for i in 0..n + 1 {
+        let x = x0 + 0.9 + 0.9 + (x1 - x0 - 3.6) * i.to_f32() / be.core.max(n.to_f32(), 1.0)
+        s.shrub(l, x, z0 + 1.0 + 0.3 * (i % 2).to_f32(), seed + i)
+        s.shrub(l, x + 0.4, z1 - 1.0 - 0.3 * (i % 2).to_f32(), seed + 40 + i)
+    }
+    for k in 0..palms {
+        s.palm(l, x0 + (x1 - x0) * (k.to_f32() + 0.5) / palms.to_f32(), (z0 + z1) * 0.5, seed + 9 * k, false)
+    }
+}
+
+
+priv fn bedxy(long: bool, u: f32, v: f32) -> (f32, f32) { if long { (v, u) } else { (u, v) } }
+
+/// A raised planter of stone with its planting: `palms` palms down its middle, heliconia between, bromeliads and ferns along both edges.
+priv fn HotelStreet.planting(mut s: HotelStreet, l: Landscape, x0: f32, z0: f32, x1: f32, z1: f32, palms: u64, seed: u64) {
+    s.lay(STREET_GREEN, x0, z0, x1, z1, false)
+    s.stand(l, "planter", planter(x0, z0, x1, z1), 0.0, 0.0, 0.0)
+    let rise: f32 = 0.38
+    let long = z1 - z0 > x1 - x0
+    let (a0, a1, b0, b1) = if long { (z0, z1, x0, x1) } else { (x0, x1, z0, z1) }
+    let mid = (b0 + b1) * 0.5
+    for i in 0..palms {
+        let u = a0 + (a1 - a0) * (i.to_f32() + 0.5) / palms.to_f32()
+        let (x, z) = bedxy(long, u, mid)
+        s.planter_palm(l, x, z, seed * 17 + i * 5, rise)
+    }
+    let n = ((a1 - a0 - 0.6) / 0.9).floor().to_u64()
+    for i in 0..n + 1 {
+        let u = a0 + 0.3 + (a1 - a0 - 0.6) * i.to_f32() / be.core.max(n.to_f32(), 1.0)
+        let (x, z) = bedxy(long, u, mid + 0.18 * (if i % 2 == 0 { 1.0 } else { -1.0 }))
+        s.shrub_k(l, x, z, seed * 31 + i, if i % 3 == 0 { 2 } else { 0 }, rise)
+        if b1 - b0 > 0.9 {
+            let (x2, z2) = bedxy(long, u + 0.3, b0 + 0.28)
+            s.shrub_k(l, x2, z2, seed * 37 + i, if i % 2 == 0 { 1 } else { 5 }, rise)
+            let (x3, z3) = bedxy(long, u + 0.1, b1 - 0.28)
+            s.shrub_k(l, x3, z3, seed * 41 + i, if i % 2 == 0 { 5 } else { 3 }, rise)
+        }
+    }
+}
+
+priv fn road_at(l: Landscape, x: f32, z: f32) -> bool {
+    let w = l.world(x, z)
+    l.paving.contact(w.x, w.z) == .Some(0)
+}
+
+/// The far side's walk, from the old fence's line to the road's edge, a piece for every 2 m of the road.
+priv fn var_far_walk(mut s: HotelStreet, l: Landscape) {
+    let z: f32 = 12.0
+    while z < 80.0 {
+        let edge: f32 = -17.0
+        for zz in [z, z + 1.0, z + 2.0] {
+            let x: f32 = -23.5
+            while x < -14.0 {
+                if road_at(l, x, zz) { break }
+                x += 0.1
+            }
+            edge = be.core.min(edge, x - 0.05)
+        }
+        s.lay(STREET_SLAB, -23.5, z, edge, z + 2.0, true)
+        z += 2.0
+    }
+}
+
+/// Lays the street out: the same every time.
+fn Landscape.lay_hotel_street(l: Landscape) -> HotelStreet {
+    let s = HotelStreet {}
+    // Stone: the kerb side's calçada, the plaza in front of the hotel (to look at, not to cross: people keep to the walks), the
+    // lay-by's apron further along.
+    s.lay(STREET_SLAB, -13.9, 12.0, -9.0, 44.0, true)
+    s.lay(STREET_SLAB, -13.9, 44.0, -9.0, 70.0, true)
+    s.lay(STREET_SLAB, -9.0, 44.0, 40.0, 54.0, false)
+    s.lay(STREET_SLAB, -9.0, 54.0, 40.0, 70.0, false)
+    s.lay(STREET_SLAB, -11.5, 70.0, -9.0, 100.0, true)
+    s.lay(STREET_SLAB, -9.0, 70.0, 11.5, 91.0, false)
+    // The lay-by: asphalt to the road's edge, a kerb stone along its inner side.
+    s.lay(STREET_BAY, -15.3, 70.0, -11.9, 100.0, false)
+    s.lay(STREET_BAND, -11.9, 70.0, -11.5, 100.0, false)
+    // The far side of the road had no walk at all: its own calçada, in short pieces that follow the road's edge to the kerb.
+    var_far_walk(mut s, l)
+    s.lay(STREET_SLAB, 11.5, 70.0, 40.0, 74.5, false)
+    // Bands of darker stone across it, as the calçada has every few metres.
+    for z in [20.0f32, 32.0, 46.5, 54.0, 66.0] { s.lay(STREET_BAND, -13.5, z, 40.0, z + 0.35, false) }
+    for z in [16.0f32, 36.0, 52.0, 72.0] { s.lay(STREET_BAND, -23.5, z, -18.8, z + 0.35, false) }
+    s.lay(STREET_BAND, -13.5, 12.0, -9.0, 12.35, false)
+    // The hotel's front: a band of calçada along it and across to the side door, plain large slabs on the café terrace, planters
+    // between the terrace and the walk with palms, shrubs and ground cover, and a 3 m lane to the side door that nothing stands in.
+    s.lay(STREET_SLAB, -9.0, 11.0, -6.6, 44.0, false)
+    s.lay(STREET_SLAB, -6.6, 12.6, -0.3, 19.8, false)
+    s.lay(STREET_PLAIN, -6.6, 20.2, -0.4, 41.8, false)
+    for i in 1..18u64 { let z = 20.2 + 1.2 * i.to_f32(); s.lay(STREET_BAND, -6.6, z, -0.4, z + 0.03, false) }
+    for x in [-5.05f32, -3.5, -1.95] { s.lay(STREET_BAND, x, 20.2, x + 0.03, 41.8, false) }
+    s.planting(l, -8.7, 20.6, -7.4, 27.6, 2, 1)
+    s.planting(l, -8.7, 29.0, -7.4, 36.0, 2, 2)
+    s.planting(l, -8.7, 37.4, -7.4, 43.4, 2, 3)
+    s.planting(l, -8.4, 18.2, -1.6, 19.4, 1, 4)
+    s.planting(l, -8.4, 12.2, -1.6, 13.4, 1, 5)
+    for (x, z) in [(-0.8f32, 20.7f32), (-0.8, 41.3), (-6.2, 41.3), (-3.5, 43.1)] { s.planting(l, x - 0.3, z - 0.3, x + 0.3, z + 0.3, 0, 6) }
+    // Nine tables in two rows: two chairs at most, three at some; five of them under parasols.
+    let k: u64 = 0
+    for (x, z) in [(-5.3f32, 22.0f32), (-5.3, 25.6), (-5.3, 29.2), (-5.3, 32.8), (-5.3, 36.4), (-1.9, 23.8), (-1.9, 27.4), (-1.9, 31.0), (-1.9, 34.6)] {
+        s.table_set(l, x, z, 2, 0.3 + 0.9 * (k % 4).to_f32(), k)
+        if k == 1 || k == 3 || k == 4 || k == 5 || k == 7 { s.stand(l, "parasol", square_parasol(), x, z, 0.0) }
+        k += 1
+    }
+    // String lights along the terrace's two long sides, and the lamps the night wants: a few over the tables, and the lobby's light on the stone.
+    for x in [-6.9f32, -0.3] {
+        for z in [20.6f32, 31.0, 41.6] { s.overhead.push(be.place.block(x, l.height(x, z) + 0.42, z, 0.07, 2.4, 0.07, 0.0, .PaintBlack).as(.Drum)) }
+        for seg in 0..2u64 {
+            let z0: f32 = 20.6 + 10.5 * seg.to_f32()
+            for i in 0..13u64 {
+                let f = i.to_f32() / 12.0
+                let z = z0 + 10.5 * f
+                let sag = 0.45 * 4.0 * f * (1.0 - f)
+                s.overhead.push(be.place.block(x, l.height(x, z) + 2.75 - sag, z, 0.07, 0.07, 0.07, 0.0, .Lamp).as(.Ball))
+                if i < 12 { s.overhead.push(be.place.block(x, l.height(x, z) + 2.8 - sag, z, 0.012, 0.012, 0.88, 0.0, .PaintBlack)) }
+            }
+        }
+    }
+    for z in [24.0f32, 31.0, 38.0] { s.lights.push((be.core.Vec3.new(-3.6, l.height(-3.6, z) + 3.3, z), 6.0, 9.0)) }
+    for z in [20.0f32, 30.0, 40.0] { s.lights.push((be.core.Vec3.new(-1.6, l.height(-1.6, z) + 3.2, z), 7.0, 11.0)) }
+    // Beds with their hedges: in front of the hotel (in its grounds), on the plaza, and a row along its far edge.
+    s.bed(l, 1.0, 39.5, 12.0, 43.5, 2, 1)
+    s.bed(l, 16.0, 39.5, 27.0, 43.5, 2, 7)
+    s.bed(l, 31.0, 39.5, 38.0, 43.5, 1, 13)
+    s.bed(l, -8.0, 57.0, -3.0, 62.0, 1, 19)
+    s.bed(l, 4.0, 56.0, 16.0, 60.5, 2, 23)
+    s.bed(l, 22.0, 58.0, 34.0, 62.5, 1, 29)
+    s.bed(l, -8.0, 70.8, 0.5, 74.8, 2, 31)
+    s.bed(l, 4.0, 70.8, 14.0, 74.8, 2, 37)
+    s.bed(l, 18.0, 70.8, 28.0, 74.8, 2, 41)
+    // Tree pits along the kerb, a palm in each, at kerb side of the calçada.
+    var_pits(mut s, l)
+    // Furniture on the kerb side.
+    s.put(l, "bench", -10.6, 20.0, be.core.PI)
+    s.put(l, "bench", -10.6, 40.0, be.core.PI)
+    s.put(l, "bench", -10.4, 85.0, be.core.PI)
+    s.put(l, "street_bin", -12.6, 28.0, 0.0)
+    s.put(l, "street_bin", -12.6, 49.6, 0.0)
+    s.put(l, "street_bin", -10.0, 92.0, 0.0)
+    s.stand(l, "bus stop", bus_stop(), -11.2, 56.5, be.core.PI)
+    s.put(l, "bus_sign", -13.3, 53.3, be.core.PI)
+    s.stand(l, "bike rack", bike_rack(), -12.2, 36.0, 0.0)
+    // The far side: benches facing the road, bins, a bus sign, a rack.
+    s.put(l, "bench", -20.4, 30.0, 0.0)
+    s.put(l, "bench", -20.4, 52.0, 0.0)
+    s.put(l, "bench", -20.4, 80.5, 0.0)
+    s.put(l, "street_bin", -22.6, 41.0, 0.0)
+    s.put(l, "street_bin", -22.6, 60.0, 0.0)
+    s.put(l, "street_bin", -22.6, 78.0, 0.0)
+    s.put(l, "bus_sign", -19.7, 68.5, 0.0)
+    s.stand(l, "bike rack", bike_rack(), -22.4, 20.5, 0.0)
+    for z in [38.0f32, 58.0, 76.0] { s.put(l, "lamp", -19.6, z, be.core.PI) }
+    s.stand(l, "cabinet", cabinet(), -9.6, 12.9, 0.0)
+    s.stand(l, "cabinet", cabinet(), 39.2, 64.0, be.core.PI)
+    s.stand(l, "cabinet", cabinet(), 39.2, 65.0, be.core.PI)
+    // The plaza: lamps, benches facing the beds, bins, a rack, the stand and its parasols.
+    for x in [2.0f32, 18.0, 34.0] { s.put(l, "lamp", x, 47.0, 0.0) }
+    s.put(l, "bench", -5.5, 54.8, be.core.PI * 0.5)
+    s.put(l, "bench", 10.0, 53.6, be.core.PI * 0.5)
+    s.put(l, "bench", 28.0, 55.4, be.core.PI * 0.5)
+    s.put(l, "bench", 3.0, 67.6, -be.core.PI * 0.5)
+    s.put(l, "bench", 22.0, 67.4, -be.core.PI * 0.5)
+    s.put(l, "bench", -4.0, 79.0, be.core.PI * 0.5)
+    s.put(l, "bench", 8.0, 79.0, be.core.PI * 0.5)
+    s.put(l, "street_bin", 2.0, 79.0, 0.0)
+    s.put(l, "lamp", 0.0, 84.0, 0.0)
+    s.put(l, "lamp", 10.0, 84.0, 0.0)
+    s.put(l, "street_bin", 1.2, 52.0, 0.0)
+    s.put(l, "street_bin", 20.0, 52.5, 0.0)
+    s.put(l, "street_bin", 36.0, 67.0, 0.0)
+    s.stand(l, "bike rack", bike_rack(), 16.0, 66.0, 0.0)
+    s.stand(l, "snack stand", snack_stand(), 27.0, 49.6, be.core.PI * 0.5)
+    s.put(l, "parasol", 31.5, 53.0, 0.0)
+    s.put(l, "parasol", 23.0, 53.2, 0.0)
+    // Bollards between the plaza and the road to its east.
+    for z in [50.0f32, 52.0, 54.0, 56.0, 58.0] { s.stand(l, "bollard", bollard(), 39.4, z, 0.0) }
+    // Litter by the bins and benches.
+    let spots: [(f32, f32)] = [(-12.2, 28.5), (-11.9, 52.7), (1.8, 52.5), (20.4, 52.9), (-10.0, 19.0), (10.5, 52.9), (36.4, 66.4), (-10.3, 86.7)]
+    for i in 0..spots.len() { let (x, z) = spots[i]; s.stand(l, "litter", litter(i), x, z, 0.0) }
+    // Cars in the lay-by, nose to tail with room between.
+    for z in [74.0f32, 84.0, 93.5] { s.parked.push((be.core.Vec3.new(-13.4, l.height(-13.4, z), z), be.core.PI * 0.5)) }
+    // Paint on the road: the centre line's dashes and a crossing with its stop lines.
+    for i in 0..22u64 {
+        let z = 12.0 + 4.0 * i.to_f32()
+        if z > 60.0 && z < 71.0 { continue }
+        s.lay(STREET_PAINT, -17.08, z, -16.92, z + 2.0, false)
+    }
+    for x in [-18.2f32, -17.2, -16.2] { s.lay(STREET_PAINT, x, 63.5, x + 0.5, 67.0, false) }
+    s.lay(STREET_PAINT, -18.4, 62.7, -15.7, 62.95, false)
+    s.lay(STREET_PAINT, -18.4, 67.6, -15.7, 67.85, false)
+    s
+}
+
+priv fn var_pits(mut s: HotelStreet, l: Landscape) {
+    for z in [25.0f32, 42.0] { s.palm(l, -12.6, z, z.to_u64(), true) }
+    for z in [89.0f32] { s.palm(l, -10.2, z, z.to_u64(), true) }
+    for z in [26.0f32, 47.0, 64.0, 82.5] { s.palm(l, -22.2, z, z.to_u64() + 300, true) }
+    for x in [-1.0f32, 24.0] { s.palm(l, x, 64.5, (x + 50.0).to_u64() + 100, true) }
+    for x in [-6.0f32] { s.palm(l, x, 86.5, (x + 50.0).to_u64() + 200, true) }
+}
+
+/// Lays the street's pieces down with the plots'.
+fn PlotSet.lay_street(mut s: PlotSet, h: HotelStreet) {
+    for r in h.laid {
+        let lift: f32 = match r.kind { 8 => 0.02, 18 => 0.024, 10 => 0.026, 0 => 0.016, 6 | 7 => 0.03, _ => 0.032 }
+        s.quad(r.kind, lift, be.core.Vec3.new(r.x0, 0.0, r.z0), be.core.Vec3.new(r.x1, 0.0, r.z0), be.core.Vec3.new(r.x1, 0.0, r.z1), be.core.Vec3.new(r.x0, 0.0, r.z1))
+    }
+}
+
+/// The street's plants that stand in the world tile (x, z).
+fn Landscape.street_plants(l: Landscape, x: i32, z: i32, mut out: Vec<be.land.Plant>) {
+    for p in l.street.plants {
+        let w = l.world(p.at.x, p.at.z)
+        if (w.x / 32.0).floor().to_i32() == x && (w.z / 32.0).floor().to_i32() == z { out.push(p) }
+    }
+}
+
+/// The cars left in the lay-by go in the kerbs' own lists.
+fn Landscape.street_cars(mut l: Landscape) {
+    for k in 0..l.street.parked.len() {
+        let (at, angle) = l.street.parked[k]
+        let w = l.world(at.x, at.z)
+        let slot = ((w.x / 256.0).floor() + 24.0).to_u64() + 48 * ((w.z / 256.0).floor() + 24.0).to_u64()
+        l.city.yards[slot].push(Shoot { at, angle, key: CAR_KEY + (k * 3 + 1) % CAR_KINDS, size: 1.0, distance: 0.0 })
+    }
+}
+
+/// The people at the terrace's tables at `hour`, as the kiosks' are: where they sit, which way they face, what they sit at.
+fn Landscape.terrace_seats(l: Landscape, hour: f32, wet: bool) -> Vec<BarSeat> {
+    let out: Vec<BarSeat> = []
+    for i in 0..l.street.seats.len() {
+        let q = l.street.seats[i]
+        if !table_taken(q.table, hour, wet) { continue }
+        out.push(BarSeat { at: q.at, heading: q.heading, high: CHAIR_SEAT, kiosk: 900, place: i, edge: q.edge, top: TABLE_TOP })
+    }
+    out
+}
+
+/// The street's own lamps for the night: the heads of the posts of the hotel street, and the terrace's and the lobby's light.
+fn Landscape.street_lights(l: Landscape) -> Vec<be.render.Lamp> {
+    let out: Vec<be.render.Lamp> = []
+    let spill = be.core.Vec3.new(STREET_SPILL, 12.0, STREET_SPILL)
+    for t in l.street.things {
+        if t.name != "lamp" { continue }
+        for b in t.parts {
+            if b.stuff != .Lamp { continue }
+            let at = be.core.Vec3.new(b.at.x, b.at.y + b.size.y * 0.5, b.at.z)
+            out.push(be.render.Lamp { at, low: at.sub(spill), high: at.add(spill), strength: 9.0, down: true })
+        }
+    }
+    for (at, strength, reach) in l.street.lights {
+                out.push(be.render.Lamp { at, low: be.core.Vec3.new(at.x - reach, at.y - 4.0, at.z - reach), high: at.add(be.core.Vec3.new(reach, 3.0, reach)), strength, down: true })
+    }
+    out
+}
