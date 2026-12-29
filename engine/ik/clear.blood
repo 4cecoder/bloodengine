@@ -41,6 +41,8 @@ pub struct Clear {
     priv eb: Vec<be.core.Vec3>
     /// Whether the last frame had anything to do, and the metres a second a correction may change by.
     pub speed: f32 = 3.0
+    /// Set until the first pose after `reset`: there is nothing to be continuous with yet.
+    priv fresh: bool = true
 }
 
 /// The deepest an arm is let into anything, in metres, before it is moved out.
@@ -73,17 +75,17 @@ priv fn near_bone(p: be.core.Vec3, rest: [be.core.Vec3], segs: [(u64, u64, u64)]
     (who, best)
 }
 
-// Classes of bone.
+// Classes of bone: one for each part of each side (a left one is the even, a right the odd).
 priv const C_TRUNK: u64 = 0
 priv const C_NECK: u64 = 1
 priv const C_HEAD: u64 = 2
-priv const C_THIGH: u64 = 3
-priv const C_SHIN: u64 = 4
-priv const C_UPPER: u64 = 5
-priv const C_FORE: u64 = 6
-priv const C_PALM: u64 = 7
-priv const C_FINGER: u64 = 8
-priv const C_FOOT: u64 = 9
+priv const C_THIGH: u64 = 4
+priv const C_SHIN: u64 = 6
+priv const C_FOOT: u64 = 8
+priv const C_UPPER: u64 = 10
+priv const C_FORE: u64 = 12
+priv const C_PALM: u64 = 14
+priv const C_FINGER: u64 = 16
 
 /// The mean distance from the line a-b of the points (their share t along it between `lo` and `hi`).
 priv fn girth(pts: [be.core.Vec3], a: be.core.Vec3, b: be.core.Vec3, lo: f32, hi: f32, fallback: f32) -> f32 {
@@ -111,16 +113,20 @@ pub fn Clear.measure(m: be.human.Model, b: Body, shape: be.human.Shape, cloth: f
         if j == b.spine_1 || j == b.spine_2 || j == b.spine_3 || j == b.left_shoulder || j == b.right_shoulder || j == b.neck { class = C_TRUNK }
         if j == b.head { class = C_NECK }
         if j != b.head && under(b, j, b.head) { class = C_HEAD }
-        if j == b.left_leg.mid || j == b.right_leg.mid { class = C_THIGH }
-        if j == b.left_leg.end || j == b.right_leg.end { class = C_SHIN }
-        if j != b.left_leg.end && j != b.right_leg.end && (under(b, j, b.left_leg.end) || under(b, j, b.right_leg.end)) { class = C_FOOT }
-        if j == b.left_arm.mid || j == b.right_arm.mid { class = C_UPPER }
-        if j == b.left_arm.end || j == b.right_arm.end { class = C_FORE }
-        if j != b.left_arm.end && j != b.right_arm.end && (under(b, j, b.left_arm.end) || under(b, j, b.right_arm.end)) { class = if p == b.left_arm.end || p == b.right_arm.end { C_PALM } else { C_FINGER } }
+        for k in 0..2u64 {
+            let leg = b.leg(if k == 0 { Side.Left } else { Side.Right })
+            let arm = b.arm(if k == 0 { Side.Left } else { Side.Right })
+            if j == leg.mid { class = C_THIGH + k }
+            if j == leg.end { class = C_SHIN + k }
+            if j != leg.end && under(b, j, leg.end) { class = C_FOOT + k }
+            if j == arm.mid { class = C_UPPER + k }
+            if j == arm.end { class = C_FORE + k }
+            if j != arm.end && under(b, j, arm.end) { class = (if p == arm.end { C_PALM } else { C_FINGER }) + k }
+        }
         if class != 99 { segs.push((p, j, class)) }
     }
     let parts: Vec<Vec<be.core.Vec3>> = []
-    for _ in 0..10u64 { parts.push([]) }
+    for _ in 0..18u64 { parts.push([]) }
     for v in shape.vertices {
         let (who, d) = near_bone(v, rest, segs)
         if who == 99 { continue }
@@ -164,7 +170,7 @@ pub fn Clear.measure(m: be.human.Model, b: Body, shape: be.human.Shape, cloth: f
         for side in [Side.Left, Side.Right] {
             let l = b.leg(side)
             let (from_, to) = if pass == 0 { (l.root, l.mid) } else { (l.mid, l.end) }
-            let r = girth(parts[if pass == 0 { C_THIGH } else { C_SHIN }], rest[from_], rest[to], 0.15, 0.9, 0.06)
+            let r = girth(parts[(if pass == 0 { C_THIGH } else { C_SHIN }) + (if side == Side.Left { 0u64 } else { 1u64 })], rest[from_], rest[to], 0.15, 0.9, 0.06)
             legs.push(Cap { joint: from_, a: be.core.Vec3.ZERO, b: rest[to].sub(rest[from_]), r })
         }
     }
@@ -182,22 +188,23 @@ pub fn Clear.measure(m: be.human.Model, b: Body, shape: be.human.Shape, cloth: f
     let arms: Vec<ArmClear> = []
     for side in [Side.Left, Side.Right] {
         let l = b.arm(side)
+        let own: u64 = if side == Side.Left { 0 } else { 1 }
         let hand = l.end
         // The middle finger's first joint, and the tip of the longest finger.
         let far: f32 = 0.0
         let tip = rest[hand]
         let fj = m.joint(if side == Side.Left { "left_hand_middle_1" } else { "right_hand_middle_1" }) ?? hand
         let mid = rest[fj]
-        for v in parts[C_FINGER] {
+        for v in parts[C_FINGER + own] {
             let d = v.sub(rest[hand]).length()
             if d > far { far = d; tip = v }
         }
         if far < 0.05 { tip = rest[hand].add(rest[hand].sub(rest[l.mid]).scale(0.5)) }
-        let pr = girth(parts[C_PALM], rest[hand], mid, 0.0, 1.0, 0.03)
-        let fr = girth(parts[C_FINGER], mid, tip, 0.0, 0.9, 0.025)
+        let pr = girth(parts[C_PALM + own], rest[hand], mid, 0.0, 1.0, 0.03)
+        let fr = girth(parts[C_FINGER + own], mid, tip, 0.0, 0.9, 0.025)
         arms.push(ArmClear {
-            upper: Cap { joint: l.root, a: be.core.Vec3.ZERO, b: rest[l.mid].sub(rest[l.root]), r: girth(parts[C_UPPER], rest[l.root], rest[l.mid], 0.2, 0.9, 0.04) }
-            fore: Cap { joint: l.mid, a: be.core.Vec3.ZERO, b: rest[l.end].sub(rest[l.mid]), r: girth(parts[C_FORE], rest[l.mid], rest[l.end], 0.15, 0.9, 0.035) }
+            upper: Cap { joint: l.root, a: be.core.Vec3.ZERO, b: rest[l.mid].sub(rest[l.root]), r: girth(parts[C_UPPER + own], rest[l.root], rest[l.mid], 0.2, 0.9, 0.04) }
+            fore: Cap { joint: l.mid, a: be.core.Vec3.ZERO, b: rest[l.end].sub(rest[l.mid]), r: girth(parts[C_FORE + own], rest[l.mid], rest[l.end], 0.15, 0.9, 0.035) }
             palm: Cap { joint: hand, a: be.core.Vec3.ZERO, b: mid.sub(rest[hand]), r: pr }
             fingers: Cap { joint: fj, a: be.core.Vec3.ZERO, b: tip.sub(rest[fj]), r: fr }
         })
@@ -326,6 +333,8 @@ priv fn Clear.arm_out(c: Clear, b: Body, fk: Fk, side: u64, skip: bool) -> (be.c
         let q = c.out_of(p, me.upper.r * 0.9, behind, false)
         let o = c.out_of_arm(fk, 1 - side, p, me.upper.r * 0.9)
         de = longer(de, longer(q, o).scale(1.1))
+        // Swinging the whole arm to clear the upper arm takes the wrist further.
+        dw = longer(dw, longer(q, o).scale(1.3))
     }
     // The forearm: a push at a share s of the way to the wrist is split by least squares between elbow and wrist.
     let fa = spot(fk, me.fore.joint, me.fore.a)
@@ -383,7 +392,7 @@ pub fn Clear.apply(mut c: Clear, b: Body, limits: Limits, mut pose: be.anim.Pose
         // Where it needs to be to be clear, from this pose.
         let want_w = w0.add(dw)
         let want_e = e0.add(de)
-        for _ in 0..4u64 {
+        for _ in 0..8u64 {
             b.shift_arm(limits, mut pose, mut fk, l, want_w, want_e, turn0)
             let (e2, w2) = c.arm_out(b, fk, k, skip)
             if e2.length() + w2.length() < SLACK { break }
@@ -393,13 +402,13 @@ pub fn Clear.apply(mut c: Clear, b: Body, limits: Limits, mut pose: be.anim.Pose
         // The change comes and goes at a walking pace, and never a jump: what is let go of eases back out, what is new comes in at once only as far as it must.
         let target_w = fk.at[l.end].sub(w0)
         let target_e = fk.at[l.mid].sub(e0)
-        let step = c.speed * std.f32.max(dt, 1.0e-4)
+        let step = if c.fresh { 9.0 } else { c.speed * std.f32.max(dt, 1.0e-4) }
         let off_w = c.arms[k].off_hand.movetowards(target_w, step)
         let off_e = c.arms[k].off_elbow.movetowards(target_e, step)
         if off_w.sub(target_w).length() + off_e.sub(target_e).length() > 1.0e-5 {
             want_w = w0.add(off_w)
             want_e = e0.add(off_e)
-            for _ in 0..4u64 {
+            for _ in 0..8u64 {
                 b.shift_arm(limits, mut pose, mut fk, l, want_w, want_e, turn0)
                 let (e2, w2) = c.arm_out(b, fk, k, skip)
                 if e2.length() + w2.length() < SLACK { break }
@@ -411,6 +420,7 @@ pub fn Clear.apply(mut c: Clear, b: Body, limits: Limits, mut pose: be.anim.Pose
         c.arms[k].off_elbow = fk.at[l.mid].sub(e0)
         c.remember(fk, k)
     }
+    c.fresh = false
 }
 
 /// Which side of the trunk the wrist is on now, with a margin so that it doesn't flip at the surface.
@@ -424,9 +434,17 @@ priv fn Clear.remember(mut c: Clear, fk: Fk, k: u64) {
 
 /// Forgets where the arms were: for when someone's pose changes for good (they were moved somewhere else).
 pub fn Clear.reset(mut c: Clear) {
+    c.fresh = true
     for k in 0..c.arms.len() {
         c.arms[k].off_hand = be.core.Vec3.ZERO
         c.arms[k].off_elbow = be.core.Vec3.ZERO
         c.arms[k].behind = false
     }
+}
+
+/// How far the worst part of an arm (0 left, 1 right) is inside the body now, in metres of the way out it would need: 0 if it is clear.
+pub fn Clear.inside(mut c: Clear, b: Body, fk: Fk, side: u64) -> f32 {
+    c.refresh(fk)
+    let (e, w) = c.arm_out(b, fk, side, false)
+    std.f32.max(e.length(), w.length())
 }
