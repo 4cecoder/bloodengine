@@ -23,8 +23,8 @@ This is not legal advice. No leaked source was opened for any of it.
 
 Not found: how far hair stands off the skin, height of the nape line, order of greying by region, curl diameters for the four tightest types.
 
-**How thick hair lies.** All hair rooted between the parting and a place passes over it. With 200 hairs/cm2, a section of 3.8e-5 cm2 and a sixth of the
-space filled, each centimetre of scalp crossed adds 0.45 mm: 6 mm over the ear, not 5 cm. This is our own estimate. It is the rule the generator is built on.
+**How thick hair lies.** All hair rooted between the parting and a place passes over it. With 200 hairs/cm2, a section of 3.8e-5 cm2 and a fifth of the
+space filled, each centimetre of scalp crossed adds 0.36 mm: 5 mm over the ear, not 5 cm. This is our own estimate. It is the rule the generator is built on.
 
 ## 2. How hairdressers and groom artists think
 
@@ -58,7 +58,19 @@ landmarks; the combing direction at each place (away from the parting, round the
 direction and lying on the hair rooted below them (section 1); the cut as a surface they end at; strands bound to guides on their own side of the
 parting, drawn into clumps, 12 percent strays; a narrow card for each guide as mass; an undercoat of the skin's own triangles. All levels use the same guides.
 
-To look at one head: `crowd_demo.main --people 1 --who 14 --cut 12 --shoulders 0 --size 900x900 --round out/hair` (six pictures, no window).
+To look at one head: `crowd_demo.main --people 1 --who 14 --cut 12 --shoulders 0 --size 900x900 --round out/hair` (eight pictures, no window; `--walk` for the same head walking).
+
+**Cost in full detail** (one near head, stage A): 1.17 million vertices, 85 MB, 1.0 s to grow (0.6 to 0.8 s for the farther levels: nearly all of it the
+field and the guides, which the levels do not share yet), and about 10 ms of the card at 1920x1080 with the head filling the picture. Too much to ship: stage B comes first.
+
+**Learned while building it:**
+- *A strand's width in pixels must not turn with the camera.* It was read from one number of the view matrix, so looking one way strands came out 2 cm wide
+  and nearly clear, as a halo of dots round every head. It is the length of the matrix's row.
+- *Dither has to step evenly.* Each pixel's threshold moves by the golden ratio each frame, with a number of the strand's own; fresh noise never settled.
+- *Strands need a motion of their own.* They are lines until the vertex shader widens them, so the motion pass skipped them and walking smeared the hair.
+- *Locks are lit as one.* Strands of a lock share a small turn of the highlight, and each reflects the sky by a different amount: that, not more strands, made it hair.
+- *Hair is stiff:* it bridges the hollow above the ear. Following the skull in and out again gave a tent with a bulge at the ears.
+- *At the hairline locks gather* from a few hairs; full width at the root draws a stepped edge.
 
 **How the other kinds come out of the same guides and field** (a plan, not built):
 - *Afro and coily volume:* guides leave along the skin's outward direction instead of the combing one, short, each with its own lean; the cut is a surface at a
@@ -88,8 +100,9 @@ lost when everything falls to the skin (keep each layer's height as its least di
 
 ## 6. Shading
 
-Ours has the three lobes of Marschner (2003) with Karis' fits (2016), and coverage by hash settled over frames. Missing, in order of worth:
-1. light by depth in the hair: exp(-absorption x hair between here and the light), from the layer height;
+Ours has the three lobes of Marschner (2003) with Karis' fits (2016), and coverage by hash settled over frames. Light by depth in the hair comes from the layer height
+(falls to a third in 1.6 mm). Missing, in order of worth:
+1. shadow of one lock on the next from the sun's own side (depth is measured to the outside only);
 2. bounced light for blond and white hair (dual scattering, Zinke 2008): not needed for black hair;
 3. absorption from melanin in place of powers of a colour;
 4. wider highlights with distance, or far heads glitter.
@@ -101,7 +114,7 @@ Traps: every card adding its own glint makes a grey sheet; alpha tests thin the 
 |---|---|
 | Hair meshes (Yuksel) | the authors say it is patented |
 | Drawing strands in compute | much work; US 11,551,387 (Electronic Arts, tiled strand drawing) is listed as active to 2041, and its claims were not read |
-| 100,000 strands | memory and time; 14,000 wider ones over cards show the same |
+| 100,000 strands | memory and time; 40,000 of three hairs' width (0.32 mm) over cards look the same at 0.6 m |
 | Voxel volumes for shadow | cost for each head; depth by layer comes first |
 | USC-HairSalon and sets made from it | reported as not to be passed on [s] |
 | Unreal or Unity hair source, GPL code | licence |
@@ -117,3 +130,49 @@ US 8,674,988 (Disney) lapsed for unpaid fees and could be revived: not used. No 
 7. Mueller, Kim, Chentanez, "Fast simulation of inextensible hair and fur", 2012. Others: Marschner et al. 2003; Karis 2016 (SIGGRAPH course);
 Kajiya, Kay 1989; Zinke et al. 2008; d'Eon et al. 2011; Chiang et al. 2016; Tafuri, Frostbite strands, SIGGRAPH 2019; Kim, Neumann 2002 (clumps in levels);
 Choe, Ko 2005 (wisps); Hsu et al. 2025 (stable Cosserat rods). Code read, none copied: TressFX (MIT). Papers carry no code licence: we write from the formulas.
+
+## 9. Measured on photographs
+
+Straight dark hair cut near the shoulders, on adults, from Wikimedia Commons. For looking and measuring only: no picture is a texture, a tracing or a likeness, and
+none is kept in the repository. All CC BY-SA 4.0 but the third (CC BY 2.0): Alex Neman, the back views [1](https://commons.wikimedia.org/wiki/File:Back_view_of_woman_with_short_black_hair_(1).jpg),
+[2](https://commons.wikimedia.org/wiki/File:Woman_with_short_black_hair,_rear_view_(1).jpg), [3](https://commons.wikimedia.org/wiki/File:Rear_view_of_woman_with_short_black_hair_(1).jpg),
+[4, shiny](https://commons.wikimedia.org/wiki/File:Woman_with_short_black_hair,_rear_view_(17_December_2019).jpg); the Office of the President, Taiwan, [front](https://commons.wikimedia.org/wiki/File:Wen-Chen_Chang_as_the_nominee_of_President_and_Chief_Justice_of_the_Judicial_Yuan_2024-08-30_(cropped).jpg);
+Gunbold12, [three-quarter](https://commons.wikimedia.org/wiki/File:%D0%91%D0%90%D0%A2-%D3%A8%D0%9B%D0%97%D0%98%D0%99%D0%9D_%D0%9D%D0%AF%D0%9C%D0%96%D0%90%D0%92.jpg); Patrick Cristiano, [side](https://commons.wikimedia.org/wiki/File:Ivana_Alawi.jpg); Nekoneko774, [close](https://commons.wikimedia.org/wiki/File:Southeast_Asian_straight_hair_close-up.jpg).
+
+| Back view | Photographs | Ours (person 14) |
+|---|---|---|
+| Width a quarter of the way down, of the widest | 0.85 to 0.90 | 0.81 |
+| Width half way down | 0.95 to 0.97 | 0.97 |
+| Width three quarters down | 0.99 | 0.99 |
+| Widest over height | 0.73 to 0.75 | 1.05 (ours is cut about 8 cm shorter) |
+| Light of the middle of the hair, of the background's | 2.5 to 3.6 percent | about 3 percent |
+| Strand to strand contrast (at the same size) | 0.42 to 0.47; 0.88 shiny | 0.40 |
+| Where it is brightest, down from the top | 0.37 to 0.59 | 0.08 |
+| Darkest twentieth over the middle | 0.31 to 0.33; 0.02 shiny | 0.31 |
+
+The last but one is a real difference: rooms and streets light hair from the side, and the band sits half way down; our open sky lights the crown. Seen in all of them:
+short hairs standing 1 to 3 cm off the crown, single long strays outside the outline, locks 5 to 15 mm wide told apart by light and not by gaps, and ends in one line, not
+a comb of points. Not measured, for want of a picture: the parting from above, and hairline height (no front view shows it bare).
+
+**One length, as hairdressing books have it** [r]: horizontal partings, each section combed down with no lift and cut to the first one's line, so the weight is
+at the bottom edge. Long layers: vertical partings, held at 90 degrees or more, each cut to the one before; lifting takes weight away, under 90 degrees builds it.
+Neither gives lengths. [Cosmetology, trade theory, India 2022, p. 64-66](https://bharatskills.gov.in/pdf/E_Books/CTS/21/English/TT/Cosmetology%20-%20TT%20%28NSQF%202022%29.pdf); [CBSE, Beauty and Hair XI, p. 114](https://cbseacademic.nic.in/web_material/publication/cbse/32BeautyHair-XI.pdf).
+
+## 10. What people in Rio wear: a list for the kinds to come
+
+Forms are from the pages linked; **every figure is our estimate** to start from. The pages show styles, not how common they are.
+
+| Kind | Sections and length | Parting | Off the head | Held by | See |
+|---|---|---|---|---|---|
+| Wavy, long | layers; 30 to 55 cm at the ends, crown 25 to 40 | off centre or none | 3 to 8 cm half way down | nothing, or cream | [1](https://www.allthingshair.com/br/penteados-cortes/cortes-para-cabelo-ondulado.html) [2](https://www.allthingshair.com/br/penteados-cortes/cabelo-longo/cabelo-longo.html) |
+| Curly (cachos) | rounded layers to spread the volume; 12 to 30 cm stretched, a third less dry | side, soft | 3 to 8 cm | curl cream or gel | [1](https://www.allthingshair.com/br/cortes-de-cabelo/corte-em-camadas-cabelo-cacheado.html) [2](https://www.allthingshair.com/br/penteados-cortes/cortes-para-cabelo-ondulado.html) |
+| Coily, afro (crespo, black power) | a rounded shape cut at a distance; 8 to 20 cm stretched | none | 5 to 15 cm | picked out | [1](https://blog.beard.com.br/cabelo-crespo-masculino/) [2](https://www.pexels.com/photo/portrait-of-woman-with-afro-16559618/) |
+| Box braids (trancas) | squares of 1 to 2 cm; 25 to 60 cm, often lengthened | the grid itself | the braid's thickness, 6 to 15 mm | plaited, tied ends | [1](https://blog.beard.com.br/trancas-masculinas/) [2](https://www.pexels.com/photo/styling-braided-hair-in-rio-de-janeiro-28383173/) |
+| Locs | uneven roots 1 to 2 cm apart; 10 to 45 cm | rows or none | 2 to 8 cm | matted; tied back | [1](https://www.boticario.com.br/dicas-de-beleza/como-cuidar-do-cabelo-com-dread/) [2](https://blog.beard.com.br/dreads/) |
+| Bun, ponytail | all drawn to a tie at crown or nape; tail 20 to 50 cm | centre, side or none | tight at the sides; bun 5 to 10 cm | elastic, pins | [1](https://www.allthingshair.com/br/penteados-cortes/cabelo-medio/corte-swag-tendencia-para-cabelo.html) [2](https://blog.beard.com.br/dreads/) |
+| Short fade (degrade) | skin to 2 cm up the sides, 2 to 8 cm on top | none | 0 to 4 cm on top | nothing, matte wax | [1](https://blog.beard.com.br/corte-masculino-degrade/) [2](https://blog.beard.com.br/cabelo-crespo-masculino/) |
+| Men's side part | sides 0.5 to 3 cm, top 4 to 8 combed over | side, natural | 1 to 3 cm | light pomade | [1](https://blog.beard.com.br/side-part-masculino/) |
+| Greying, thinning | short, top 2 to 5 cm; fewer hairs at temples and crown, not a cover | where it still can be | 0 to 2 cm | little | [1](https://blog.beard.com.br/cortes-valorizam-cabelos-grisalhos/) [2](https://lhbarbershop.com.br/blog/cabelo-grisalho-masculino/) |
+| Children's plain cuts | round shape 3 to 7 cm, fringe or swept aside (from words only) | none | 0 to 2 cm | nothing | [1](https://www.ceaacolegiobrasil.com.br/Biblioteca_virtual/img/familia_cursos/Curso%20de%20Cabeleireiro%20vol%202.pdf) |
+
+Several kinds have fewer than the three sources wanted, and most are shops' own pages. Look for photographs from the street before building each one.
