@@ -43,7 +43,7 @@ Our own reading, not measured. Linked where someone else says it too.
 | SpyParty | [Passing for a machine, and spotting who isn't one](https://en.wikipedia.org/wiki/SpyParty) | The heart of our game, for a whole city | Rounds, roles handed out |
 | Assassin's Creed multiplayer | [Hidden by doing what is socially acceptable](https://www.gamesradar.com/inside-the-revival-of-social-stealth-games) | Ordinary behaviour as cover | Markers that give people away |
 | DayZ | A stranger's voice, and not knowing | Meetings that can go either way | Shooting as the only sensible answer |
-| GTA role-play servers | [A traffic stop that becomes half an hour's argument](https://shockbyte.com/blog/what-is-nopixel-v); ordinary jobs as drama | Work that puts people in each other's way | Rules that people have to police |
+| GTA role-play servers | [Living as an ordinary citizen of the town](https://www.nme.com/features/why-a-grand-theft-auto-roleplaying-mod-is-so-popular-among-streamers-3135169): a traffic stop becomes a scene | Work that puts people in each other's way | Rules that people have to police |
 | Outer Wilds | [Knowing is the only reward](https://www.gamedeveloper.com/design/live-die-repeat-how-i-outer-wilds-i-piques-curiosity-in-an-ambivalent-solar-system) | Things to find out that change what you can do, with no list | A fixed answer |
 | Red Dead Redemption 2 | A world that takes its time; [some call it tedious](https://gamespot.com/red-dead-redemption-2/user-reviews/2200-12863148/), [some mean friction as praise](https://vice.com/en/article/red-dead-redemption-2-is-defined-by-its-rough-edges) | Slowness that can be watched, talked through or broken off | Animations one has to wait out |
 | Kenshi | Nobody is special; losing starts a story | Setbacks that lead somewhere | Hours of waiting |
@@ -67,7 +67,7 @@ The core: **anyone might be a person.** Each line is tested in the first playabl
 | People have stories to tell | narrative | A day later, 6 of 8 tell one of their own unasked; the stories differ | All tell the same one, or tell of a bug |
 | No help is needed | able | 6 of 8 find somewhere to go within 10 minutes, with no word from us | They are lost and don't enjoy it |
 
-Counts of eight are small: they show what is badly wrong, not fine differences. A guess at half right by chance needs many more guesses than players: at
+The numbers here and in the next table are our first guesses, but for the 50 ms, and are to be moved by what playtests show. Counts of eight are small: they show what is badly wrong, not fine differences. A guess at half right by chance needs many more guesses than players: at
 least 200 guesses before that line is read.
 
 ## What a machine can hold already
