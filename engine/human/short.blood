@@ -94,8 +94,47 @@ fn Snip.long_at(c:Snip,k:Scalp,p:be.core.Vec3,inside:f32) -> f32 {
 
 priv fn turned(v:be.core.Vec3,n:be.core.Vec3,by:f32) -> be.core.Vec3 { v.scale(be.core.cos(by)).add(n.cross(v).scale(be.core.sin(by))) }
 
+/// Clumps by where they root, in cells of 2 cm, so that a strand finds its own without asking all of them.
+struct Bins { lo:be.core.Vec3,first:Vec<u32>,next:Vec<u32> }
+priv const BIN:f32=0.020
+priv const BINS:u64=18
+
+fn bins(k:Scalp) -> Bins { Bins {lo:k.e.sub(be.core.Vec3.new(0.18,0.18,0.27)),first:Vec.filled(BINS*BINS*BINS,0),next:[]} }
+
+priv fn bin_of(x:f32) -> u64 { be.core.clamp(x/BIN,0.0,(BINS-1).to_f32()).to_u64() }
+
+/// Adds the clump that comes next in the list.
+priv fn Bins.add(mut b:Bins,p:be.core.Vec3) {
+    let r=p.sub(b.lo)
+    let c=(bin_of(r.z)*BINS+bin_of(r.y))*BINS+bin_of(r.x)
+    b.next.push(b.first[c])
+    b.first[c]=b.next.len().to_u32()
+}
+
+/// The clump rooted nearest to a place and the square of how far that is; 9 if none is within 2 cm.
+priv fn Bins.nearest(b:Bins,all:[Clump],p:be.core.Vec3) -> (u64,f32) {
+    let r=p.sub(b.lo)
+    let (x,y,z)=(bin_of(r.x),bin_of(r.y),bin_of(r.z))
+    let best:u64=0
+    let least:f32=9.0
+    for k in (if z>0 { z-1 } else { 0 })..(if z+2<BINS { z+2 } else { BINS }) {
+        for j in (if y>0 { y-1 } else { 0 })..(if y+2<BINS { y+2 } else { BINS }) {
+            for i in (if x>0 { x-1 } else { 0 })..(if x+2<BINS { x+2 } else { BINS }) {
+                let q=b.first[(k*BINS+j)*BINS+i]
+                while q>0 {
+                    let c=q.to_u64()-1
+                    let d=all[c].root.sub(p).lengthsq()
+                    if d<least { least=d; best=c }
+                    q=b.next[c]
+                }
+            }
+        }
+    }
+    (best,least)
+}
+
 /// Walks some more clumps; true when the scalp is full of them.
-fn Snip.clumps(c:Snip,mut all:Vec<Clump>,mut tried:u64,b:Bush,s:Shape,skin:[be.core.Vec3],f:SkinField,k:Scalp,mut rng:be.core.Random,some:u64) -> bool {
+fn Snip.clumps(c:Snip,mut all:Vec<Clump>,mut near:Bins,mut tried:u64,b:Bush,s:Shape,skin:[be.core.Vec3],f:SkinField,k:Scalp,mut rng:be.core.Random,some:u64) -> bool {
     if b.tris.is_empty() { return true }
     for _ in 0..some {
         if tried>=5200 { return true }
@@ -108,8 +147,9 @@ fn Snip.clumps(c:Snip,mut all:Vec<Clump>,mut tried:u64,b:Bush,s:Shape,skin:[be.c
         if r.inside<0.0 { continue }
         let long=c.long_at(k,r.at,r.inside)*own
         let gap=c.apart*(if c.comb==.Tied { be.core.lerp(0.50,1.0,be.core.smoothstep(0.0,0.015,r.inside)) } else { be.core.lerp(0.45,1.0,be.core.smoothstep(c.side,c.top,long)) })
-        let free=for q in all { if q.root.sub(r.at).lengthsq()<gap*gap { break false } } else { true }
-        if !free { continue }
+        let (_,least)=near.nearest(all,r.at)
+        if least<gap*gap { continue }
+        near.add(r.at)
         if c.comb==.Tied { all.push(pulled(c,f,k,r,phase)); continue }
         let side=if c.comb==.Aside { k.side_of(r.at) } else { 0.0 }
         let clump=Clump {root:r.at,at:[r.at],out:[r.n],long,phase,edge:r.inside}
@@ -315,7 +355,7 @@ fn Groom.sheets(mut g:Groom,c:Snip,all:[Clump],k:Scalp,base:u32,lod:u64,mut at:u
 }
 
 /// Makes some more strands; true when there are enough.
-fn Groom.shorn(mut g:Groom,c:Snip,all:[Clump],b:Bush,s:Shape,skin:[be.core.Vec3],f:SkinField,k:Scalp,base:u32,lod:u64,mut rng:be.core.Random,mut at:u64,some:u64) -> bool {
+fn Groom.shorn(mut g:Groom,c:Snip,all:[Clump],bins:Bins,b:Bush,s:Shape,skin:[be.core.Vec3],f:SkinField,k:Scalp,base:u32,lod:u64,mut rng:be.core.Random,mut at:u64,some:u64) -> bool {
     if all.is_empty() { return true }
     let many:u64=if lod==0 { c.strands } else if lod==1 { 1200 } else { 0 }
     let knots:u64=if lod==0 { c.knots } else { 4 }
@@ -332,9 +372,8 @@ fn Groom.shorn(mut g:Groom,c:Snip,all:[Clump],b:Bush,s:Shape,skin:[be.core.Vec3]
         let jx=rng.next_float()-0.5
         let jz=rng.next_float()-0.5
         if chance>be.core.smoothstep(-0.005,0.004,r.inside)*k.left(r.at) { continue }
-        let near:u64=0
-        let least:f32=9.0
-        for i in 0..all.len() { let d=all[i].root.sub(r.at).lengthsq(); if d<least { least=d; near=i } }
+        let (near,least)=bins.nearest(all,r.at)
+        if least>8.0 { continue }
         let q=all[near]
         // Where the clipped sides are it is short beside a clump of the top, and the other way round.
         // Tied hair all reaches the band.
