@@ -1,0 +1,96 @@
+/// The hair people of a crowd wear: which level each is shown with, and growing it without holding up a frame.
+namespace be.crowd
+
+/// How many people at a time have every strand; the rest near by have the next level.
+const COMBED: u64 = 3
+
+/// Hair for person `i` at level `want`, or the nearest level there is while that one grows. Growing goes on until `until`, in nanoseconds.
+fn Crowd.hair_at(mut c: Crowd, i: u64, want: u64, until: u64) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let s = c.shared
+    if !c.people[i].combed[want] {
+        if c.people[i].growing.is_empty() {
+            if growing_for(s, c.people[i], want) is .Some(g) { c.people[i].growing.push(g) } else {
+                let mesh = hair_mesh(c.people[i], made_for(s, c.people[i], want))?
+                c.people[i].hair[want] = mesh
+                c.people[i].combed[want] = true
+            }
+        }
+        while !c.people[i].growing.is_empty() {
+            let w = c.people[i].growing.pop() ?? break
+            let done = false
+            while !done && (c.hair_ms <= 0.0 || std.perf.now_ns() < until) { done = w.step(s.m, c.people[i].neutral, c.people[i].look.person) }
+            if !done { c.people[i].growing.push(w); break }
+            let mesh = hair_mesh(c.people[i], w.groom)?
+            c.people[i].hair[w.lod] = mesh
+            c.people[i].combed[w.lod] = true
+            // At once means the level that was asked for, not one that was on its way.
+            if c.hair_ms <= 0.0 && w.lod != want { return c.hair_at(i, want, until)? }
+        }
+    }
+    let p = c.people[i]
+    if p.combed[want] { return p.hair[want].clone() }
+    for level in [2u64, 1, 0] { if p.combed[level] { return p.hair[level].clone() } }
+    s.nothing.clone()
+}
+
+priv fn growing_for(s: Shared, p: Person, level: u64) -> Option<be.human.Growth> { be.human.growing(s.m, p.neutral, p.look.person, p.look.cut, level, p.look.seed, p.look.hair) }
+priv fn made_for(s: Shared, p: Person, level: u64) -> be.human.Groom { be.human.groom_coloured(s.m, p.neutral, p.look.person, p.look.cut, level, p.look.seed, p.look.hair) }
+
+/// The ones who get every strand: those nearest of the full bodies in view.
+fn combed_ones(far: [f32]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while out.len() < COMBED {
+        let best: Option<u64> = .None
+        for i in 0..far.len() {
+            let taken = for k in out { if k == i { break true } } else { false }
+            if far[i] < 0.0 || taken { continue }
+            if best is .Some(b) && far[b] <= far[i] { continue }
+            best = .Some(i)
+        }
+        out.push(best ?? break)
+    }
+    out
+}
+
+test "every strand is for the three nearest, and for no more than there are" {
+    assert combed_ones([5.0f32, 1.0, -1.0, 9.0, 2.0]) == [1u64, 4, 0]
+    assert combed_ones([-1.0f32, 3.0]) == [1u64]
+}
+
+/// Batch the cards by tint so the number of draws is independent of strand count. The strands are made by the hair shader;
+/// the mesh carries, for every vertex, which way the strand runs and where on its ribbon the vertex is.
+priv fn hair_mesh(p: Person, g: be.human.Groom) -> be.render.Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if g.points.len() == 0 {
+        // Nobody to dress here (bald, and too far for brows): one triangle of no size, so that there is still a mesh.
+        let nothing = be.core.Vec3.ZERO
+        return be.render.Mesh.new([nothing, nothing, nothing], [be.core.Vec3.new(0.0, 1.0, 0.0), be.core.Vec3.new(0.0, 1.0, 0.0), be.core.Vec3.new(0.0, 1.0, 0.0)], [0, 1, 2], [be.render.Part { first: 0, count: 3, material: dyed(0x101010, 0.64), hair: .None }], false)?
+    }
+    let colours: Vec<u32> = []
+    for col in g.colours {
+        let found = for c in colours { if c == col { break true } } else { false }
+        if !found { colours.push(col) }
+    }
+    let indices: Vec<u32> = []
+    let parts: Vec<be.render.Part> = []
+    let cut = p.look.cut
+    let coily = cut == .Coily || cut == .Afro || cut == .Curly
+    let look = be.render.HairLook {
+        shine: if coily { 0.12 } else if cut == .Straight || cut == .Long { 0.55 } else { 0.35 }
+        grey: be.core.min(p.look.person.grey, 0.92)
+        curl: if coily { 0.9 } else if cut == .Wavy { 0.35 } else { 0.0 }
+        seed: (p.look.seed % 997).to_f32() / 997.0
+    }
+    for col in colours {
+        let first = indices.len().to_u32()
+        for i in 0..g.colours.len() {
+            if g.colours[i] == col { for k in 0..3u64 { indices.push(g.indices[i*3+k]) } }
+        }
+        parts.push(be.render.Part { first, count: indices.len().to_u32()-first, material: dyed(col, 0.64), hair: .Some(look) })
+    }
+    let data: Vec<u32> = Vec.with_capacity(g.points.len() * be.render.HAIR_WORDS)
+    for i in 0..g.points.len() {
+        let f = g.fibres[i]
+        be.render.Hair { along_way: f.tangent, along: f.along, faces: g.normals[i], light: f.depth, id: f.id, across: f.across, kind: f.kind, width: f.width, length: f.length }.pack(mut data)
+    }
+    be.render.Mesh.strands(g.points, indices, parts, data)?
+}

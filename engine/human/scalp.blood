@@ -19,35 +19,54 @@ priv fn v3(x:f32,y:f32,z:f32) -> be.core.Vec3 { be.core.Vec3.new(x,y,z) }
 
 priv fn field_index(i:u64,j:u64,k:u64) -> u64 { (k*FNY+j)*FNX+i }
 
+/// A field being filled in, some triangles at a time.
+pub struct Filling { f:SkinField,best:Vec<f32>,seen:Vec<bool>,at:u64 }
+
 /// `e` is the middle between the eyes.
-pub fn skin_field(m:Model,s:Shape,normals:[be.core.Vec3],e:be.core.Vec3) -> SkinField {
+pub fn filling(s:Shape,e:be.core.Vec3) -> Filling {
     let n=FNX*FNY*FNZ
-    let f=SkinField {lo:e.add(v3(-0.22,-0.33,-0.30)),d:Vec.filled(n,FAR),nearest:Vec.filled(n,0),inside:[],axis:v3(e.x,e.y,e.z-0.080)}
-    let best:Vec<f32>=Vec.filled(n,9.0)
-    let seen:Vec<bool>=Vec.filled(s.vertices.len(),false)
-    for t in m.skin_triangles() {
+    Filling {f:SkinField {lo:e.add(v3(-0.22,-0.33,-0.30)),d:Vec.filled(n,FAR),nearest:Vec.filled(n,0),inside:[],axis:v3(e.x,e.y,e.z-0.080)},best:Vec.filled(n,9.0),seen:Vec.filled(s.vertices.len(),false),at:0}
+}
+
+/// Goes on with `some` more triangles; true when all are in.
+pub fn Filling.step(mut w:Filling,m:Model,s:Shape,normals:[be.core.Vec3],some:u64) -> bool {
+    let tris=m.skin_triangles()
+    let done:u64=0
+    while w.at<tris.len() && done<some {
+        let t=tris[w.at]
+        w.at+=1
         let ia=t[0].to_u64()
         let ib=t[1].to_u64()
         let ic=t[2].to_u64()
+        // Legs and hands cost nothing.
+        if s.vertices[ia].y<w.f.lo.y { continue }
+        done+=1
         for i in [ia,ib,ic] {
-            if seen[i] { continue }
-            seen[i]=true
-            f.sample(mut best,s.vertices[i],normals[i],i.to_u32())
+            if w.seen[i] { continue }
+            w.seen[i]=true
+            w.f.sample(mut w.best,s.vertices[i],normals[i],i.to_u32())
         }
         let mid=s.vertices[ia].add(s.vertices[ib]).add(s.vertices[ic]).scale(1.0/3.0)
-        f.sample(mut best,mid,normals[ia].add(normals[ib]).add(normals[ic]).normalize(),t[0])
+        w.f.sample(mut w.best,mid,normals[ia].add(normals[ib]).add(normals[ic]).normalize(),t[0])
     }
+    if w.at<tris.len() { return false }
     // A cell no skin is near is inside the body if the last skin met along x was entered and not left.
     for k in 0..FNZ {
         for j in 0..FNY {
             let sign:f32=1.0
             for i in 0..FNX {
                 let c=field_index(i,j,k)
-                if best[c]<8.0 { sign=if f.d[c]<0.0 { -1.0 } else { 1.0 } } else { f.d[c]=sign*FAR }
+                if w.best[c]<8.0 { sign=if w.f.d[c]<0.0 { -1.0 } else { 1.0 } } else { w.f.d[c]=sign*FAR }
             }
         }
     }
-    f
+    true
+}
+
+pub fn skin_field(m:Model,s:Shape,normals:[be.core.Vec3],e:be.core.Vec3) -> SkinField {
+    let w=filling(s,e)
+    while !w.step(m,s,normals,100000) {}
+    w.f
 }
 
 priv fn SkinField.sample(mut f:SkinField,mut best:Vec<f32>,v:be.core.Vec3,n:be.core.Vec3,id:u32) {
@@ -119,7 +138,7 @@ pub fn SkinField.on_skin(f:SkinField,p:be.core.Vec3) -> be.core.Vec3 {
 }
 
 /// Where the hair of one head begins, parts and turns. `side` is the side of the face (+1 or -1 along x) the parting is on.
-pub struct Scalp { pub e:be.core.Vec3,pub front:be.core.Vec3,pub crown:be.core.Vec3,pub side:f32,pub part_x:f32,pub line:Vec<be.core.Vec3>,pub inside:Vec<f32>,pub ear_y:f32,pub ear_z:f32 }
+pub struct Scalp { pub e:be.core.Vec3,pub front:be.core.Vec3,pub crown:be.core.Vec3,pub side:f32,pub part_x:f32,pub line:Vec<be.core.Vec3>,pub turn:Vec<f32>,pub rise:Vec<f32>,pub inside:Vec<f32>,pub ear_y:f32,pub ear_z:f32 }
 
 /// The middle of the front hairline above the brows, along the skin: 5.5 cm in women (the mean of 360, Nusbaum and Fuentefria 2009, from
 /// summaries of it); the men's figure and the rise with age are estimates.
@@ -138,6 +157,14 @@ fn wander(x:f32,salt:f32) -> f32 {
 }
 
 pub fn scalp_of(mut f:SkinField,s:Shape,p:Resident,e:be.core.Vec3,seed:u32) -> Scalp {
+    let k=scalp_begun(f,s,p,e,seed)
+    while !k.measure(s,1000000) {}
+    f.inside=k.inside.clone()
+    k
+}
+
+/// All of it but how far inside the hairline each point of the skin is, which `measure` goes on with, `some` points at a time.
+pub fn scalp_begun(f:SkinField,s:Shape,p:Resident,e:be.core.Vec3,seed:u32) -> Scalp {
     // The ear: skin that stands out past the skull. The side points below were read off a head whose ear spans z -97 to -68 mm, top at 0.
     let z0:f32=9.0
     let z1:f32=-9.0
@@ -194,34 +221,48 @@ pub fn scalp_of(mut f:SkinField,s:Shape,p:Resident,e:be.core.Vec3,seed:u32) -> S
     }
     let side=if seed%2==0 { 1.0f32 } else { -1.0 }
     let crown=f.on_skin(e.add(v3(0.006*side,0.088,-0.128)))
-    let k=Scalp {e,front,crown,side,part_x:(0.016+0.012*((seed/3)%7).to_f32()/6.0)*side,line,inside:[],ear_y:ey,ear_z:ez}
-    for v in s.vertices {
-        let r=v.sub(e)
-        k.inside.push(if r.y<-0.13 || be.core.abs(r.x)>0.13 { -1.0 } else { k.hairline(v) })
+    // The line's own angles about the head's middle, from which a point is told to be in or out.
+    let turn:Vec<f32>=[]
+    let rise:Vec<f32>=[]
+    for q in line {
+        let r=q.sub(e.add(MIDDLE))
+        turn.push(be.core.atan2(r.x,r.z))
+        rise.push(be.core.atan2(r.y,std.f32.sqrt(r.x*r.x+r.z*r.z)))
     }
-    f.inside=k.inside.clone()
-    k
+    Scalp {e,front,crown,side,part_x:(0.016+0.012*((seed/3)%7).to_f32()/6.0)*side,line,turn,rise,inside:[],ear_y:ey,ear_z:ez}
+}
+
+priv const MIDDLE:be.core.Vec3=be.core.Vec3 {x:0.0,y:0.0,z:-0.080}
+
+/// True when every point is done.
+pub fn Scalp.measure(mut k:Scalp,s:Shape,some:u64) -> bool {
+    let done:u64=0
+    while k.inside.len()<s.vertices.len() && done<some {
+        let v=s.vertices[k.inside.len()]
+        let r=v.sub(k.e)
+        if r.y<-0.13 || be.core.abs(r.x)>0.13 { k.inside.push(-1.0); continue }
+        done+=1
+        k.inside.push(k.hairline(v))
+    }
+    k.inside.len()==s.vertices.len()
 }
 
 /// Metres from the hairline, more than 0 where hair grows. Seen from the head's middle, a place has hair if the way from it up to the crown crosses the
 /// line an even number of times.
 priv fn Scalp.hairline(k:Scalp,v:be.core.Vec3) -> f32 {
-    let c=k.e.add(v3(0.0,0.0,-0.080))
-    let polar=v.sub(c)
+    let polar=v.sub(k.e.add(MIDDLE))
     let a=be.core.atan2(polar.x,polar.z)
     let h=be.core.atan2(polar.y,std.f32.sqrt(polar.x*polar.x+polar.z*polar.z))
     let best:f32=9.0
     let crossed:u64=0
     let n=k.line.len()
-    let last=k.line[n-1].sub(c)
-    let la=be.core.atan2(last.x,last.z)
-    let lh=be.core.atan2(last.y,std.f32.sqrt(last.x*last.x+last.z*last.z))
-    for q in k.line {
-        let gap=q.sub(v)
+    let la=k.turn[n-1]
+    let lh=k.rise[n-1]
+    for i in 0..n {
+        let gap=k.line[i].sub(v)
         best=be.core.min(best,gap.dot(gap))
-        let r=q.sub(c)
-        let qa=be.core.atan2(r.x,r.z)
-        let qh=be.core.atan2(r.y,std.f32.sqrt(r.x*r.x+r.z*r.z))
+        let qa=k.turn[i]
+        let qh=k.rise[i]
         let step=short_way(qa-la)
         let to=short_way(a-la)
         if step!=0.0 && (to>=0.0)==(step>0.0) && be.core.abs(to)<be.core.abs(step) && lh+(qh-lh)*to/step>h { crossed+=1 }
