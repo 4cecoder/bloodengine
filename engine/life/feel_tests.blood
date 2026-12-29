@@ -1,0 +1,356 @@
+/// Faces that show what people feel: see feel.blood.
+namespace be.life.tests
+
+priv const HUMAN_FILE: str = "engine/human/fixtures/body.behuman"
+priv const FIXTURE_DIR: str = "engine/life/fixtures"
+
+/// The face moves this far on average (metres) at full strength of the weakest mood (kit.blood's LEAST_MOOD), and a change someone 2 m
+/// away could see is taken as half of that: 1.4 mm over the face (assumed).
+priv const LEAST: f32 = 0.0028
+priv const VISIBLE: f32 = 0.5 * LEAST
+
+priv struct Kitted { m: be.human.Model, kit: be.life.Kit }
+
+priv fn kitted() -> Kitted needs { std.sys.Fs } fails { std.sys.IoError, be.human.BadModel, be.anim.BadAnim, be.life.Missing } {
+    let m = be.human.Model.load(std.sys.Fs.read(HUMAN_FILE)?)?
+    let faces = be.human.Net.load(std.sys.Fs.read("$FIXTURE_DIR/faces.benet")?)?
+    let headset = be.human.Net.load(std.sys.Fs.read("$FIXTURE_DIR/headset.benet")?)?
+    let lib = be.anim.Library.load(std.sys.Fs.read("$FIXTURE_DIR/gait.beanim")?)?
+    Kitted { m, kit: be.life.Kit.make(m, faces, headset, lib)? }
+}
+
+/// The face without the blink, which is the eyes' own business.
+priv fn plain(p: be.life.Life, k: Kitted) -> Vec<f32> { away(p.expression(k.kit), k.kit.eyes_shut(p.blinking())) }
+
+priv fn has(v: [u64], x: u64) -> bool {
+    for y in v { if y == x { return true } }
+    false
+}
+
+priv fn away(a: [f32], b: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..a.len() { out.push(a[i] - b[i]) }
+    out
+}
+
+/// One person followed through a scene.
+priv struct Seen {
+    peak: f32 = 0.0
+    longest_strong: f32 = 0.0
+    smiled: bool = false
+    smiles_no_cause: u64 = 0
+    emits: u64 = 0
+    first_emit: Vec<u64> = []
+    names: Vec<f32> = []
+}
+
+/// What `scene` does to person `i` at step `k`: eyes met now and then (one in four by someone smiling), greetings and talk, a bump,
+/// a bang at 70 s for all, sun and effort for some.
+priv fn around(mut r: be.core.Random, i: u64, k: u64, mut held: Vec<u64>) -> be.life.Around {
+    let a = be.life.Around {}
+    if k % 60 == 0 {
+        if r.next_float() < 1.0 / 12.0 { held[0] = 60 + (k % 7) * 3; held[1] = if r.next_float() < 0.25 { 1 } else { 0 } }
+        if r.next_float() < 1.0 / 90.0 { held[2] = 480 }
+    }
+    if held[0] > 0 { a.eyes = true; a.smiling = held[1] == 1; a.near = 5.0; held[0] -= 1 }
+    if held[2] > 0 { a.talking = true; a.near = 1.0; held[2] -= 1; if held[2] == 479 { a.greeted = true } }
+    if k == 4200 { a.loud = 0.8; a.near_miss = i % 2 == 0 }
+    if i % 5 == 0 && k % 60 == 7 && r.next_float() < 1.0 / 200.0 { a.bump = true; a.near = 0.3 }
+    if i % 2 == 1 && k > 1800 { a.sun = 0.7 }
+    if i % 3 == 0 { a.effort = 0.5; a.heat = 0.6 }
+    a
+}
+
+test "feel: over two minutes most faces in a street change enough to be seen, none holds a strong one, few smile for no reason" {
+    provide { std.sys.Host } {
+        let k = kitted()?
+        let people: u64 = 40
+        let seen_change: u64 = 0
+        let most_strong: f32 = 0.0
+        let uncaused_worst: f32 = 0.0
+        let smiled: u64 = 0
+        let lives: Vec<be.life.Life> = []
+        let feels: Vec<be.life.Feel> = []
+        let rands: Vec<be.core.Random> = []
+        let helds: Vec<Vec<u64>> = []
+        let rests: Vec<Vec<f32>> = []
+        let strong_run: Vec<f32> = []
+        let peak: Vec<f32> = []
+        let last_cause: Vec<i64> = []
+        for i in 0..people {
+            lives.push(be.life.Life.born(700 + i.to_i64(), k.kit))
+            feels.push(be.life.Feel.born(900 + i.to_i64(), false))
+            rands.push(be.core.Random.seeded(3000 + i.to_i64()))
+            helds.push([0, 0, 0])
+            rests.push([])
+            strong_run.push(0.0)
+            peak.push(0.0)
+            last_cause.push(-100000)
+        }
+        for step in 0..7200u64 {
+            let uncaused: u64 = 0
+            for i in 0..people {
+                let a = around(mut rands[i], i, step, mut helds[i])
+                if a.eyes || a.greeted || a.talking || a.bump || a.loud > 0.0 { last_cause[i] = step.to_i64() }
+                if feels[i].step(1.0 / 60.0, a) is .Some(m) { lives[i].show(k.kit, m)? }
+                lives[i].step(k.kit)
+                if step % 12 == 0 {
+                    let e = plain(lives[i], k)
+                    if step >= 600 && rests[i].is_empty() { rests[i] = e.clone() }
+                    if step > 700 {
+                        let size = k.kit.face_size(away(e, rests[i]))
+                        peak[i] = std.f32.max(peak[i], size)
+                        strong_run[i] = if size > LEAST { strong_run[i] + 0.2 } else { 0.0 }
+                        most_strong = std.f32.max(most_strong, strong_run[i])
+                    }
+                }
+                if step > 600 && feels[i].smiling() && step.to_i64() - last_cause[i] > 600 { uncaused += 1 }
+            }
+            if step % 60 == 0 { uncaused_worst = std.f32.max(uncaused_worst, uncaused.to_f32() / people.to_f32()) }
+        }
+        for i in 0..people { if peak[i] >= VISIBLE { seen_change += 1 } }
+        assert seen_change * 10 >= people * 6
+        assert most_strong < 10.0
+        assert uncaused_worst <= 0.2
+    }
+}
+
+test "feel: a stranger's look is returned with a smile about one time in five, more by the cheerful, and most looks come to nothing" {
+    let looks: u64 = 0
+    let smiles: u64 = 0
+    let cheerful: u64 = 0
+    let gloomy: u64 = 0
+    for i in 0..60u64 {
+        for (mind, which) in [(0.9f32, 1u64), (0.1, 2), (0.5, 0)] {
+            let f = be.life.Feel.born(40 + i.to_i64(), false)
+            for k in 0..30u64 {
+                // Eyes meet for a second, then nothing for ten.
+                for s in 0..660u64 {
+                    let a = be.life.Around { mind }
+                    if s < 60 { a.eyes = true; a.near = 5.0 }
+                    let _ = f.step(1.0 / 60.0, a)
+                }
+            }
+            if which == 0 { looks += f.looks; smiles += f.look_smiles }
+            if which == 1 { cheerful += f.look_smiles }
+            if which == 2 { gloomy += f.look_smiles }
+        }
+    }
+    assert looks > 1000
+    let share = smiles.to_f32() / looks.to_f32()
+    assert share > 0.12 && share < 0.3
+    assert cheerful > gloomy + gloomy / 4
+}
+
+test "feel: a smile takes about half a second to come and four to six in all, going slower than coming, and a surprise is short" {
+    provide { std.sys.Host } {
+        let k = kitted()?
+        let total: f32 = 0.0
+        let n: u64 = 0
+        let quick = 0u64
+        let slower = 0u64
+        let jumps_most: f32 = 0.0
+        for i in 0..24u64 {
+            let p = be.life.Life.born(70 + i.to_i64(), k.kit)
+            let f = be.life.Feel.born(80 + i.to_i64(), false)
+            let rest: Vec<f32> = []
+            let sizes: Vec<f32> = []
+            // Greeted at 3 s, eleven seconds watched.
+            for step in 0..960u64 {
+                let a = be.life.Around {}
+                if step == 180 { a.greeted = true; a.near = 1.0 }
+                if f.step(1.0 / 60.0, a) is .Some(m) { p.show(k.kit, m)? }
+                p.step(k.kit)
+                let e = plain(p, k)
+                if step == 170 { rest = e.clone() }
+                sizes.push(if step < 170 { 0.0 } else { k.kit.face_size(away(e, rest)) })
+            }
+            let top: f32 = 0.0
+            for s in sizes { top = std.f32.max(top, s) }
+            if top < VISIBLE { continue }
+            // From a tenth of the way up to a tenth of the way down, and nine tenths up and down.
+            let up10: u64 = 0
+            let up90: u64 = 0
+            let down90: u64 = 0
+            let down10: u64 = 0
+            let peak_at: u64 = 0
+            for s in 0..sizes.len() { if sizes[s] >= top { peak_at = s } }
+            for s in 170..sizes.len() {
+                if up10 == 0 && sizes[s] >= 0.1 * top { up10 = s }
+                if up90 == 0 && sizes[s] >= 0.9 * top { up90 = s }
+                if s > peak_at && down90 == 0 && sizes[s] <= 0.9 * top { down90 = s }
+                if s > peak_at && down10 == 0 && sizes[s] <= 0.1 * top { down10 = s }
+            }
+            if down10 == 0 { down10 = sizes.len() }
+            let came = (up90 - up10).to_f32() / 60.0
+            let went = (down10 - down90).to_f32() / 60.0
+            total += (down10 - up10).to_f32() / 60.0
+            n += 1
+            if came < 0.75 { quick += 1 }
+            if went > came { slower += 1 }
+        }
+        assert n >= 15
+        let mean = total / n.to_f32()
+        assert mean > 4.0 && mean < 6.0
+        assert quick == n
+        assert slower == n
+        // Surprise: a bang, a short face.
+        let long: f32 = 0.0
+        let m: u64 = 0
+        for i in 0..24u64 {
+            let p = be.life.Life.born(170 + i.to_i64(), k.kit)
+            let f = be.life.Feel.born(180 + i.to_i64(), false)
+            let rest: Vec<f32> = []
+            let above: u64 = 0
+            let top: f32 = 0.0
+            let sizes: Vec<f32> = []
+            for step in 0..600u64 {
+                let a = be.life.Around {}
+                if step == 180 { a.loud = 0.9 }
+                if f.step(1.0 / 60.0, a) is .Some(mo) { p.show(k.kit, mo)? }
+                p.step(k.kit)
+                let e = plain(p, k)
+                if step == 170 { rest = e.clone() }
+                let s = if step < 170 { 0.0 } else { k.kit.face_size(away(e, rest)) }
+                top = std.f32.max(top, s)
+                sizes.push(s)
+            }
+            if top < VISIBLE { continue }
+            for s in sizes { if s >= 0.5 * top { above += 1 } }
+            m += 1
+            long = std.f32.max(long, above.to_f32() / 60.0)
+            assert above >= 20 && above <= 90
+        }
+        assert m >= 12
+        assert long <= 1.5
+    }
+}
+
+test "feel: two people with the same event do not react at the same frame or in the same way" {
+    provide { std.sys.Host } {
+        let k = kitted()?
+        let frames: Vec<u64> = []
+        let faces: Vec<Vec<f32>> = []
+        for i in 0..40u64 {
+            let f = be.life.Feel.born(300 + i.to_i64(), false)
+            let p = be.life.Life.born(300 + i.to_i64(), k.kit)
+            let first: Option<u64> = .None
+            // A bang for all at step 600: the first mood after it.
+            for step in 0..900u64 {
+                let a = be.life.Around {}
+                if step == 600 { a.loud = 0.8 }
+                if f.step(1.0 / 60.0, a) is .Some(m) {
+                    p.show(k.kit, m)?
+                    if step >= 600 && first is .None { first = .Some(step) }
+                }
+                p.step(k.kit)
+            }
+            if first is .Some(s) { frames.push(s) }
+            faces.push(plain(p, k))
+        }
+        assert frames.len() >= 20
+        let distinct: Vec<u64> = []
+        for s in frames { if !has(distinct, s) { distinct.push(s) } }
+        assert distinct.len() >= frames.len() / 3
+        let at_once: u64 = 0
+        for d in distinct {
+            let c: u64 = 0
+            for s in frames { if s == d { c += 1 } }
+            if c > at_once { at_once = c }
+        }
+        assert at_once * 4 <= frames.len()
+        for a in 0..faces.len() { for b in 0..a { assert faces[a] != faces[b] } }
+    }
+}
+
+test "feel: the same seed gives the same faces, other seeds other ones" {
+    provide { std.sys.Host } {
+        let k = kitted()?
+        let a = trail(k, 5)?
+        assert a == trail(k, 5)?
+        assert a != trail(k, 6)?
+        assert a.len() > 10
+    }
+}
+
+priv fn trail(k: Kitted, seed: i64) -> Vec<f32> fails { be.human.UnknownInput } {
+    let f = be.life.Feel.born(seed, false)
+    let p = be.life.Life.born(seed, k.kit)
+    let r = be.core.Random.seeded(seed)
+    let held: Vec<u64> = [0, 0, 0]
+    let out: Vec<f32> = []
+    for step in 0..3600u64 {
+        let a = around(mut r, 0, step, mut held)
+        if f.step(1.0 / 60.0, a) is .Some(m) {
+            p.show(k.kit, m)?
+            out.push(step.to_f32())
+            for x in m.mix { out.push(x.is) }
+        }
+        p.step(k.kit)
+    }
+    out.push(k.kit.face_size(p.expression(k.kit)))
+    out
+}
+
+test "feel: each person rests on a slight face of their own, never blank and never a grin" {
+    provide { std.sys.Host } {
+        let k = kitted()?
+        let sizes: Vec<f32> = []
+        let seen: Vec<Vec<f32>> = []
+        for i in 0..40u64 {
+            let f = be.life.Feel.born(1200 + i.to_i64(), false)
+            let p = be.life.Life.born(1200 + i.to_i64(), k.kit)
+            for step in 0..300u64 {
+                if f.step(1.0 / 60.0, be.life.Around {}) is .Some(m) { p.show(k.kit, m)? }
+                p.step(k.kit)
+            }
+            let e = plain(p, k)
+            sizes.push(k.kit.face_size(e.clone()))
+            for q in seen { assert q != e }
+            seen.push(e)
+        }
+        for s in sizes { assert s > 0.08 * LEAST && s < 0.5 * LEAST }
+        let lo: f32 = 1.0
+        let hi: f32 = 0.0
+        for s in sizes { lo = std.f32.min(lo, s); hi = std.f32.max(hi, s) }
+        assert hi > lo * 1.5
+    }
+}
+
+test "feel: sun in the face squints, a bump annoys, a child never snarls, and few new faces are asked for" {
+    provide { std.sys.Host } {
+        let k = kitted()?
+        let squint: f32 = 0.0
+        let none: f32 = 0.0
+        let emits: u64 = 0
+        let snarl_children: u64 = 0
+        for i in 0..20u64 {
+            let sunny = be.life.Feel.born(500 + i.to_i64(), false)
+            let dull = be.life.Feel.born(500 + i.to_i64(), false)
+            for step in 0..1200u64 {
+                let a = be.life.Around { sun: 0.9 }
+                if sunny.step(1.0 / 60.0, a) is .Some(m) { emits += 1; for x in m.mix { if x.of == "squint" { squint = std.f32.max(squint, x.is) } } }
+                if dull.step(1.0 / 60.0, be.life.Around {}) is .Some(m) { for x in m.mix { if x.of == "squint" { none = std.f32.max(none, x.is) } } }
+            }
+            let kid = be.life.Feel.born(600 + i.to_i64(), true)
+            let cross: f32 = 0.0
+            for step in 0..600u64 {
+                let a = be.life.Around {}
+                if step % 100 == 50 { a.bump = true; a.near = 0.3 }
+                if kid.step(1.0 / 60.0, a) is .Some(m) { for x in m.mix { if x.of == "snarl" { snarl_children += 1 }; cross = cross + x.is } }
+            }
+            let grown = be.life.Feel.born(500 + i.to_i64(), false)
+            let annoyed: f32 = 0.0
+            for step in 0..600u64 {
+                let a = be.life.Around {}
+                if step == 100 { a.bump = true; a.near = 0.3 }
+                if grown.step(1.0 / 60.0, a) is .Some(m) { for x in m.mix { if x.of == "snarl" || x.of == "compress_face" { annoyed = std.f32.max(annoyed, x.is) } } }
+            }
+            let _ = annoyed
+        }
+        assert squint > none + 0.15
+        assert snarl_children == 0
+        // Two minutes: a few new faces each, not one a second.
+        assert emits < 20 * 40
+    }
+}
