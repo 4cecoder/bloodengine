@@ -26,3 +26,9 @@ Not yet fixed: hoops and dots stretching over the stomach, white on white hem bi
 ## T-shirt shoulders and stripes
 
 Over the top of the shoulder and the outer deltoid a T-shirt now lies at most 6 mm off the skin (it was 14.8 mm), and printed stripes and bars follow the angle round the trunk or sleeve, not world x (16.5 in a hundred chest triangles were over 8 degrees from upright, now under 3). This is not yet a sewn pattern: no front, back and sleeve panels, and no shoulder or side seam lines. GarmentCode (MIT, Maria Korosteleva) was read for its panel proportions only; nothing was copied, so no notice is needed yet. GarmentCodeData is CC BY 4.0 and would need credit if used. The back hem still shows a notch where trousers poke through on some bodies.
+
+## Beachwear (swim)
+
+On the sand adults now wear beachwear (91 of 100 adults at 13:00 in the test, 29 before): bare-chested men in board shorts or trunks, a tank or a tee over board shorts, and women in a crop top and short shorts, a tank and short shorts, or a tee and board shorts. Under-18s keep ordinary tees and shorts or trunks to the knee; the street keeps what it had (tests prefixed `swim`).
+
+Not worn yet, because the edges are not clean: the bikini (outfits 8, 9), the one-piece (10) and the sundress (11, 15). Their underwear cloth (`UNDER`) and the vest's hem come out as teeth of 2 to 3 cm in the throng's bodies (seen in pictures; the cause is not found: the cut line is level in `inside`, so the guess is that the pattern's whole triangles and `Pattern.insides` disagree, the first cut for the unsmooth tape and the second for the smooth one). No canga or open shirt either: the shirt has no open front. A tank or tee sinks up to 13.6 mm into the skin somewhere at rest (measured over forty adults, not located). Walking, sitting and lying were not measured, nor straps over 40 people; the vest tests above hold for the tank's straps (2.5 cm).
