@@ -31,4 +31,17 @@ Over the top of the shoulder and the outer deltoid a T-shirt now lies at most 6 
 
 On the sand adults now wear beachwear (91 of 100 adults at 13:00 in the test, 29 before): bare-chested men in board shorts or trunks, a tank or a tee over board shorts, and women in a crop top and short shorts, a tank and short shorts, or a tee and board shorts. Under-18s keep ordinary tees and shorts or trunks to the knee; the street keeps what it had (tests prefixed `swim`).
 
-Not worn yet, because the edges are not clean: the bikini (outfits 8, 9), the one-piece (10) and the sundress (11, 15). Their underwear cloth (`UNDER`) and the vest's hem come out as teeth of 2 to 3 cm in the throng's bodies (seen in pictures; the cause is not found: the cut line is level in `inside`, so the guess is that the pattern's whole triangles and `Pattern.insides` disagree, the first cut for the unsmooth tape and the second for the smooth one). No canga or open shirt either: the shirt has no open front. A tank or tee sinks up to 13.6 mm into the skin somewhere at rest (measured over forty adults, not located). Walking, sitting and lying were not measured, nor straps over 40 people; the vest tests above hold for the tank's straps (2.5 cm).
+Worn on the sand too: the one-piece (10) and the sundress (11, 15). Left out: the strapless bikinis (8, 9), whose band shows steps of about a centimetre along its lower edge from 1 m (the cloth's edge measures within 3 mm, so it is probably skin showing through between the band and the belly, not found yet). No canga or open shirt either: the shirt has no open front. A tank or tee sinks up to 13.6 mm into the skin somewhere at rest (measured over forty adults, not located). Walking, sitting and lying were not measured, nor straps over 40 people.
+
+### Clean edges (tests prefixed `edges`)
+
+The teeth were not from whole triangles alone. Four causes, each found by measuring the drawn edge's distance from the line `inside` means (20 adult women, outfits 8-11, 15, 23, 24):
+
+| Fault | Cause | Fix |
+|---|---|---|
+| Detailed people: bra side edge up to 62 mm off | the measure for a bra had a jump (`!smooth` sent the side to the briefs' formula) and its way out was `up` for a sideways measure | `cut` uses the continuous measure; an arm's root continues the side line instead of `never` |
+| Detailed people: vest and bra edges 3 to 8 mm off, hems up to 25 mm | a point outside the line was moved along one fixed direction by its measure (wrong for curved and slanted lines), triangles with a point over 6 cm out were dropped whole, and `sew` smoothed open edges 8 rounds along themselves, cutting corners | an outside point is moved along its triangle's side to where the measure itself reaches nought (bisection), triangles up to 50 cm out are kept, one smoothing round at 0.35 |
+| Baked bodies: hems and necks 2 to 20 cm off, mostly far | `Pattern.trim` interpolated the measure linearly between a triangle's two points, but the far body's triangles reach from the hip to the thigh (two zones, two formulas) and the measure is curved | `Pattern.trim` finds the crossing on the measure itself (`Pattern.line`), with the inside point's formula |
+| Baked bodies: a band's side and the legs' hem off by 3 to 28 mm | the measure was `never` for an arm, a shin or a foot, a jump next to the line | a bra's side continues over the arm's root; a shirt's and the underwear's hem continue over the shin and foot (not for a coat) |
+
+Measured, millimetres, worst over the 20 women and every open edge (sleeve cuffs and joins with a hand or the neck left out, see the tests): detailed 218 before (205 for a tank's armhole), 2.8 after; baked near 49 before, 3.0 after; baked far 197 before, 2.8 after. Limits: 3 mm detailed, 10 mm baked.

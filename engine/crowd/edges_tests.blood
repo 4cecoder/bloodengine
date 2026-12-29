@@ -1,0 +1,171 @@
+/// How clean the edges of garments that lie on the skin are: the hem, neckline, straps and waist of a bikini, a one-piece, a sundress, short shorts and a tank.
+/// Run with `-k edges`.
+namespace be.crowd
+
+/// How far a drawn edge point is from the line that was meant, in metres: where the cut's measure is nought, whichever way the point's zone is taken
+/// (the chest and the hips meet in one body, and a line that is meant is one line), and for a vest's armpit, the level of the armpit.
+priv fn edges_stray(g: u64, z: Zone, p: be.core.Vec3, t: Tape, c: Cutting) -> f32 {
+    let zones: Vec<Zone> = if g == UNDER && (z == .Torso || z == .Hips) { [Zone.Torso, Zone.Hips] } else { [z] }
+    let f: f32 = -9.0
+    for q in zones { f = be.core.max(f, inside(g, q, p, t, c).0) }
+    let d = be.core.abs(f)
+    if (c.top == .Vest || c.top == .Dress) && g == SHIRT && (z == .Arm || z == .Forearm) { d = be.core.min(d, be.core.abs(p.y - vest_of(t, c.regata).pit)) }
+    d
+}
+
+/// A garment's open edges: the vertices of the triangles' edges that only one triangle has.
+priv fn edges_boundary(indices: [u32], first: u64, count: u64) -> Vec<u32> {
+    let lo: Vec<u32> = []
+    let hi: Vec<u32> = []
+    let uses: Vec<u32> = []
+    for i in 0..count / 3 {
+        for k in 0..3u64 {
+            let a = indices[first + i * 3 + k]
+            let b = indices[first + i * 3 + (k + 1) % 3]
+            let (x, y) = if a < b { (a, b) } else { (b, a) }
+            lo.push(x); hi.push(y)
+        }
+    }
+    // Sorted by (lo, hi) with a simple count: the lists are short enough per garment.
+    let order: Vec<u64> = []
+    for i in 0..lo.len() { order.push(i) }
+    let key: Vec<u64> = []
+    for i in 0..lo.len() { key.push(lo[i].to_u64() * 4294967296 + hi[i].to_u64()) }
+    let sorted = key.clone()
+    sorted.sort()
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < sorted.len() {
+        let j = i
+        while j < sorted.len() && sorted[j] == sorted[i] { j += 1 }
+        if j - i == 1 { out.push((sorted[i] / 4294967296).to_u32()); out.push((sorted[i] % 4294967296).to_u32()) }
+        i = j
+    }
+    out
+}
+
+priv fn edges_women(b: Baker, n: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let body: i64 = 3000
+    while out.len() < n && body < 4300 {
+        body += 1
+        let l = street(b.m, body)
+        if l.person.age >= 18 && l.person.feminine { out.push(body) }
+    }
+    out
+}
+
+/// The outfits whose edges lie on the skin: a bikini, a bikini and shorts, a one-piece, a sundress twice, a crop top with shorts, a tank with shorts.
+priv fn edges_outfits() -> [u64; 7] { [8, 9, 10, 11, 15, 23, 24] }
+
+/// The worst stray over every open edge of the garments, for `who` bodies in each outfit: (detailed, by garment).
+priv fn edges_detailed(b: Baker, bodies: [i64]) -> (f32, str) fails { CrowdError } {
+    let worst: f32 = 0.0
+    let note = ""
+    let table: Vec<f32> = Vec.filled(150, 0.0)
+    let where_: Vec<str> = Vec.filled(150, "")
+    let over: Vec<u64> = Vec.filled(150, 0)
+    for body in bodies {
+        for o in edges_outfits() {
+            let w = b.wearer(Kind { body, outfit: o, hair: 0 }.seed())?
+            let c = w.look.cutting
+            let p = near_pattern(b, w)
+            let (_, _, t) = measure(b.m, b.sk, b.average, [], true)
+            // The pattern is cut for the average body and every person wears it on their own skin; its edge is straight on the body it was cut for.
+            let rest_n = vertex_normals(b.average.vertices, b.indices[0])
+            let at = p.sew(b.average.vertices, rest_n)
+            w.look.hang(p, mut at, b.average.joints[b.m.joint("hips") ?? 0])
+            for g in [UNDER, TROUSERS, SHIRT] {
+                let (first, count) = p.parts[g]
+                if count == 0 { continue }
+                if g == UNDER && c.bottom != .Brief && !c.bra { continue }
+                for v in edges_boundary(p.indices, first.to_u64(), count.to_u64()) {
+                    let k = v.to_u64()
+                    // A sleeve's cuff hangs off the arm and is not one of the edges that lie on the skin.
+                    if g == SHIRT && c.top != .Vest && c.top != .Dress && (p.zone[k] == .Arm || p.zone[k] == .Forearm || be.core.abs(at[k].x) > be.core.abs(t.shoulder[0].x)) { continue }
+                    let d = edges_stray(g, p.zone[k], at[k], t, c)
+                    let slot = o * 5 + g
+                    if d > 0.003 { over[slot] += 1 }
+                    if d > table[slot] { table[slot] = d; where_[slot] = "body $body y ${at[k].y - t.hips.y} x ${at[k].x} z ${at[k].z}" }
+                    if d > worst { worst = d; note = "outfit $o body $body garment $g at ${at[k].x} ${at[k].y} ${at[k].z} (hips ${t.hips.y})" }
+                }
+            }
+        }
+    }
+    let rows = ""
+    for o in edges_outfits() { for g in [UNDER, TROUSERS, SHIRT] { let slot = o * 5 + g; if table[slot] > 0.0 { rows = "$rows\n o$o g$g worst ${table[slot] * 1000.0} mm, ${over[slot]} over 3 mm, ${where_[slot]}" } } }
+    (worst, rows)
+}
+
+test "edges: detailed people, every open edge of a bikini, one-piece, sundress, short shorts and tank is within 3 mm of the line meant" {
+    provide { std.sys.Host } {
+        let .Some(b) = baker()? else { return }
+        let (worst, note) = edges_detailed(b, edges_women(b, 20))?
+        for line in note.split("\n") { std.sys.Stdio.eprintln(line) }
+        let said = "worst ${worst * 1000.0} mm"
+        if worst > 0.003 { assert said == "" }
+    }
+}
+
+/// The same for the baked bodies, at `level` (0 near, 1 far): the cloth as `Baker.dress` makes it, cut along the line by `Pattern.trim`, for the person's own body.
+priv fn edges_baked(b: Baker, bodies: [i64], level: u64) -> (f32, str) fails { CrowdError } {
+    let worst: f32 = 0.0
+    let rows = ""
+    let table: Vec<f32> = Vec.filled(150, 0.0)
+    let where_: Vec<str> = Vec.filled(150, "")
+    for body in bodies {
+        for o in edges_outfits() {
+            let w = b.wearer(Kind { body, outfit: o, hair: 0 }.seed())?
+            let c = w.look.cutting
+            let l = b.levels[level]
+            let skin: Vec<be.core.Vec3> = []
+            for k in l.keep { skin.push(w.shape.vertices[k.to_u64()]) }
+            let normals = vertex_normals(skin, l.indices)
+            let p = cut_crisp(b.m, b.sk, b.average, l.keep.clone(), b.indices[level], c)
+            let sewn = p.sew(skin, normals)
+            p.hang(mut sewn, w.look.seed)
+            let cloth_normals = vertex_normals(sewn, p.indices)
+            let (_, zones, t) = measure(b.m, b.sk, w.shape, l.keep, true)
+            for g in [UNDER, TROUSERS, SHIRT] {
+                if g == UNDER && c.bottom != .Brief && !c.bra { continue }
+                if g == TROUSERS && c.bottom == .Brief { continue }
+                if g == SHIRT && c.top == .Bare { continue }
+                let inside = p.insides(b.m, b.sk, w.shape, l.keep, c, g, sewn)
+                let tr = p.trim(g, inside, sewn, cloth_normals, if g == UNDER { 0.0005 } else { 0.0025 }, p.line(b.m, b.sk, w.shape, l.keep, c))
+                for v in edges_boundary(tr.indices, 0, tr.indices.len()) {
+                    let k = v.to_u64()
+                    let zone = zones[tr.from[k].to_u64()]
+                    if g == SHIRT && c.top != .Vest && c.top != .Dress && (zone == .Arm || zone == .Forearm || be.core.abs(tr.at[k].x) > be.core.abs(t.shoulder[0].x)) { continue }
+                    // Where the cloth meets another part of the body (a hand at the hip, the neck) it ends at a vertex that has cloth: that is a join, not an edge.
+                    let join = false
+                    if inside_of(g, zone, tr.at[k], t, c) > 0.003 { for q in 0..sewn.len() { if sewn[q].sub(tr.at[k]).length() < 0.00001 { join = true } } }
+                    if join { continue }
+                    let d = edges_stray(g, zone, tr.at[k], t, c)
+                    let slot = o * 5 + g
+                    if d > table[slot] { table[slot] = d; where_[slot] = "y ${tr.at[k].y - t.hips.y} x ${tr.at[k].x} z ${tr.at[k].z} zone ${edges_zone(zone)}" }
+                    if d > worst { worst = d }
+                }
+            }
+        }
+    }
+    for o in edges_outfits() { for g in [UNDER, TROUSERS, SHIRT] { let slot = o * 5 + g; if table[slot] > 0.0 { rows = "$rows\n o$o g$g worst ${table[slot] * 1000.0} mm ${where_[slot]}" } } }
+    (worst, rows)
+}
+
+test "edges: baked bodies, near and far, every open edge of a bikini, one-piece, sundress, short shorts and tank is within 1 cm of the line meant" {
+    provide { std.sys.Host } {
+        let .Some(b) = baker()? else { return }
+        let bodies = edges_women(b, 20)
+        let worst: f32 = 0.0
+        for level in 0..2u64 {
+            let (w, rows) = edges_baked(b, bodies, level)?
+            std.sys.Stdio.eprintln("level $level:$rows")
+            worst = be.core.max(worst, w)
+        }
+        let said = "worst ${worst * 1000.0} mm"
+        if worst > 0.01 { assert said == "" }
+    }
+}
+
+priv fn edges_zone(z: Zone) -> u64 { match z { .Head => 0, .Neck => 1, .Torso => 2, .Hips => 3, .Arm => 4, .Forearm => 5, .Hand => 6, .Thigh => 7, .Shin => 8, .Foot => 9 } }
+priv fn inside_of(g: u64, z: Zone, p: be.core.Vec3, t: Tape, c: Cutting) -> f32 { inside(g, z, p, t, c).0 }
