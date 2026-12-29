@@ -75,3 +75,18 @@ Up to 32 people walk the pavements within 95 m of the player, fewer at night. Th
 round trees, posts, each other and the player, stop now and then, and one in three walks with a friend. They come and go out of
 sight. Not there yet: crossing the road, shops and doors to go to, sitting, phones, carrying things, being hit by a car, the
 promenade at Windsor.
+
+## Flesh and muscle
+
+`flesh.blood` gives each adult 15 pads: belly, chest, seat, front and back of the thighs, calves, front and back of the upper arms. A pad is a
+joint more in the palette (`be.render.JOINTS` is 128 for them). It goes with the bone under it on a damped spring, and the skin and any clothes over
+it share their weights with it, so a new garment needs nothing done. Hamstrings, calves and biceps also thicken as the joint they work bends.
+
+| | Swings a second (women, men) | Furthest, mm (women, men) | From |
+|---|---|---|---|
+| Thigh | 13 to 14, 15 to 16 | 6 to 7, 5 | One runner's estimates of 15 to 21 Hz (ISB 2005 abstract), softened |
+| Calf | 18, 20 | 4, 4 | 7 to 40 Hz reported for the calf |
+| Belly, seat, chest, upper arm | 6, 5.5, 4, 8 to 9; 6.5, 7, 9, 11 | 7, 12, 18, 4 to 5; 6, 8, 4, 3 | Assumed: small, for people in supporting clothes |
+
+The test: weights still sum to 1; stiff pads leave the skin within 6 mm of where it was; nothing goes past its limit at a jog; all of it is under
+0.6 mm a second and a half after the last step; a bent arm's muscle stands out by 5 to 25 mm; nobody under 18 has any.
