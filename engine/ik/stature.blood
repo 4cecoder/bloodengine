@@ -28,7 +28,11 @@ pub fn hold_upright(mut lib: be.anim.Library, m: be.human.Model, standing: str, 
         lib.reshape(k, poses)
     }
     for name in walking {
-        if lib.clip(name) is .Some(k) { lib.reshape(k, b.upright(lib, k, STOOP_WALKING, false)) }
+        if lib.clip(name) is .Some(k) {
+            let poses = b.upright(lib, k, STOOP_WALKING, false)
+            b.over_straighter_knees(mut poses, legs)
+            lib.reshape(k, poses)
+        }
     }
 }
 
@@ -61,6 +65,61 @@ priv fn Body.upright(b: Body, lib: be.anim.Library, clip: u64, keep: f32, hips: 
         for l in [b.left_arm, b.right_arm] { b.turn_to(mut poses[i], mut fk, l.root, was.turns[l.root]) }
     }
     poses
+}
+
+/// How much of the bend in the knee they stand on a walk keeps, and how high an ankle is, above where it is at rest, that still carries weight.
+priv const KNEE_KEPT: f32 = 0.45
+priv const CARRIES: f32 = 0.03
+
+/// Lifts the hips over the leg that carries them. The clips walk on knees bent by 25 to 40 degrees at mid-step, a crouch: people's bend by 15 to 20 as
+/// they take the weight and by about 10 after that (Perry and Burnfield 2010). The feet stay where they are.
+priv fn Body.over_straighter_knees(b: Body, mut poses: Vec<be.anim.Pose>, legs: f32) {
+    let limits = Limits.human()
+    let n = poses.len()
+    if n < 8 { return }
+    let floor = b.rest[b.left_leg.end].y
+    let lifts: Vec<f32> = []
+    // What the leg behind still reaches: past that its foot would be pulled along. A toe that is about to leave may give by half a centimetre.
+    let caps: Vec<f32> = []
+    for p in poses {
+        let fk = b.forward(p.stride(legs))
+        let lift: f32 = 0.035
+        let cap: f32 = 0.035
+        for l in [b.left_leg, b.right_leg] {
+            let d = fk.at[l.end].sub(fk.at[l.root])
+            let most = l.reach()
+            cap = std.f32.min(cap, std.f32.max(std.f32.sqrt(std.f32.max(most * most - d.x * d.x - d.z * d.z, 0.0)) + d.y, 0.0) + 0.005)
+            if fk.at[l.end].y > floor + CARRIES { continue }
+            let bend = l.bend_at(d.length()) * KNEE_KEPT
+            let r2 = l.upper * l.upper + l.lower * l.lower + 2.0 * l.upper * l.lower * be.core.cos(bend)
+            lift = std.f32.min(lift, std.f32.max(std.f32.sqrt(std.f32.max(r2 - d.x * d.x - d.z * d.z, 0.0)) + d.y, 0.0))
+        }
+        lifts.push(std.f32.min(lift, cap))
+        caps.push(cap)
+    }
+    // Smooth over a sixth of the cycle, round its end (the last frame is the first again).
+    let round = n - 1
+    let half = round / 12 + 1
+    for i in 0..n {
+        let sum: f32 = 0.0
+        let all: f32 = 0.0
+        for k in 0..2 * half + 1 {
+            let w = 1.0 - be.core.abs(k.to_f32() - half.to_f32()) / (half + 1).to_f32()
+            sum += w * lifts[(i + round + k - half) % round]
+            all += w
+        }
+        let pose = poses[i].stride(legs)
+        let was = b.forward(pose)
+        pose.root.y += std.f32.min(sum / all, caps[i])
+        let fk = b.forward(pose)
+        for l in [b.left_leg, b.right_leg] { b.solve(limits, mut pose, mut fk, l, Goal { at: was.at[l.end], turn: .Some(was.turns[l.end]) }) }
+        poses[i] = pose.stride(1.0 / legs)
+    }
+}
+
+/// The bend of a limb whose ends are `far` apart, in radians.
+priv fn Limb.bend_at(l: Limb, far: f32) -> f32 {
+    be.core.acos(be.core.clamp((far * far - l.upper * l.upper - l.lower * l.lower) / (2.0 * l.upper * l.lower), -1.0, 1.0))
 }
 
 /// Puts the feet side by side as people have them, and the hips over them on nearly straight legs.
