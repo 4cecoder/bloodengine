@@ -26,6 +26,9 @@ def read(text):
     out = {}
     for line in re.findall(r"MEASURE (.*)", text):
         name, *pairs = line.split()
+        # The driver goes on making shaders ready on threads of its own for a while after the start: not a cost of the scene.
+        if name == "warm":
+            continue
         out[name] = {k: float(v) if re.fullmatch(r"-?[\d.]+", v) else v for k, v in (p.split("=", 1) for p in pairs)}
     return out
 
