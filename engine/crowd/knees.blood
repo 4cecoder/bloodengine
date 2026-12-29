@@ -1,0 +1,143 @@
+/// Shorts on bent knees. A hem that ends at the knee is cut for a straight leg; when the knee bends, the shin and the kneecap would come
+/// through it. Real shorts ride up: the cloth near the hem follows the thigh alone (not the shin, which the skin there partly follows), and
+/// slides back along the thigh towards the hip by an amount that grows with the bend, so that the hem stays one closed ring round the thigh.
+/// It is the same for every pose, near or baked: the slide is a joint that only adds a move along the thigh, worked out from the bones.
+namespace be.crowd
+
+/// How far a hem rides up at a knee bent right up, in metres.
+priv const RIDE: f32 = 0.05
+/// The furthest a hem can ride, in metres.
+pub const RIDE_FURTHEST: f32 = 0.05
+/// From this bend (radians) the hem starts to ride, and by this it has gone all the way: a walk's bend is nearly all below the first.
+priv const RIDE_FROM: f32 = 0.9
+priv const RIDE_TO: f32 = 2.1
+/// Whether the rule is on (it is, but for the test that shows what it fixes).
+priv const RIDING: bool = true
+
+/// A body's two legs, as the rule needs them: the skin joints of each thigh and shin, and the rest thigh and shin as directions (left first).
+pub struct Knees {
+    pub thigh: Vec<u64>
+    pub shin: Vec<u64>
+    pub hip: Vec<be.core.Vec3>
+    pub up: Vec<be.core.Vec3>
+    pub down: Vec<be.core.Vec3>
+    pub length: Vec<f32>
+    /// How far the knee is below the hip, in height.
+    pub drop: Vec<f32>
+}
+
+pub fn Knees.of(m: be.human.Model, sk: Skeleton, shape: be.human.Shape) -> Option<Knees> {
+    let k = Knees { thigh: [], shin: [], hip: [], up: [], down: [], length: [], drop: [] }
+    for side in ["left", "right"] {
+        let hip = m.joint("${side}_leg") ?? return .None
+        let knee = m.joint("${side}_knee") ?? return .None
+        let foot = m.joint("${side}_foot") ?? return .None
+        k.thigh.push(sk.carrier(hip) ?? return .None)
+        k.shin.push(sk.carrier(knee) ?? return .None)
+        let a = shape.joints[hip]
+        let up = shape.joints[knee].sub(a)
+        k.hip.push(a)
+        k.length.push(up.length())
+        k.drop.push(a.y - shape.joints[knee].y)
+        k.up.push(up.normalize())
+        k.down.push(shape.joints[foot].sub(shape.joints[knee]).normalize())
+    }
+    .Some(k)
+}
+
+priv fn turned(m: [f32], joint: u64, v: be.core.Vec3) -> be.core.Vec3 {
+    let k = joint * 12
+    be.core.Vec3 { x: m[k] * v.x + m[k + 1] * v.y + m[k + 2] * v.z, y: m[k + 4] * v.x + m[k + 5] * v.y + m[k + 6] * v.z, z: m[k + 8] * v.x + m[k + 9] * v.y + m[k + 10] * v.z }
+}
+
+/// Where each hem rides to now, from the skin joints' matrices `posed`: two joints (left, right) that are the thigh's but moved along it towards
+/// the hip, as 12 numbers each, pushed on `out`.
+pub fn Knees.slides(k: Knees, posed: [f32], mut out: Vec<f32>) {
+    for s in 0..2u64 {
+        let a = turned(posed, k.thigh[s], k.up[s])
+        let c = turned(posed, k.shin[s], k.down[s])
+        // Straight enough (most of standing and walking): no need for the angle.
+        let straight = a.dot(c) > be.core.cos(RIDE_FROM)
+        let d = if straight { be.core.Vec3.ZERO } else { a.scale(-RIDE * be.core.smoothstep(RIDE_FROM, RIDE_TO, be.core.acos(be.core.clamp(a.dot(c), -1.0, 1.0)))) }
+        let m = k.thigh[s] * 12
+        for r in 0..3u64 {
+            for x in 0..3u64 { out.push(posed[m + r * 4 + x]) }
+            out.push(posed[m + r * 4 + 3] + (if r == 0 { d.x } else if r == 1 { d.y } else { d.z }))
+        }
+    }
+}
+
+/// How a vertex of cloth on a thigh follows it: which leg (0 left, 1 right), how much it follows the thigh alone, and how much of the slide.
+@derive(Copy)
+pub struct Ride { pub side: u64, pub hold: f32, pub lift: f32 }
+
+/// How a point of shorts' cloth at rest follows, if it is on a thigh from the middle down (by its height, as a hem is cut level): none for any other (trousers to the ankle are not
+/// touched, and the caller gives only shorts' parts).
+pub fn Knees.ride_of(k: Knees, q: be.core.Vec3) -> Option<Ride> {
+    if !RIDING { return .None }
+    let best: u64 = 0
+    let near: f32 = 9.0
+    let along: f32 = 0.0
+    for s in 0..2u64 {
+        let d = q.sub(k.hip[s])
+        let t = d.dot(k.up[s])
+        let off = d.sub(k.up[s].scale(t)).length()
+        if off < near { near = off; best = s; along = (k.hip[s].y - q.y) / std.f32.max(k.drop[s], 0.05) }
+    }
+    let hold = be.core.smoothstep(0.20, 0.55, along)
+    if hold <= 0.0 || near > 0.2 { return .None }
+    .Some(Ride { side: best, hold, lift: be.core.smoothstep(0.4, 0.9, along) })
+}
+
+/// Each leg vertex of the garments of shorts in `at` (the cloth as sewn at rest) that rides.
+pub fn Knees.rides(k: Knees, p: Pattern, at: [be.core.Vec3], c: Cutting) -> Vec<(u32, Ride)> {
+    let out: Vec<(u32, Ride)> = []
+    if !(c.bottom == .Short || c.bottom == .Knee) { return out }
+    for g in [TROUSERS, UNDER] {
+        let (all, _) = p.leg_vertices(g)
+        for v in all { if k.ride_of(at[v.to_u64()]) is .Some(r) { out.push((v, r)) } }
+    }
+    out
+}
+
+/// Gives vertex `v`, whose joints and weights are `INFLUENCES` entries from `v * INFLUENCES`, its ride: `bones` skin joints come first, then
+/// others that only add (flesh's); the slide joint of a side is `slide + side`. The weights that are not adding still sum to one: `1 - hold` of
+/// what there was, `hold - lift` on the thigh alone, `lift` on the thigh as slid.
+pub fn Ride.apply(r: Ride, k: Knees, v: u64, bones: u64, slide: u64, mut joints: Vec<u32>, mut weights: Vec<f32>) {
+    let n = be.render.INFLUENCES
+    let js: Vec<u32> = []
+    let ws: Vec<f32> = []
+    let extra_j: Vec<u32> = []
+    let extra_w: Vec<f32> = []
+    let thigh = k.thigh[r.side].to_u32()
+    let found = false
+    for i in 0..n {
+        let w = weights[v * n + i]
+        if w <= 0.0 { continue }
+        let j = joints[v * n + i]
+        if j.to_u64() >= bones { extra_j.push(j); extra_w.push(w); continue }
+        if j == thigh { found = true; w = w * (1.0 - r.hold) + r.hold - r.lift } else { w = w * (1.0 - r.hold) }
+        js.push(j); ws.push(w)
+    }
+    if !found { js.push(thigh); ws.push(r.hold - r.lift) }
+    if r.lift > 0.0 { js.push((slide + r.side).to_u32()); ws.push(r.lift) }
+    // The weakest go, to make room, and the rest are made to add up to one again.
+    let room = n - extra_j.len()
+    while js.len() > room {
+        let low: u64 = 0
+        for i in 0..js.len() { if ws[i] < ws[low] { low = i } }
+        let nj: Vec<u32> = []
+        let nw: Vec<f32> = []
+        for i in 0..js.len() { if i != low { nj.push(js[i]); nw.push(ws[i]) } }
+        js = nj; ws = nw
+    }
+    let sum: f32 = 0.0
+    for w in ws { sum += w }
+    for i in 0..n { joints[v * n + i] = 0; weights[v * n + i] = 0.0 }
+    let at: u64 = 0
+    for i in 0..js.len() { joints[v * n + at] = js[i]; weights[v * n + at] = ws[i] / sum; at += 1 }
+    for i in 0..extra_j.len() { joints[v * n + at] = extra_j[i]; weights[v * n + at] = extra_w[i]; at += 1 }
+}
+
+/// The slide joints' places for someone who has no shorts on: nothing used, 24 zeros.
+pub fn Knees.unused(mut out: Vec<f32>) { for _ in 0..24u64 { out.push(0.0) } }

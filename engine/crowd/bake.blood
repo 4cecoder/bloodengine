@@ -152,6 +152,7 @@ priv fn Baker.dress(mut b: Baker, level: u64, shape: be.human.Shape, look: Stree
     pattern.hang(mut sewn, look.seed)
     let cloth_normals = vertex_normals(sewn, pattern.indices)
     let swim = look.cutting.top == .Bare || look.cutting.bottom == .Brief
+    let knees = Knees.of(b.m, b.sk, shape)
     for (g, part) in [(UNDER, be.render.PART_UNDER), (TROUSERS, be.render.PART_BOTTOM), (SHIRT, be.render.PART_TOP), (OUTER, be.render.PART_COAT)] {
         if g == OUTER && !look.cutting.coat { continue }
         if g == UNDER && !swim { continue }
@@ -161,8 +162,17 @@ priv fn Baker.dress(mut b: Baker, level: u64, shape: be.human.Shape, look: Stree
         let inside = pattern.insides(b.m, b.sk, shape, l.keep, look.cutting, g, sewn)
         let t = pattern.trim(g, inside, sewn, cloth_normals, if g == UNDER { 0.0005 } else { 0.0025 }, pattern.line(b.m, b.sk, shape, l.keep, look.cutting))
         let base = out.bits.len().to_u32()
+        let rides = (g == TROUSERS || g == UNDER) && (look.cutting.bottom == .Short || look.cutting.bottom == .Knee)
         for i in 0..t.at.len() {
-            let (j, w) = strongest(inf.0, inf.1, t.from[i].to_u64())
+            let (j, w) = if rides && knees is .Some(kn) && kn.ride_of(t.at[i]) is .Some(r) {
+                // Shorts on a thigh follow it alone and ride up it as the knee bends.
+                let ji: Vec<u32> = []
+                let wi: Vec<f32> = []
+                let from = t.from[i].to_u64()
+                for x in 0..be.render.INFLUENCES { ji.push(inf.0[from * be.render.INFLUENCES + x]); wi.push(inf.1[from * be.render.INFLUENCES + x]) }
+                r.apply(kn, 0, b.sk.skins, b.sk.skins, mut ji, mut wi)
+                strongest(ji, wi, 0)
+            } else { strongest(inf.0, inf.1, t.from[i].to_u64()) }
             out.bits.push(Bit { at: t.at[i], part, normal: t.normals[i], joints: j, weights: w })
         }
         for i in t.indices { out.indices.push(base + i) }
@@ -420,7 +430,7 @@ pub fn Baker.bodies(mut b: Baker, w: Wearer) -> Bodies {
     let near = b.dress(NEAR_LEVEL, w.shape, w.look)
     let far = b.dress(FAR_LEVEL, w.shape, w.look)
     // The joints in use, in the order they are first met, so that the mesh and the matrices agree.
-    let remap: Vec<u64> = Vec.filled(b.sk.skins, 0xffffffff)
+    let remap: Vec<u64> = Vec.filled(b.sk.skins + 2, 0xffffffff)
     let used: Vec<u64> = []
     for made in [near.clone(), far.clone()] {
         for bit in made.bits {
@@ -437,6 +447,19 @@ pub fn Baker.bodies(mut b: Baker, w: Wearer) -> Bodies {
     Bodies { near: n_near, far: n_far, joints: used }
 }
 
+/// The matrices of the joints `used` for one frame of skin joints' `f`: the skin joints as they are, and past them the thighs as the hems ride on them.
+priv fn frame_of(f: [f32], used: [u64], skins: u64, knees: Option<Knees>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(used.len() * 12)
+    let slid: Vec<f32> = []
+    if knees is .Some(k) { k.slides(f, mut slid) }
+    for k in used {
+        if k < skins { for x in 0..12u64 { out.push(f[k * 12 + x]) } }
+        else if slid.len() == 24 { for x in 0..12u64 { out.push(slid[(k - skins) * 12 + x]) } }
+        else { for _ in 0..12u64 { out.push(0.0) } }
+    }
+    out
+}
+
 /// The matrices of every frame of every cycle of `sources`, for the joints `made` uses: cycle after cycle, frame after frame, joint after joint.
 /// A person in a low chair is set down on the seat, and one lying on the cloth on its top, as the meshes come out.
 pub fn Baker.cycles(b: Baker, mut w: Wearer, made: Bodies, sources: [CycleSource], mut lifts: Vec<f32>) -> Vec<f32> {
@@ -445,6 +468,7 @@ pub fn Baker.cycles(b: Baker, mut w: Wearer, made: Bodies, sources: [CycleSource
     let all: Vec<f32> = Vec.with_capacity(sources.len() * frames * used.len() * 12)
     let j = used.len()
     let rest = w.body.forward(be.anim.Pose.rest(w.body.joint_count()))
+    let knees = Knees.of(b.m, b.sk, w.shape)
         for c in 0..sources.len() {
         let s = sources[c]
         let from = all.len()
@@ -455,17 +479,17 @@ pub fn Baker.cycles(b: Baker, mut w: Wearer, made: Bodies, sources: [CycleSource
             for _ in 0..3 {
                 let one = b.cycle(mut w, CycleSource { speed: 0.0, clip: NO_CLIP, special: SPECIAL_CHAIR, hip })[0]
                 let m: Vec<f32> = []
-                for k in used { for x in 0..12u64 { m.push(one[k * 12 + x]) } }
+                for x in frame_of(one, used, b.sk.skins, knees) { m.push(x) }
                 hip += LOW_SEAT + 0.004 - made.lowest(m, true, hip_rest(rest, w.body))
             }
             let cycle = b.cycle(mut w, CycleSource { speed: 0.0, clip: NO_CLIP, special: SPECIAL_CHAIR, hip })
-            for f in cycle { for k in used { for x in 0..12u64 { all.push(f[k * 12 + x]) } } }
+            for f in cycle { for x in frame_of(f, used, b.sk.skins, knees) { all.push(x) } }
             lifts.push(hip)
             continue
         }
         let cycle = b.cycle(mut w, s)
         for f in cycle {
-            for k in used { for x in 0..12u64 { all.push(f[k * 12 + x]) } }
+            for x in frame_of(f, used, b.sk.skins, knees) { all.push(x) }
         }
         if s.special == 0 { lifts.push(0.0); continue }
         if s.special == SPECIAL_GROUND {
