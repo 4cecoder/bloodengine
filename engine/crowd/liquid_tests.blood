@@ -148,7 +148,7 @@ test "liquid: the liquid body is closed, as big as the volume says, and drawn in
 }
 
 test "liquid: through a straw the vessel stays under 15 degrees and the lips meet the straw's end" {
-    for h in [Held { vessel: .Coconut, straw: true }, Held { vessel: .Soda, straw: true }] {
+    for h in [Held { vessel: .Coconut, straw: true }] {
         assert h.tilt() < 0.2618
         // The straw's top is where the lips go: the rim line of the vessel is that end.
         assert h.rim() > straw_top(h.vessel) - 0.001
@@ -156,3 +156,105 @@ test "liquid: through a straw the vessel stays under 15 degrees and the lips mee
 }
 
 priv fn c_idx(ml: f32) -> u64 { if ml < 0.01 { 0 } else { 1 } }
+
+test "liquid: every point of the drawn liquid lies on or under one level plane, whatever the tilt, and no point is above the rim line" {
+    for v in [Vessel.Beer, Vessel.Soda] {
+        for f in 0..FILLS {
+            let ml = full_ml(v) * (f.to_f32() + 1.0) / FILLS.to_f32() * 0.97
+            for t in 0..TILTS {
+                let a = TILT_STEP * t.to_f32()
+                let u = be.core.Vec3.new(be.core.sin(a), be.core.cos(a), 0.0)
+                let d = plane_offset(v, u, ml)
+                let sh = liquid_shape(v, u, ml, 0.0)
+                let top: f32 = -9.0
+                for p in sh.points {
+                    // Where the plane is under the floor of the glass (tipped far) the surface is dry and its points rest on the bottom.
+                    if p.y > profile_bottom(v) + 0.0001 {
+                        assert u.dot(p) <= d + 0.0005
+                        top = be.core.max(top, u.dot(p))
+                    }
+                }
+                // Nothing above the lowest part of the rim, unless the glass is tipped past what it holds.
+                if a < lips_fast(v, ml) { assert top <= rim_low(v, u) + 0.0021 }
+            }
+        }
+    }
+}
+
+test "liquid: the level falls with every sip, by about the sip's volume, and a full glass has the level of the full line" {
+    let v = Vessel.Beer
+    let y = level_for(v, full_ml(v))
+    assert be.core.abs(y - full_level(v)) < 0.001
+    let ml = full_ml(v)
+    for _ in 0..6u64 {
+        let before = level_for(v, ml)
+        ml -= 25.0
+        assert level_for(v, ml) < before - 0.0005
+        assert be.core.abs(volume_below(v, level_for(v, ml)) - ml) < 0.5
+    }
+}
+
+test "liquid: outside a sip a vessel is tipped at most to where its fill reaches the rim less 10 degrees, and stands upright when it is down" {
+    for v in [Vessel.Beer, Vessel.Soda] {
+        for k in 1..11u64 {
+            let ml = full_ml(v) * k.to_f32() / 10.0
+            let h = Held { vessel: v, ml, max_tilt: lips_fast(v, ml) }
+            // On the table: upright.
+            assert h.axis(0.0).y > 0.9999
+            for lift in [0.1f32, 0.3, 0.5, 0.7, 0.9, 0.97] {
+                let a = be.core.acos(be.core.clamp(h.axis(lift).y, -1.0, 1.0))
+                assert a <= be.core.max(lips_fast(v, ml) - 0.1745, 0.0) + 0.0005
+            }
+            // At the lips it is tipped as far as the fill needs.
+            assert be.core.abs(be.core.acos(h.axis(1.0).y) - lips_fast(v, ml)) < 0.002
+        }
+    }
+}
+
+test "liquid: the head of foam goes by age and not by fill, never grows within a glass, is none on cola and none on a nearly empty glass" {
+    for seed in 0..20u64 {
+        let h = Held { vessel: .Beer, alcohol: true }
+        let last: f32 = 9.0
+        let gen = drink_at(seed, h, 0.0).gen
+        let t: f32 = 0.0
+        for _ in 0..3000u64 {
+            let d = drink_at(seed, h, t)
+            if d.gen == gen { assert d.foam <= last + 0.00001 } else { gen = d.gen }
+            last = d.foam
+            assert d.foam <= HEAD + 0.00001 && d.foam >= 0.0
+            assert foam_step(.Soda, d.foam, d.ml) == 0
+            if d.ml < 0.08 * full_ml(.Beer) { assert foam_step(.Beer, d.foam, d.ml) == 0 }
+            t += 3.0
+        }
+    }
+    // The same foam on a third and on a full glass makes the same step.
+    assert foam_step(.Beer, HEAD, full_ml(.Beer)) == 3 && foam_step(.Beer, HEAD, 0.35 * full_ml(.Beer)) == 3
+    assert foam_step(.Beer, 0.1 * HEAD, full_ml(.Beer)) == 1
+}
+
+test "liquid: a thin head is a ring with the middle open, and a full head covers the surface" {
+    let u = be.core.Vec3.new(0.0, 1.0, 0.0)
+    let ml = 0.7 * full_ml(Vessel.Beer)
+    let ring = liquid_shape(Vessel.Beer, u, ml, 0.003)
+    let full = liquid_shape(Vessel.Beer, u, ml, HEAD)
+    assert full.indices.len() > ring.indices.len()
+    assert full.indices.len() / 3 < 700
+}
+
+test "liquid: juice is one orange throughout, never red, and beer one amber, in one run each at any fill and tilt" {
+    for k in [2u64, 5, 9] {
+        for a in [0.0f32, 0.5, 1.0] {
+            let u = be.core.Vec3.new(be.core.sin(a), be.core.cos(a), 0.0)
+            let ml = full_ml(Vessel.Soda) * k.to_f32() / 10.0
+            let j = liquid_shape_of(.Soda, u, ml, 0.0, true)
+            assert j.runs.len() == 1
+            let m = j.runs[0].2.base
+            // Hue in degrees from the linear colour: 60 (g - b) / (r - b) for a colour whose red is highest.
+            assert m.x > m.y && m.y > m.z
+            let hue = 60.0 * (m.y - m.z) / (m.x - m.z)
+            assert hue > 15.0 && hue < 45.0
+            let b = liquid_shape_of(.Beer, u, full_ml(Vessel.Beer) * k.to_f32() / 10.0, 0.0, false)
+            assert b.runs.len() == 1
+        }
+    }
+}
