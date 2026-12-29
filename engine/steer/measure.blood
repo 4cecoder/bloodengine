@@ -1,0 +1,155 @@
+/// What a run of steering did, counted step by step: the numbers the guardrails in docs/LIVES.md are made of.
+namespace be.steer
+
+pub struct Measure {
+    pub steps: u64 = 0
+    /// Pair-steps with the bodies touching (friends are not counted), and the deepest.
+    pub overlaps: u64 = 0
+    pub deepest: f32 = 0.0
+    /// Times to collision of the walkers in each 0.1 s up to 5 s, one count a person a step; the last is 5 s and over.
+    pub tau: Vec<u64> = Vec.filled(51, 0)
+    pub max_turn: f32 = 0.0
+    pub turn_over: u64 = 0
+    pub max_acc: f32 = 0.0
+    pub max_brake: f32 = 0.0
+    pub max_jerk: f32 = 0.0
+    pub jerks: u64 = 0
+    pub samples: u64 = 0
+    /// The closest two came to each other, shoulder to shoulder, while passing.
+    pub closest: f32 = 1000.0
+    /// For each person: path walked, where they began, when they got within 0.7 m of the goal, stops and starts.
+    pub path: Vec<f32> = []
+    pub from_x: Vec<f32> = []
+    pub from_z: Vec<f32> = []
+    pub end_x: Vec<f32> = []
+    pub end_z: Vec<f32> = []
+    pub came: Vec<f32> = []
+    pub stops: Vec<u64> = []
+    pub still: Vec<bool> = []
+    pub before: Vec<Agent> = []
+    pub mates_apart: u64 = 0
+    pub mate_steps: u64 = 0
+}
+
+pub fn Measure.new(w: World) -> Measure {
+    let m = Measure {}
+    for a in w.agents {
+        m.path.push(0.0)
+        m.from_x.push(a.x)
+        m.from_z.push(a.z)
+        m.end_x.push(if a.then { a.then_x } else { a.goal_x })
+        m.end_z.push(if a.then { a.then_z } else { a.goal_z })
+        m.came.push(-1.0)
+        m.stops.push(0)
+        m.still.push(false)
+        m.before.push(a)
+    }
+    m
+}
+
+priv fn friends(a: Agent, i: u64, o: Agent, j: u64) -> bool {
+    a.follow == j || o.follow == i || (a.follow != NONE && a.follow == o.follow)
+}
+
+/// The time at which two walkers on their present headings and speeds would touch, `FAR` if never.
+pub fn hit_pair(a: Agent, o: Agent) -> f32 {
+    hit_disc(o.x - a.x, o.z - a.z, dir_x(a.heading) * a.speed - dir_x(o.heading) * o.speed, dir_z(a.heading) * a.speed - dir_z(o.heading) * o.speed, a.radius + o.radius)
+}
+
+/// Looks at the world after a step of `dt`.
+pub fn Measure.record(mut m: Measure, w: World, dt: f32) {
+    m.steps += 1
+    let n = w.agents.len()
+    for i in 0..n {
+        let a = w.agents[i]
+        let b = m.before[i]
+        if a.kind == .Walker && m.steps > 1 {
+            let dh = be.core.abs(be.core.deltaangle(b.heading, a.heading)) / dt
+            m.max_turn = be.core.max(m.max_turn, dh)
+            if dh > 2.0944 * 1.01 { m.turn_over += 1 }
+            let acc = (a.speed - b.speed) / dt
+            m.max_acc = be.core.max(m.max_acc, acc)
+            m.max_brake = be.core.max(m.max_brake, -acc)
+            let jerk = be.core.abs(a.acc - b.acc) / dt
+            m.max_jerk = be.core.max(m.max_jerk, jerk)
+            if jerk > JERK * 1.05 { m.jerks += 1 }
+            m.samples += 1
+            let dx = a.x - b.x
+            let dz = a.z - b.z
+            if !a.done { m.path[i] += std.f32.sqrt(dx * dx + dz * dz) }
+            let gx = m.end_x[i] - a.x
+            let gz = m.end_z[i] - a.z
+            let far = gx * gx + gz * gz > 9.0
+            if m.came[i] < 0.0 && gx * gx + gz * gz < 0.49 { m.came[i] = w.time }
+            // A stop and start on the way, not at the ends.
+            if far && a.speed < 0.2 && !m.still[i] { m.still[i] = true } else if m.still[i] && a.speed > 0.5 { m.still[i] = false; m.stops[i] += 1 }
+        }
+        m.before[i] = a
+        let soon: f32 = 5.0
+        for j in 0..n {
+            if j == i { continue }
+            let o = w.agents[j]
+            let fr = friends(a, i, o, j)
+            let dx = o.x - a.x
+            let dz = o.z - a.z
+            let d = std.f32.sqrt(dx * dx + dz * dz)
+            if j > i && !fr {
+                if d < a.radius + o.radius - 0.002 { m.overlaps += 1; m.deepest = be.core.max(m.deepest, a.radius + o.radius - d) }
+            }
+            if fr && j > i && a.kind == .Walker && o.kind == .Walker { m.mate_steps += 1; if d > 2.0 { m.mates_apart += 1 } }
+            if !fr && a.kind == .Walker && d >= a.radius + o.radius {
+                soon = be.core.min(soon, hit_pair(a, o))
+            }
+        }
+        if a.kind == .Walker && !a.done && soon < 5.0 { m.tau[be.core.floor(soon * 10.0).to_u64()] += 1 }
+    }
+    // Closest passing: shoulders apart, once they are going away from each other.
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let a = w.agents[i]
+            let o = w.agents[j]
+            if friends(a, i, o, j) { continue }
+            let d = std.f32.sqrt((o.x - a.x) * (o.x - a.x) + (o.z - a.z) * (o.z - a.z)) - a.radius - o.radius
+            if d < m.closest && (a.speed > 0.3 || o.speed > 0.3) { m.closest = d }
+        }
+    }
+}
+
+/// The time to collision under which this share (0 to 1) of the person-steps with someone to meet fall.
+pub fn Measure.tau_at(m: Measure, share: f32) -> f32 {
+    let total: u64 = 0
+    for c in m.tau { total += c }
+    if total == 0 { return 5.0 }
+    let want = (total.to_f32() * share).to_u64()
+    let run: u64 = 0
+    for k in 0..m.tau.len() {
+        run += m.tau[k]
+        if run > want { return k.to_f32() * 0.1 }
+    }
+    5.0
+}
+
+/// How many people got to their goal, of those who walk.
+pub fn Measure.arrived(m: Measure, w: World) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.agents.len() { if w.agents[i].kind == .Walker && m.came[i] >= 0.0 { n += 1 } }
+    n
+}
+
+/// Path walked over straight distance, for person `i`, 0 if they did not get there.
+pub fn Measure.detour(m: Measure, w: World, i: u64) -> f32 {
+    let a = w.agents[i]
+    let dx = m.end_x[i] - m.from_x[i]
+    let dz = m.end_z[i] - m.from_z[i]
+    let d = std.f32.sqrt(dx * dx + dz * dz)
+    if m.came[i] < 0.0 || d < 1.0 { 0.0 } else { m.path[i] / d }
+}
+
+/// Runs `seconds` of steps, and measures them.
+pub fn World.run(mut w: World, mut m: Measure, seconds: f32, dt: f32) {
+    let steps = (seconds / dt).to_u64()
+    for _ in 0..steps {
+        w.step(dt)
+        m.record(w, dt)
+    }
+}
