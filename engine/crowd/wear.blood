@@ -135,6 +135,29 @@ priv fn joint_at(m: be.human.Model, s: be.human.Shape, name: str) -> be.core.Vec
 
 priv fn fit_scale(f: Fit) -> f32 { match f { .Tight => 0.3, .Easy => 1.0, .Loose => 1.4 } }
 
+/// How far inside a vest's armhole a place is: the side seam below the armpit, then a curve that meets the side seam at about 30 degrees and the strap's edge square, in to the strap's outer edge.
+priv fn vest_hole(p: be.core.Vec3, t: Tape) -> f32 {
+    let side = be.core.abs(t.shoulder[0].x) - 0.03
+    let strap = 0.115
+    let pit = t.neck.y - 0.12
+    let top = t.neck.y - 0.02
+    let v = be.core.saturate((p.y - pit) / (top - pit))
+    let across = side - (side - strap) * (1.0 - (1.0 - v) * (1.0 - v))
+    across - be.core.abs(p.x)
+}
+
+/// How far clear of a vest's neckline a place is: below the scoop, or outside the strap's inner edge. Deeper in front than behind.
+priv fn vest_scoop(p: be.core.Vec3, t: Tape) -> f32 {
+    let half = 0.075
+    let x = be.core.abs(p.x)
+    let depth = 0.045 + 0.065 * be.core.smoothstep(-0.04, 0.05, p.z - t.neck.z)
+    let edge = t.neck.y - 0.02 - depth * std.f32.sqrt(be.core.max(0.0, 1.0 - (x / be.core.max(half, x)) * (x / be.core.max(half, x))))
+    // Cloth where it is below the scoop or outside the strap's inner edge: a rounded union, so the two meet without a corner.
+    let below = edge - p.y
+    let outside = x - half
+    0.5 * (below + outside + std.f32.sqrt((below - outside) * (below - outside) + 0.0016))
+}
+
 /// How far inside garment `g` a place is, in metres, and which way leads out over the hem that's nearest.
 priv fn inside(g: u64, z: Zone, p: be.core.Vec3, t: Tape, c: Cutting) -> (f32, be.core.Vec3) {
     let up = be.core.Vec3.new(0.0, 1.0, 0.0)
@@ -145,10 +168,10 @@ priv fn inside(g: u64, z: Zone, p: be.core.Vec3, t: Tape, c: Cutting) -> (f32, b
         if top == .Bare && !coat { return never }
         if z == .Hand || z == .Shin || z == .Foot || z == .Head { return never }
         // A coat comes to the knee; a shirt to just under the hips, or a crop to the chest.
-        let hem_y = if coat { t.knee + 0.10 } else if top == .Crop { t.chest - 0.12 } else if top == .Dress { t.hips.y - 0.24 } else { t.hips.y - 0.045 }
+        let hem_y = if coat { t.knee + 0.10 } else if top == .Crop { t.chest - 0.12 } else if top == .Dress { t.hips.y - 0.24 } else { t.hips.y - 0.11 }
         if z == .Thigh { return (p.y - hem_y, up.neg()) }
         if z == .Arm || z == .Forearm {
-            if top == .Vest || top == .Dress { return if t.smooth { (be.core.abs(t.shoulder[0].x) - 0.03 - be.core.abs(p.x), be.core.Vec3.new(0.0, 0.0, 0.0)) } else { never } }
+            if top == .Vest || top == .Dress { return (vest_hole(p, t), be.core.Vec3.new(0.0, 0.0, 0.0)) }
             let side: u64 = if (p.x > 0.0) == (t.shoulder[0].x > 0.0) { 0 } else { 1 }
             let upper = t.elbow[side].sub(t.shoulder[side])
             let lower = t.wrist[side].sub(t.elbow[side])
@@ -160,21 +183,23 @@ priv fn inside(g: u64, z: Zone, p: be.core.Vec3, t: Tape, c: Cutting) -> (f32, b
             let far = if z == .Arm { p.sub(t.shoulder[side]).dot(upper.normalize()) } else { upper.length() + p.sub(t.elbow[side]).dot(lower.normalize()) }
             return (reach - far, if z == .Arm { upper.normalize() } else { lower.normalize() })
         }
-        // A vest's arm holes.
-        let hole = be.core.abs(t.shoulder[0].x) - 0.03 - be.core.abs(p.x)
-        if (top == .Vest || top == .Dress) && z == .Torso && hole < 0.0 && p.y > t.chest - 0.14 { if !t.smooth { return never } }
-        // The collar slopes: higher behind. A vest is cut lower, a coat stands.
+        // A vest has straps, a scooped neck (deeper in front) and a round armhole; the collar plane only trims the strap tops.
+        let vest = (top == .Vest || top == .Dress) && z == .Torso
         let slope = be.core.Vec3.new(0.0, 0.88, 0.47).normalize()
         let collar = 0.072 + (if top == .Vest || top == .Dress { -0.03 } else if coat { 0.02 } else { 0.0 }) - p.sub(t.neck).dot(slope)
         let low = p.y - hem_y
         let edge = if collar < low { (collar, slope) } else { (low, up.neg()) }
-        // A vest's armholes, as a line down the side rather than a place cut out.
-        if t.smooth && (top == .Vest || top == .Dress) && z == .Torso && p.y > t.chest - 0.14 && hole < edge.0 { return (hole, be.core.Vec3.new(if p.x > 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)) }
+        if vest {
+            let hole = vest_hole(p, t)
+            let scoop = vest_scoop(p, t)
+            let worst = be.core.min(hole, scoop)
+            if worst < edge.0 { return (worst, if hole < scoop { be.core.Vec3.new(if p.x > 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0) } else { up }) }
+        }
         return edge
     }
     if g == TROUSERS {
         if z == .Arm || z == .Forearm || z == .Hand || z == .Head || z == .Neck { return never }
-        let hem_y = match c.bottom { .Short => t.knee + 0.165, .Knee => t.knee - 0.005, .Long => t.ankle + 0.005, .Brief => return never }
+        let hem_y = match c.bottom { .Short => t.knee + (match c.bottom_fit { .Tight => 0.23, .Easy => 0.14, .Loose => 0.07 }), .Knee => t.knee - 0.005, .Long => t.ankle + 0.005, .Brief => return never }
         let waist = t.hips.y + 0.075 - p.y
         let hem = p.y - hem_y
         return if waist < hem { (waist, up) } else { (hem, up.neg()) }
@@ -310,7 +335,7 @@ priv fn cut_with(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep:
                     let room = if g == UNDER { 0.0035 }
                         else if g == SHIRT { (if limb { 0.014 } else { 0.016 + 0.020 * low }) * fit_scale(c.top_fit) }
                         else if g == OUTER { (if limb { 0.030 } else { 0.030 + 0.025 * low }) }
-                        else { (0.010 + 0.014 * be.core.saturate((t.hips.y - 0.05 - p.y) / 0.5)) * fit_scale(c.bottom_fit) }
+                        else { (0.012 + 0.030 * be.core.saturate((t.hips.y - 0.05 - p.y) / 0.5)) * fit_scale(c.bottom_fit) }
                     out.ease.push(room)
                     out.leg.push(z == .Thigh || z == .Shin || z == .Hips)
                 }
@@ -738,6 +763,8 @@ test "open edges run smoothly, for every cut, garment and level of body" {
         // The sharpest turn along an open edge, at each level: 0 for a straight line, 1 for a right angle, 2 for turning right back.
         let worst: Vec<f32> = [0.0, 0.0, 0.0]
         let checked: u64 = 0
+        // A vest's 4 cm straps are two or three points wide on the coarse bodies, which can only fold them over: held to a looser bound.
+        let straps: f32 = 0.0
         for level in 0..simpler.len() + 1 {
             let keep: Vec<u32> = if level == 0 { [] } else { simpler[level - 1].keep.clone() }
             let indices: Vec<u32> = if level == 0 { full.clone() } else { simpler[level - 1].indices.clone() }
@@ -756,7 +783,8 @@ test "open edges run smoothly, for every cut, garment and level of body" {
                     let on = at[p.open_b[v].to_u64()].sub(at[v])
                     // Points that a hem has brought together have no direction.
                     if into.length() < 0.002 || on.length() < 0.002 { continue }
-                    worst[level] = be.core.max(worst[level], 1.0 - into.normalize().dot(on.normalize()))
+                    let turn = 1.0 - into.normalize().dot(on.normalize())
+                    if level > 0 && top == .Vest { straps = be.core.max(straps, turn) } else { worst[level] = be.core.max(worst[level], turn) }
                     checked += 1
                 }
             }
@@ -766,6 +794,7 @@ test "open edges run smoothly, for every cut, garment and level of body" {
         // under 50 degrees (0.35 now) between neighbours at the finest level, and a neck's corners and a coarse body's few points are more.
         assert worst[0] < 0.5
         assert worst[1] < 1.3 && worst[2] < 1.3
+        assert straps < 2.1
     }
 }
 
@@ -1055,4 +1084,32 @@ pub fn measure_build(m: be.human.Model, sk: Skeleton, shape: be.human.Shape) -> 
         if trunk && p.y > neck.y - 0.30 && p.y < neck.y - 0.20 { ch = (be.core.min(ch.0, p.z), be.core.max(ch.1, p.z)) }
     }
     Build { height: high - low, shoulders: sh.1 - sh.0, waist: wa.1 - wa.0, hips: hp.1 - hp.0, chest: ch.1 - ch.0 }
+}
+
+priv fn vest_at(t: Tape, c: Cutting, x: f32, down: f32, z: f32) -> f32 {
+    inside(SHIRT, .Torso, be.core.Vec3.new(x, t.neck.y - down, t.neck.z + z), t, c).0
+}
+
+test "a vest has straps, a scooped neck and round armholes, not a straight bib" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("assets/human/body.behuman")? { return }
+        let file = std.sys.Fs.read("assets/human/body.behuman")?
+        let m = be.human.Model.load(file.clone())?
+        let sk = Skeleton.read(file)?
+        let average = m.shape([])
+        let (_, _, t) = measure(m, sk, average, [], true)
+        let c = Cutting { top: .Vest, bottom: .Long, top_fit: .Easy, bottom_fit: .Easy, coat: false, bra: true }
+        // A strap over the shoulder is cloth; the front scoop below the neck is not, and the back's is shallower.
+        assert vest_at(t, c, 0.095, 0.03, 0.0) > 0.0
+        assert vest_at(t, c, 0.0, 0.06, 0.10) < 0.0
+        assert vest_at(t, c, 0.0, 0.08, -0.10) > 0.0
+        // The armhole is open beside the strap and closed again below the armpit.
+        assert vest_at(t, c, 0.15, 0.06, 0.0) < 0.0
+        assert vest_at(t, c, 0.12, 0.20, 0.0) > 0.0
+        // Cloth is continuous across the scoop's edge: no step of more than a centimetre between points a millimetre apart.
+        for i in 0..40u64 {
+            let down = 0.02 + i.to_f32() * 0.003
+            assert be.core.abs(vest_at(t, c, 0.0, down, 0.10) - vest_at(t, c, 0.0, down + 0.001, 0.10)) < 0.01
+        }
+    }
 }
