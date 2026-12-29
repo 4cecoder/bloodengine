@@ -1,0 +1,105 @@
+/// People keep out of each other. Steering (`Mob.decide`) makes them give way like people do; this is what holds when that fails: the room each
+/// body takes on the ground, and a push that takes two bodies apart in the same frame they would touch.
+namespace be.crowd
+
+/// The room a body takes on the ground: a line with a radius round it. Standing, the line runs from shoulder to shoulder; sitting on a chair, from the
+/// hips to the knees; on the ground, from the hips to the feet, or the length of who lies.
+@derive(Copy)
+pub struct Footprint { pub a: be.core.Vec3, pub b: be.core.Vec3, pub r: f32 }
+
+/// How near a person is looked at for whom they might touch: more than two footprints reach.
+priv const KEEP_REACH: f32 = 2.2
+/// Within this of the viewer everybody is kept apart each frame, further off every eighth frame.
+priv const KEEP_NEAR: f32 = 50.0
+
+pub fn Agent.footprint(a: Agent) -> Footprint {
+    let way = be.core.Vec3.new(be.core.sin(a.heading), 0.0, be.core.cos(a.heading))
+    let side = be.core.Vec3.new(way.z, 0.0, -way.x)
+    let s = a.scale
+    if a.seat == 3 { return Footprint { a: a.at, b: a.at.add(way.scale(0.40 * s)), r: 0.20 * s * a.hip } }
+    if a.seat == 1 || a.seat == 0 && a.doing == .Sit { return Footprint { a: a.at.sub(way.scale(0.15 * s)), b: a.at.add(way.scale(0.60 * s)), r: 0.28 * s } }
+    if a.seat == 2 || a.doing == .Lie { return Footprint { a: a.at.sub(way.scale(0.75 * s)), b: a.at.add(way.scale(0.75 * s)), r: 0.32 * s } }
+    // The arms hang and swing beside the trunk; the depth of the chest and a foot put forward fit in the same radius.
+    let half = 0.08 * s * a.shoulder
+    Footprint { a: a.at.sub(side.scale(half)), b: a.at.add(side.scale(half)), r: 0.20 * s * be.core.max(a.depth, a.waist) }
+}
+
+priv fn on_floor(v: be.core.Vec3) -> be.core.Vec3 { be.core.Vec3.new(v.x, 0.0, v.z) }
+
+/// The nearest points of two lines on the ground.
+priv fn nearest_on(p: Footprint, q: Footprint) -> (be.core.Vec3, be.core.Vec3) {
+    let pa = on_floor(p.a)
+    let qa = on_floor(q.a)
+    let u = on_floor(p.b).sub(pa)
+    let v = on_floor(q.b).sub(qa)
+    let w = pa.sub(qa)
+    let uu = be.core.max(u.dot(u), 1.0e-6)
+    let vv = be.core.max(v.dot(v), 1.0e-6)
+    let uv = u.dot(v)
+    let det = uu * vv - uv * uv
+    let s: f32 = if det > 1.0e-6 { be.core.clamp((uv * v.dot(w) - vv * u.dot(w)) / det, 0.0, 1.0) } else { 0.5 }
+    let t = be.core.clamp((uv * s + v.dot(w)) / vv, 0.0, 1.0)
+    s = be.core.clamp((uv * t - u.dot(w)) / uu, 0.0, 1.0)
+    (pa.add(u.scale(s)), qa.add(v.scale(t)))
+}
+
+/// How far two bodies are in each other, in metres (below nought: how much is free between them), and the way the first has to go to be clear.
+pub fn overlap(p: Footprint, q: Footprint) -> (f32, be.core.Vec3) {
+    let (x, y) = nearest_on(p, q)
+    let off = x.sub(y)
+    let d = off.length()
+    let way = if d > 0.001 { off.scale(1.0 / d) } else { be.core.Vec3.new(1.0, 0.0, 0.0) }
+    (p.r + q.r - d, way)
+}
+
+/// Whether somebody can move aside: not those at a seat, on the ground, on a ladder or against a wall.
+fn Agent.gives_way(a: Agent) -> bool { !a.fixed && a.seat == 0 && a.lean == 0.0 && a.doing != .Sit && a.doing != .Lie }
+
+/// Whether a body with this footprint would be in somebody else's.
+fn Mob.taken(m: Mob, f: Footprint) -> bool {
+    for o in m.agents {
+        if !o.on { continue }
+        let dx = o.at.x - f.a.x
+        let dz = o.at.z - f.a.z
+        if dx * dx + dz * dz > 9.0 { continue }
+        if overlap(f, o.footprint()).0 > 0.0 { return true }
+    }
+    false
+}
+
+/// Takes everybody who is in somebody else out again, each by half, or all of it by the one who can move. Who meets somebody head on goes a
+/// little to their right as well, so that two do not stand and push. `m.grid` is this frame's.
+fn Mob.keep_apart(mut m: Mob, eye: be.core.Vec3, ground: (f32, f32) -> u32) {
+    for round in 0..3u64 {
+        let moved = false
+        for i in 0..m.agents.len() {
+            let a = m.agents[i]
+            if !a.on || !a.gives_way() { continue }
+            let ex = a.at.x - eye.x
+            let ez = a.at.z - eye.z
+            if ex * ex + ez * ez > KEEP_NEAR * KEEP_NEAR && (m.tick + i) % 8 != 0 { continue }
+            for j in m.grid.near(a.at, KEEP_REACH) {
+                let k = m.ids[j]
+                if k == i || !m.agents[k].on { continue }
+                let o = m.agents[k]
+                let both = o.gives_way()
+                // Each pair once, by the first of the two, unless the other cannot move.
+                if both && k < i { continue }
+                let (deep, way) = overlap(a.footprint(), o.footprint())
+                if deep <= 0.0 { continue }
+                let aside = be.core.Vec3.new(-way.z, 0.0, way.x).scale(0.3)
+                let push = way.add(aside).scale(deep + 0.002)
+                let mine: f32 = if both { 0.5 } else { 1.0 }
+                let to = a.at.add(push.scale(mine))
+                let free = m.kind(ground, to.x, to.z) != GROUND_BLOCKED
+                if free { a.at = to; moved = true }
+                if both {
+                    let back = o.at.sub(push.scale(if free { 0.5 } else { 1.0 }))
+                    if m.kind(ground, back.x, back.z) != GROUND_BLOCKED { m.agents[k].at = back; moved = true }
+                }
+                m.agents[i].at = a.at
+            }
+        }
+        if !moved { break }
+    }
+}
