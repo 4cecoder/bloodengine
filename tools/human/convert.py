@@ -13,6 +13,7 @@ import sys
 import numpy as np
 
 from feet import give_feet
+from hands import ease_hands
 
 MAGIC = b"BEHUMAN2"
 
@@ -129,7 +130,7 @@ if __name__ == "__main__":
         extra = sys.argv[3] if len(sys.argv) == 4 else ""
         points = np.loadtxt(extra) if extra.endswith(".txt") else np.zeros((0, 6))
         data = {key: npz[key] for key in npz.files}
-        result = convert(give_feet(data, extra) if extra.endswith(".obj") else data, points)
+        result = convert(ease_hands(give_feet(data, extra)) if extra.endswith(".obj") else data, points)
     with open(sys.argv[2], "wb") as out:
         out.write(result)
     print(f"{sys.argv[2]}: {len(result) / 1e6:.1f} MB")

@@ -27,6 +27,7 @@ import numpy as np
 
 from convert import MATERIALS
 from feet import give_feet
+from hands import ease_hands
 
 MAGIC = b"BELOD001"
 INFLUENCES = 8
@@ -439,7 +440,7 @@ if __name__ == "__main__":
         if f.startswith("--levels="):
             targets = [int(x) for x in f.split("=")[1].split(",")]
     with np.load(args[0], allow_pickle=False) as npz:
-        data = give_feet({key: npz[key] for key in npz.files}, args[1])
+        data = ease_hands(give_feet({key: npz[key] for key in npz.files}, args[1]))
     result = build(data, targets, "--measure" in flags)
     with open(args[2], "wb") as out:
         out.write(result)

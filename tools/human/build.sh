@@ -29,3 +29,4 @@ python tools/human/convert.py $out/gnm_head.npz $out/head.behuman $out/head_spar
 python tools/human/nets.py $out
 python tools/human/transfer.py "$out"
 python tools/human/lod.py $out/gnm_body.npz $out/base.obj $out/body_throng.belod --levels=620,125
+python tools/human/lod.py $out/gnm_body.npz $out/base.obj $out/body_lod.belod --measure
