@@ -2,7 +2,7 @@
 
 usage: fixtures.py assets_dir out_dir
 
-gait.beanim     four loops of ual.beanim (CC0), copied bit for bit: idle, walk, jog and sprint
+gait.beanim     the loops of ual.beanim that ClipNames.style names, copied bit for bit
 headset.benet   assets/human/headset.benet as it is: OpenXR face tracking to expressions
 faces.benet     a small network with faces.benet's names that gives expressions of about the same size, seeded
 """
@@ -13,7 +13,8 @@ import sys
 
 import numpy as np
 
-CLIPS = ["Idle_Loop", "Walk_Loop", "Jog_Fwd_Loop", "Sprint_Loop"]
+CLIPS = ["Idle_Loop", "Sprint_Loop"] + [f"{who}_{how}_{n}" for who, walks, runs in (("A", 4, 3), ("B", 3, 3), ("C", 3, 2))
+                                       for how, count in (("Walk", walks), ("Run", runs)) for n in range(1, count + 1)]
 
 
 def read_anim(path):
