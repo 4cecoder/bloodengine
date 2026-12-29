@@ -6,7 +6,7 @@ export function Footer() {
     <footer className="site-footer">
       <div className="wrap foot">
         <p>
-          Blood Engine is <a href={`${REPO}/blob/main/LICENSE`}>MIT licensed</a>. Parts are ported from other projects under their own
+          Blood Engine is written in <a href="https://github.com/anomalyco/blood">Blood</a> (this is the engine's site, not the language's). It is <a href={`${REPO}/blob/main/LICENSE`}>MIT licensed</a>. Parts are ported from other projects under their own
           licences, listed in the <a href={`${REPO}#licence`}>README</a>.
         </p>
         <ul>

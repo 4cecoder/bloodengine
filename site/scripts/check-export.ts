@@ -46,6 +46,9 @@ for (const f of walk(out).filter((f) => f.endsWith('.html') && !f.endsWith('404.
   for (const re of need) if (!re.test(html)) problems.push(`${rel}: missing ${re}`)
 }
 for (const must of ['.nojekyll', 'robots.txt', 'sitemap.xml', 'og.png', 'icon.svg']) if (!existsSync(join(out, must))) problems.push(`missing ${must}`)
+let gone = 0
+for (const f of walk(out).filter((f) => f.endsWith('.html'))) gone += (readFileSync(f, 'utf8').match(/class="gone"/g) ?? []).length
+console.log(`${gone} links to files that are not in the repository were shown as plain text`)
 console.log(`${pages} pages, ${refs} internal references checked`)
 if (problems.length) {
   console.log([...new Set(problems)].slice(0, 80).join('\n'), `\n${problems.length} problems`)
