@@ -8,6 +8,9 @@ const STROLL_NEAR: f32 = 45.0
 const STROLL_FAR: f32 = 95.0
 const STROLL_GONE: f32 = 115.0
 
+/// Whose faces they are: the seeds of the crowd's own people, so that a person is the same from one start to the next.
+priv const FEEL_SEEDS: i64 = 1400
+
 /// How near two people who pass come to each other, from middle to middle.
 priv const ELBOWS: f32 = 0.46
 
@@ -48,6 +51,15 @@ struct Passersby {
     posts: Vec<Vec<Stump>> = []
     /// Where the player was the step before.
     seen: be.core.Vec3 = be.core.Vec3.ZERO
+    /// What each of them feels, the face they have yet to be given, and whether the body they have is known to wear sunglasses or be a child.
+    feels: Vec<be.life.Feel> = []
+    says: Vec<Option<be.life.Mood>> = []
+    shades: Vec<bool> = []
+    known: Vec<bool> = []
+    /// Where the sun is (a direction towards it), how much of day it is, and how hot: set by whoever draws the sky.
+    sun: be.core.Vec3 = be.core.Vec3.new(0.0, -1.0, 0.0)
+    day: f32 = 0.0
+    heat: f32 = 0.5
 }
 
 /// How many are out at an hour of the day.
@@ -98,6 +110,10 @@ fn Passersby.step(mut s: Passersby, l: Landscape, player: Player, hour: u64, dt:
         s.stems.push(Stems {})
         s.edges.push([])
         s.posts.push([])
+        s.feels.push(be.life.Feel.born(FEEL_SEEDS + s.feels.len().to_i64(), false))
+        s.says.push(.None)
+        s.shades.push(false)
+        s.known.push(false)
     }
     // The steering world: one body for each place, then the player's, then (set up again every step) whatever stands about.
     if s.world.agents.len() < STROLLERS + 1 {
@@ -210,6 +226,7 @@ fn Passersby.step(mut s: Passersby, l: Landscape, player: Player, hour: u64, dt:
         }
         w.look = w.mind.step(dt, w.at.add(face), w.heading, about)
         w.rest = be.core.max(w.rest - dt, 0.0)
+        s.feel(i, player, off, dt)
         // Off the paving is not allowed, whatever the steering wanted: along the edge if one way is paved, else where they were.
         let ok = l.pavement(ag.x, ag.z)
         let slide_x = !ok && l.pavement(ag.x, before[i].z)
@@ -233,6 +250,59 @@ fn Passersby.step(mut s: Passersby, l: Landscape, player: Player, hour: u64, dt:
         }
         s.people[i] = w
     }
+}
+
+/// What the crowd learns about someone's body: sunglasses hide the sun from the eyes, and children's faces are their own.
+fn Passersby.learn_shades(mut s: Passersby, i: u64, shades: bool) {
+    if s.known[i] { return }
+    s.known[i] = true
+    s.shades[i] = shades
+}
+
+fn Passersby.learn_child(mut s: Passersby, i: u64) { s.feels[i] = be.life.Feel.born(FEEL_SEEDS + i.to_i64(), true) }
+
+/// The face they should be given now, if it has changed: the show hands it to the crowd.
+fn Passersby.take_face(mut s: Passersby, i: u64) -> Option<be.life.Mood> {
+    let m = s.says[i].take() ?? return .None
+    .Some(m)
+}
+
+/// What goes on round person `i`, as the feel of their face has it: eyes met, a friend beside them, someone too close, the player
+/// running past, sun in the eyes, effort. `off` is from the player to them. Nobody here has a mind of their own yet, so they have an
+/// even mood; there are no loud noises or pain in the street yet, and nobody is greeted.
+priv fn Passersby.feel(mut s: Passersby, i: u64, player: Player, off: be.core.Vec3, dt: f32) {
+    let w = s.people[i]
+    let a = be.life.Around {}
+    let face = be.core.Vec3.new(0.0, 1.6, 0.0)
+    let near: f32 = 99.0
+    if !player.fly {
+        let d = off.length()
+        near = d
+        if player.speed.length() > 3.5 && d < 1.6 { a.near_miss = true }
+    }
+    for j in 0..s.people.len() {
+        let o = s.people[j]
+        if j == i || !o.on { continue }
+        let d = o.at.sub(w.at).length()
+        if w.with == j || o.with == i {
+            if d < 2.5 { a.talking = true; if s.feels[j].smiling() { a.smiling = true } }
+        } else if d < near { near = d }
+    }
+    a.near = near
+    a.bump = near < 0.42 && w.speed > 0.3
+    a.eyes = w.mind.meeting()
+    if a.eyes && !a.talking {
+        if w.look is .Some(q) { for j in 0..s.people.len() { if j != i && s.people[j].on && s.people[j].at.add(face).sub(q).length() < 0.6 && s.feels[j].smiling() { a.smiling = true } } }
+    }
+    // Facing the sun, up to a high sun overhead, which is mostly above the eyes.
+    let flat = std.f32.sqrt(s.sun.x * s.sun.x + s.sun.z * s.sun.z)
+    if flat > 0.01 && !s.shades[i] {
+        let toward = (be.core.sin(w.heading) * s.sun.x + be.core.cos(w.heading) * s.sun.z) / flat
+        a.sun = be.core.saturate(toward) * be.core.smoothstep(0.03, 0.2, s.sun.y) * (1.0 - 0.5 * be.core.smoothstep(0.6, 0.95, s.sun.y)) * s.day
+    }
+    a.effort = be.core.saturate(0.02 + 0.075 * w.speed + 0.032 * w.speed * w.speed)
+    a.heat = s.heat
+    if s.feels[i].step(dt, a) is .Some(m) { s.says[i] = .Some(m) }
 }
 
 /// Takes someone off the street: they are far, and nobody sees them go.

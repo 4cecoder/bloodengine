@@ -35,6 +35,8 @@ priv const MID_RING: f32 = 90.0
 priv const SPAWN_NEAR: f32 = 45.0
 priv const SPAWN_FRONT: f32 = 150.0
 priv const GONE: f32 = 260.0
+/// A viewer who is this much further on in one frame did not walk there: the place is filled all round them, as at the start.
+priv const JUMP: f32 = 30.0
 /// Seconds that the throng and a near body take to change places.
 priv const FADE_SECONDS: f32 = 0.18
 
@@ -247,8 +249,12 @@ pub struct Mob {
     priv strides: Vec<f32>
     priv outfits: Vec<u64>
     priv tick: u64
+    /// Where the viewer was at the last step; empty before the first.
+    priv eye_was: Option<be.core.Vec3> = .None
     /// How readily people stand on grass, against pavement and sand.
     pub open_share: f32 = 0.03
+    /// Sand lower than this is wet: nobody lies, sits or plays there, but they do stroll through the surf.
+    pub dry_from: f32 = -1.0e9
     /// How far out people are put when they come, in metres (up to `GONE` less thirty): less packs them nearer the viewer.
     pub reach: f32 = 200.0
     /// The census of the place: points looked at by kind, to find how many people the place holds at the busiest.
@@ -281,6 +287,14 @@ priv fn Mob.choose(m: Mob, bucket: u32, mask: u32, r: u64) -> u32 {
     fit[r % fit.len()]
 }
 
+/// What an adult wears on the sand: beachwear, all but one in eight, who walked down from the promenade in a tee and shorts. Anyone under 18
+/// (buckets 0 and 1) keeps to the ordinary clothes of the beach.
+priv fn Mob.sand_variant(m: Mob, bucket: u32, r: u64) -> u32 {
+    if bucket < 2 { return m.choose(bucket, PLACE_BEACH, r / 8) }
+    if r % 8 == 7 { return m.choose(bucket, PLACE_BEACH | PLACE_RUN, r / 8) }
+    m.choose(bucket, PLACE_SAND, r / 8)
+}
+
 /// Which wardrobe bucket (an age and sex) a baked body belongs to.
 pub fn Mob.bucket_of(m: Mob, kind: u64) -> u32 {
     for b in 0..m.variants.len() { for k in m.variants[b] { if k.to_u64() == kind { return b.to_u32() } } }
@@ -303,7 +317,7 @@ pub fn Mob.dressed(m: Mob, w: Wardrobe, kind: u32, who: u64) -> Wardrobe {
 /// and `who` which of the wardrobe they are. They stay as they are until they are far off.
 pub fn Mob.seat(mut m: Mob, at: be.core.Vec3, heading: f32, seat: u32, who: u64) -> u64 {
     let w = m.wardrobe[who % m.wardrobe.len()]
-    let variant = m.choose(w.bucket, PLACE_BEACH, who / 7)
+    let variant = m.sand_variant(w.bucket, who / 7)
     let a = Agent { on: true, at, heading, variant, look: m.dressed(w, variant, who), fixed: true, seat, doing: if seat == 2 { .Lie } else { .Sit } }
     a.wish = heading
     a.speed = 0.0
@@ -448,8 +462,8 @@ priv fn Mob.build(mut m: Mob, agent: Agent) -> Agent {
 
 priv fn Mob.person(mut m: Mob, at: be.core.Vec3, ground_kind: u32, height: f32) -> Agent {
     let w = m.wardrobe[(m.dice.next() % m.wardrobe.len().to_u32()).to_u64()]
-    let mask: u32 = if ground_kind == GROUND_SAND { PLACE_BEACH | PLACE_RUN } else { PLACE_STREET | PLACE_RUN }
-    let variant = m.choose(w.bucket, mask, m.dice.next().to_u64())
+    let pick = m.dice.next().to_u64()
+    let variant = if ground_kind == GROUND_SAND { m.sand_variant(w.bucket, pick) } else { m.choose(w.bucket, PLACE_STREET | PLACE_RUN, pick) }
     let a = Agent { on: true, at: be.core.Vec3.new(at.x, height, at.z), heading: m.dice.next_float() * be.core.TAU, variant, look: m.dressed(w, variant, m.dice.next().to_u64()) }
     a.wish = a.heading
     a = m.build(a)
@@ -459,7 +473,7 @@ priv fn Mob.person(mut m: Mob, at: be.core.Vec3, ground_kind: u32, height: f32) 
     if m.dice.next_float() < 0.06 { a.pace = 2.7; a.sweat = 0.9 }
     a.speed = a.pace
     let roll = m.dice.next_float()
-    if ground_kind == GROUND_SAND {
+    if ground_kind == GROUND_SAND && height >= m.dry_from {
         // The beach: some lie out, some sit, some play, some stand about, the rest stroll.
         if roll < 0.28 { a.doing = .Lie; a.rest = 600.0 + 1200.0 * m.dice.next_float(); a.speed = 0.0 }
         else if roll < 0.46 { a.doing = .Sit; a.rest = 300.0 + 900.0 * m.dice.next_float(); a.speed = 0.0 }
@@ -469,7 +483,7 @@ priv fn Mob.person(mut m: Mob, at: be.core.Vec3, ground_kind: u32, height: f32) 
             a.rest = 60.0 + 200.0 * m.dice.next_float()
             if m.dice.next_float() < 0.4 { a.pace = 3.0; a.speed = 3.0 } else { a.pace = 1.0; a.speed = 0.0 }
         }
-    } else {
+    } else if ground_kind != GROUND_SAND {
         // The street: what they do is one function of their seed and the hour.
         let own = m.dice.next().to_u64() * 7919 + a.variant.to_u64()
         a.own = own
@@ -679,6 +693,13 @@ priv fn Mob.decide(mut m: Mob, i: u64, dt: f32, near: bool, ground: (f32, f32) -
     m.agents[i] = w
 }
 
+priv fn Mob.jumped(m: Mob, eye: be.core.Vec3) -> bool {
+    let .Some(was) = m.eye_was else { return true }
+    let off = eye.sub(was)
+    off.y = 0.0
+    off.lengthsq() > JUMP * JUMP
+}
+
 /// A frame of the throng: moves everyone, thinks for the ones whose turn it is, brings people in and sends them off. `eye` is the viewer
 /// and `ahead` the way they look (only its direction on the ground counts); `want` is how many people there should be.
 pub fn Mob.step(mut m: Mob, dt: f32, eye: be.core.Vec3, ahead: be.core.Vec3, want: u64, ground: (f32, f32) -> u32, height: (f32, f32) -> f32) {
@@ -729,7 +750,8 @@ pub fn Mob.step(mut m: Mob, dt: f32, eye: be.core.Vec3, ahead: be.core.Vec3, wan
     }
     // Who is wanted: arrivals, a few a frame, or many at the start; and, when there are too many, those who won't be missed leave.
     let tries: u64 = if m.live < want { std.num.min(400, 20 + (want - m.live) * 12) } else { 0 }
-    let first = m.tick <= 2
+    let first = m.tick <= 2 || m.jumped(eye)
+    m.eye_was = .Some(eye)
     if first { tries = std.num.min(40000, 200 + want * 80) }
     for _ in 0..tries {
         if m.live >= want { break }
@@ -751,7 +773,10 @@ pub fn Mob.step(mut m: Mob, dt: f32, eye: be.core.Vec3, ahead: be.core.Vec3, wan
 /// How many people the place holds, from what has been looked at round `eye`: points on the ground at random within 200 m, counted by
 /// what they are, and what each kind holds at the busiest, by the hour. Call a frame, with `looks` points; the estimate settles in seconds.
 pub fn Mob.census(mut m: Mob, hour: f32, eye: be.core.Vec3, ground: (f32, f32) -> u32, looks: u64) -> u64 {
-    for _ in 0..looks {
+    // Somewhere new, nothing seen before counts, and it is looked over well at once.
+    let fresh = m.jumped(eye)
+    if fresh { for k in 0..4u64 { m.seen[k] = 0 }; m.looked = 0 }
+    for _ in 0..(if fresh { std.num.max(looks, 1500) } else { looks }) {
         let a = m.dice.next_float() * be.core.TAU
         let r = 200.0 * std.f32.sqrt(m.dice.next_float())
         let k = ground(eye.x + be.core.sin(a) * r, eye.z + be.core.cos(a) * r).to_u64()

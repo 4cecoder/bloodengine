@@ -221,6 +221,8 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
     let sighted = true
     let lamps_on = true
     let lasting = false
+    // "feel NAME": the face of that event (see Feel.preview) at its height, or "none" for a bare one, given to the player's body at the next picture.
+    let feeling: Option<be.life.Mood> = .None
     // Made for the first picture: a script without any needs no graphics card.
     let eyes: Vec<be.render.Renderer> = []
     let shown: Vec<Shown> = []
@@ -313,6 +315,11 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
             let own = shown[0].self_[0].crowd.self_ ?? 0
             shown[0].self_[0].crowd.become(own, number(ws, 1, 0.0).to_i64()) catch { be.crowd.CrowdError { why } => { say("$line: FAILED $l: $why"); return 1 } }
         }
+        if ws[0] == "feel" && ws.len() == 2 {
+            feeling = if ws[1] == "none" { .Some(be.life.Mood { mix: [], into: 30.0, out: 30.0, rest: false }) } else { be.life.Feel.preview(s.player.who, false, ws[1]) }
+            if feeling is .None { say("$line: FAILED $l: no such feeling"); return 1 }
+            continue
+        }
         if ws[0] == "lasting" && ws.len() == 2 { lasting = ws[1] == "1"; continue }
         if ws[0] == "without" { spared = ws.clone(); continue }
         if ws[0] == "throng" && ws.len() >= 2 {
@@ -355,8 +362,8 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                 let fwd = be.core.Vec3.new(-be.core.sin(s.player.yaw), 0.0, -be.core.cos(s.player.yaw))
                 let right = be.core.Vec3.new(-fwd.z, 0.0, fwd.x)
                 let far = number(ws, 2, 9.0)
-                let sets: [[u64; 6]; 4] = [[4, 5, 6, 7, 8, 14], [16, 17, 18, 19, 20, 25], [11, 12, 13, 15, 9, 10], [23, 24, 26, 27, 21, 22]]
-                // Which six: 0 beach men, 1 beach women, 2 street men, 3 street women; and `turn` degrees off facing the viewer.
+                let sets: [[u64; 6]; 6] = [[4, 5, 6, 7, 8, 14], [16, 17, 18, 19, 20, 25], [11, 12, 13, 15, 9, 10], [23, 24, 26, 27, 21, 22], [28, 29, 30, 31, 32, 33], [34, 35, 36, 37, 38, 39]]
+                // Which six: 0 beach men, 1 beach women, 2 street men, 3 street women, 4 and 5 beachwear; and `turn` degrees off facing the viewer.
                 let which = number(ws, 3, 0.0).to_u64()
                 let turn = number(ws, 4, 0.0) * 0.01745329
                 for i in 0..6u64 {
@@ -473,7 +480,7 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
             shown[0].lamps_on = lamps_on
             shown[0].scene.restore(kept)
             kept.clear()
-            shown[0].follow(s.town, s.player.body.at, s.player.fly)?
+            shown[0].follow(mut s.town, s.player.body.at, s.player.fly)?
             // Without the last one's air the whole sky is drawn at once, as a picture on its own needs.
             if !lasting { shown[0].scene.air = .None }
             shown[0].scene.reflections = s.mirrors
@@ -491,13 +498,14 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                 // Half a second to get into step.
                 for k in 0..30 + count * every {
                     let _ = s.act([way.clone(), "0.0167"])
-                    shown[0].follow(s.town, s.player.body.at, s.player.fly)?
+                    shown[0].follow(mut s.town, s.player.body.at, s.player.fly)?
                     camera = shown[0].see(s.player, 0.0)
                     camera.yaw = s.player.yaw + number(ws, 6, 90.0) * be.core.PI / 180.0
                     camera.pitch = 0.0
                     camera.fov_y = 0.7
                     camera.distance = be.core.max(number(ws, 5, 3.0), 0.2)
                     camera.target = s.player.body.at.add(be.core.Vec3.new(0.0, number(ws, 7, 0.9), 0.0))
+                    if k == 30 && feeling is .Some(m) && !shown[0].self_.is_empty() { if (try shown[0].self_[0].crowd.show(0, m)) is .Err(_) { say("$line: FAILED $l: unknown feeling"); return 1 }; feeling = .None }
                     shown[0].embodied(s.town, s.player, camera, s.width, s.height, true, DT)?
                     if k == 0 && !s.town.land.is_empty() { shown[0].settle(s.town.land[0], camera.position())? }
                     eyes[0].frame(shown[0].scene, camera)?
@@ -535,7 +543,17 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
             }
             let outside = faced || framed || ws[0] == "shot" && ws.len() > 2 && over_shoulder(s.town, mut camera, s.player, number(ws, 2, 2.6))
             // Time for the body to come to where the player has got to, and into step.
-            for _ in 0..45u64 { shown[0].embodied(s.town, s.player, camera, s.width, s.height, outside, DT)? }
+            // A new face is written to each of the copies of the person's mesh that are in flight, one for each frame drawn: the last frames
+            // are drawn, and the face is given then and fast, so that the picture shows it and not an older copy.
+            for n in 0..45u64 {
+                if n == 36 && !shown[0].self_.is_empty() { shown[0].self_[0].crowd.stale() }
+                if n == 36 && ws[0] != "film" && feeling is .Some(m) && !shown[0].self_.is_empty() {
+                    if (try shown[0].self_[0].crowd.show(0, be.life.Mood { mix: m.mix.clone(), into: 60.0, out: 60.0, rest: m.rest })) is .Err(_) { say("$line: FAILED $l: unknown feeling"); return 1 }
+                    feeling = .None
+                }
+                shown[0].embodied(s.town, s.player, camera, s.width, s.height, outside, DT)?
+                if n >= 36 && ws[0] == "shot" { eyes[0].frame(shown[0].scene, camera)? }
+            }
             if ws[0] == "shot" {
                 // A steady picture settles over some frames; one of a run follows on from the last.
                 // People's joints are written afresh for every frame, as they are in the game: there is a copy for each one in flight.
@@ -572,7 +590,7 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                     // Without this the sky would be a new one in every frame.
                     shown[0].lit(s.town, s.day)
                     marks.push(be.gfx.Gpu.stats().worked_ms)
-                    shown[0].follow(s.town, s.player.body.at, s.player.fly)?
+                    shown[0].follow(mut s.town, s.player.body.at, s.player.fly)?
                     marks.push(be.gfx.Gpu.stats().worked_ms)
                     camera = shown[0].see(s.player, 0.0)
                     shown[0].rooms(camera.position())
@@ -624,7 +642,7 @@ fn Script.play(mut s: Script, text: str) -> u8 needs { be.gfx.Gpu, std.sys.Stdio
                     let t0 = std.perf.now_ns()
                     let _ = s.act(["walk", "0.0167"])
                     let t1 = std.perf.now_ns()
-                    shown[0].follow(s.town, s.player.body.at, s.player.fly)?
+                    shown[0].follow(mut s.town, s.player.body.at, s.player.fly)?
                     let t2 = std.perf.now_ns()
                     camera = shown[0].see(s.player, 0.0)
                     shown[0].rooms(camera.position())
