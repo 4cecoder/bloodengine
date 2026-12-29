@@ -1,0 +1,185 @@
+/// Moving the bodies: groups keep their places, each person decides ten times a second, and the body follows the decision as a
+/// body can: turning at most `TURN_MAX`, speeding up and braking with a limit on how fast those change.
+namespace be.steer
+
+priv const DECIDE: f32 = 0.1
+
+/// Sets the goal and pace of everyone who walks with someone: at the leader's side, or in file where the way is narrow, and the
+/// leader eases off while company lags.
+fn World.company(mut w: World) {
+    for i in 0..w.agents.len() {
+        w.agents[i].pace_now = w.agents[i].pace
+    }
+    for i in 0..w.agents.len() {
+        let a = w.agents[i]
+        if a.follow == NONE { continue }
+        let l = w.agents[a.follow]
+        let r = room(w, l.x, l.z, l.heading)
+        let need = 2.0 * be.core.abs(a.side) + 0.9
+        // Once in file they stay so until there is room to spare.
+        let filed = if a.filed { r.0 + r.1 < need + 0.6 } else { r.0 + r.1 < need }
+        w.agents[i].filed = filed
+        let back = if filed { 0.9 * a.rank.to_f32() } else { 0.25 * be.core.abs(a.side) }
+        let side = if filed { 0.0 } else { a.side }
+        let ax = dir_x(l.heading)
+        let az = dir_z(l.heading)
+        // Right of the way they face is (-az, ax) turned the other way: (-cos, sin) of the heading.
+        let sx = -az
+        let sz = ax
+        let gx = l.x - ax * back + sx * side
+        let gz = l.z - az * back + sz * side
+        w.agents[i].goal_x = gx
+        w.agents[i].goal_z = gz
+        w.agents[i].arrive = l.done || l.arrive && l.speed < 0.2
+        let behind = (gx - a.x) * ax + (gz - a.z) * az
+        w.agents[i].pace_now = be.core.clamp(l.speed + 0.8 * behind, 0.0, 1.15 * a.pace)
+        let gap = std.f32.sqrt((gx - a.x) * (gx - a.x) + (gz - a.z) * (gz - a.z))
+        if gap > 0.7 && !l.done { w.agents[a.follow].pace_now = be.core.min(w.agents[a.follow].pace_now, w.agents[a.follow].pace * be.core.clamp(1.0 - (gap - 0.7) * 0.5, 0.25, 1.0)) }
+    }
+}
+
+/// Whose turn it is at each gate, and who has to wait.
+fn World.turns(mut w: World) {
+    for gi in 0..w.gates.len() {
+        let g = w.gates[gi]
+        let inside: u64 = 0
+        let inside_dir: f32 = 0.0
+        let used = g.used
+        let want = [0u64, 0u64]
+        for i in 0..w.agents.len() {
+            let a = w.agents[i]
+            if a.kind != .Walker { continue }
+            let dx = a.x - g.x
+            let dz = a.z - g.z
+            let along = dx * g.ax + dz * g.az
+            let lat = -dx * g.az + dz * g.ax
+            let ds = dir_x(a.heading) * g.ax + dir_z(a.heading) * g.az
+            let mouth = be.core.abs(along) < 1.1 && be.core.abs(lat) < g.width * 0.5 + 0.25
+            // Whoever waits at its side still waits for its turn.
+            if a.hold == gi && !mouth { if along < 0.0 { want[0] += 1 } else { want[1] += 1 }; continue }
+            if mouth {
+                inside += 1
+                inside_dir += if ds >= 0.0 { 1.0 } else { -1.0 }
+                if !a.inside { used += 1 }
+            }
+            w.agents[i].inside = mouth
+            if !mouth && be.core.abs(lat) < g.width * 0.5 + 1.2 && be.core.abs(along) < 6.0 {
+                if along < 0.0 && ds > 0.2 { want[0] += 1 } else if along > 0.0 && ds < -0.2 { want[1] += 1 }
+            }
+        }
+        let dir = g.dir
+        if inside > 0 {
+            dir = if inside_dir >= 0.0 { 1.0 } else { -1.0 }
+        } else {
+            let mine = if dir > 0.0 { want[0] } else { want[1] }
+            let other = if dir > 0.0 { want[1] } else { want[0] }
+            if dir == 0.0 { dir = if want[0] >= want[1] { 1.0 } else { -1.0 }; used = 0 }
+            else if other > 0 && (mine == 0 || used >= GATE_RUN) { dir = -dir; used = 0 }
+        }
+        w.gates[gi].dir = dir
+        w.gates[gi].used = used
+        for i in 0..w.agents.len() {
+            let a = w.agents[i]
+            if a.kind != .Walker || a.inside { continue }
+            let was = a.hold == gi
+            if was { w.agents[i].hold = NONE }
+            let dx = a.x - g.x
+            let dz = a.z - g.z
+            let along = dx * g.ax + dz * g.az
+            let lat = -dx * g.az + dz * g.ax
+            let ds = dir_x(a.heading) * g.ax + dir_z(a.heading) * g.az
+            if (was || be.core.abs(lat) < g.width * 0.5 + 1.2) && be.core.abs(along) < 6.0 {
+                let going: f32 = if was { if along < 0.0 { 1.0 } else { -1.0 } } else if along < 0.0 && ds > 0.2 { 1.0 } else if along > 0.0 && ds < -0.2 { -1.0 } else { 0.0 }
+                if going != 0.0 && going != dir { w.agents[i].hold = gi }
+            }
+        }
+    }
+}
+
+/// Never inside a wall: a body is moved out along the normal. Physics does this to everyone in the game.
+priv fn push_out(w: World, from: Agent) -> Agent {
+    let a = from
+    for wl in w.walls {
+        let g = segment_gap(wl, a.x, a.z)
+        if g.0 < a.radius {
+            a.x += g.1 * (a.radius - g.0)
+            a.z += g.2 * (a.radius - g.0)
+        }
+    }
+    a
+}
+
+/// One step of `dt` seconds. People who walk decide ten times a second, a tenth of them at a time.
+pub fn World.step(mut w: World, dt: f32) {
+    w.company()
+    w.turns()
+    let every = be.core.max(be.core.round(DECIDE / dt), 1.0).to_u64()
+    for i in 0..w.agents.len() {
+        let a = w.agents[i]
+        if a.kind == .Fixed {
+            a.x += dir_x(a.heading) * a.speed * dt
+            a.z += dir_z(a.heading) * a.speed * dt
+            w.agents[i] = a
+            continue
+        }
+        // On to the next waypoint once this one is reached.
+        if a.then && (a.goal_x - a.x) * (a.goal_x - a.x) + (a.goal_z - a.z) * (a.goal_z - a.z) < 0.36 {
+            a.goal_x = a.then_x
+            a.goal_z = a.then_z
+            a.then = false
+        }
+        if (w.tick + i) % every == 0 {
+            let p = w.plan(i)
+            a = w.agents[i]
+            a.want_heading = p.heading
+            a.want_speed = p.speed
+            a.look = p.look
+            let gx = a.goal_x - a.x
+            let gz = a.goal_z - a.z
+            if a.arrive && gx * gx + gz * gz < 0.2 && !a.done { a.done = true }
+            if a.done && a.arrive && gx * gx + gz * gz > 1.0 { a.done = false }
+        }
+        // Into a turn and out of it at the rate a body can.
+        let dh = be.core.deltaangle(a.heading, a.want_heading)
+        let turn_want = be.core.clamp(dh / 0.25, -TURN_MAX, TURN_MAX)
+        a.turn += be.core.clamp(turn_want - a.turn, -TURN_ACC * dt, TURN_ACC * dt)
+        a.heading = be.core.wrapangle(a.heading + a.turn * dt)
+        // Nobody strides at full pace through a sharp turn, and a turn through more than a right angle is made standing.
+        let cmd = a.want_speed * be.core.saturate(1.25 - be.core.abs(dh) / 1.2)
+        let acc_want = be.core.clamp((cmd - a.speed) / 0.5, -BRAKE, ACCEL)
+        a.acc += be.core.clamp(acc_want - a.acc, -JERK * dt, JERK * dt)
+        a.speed = be.core.max(a.speed + a.acc * dt, 0.0)
+        if a.speed == 0.0 && a.acc < 0.0 { a.acc = 0.0 }
+        a.x += dir_x(a.heading) * a.speed * dt
+        a.z += dir_z(a.heading) * a.speed * dt
+        let far = (a.goal_x - a.x) * (a.goal_x - a.x) + (a.goal_z - a.z) * (a.goal_z - a.z) > 0.3
+        if a.speed < 0.15 && !a.done && far && a.hold == NONE { a.wait += dt } else if a.speed > 0.4 || a.done { a.wait = 0.0 }
+        w.agents[i] = push_out(w, a)
+    }
+    w.separate()
+    w.tick += 1
+    w.time += dt
+}
+
+/// The last resort: two bodies that touch are moved apart, the one who isn't fixed taking the whole of it.
+fn World.separate(mut w: World) {
+    let n = w.agents.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let a = w.agents[i]
+            let o = w.agents[j]
+            let dx = o.x - a.x
+            let dz = o.z - a.z
+            let r = a.radius + o.radius
+            if dx * dx + dz * dz >= r * r || (a.kind == .Fixed && o.kind == .Fixed) { continue }
+            let d = be.core.max(std.f32.sqrt(dx * dx + dz * dz), 0.001)
+            let into = r - d
+            let share: f32 = if a.kind == .Fixed || o.kind == .Fixed { 1.0 } else { 0.5 }
+            let nx = if d > 0.002 { dx / d } else { 1.0 }
+            let nz = if d > 0.002 { dz / d } else { 0.0 }
+            if a.kind != .Fixed { w.agents[i].x -= nx * into * share; w.agents[i].z -= nz * into * share }
+            if o.kind != .Fixed { w.agents[j].x += nx * into * share; w.agents[j].z += nz * into * share }
+            w.pushed += 1
+        }
+    }
+}
