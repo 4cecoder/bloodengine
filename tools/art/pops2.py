@@ -1,5 +1,5 @@
 """Pops by pairs: pops2.py BINARY OUT [--metres 20] [--step 0.25] [--routes street,promenade] [--size 960x600] [--runner PATH] [--analyse-only]
-[--blame N]
+[--blame N] [--without cross]
 
 The camera stands at one place for each pair, and two pictures are taken from it: one with levels, tiles, plants and people chosen from where
 the eye is at step k (`lodeye`), one from where it is at step k+1. Nothing else changes, so every difference between them is a pop and there is
@@ -22,7 +22,7 @@ BLOCK, LEVEL, MIN_BLOCKS = 8, 12.0, 4
 
 
 def run(binary, script, size, runner):
-    cmd = ([runner] if runner else []) + [str(binary), "--place", "assets/world/windsor.txt", "--grounds", "assets/world/windsor_graded.txt",
+    cmd = (runner.split() if runner else []) + [str(binary), "--place", "assets/world/windsor.txt", "--grounds", "assets/world/windsor_graded.txt",
                                           "--script", str(script), "--size", size]
     r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=900)
     if r.returncode:
@@ -31,9 +31,9 @@ def run(binary, script, size, runner):
 
 def pair_script(out, name, steps, step, tag, without, size, runner, binary):
     x, y, z, yaw, dx, dz = ROUTES[name]
-    for c in range(0, len(steps), 20):
+    for c in range(0, len(steps), 12):
         lines = ["lasting 1", "clock 16.6", "throng 0", f"look {yaw} 0"] + ([f"without {' '.join(without)}"] if without else [])
-        for k in steps[c:c + 20]:
+        for k in steps[c:c + 12]:
             p = lambda i: (x + dx * step * i, z + dz * step * i)
             lines.append(f"at {p(k)[0]:.3f} {y} {p(k)[1]:.3f}")
             for j, i in enumerate((k, k + 1)):
@@ -87,12 +87,14 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     metres, step, size, runner = float(opt("--metres", 20)), float(opt("--step", 0.25)), opt("--size", "960x600"), opt("--runner", "")
     blame = int(opt("--blame", 0))
+    only = opt("--kinds", ",".join(KINDS)).split(",")
+    always = [w for w in opt("--without", "").split(",") if w]
     n = int(metres / step)
     report = {"pops": 0, "walked": 0.0, "worst": [], "blame": {}}
     for name in opt("--routes", "street,promenade").split(","):
         steps = list(range(n))
-        if "--analyse-only" not in a:
-            pair_script(out, name, steps, step, "", [], size, runner, binary)
+        if "--analyse-only" not in a and "--reuse" not in a:
+            pair_script(out, name, steps, step, "", always, size, runner, binary)
         res = analyse(out, name, steps)
         report["pops"] += sum(len(v) for v in res.values())
         report["walked"] += metres
@@ -100,7 +102,8 @@ def main():
         report["worst"] += [(name, k, sum(p["blocks"] for p in res[k])) for k in worst]
         if blame and "--analyse-only" not in a:
             for kind in KINDS:
-                pair_script(out, name, worst, step, f"no-{kind}-", [kind], size, runner, binary)
+                if kind in only:
+                    pair_script(out, name, worst, step, f"no-{kind}-", always + [kind], size, runner, binary)
         if blame:
             for k in worst:
                 base = sum(p["blocks"] for p in res[k])
