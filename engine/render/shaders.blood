@@ -191,7 +191,16 @@ float3 crisp_at(texture2d<float> img, int2 p) {
     int2 most = int2(img.get_width(), img.get_height()) - 1;
     return sqrt(saturate(img.read(uint2(clamp(p, int2(0), most))).rgb));
 }
-fragment float4 fs_crisp(SkyOut in [[stage_in]], texture2d<float> img [[texture(0)]]) {
+// Glare, as in an eye or a lens: a few per cent of the light spreads wide, from everything, with no threshold (docs/REALISM.md).
+// `halo` holds that light, exposed; over the picture it adds most where there's little.
+constant float GLARE = 0.045;
+float3 glared(float3 c, float2 uv, texture2d<float> halo) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float3 g = halo.sample(s, uv).rgb * GLARE;
+    return c + (1.0 - c) * (1.0 - exp(-g * 1.6));
+}
+
+fragment float4 fs_crisp(SkyOut in [[stage_in]], texture2d<float> img [[texture(0)]], texture2d<float> halo [[texture(1)]], constant float4& size [[buffer(0)]]) {
     int2 p = int2(in.clip.xy);
     float3 e = crisp_at(img, p), b = crisp_at(img, p + int2(0, -1)), d = crisp_at(img, p + int2(-1, 0)), g = crisp_at(img, p + int2(1, 0)), h = crisp_at(img, p + int2(0, 1));
     float3 w = float3(0.5, 1.0, 0.5);
@@ -203,7 +212,9 @@ fragment float4 fs_crisp(SkyOut in [[stage_in]], texture2d<float> img [[texture(
     float3 lobes = max(-hit_low, hit_high);
     float lobe = max(-0.1875, min(max(lobes.r, max(lobes.g, lobes.b)), 0.0)) * 0.87 * noise;
     float3 c = saturate((lobe * (b + d + g + h) + e) / (4.0 * lobe + 1.0));
-    return float4(c * c, 1.0);
+    c *= c;
+    if (size.z > 0.5) c = glared(c, in.clip.xy / float2(img.get_width(), img.get_height()), halo);
+    return float4(c, 1.0);
 }
 
 // The picture enlarged to `size` pixels: a Catmull-Rom cubic read with five bilinear taps (the corners dropped), which keeps edges
@@ -393,6 +404,35 @@ float3 untone(float3 y, float exposure) {
     l = (l - pivot) / slope + pivot;
     float3 e = exp2(l * 16.5 - 12.47393);
     return max(AGX_OUT * e, 0.0) / max(exposure, 0.01);
+}
+
+// The picture as light again, a quarter of its size: what glare is made of.
+fragment float4 fs_bright(SkyOut in [[stage_in]], texture2d<float> img [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 px = 1.0 / float2(img.get_width(), img.get_height()), p = in.clip.xy * 2.0 * px;
+    float3 sum = float3(0.0);
+    for (int i = 0; i < 4; i++) {
+        float3 c = img.sample(s, p + px * (float2(i & 1, i >> 1) - 0.5)).rgb;
+        // What the picture shows as plain white was a lamp or a glint, and brighter than white can say.
+        sum += min(untone(c, 1.0), 16.0) * (1.0 + 9.0 * smoothstep(0.88, 0.96, min(c.r, min(c.g, c.b))));
+    }
+    return float4(sum * 0.25, 1.0);
+}
+
+// The smaller sizes laid over each other, each spread by a tent: narrow near the light, faint and wide further out.
+fragment float4 fs_halo(SkyOut in [[stage_in]], texture2d<float> bright [[texture(0)]]) {
+    constexpr sampler s(filter::linear, mip_filter::nearest, address::clamp_to_edge);
+    float2 size = float2(bright.get_width(), bright.get_height()), uv = in.clip.xy / size;
+    float3 sum = float3(0.0);
+    const float share[6] = { 0.24, 0.22, 0.19, 0.15, 0.12, 0.08 };
+    for (int m = 0; m < 6; m++) {
+        if (m >= int(bright.get_num_mip_levels())) break;
+        float2 px = exp2(float(m)) / size;
+        float3 one = float3(0.0);
+        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) one += bright.sample(s, uv + px * float2(x, y), level(float(m))).rgb * float((2 - abs(x)) * (2 - abs(y))) / 16.0;
+        sum += one * share[m];
+    }
+    return float4(sum, 1.0);
 }
 
 float eye_depth(float d, constant Frame& f) { return f.proj.x * f.proj.y / (f.proj.y - d * (f.proj.y - f.proj.x)); }
@@ -905,7 +945,8 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
         }
 #else
     if (kind == 23) {
-        float3 glow = fog(base * 1.9 / max(f.params.x, 0.01), in.world, f, heaven);
+        // A lamp in a street at night is far brighter than anything it lights: glare needs that.
+        float3 glow = fog(base * (1.9 + 14.0 * f.lamp_n.y) / max(f.params.x, 0.01), in.world, f, heaven);
         return f.refl.y > 0.5 ? float4(glow, 1.0) : float4(finish(glow, in.clip.xy, f), 1.0);
     }
     Look lk = no_look();

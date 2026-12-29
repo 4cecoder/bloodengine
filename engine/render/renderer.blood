@@ -61,6 +61,13 @@ pub struct Renderer {
     priv hist_b: be.gfx.Texture
     /// Half the size of the picture, with its smaller sizes: what reflections read.
     priv small: be.gfx.Texture
+    /// Glare: the picture as light at a quarter of its size, and that spread out.
+    priv bright: be.gfx.Texture
+    priv halo: be.gfx.Texture
+    priv bright_pass: be.gfx.Pipeline
+    priv halo_pass: be.gfx.Pipeline
+    /// Whether glare is laid over the picture.
+    pub glare: bool = true
     priv down: be.gfx.Pipeline
     priv cur: u64
     /// Frames drawn so far, and where the last one looked from, to tell a cut (a teleport, a turn) from steady movement.
@@ -136,17 +143,21 @@ priv fn Renderer.fit(mut r: Renderer, shown_w: u32, shown_h: u32) needs { be.gfx
     let hist_a = be.gfx.Gpu.texture(width, height, .Rgba8Srgb, true, true, 1)?
     let hist_b = be.gfx.Gpu.texture(width, height, .Rgba8Srgb, true, true, 1)?
     let small = be.gfx.Gpu.texture_mipped(std.num.max(width / 2, 1), std.num.max(height / 2, 1), .Rgba8Srgb)?
+    let bright = be.gfx.Gpu.texture_mipped(std.num.max(width / 4, 1), std.num.max(height / 4, 1), .Rgba16f)?
+    let halo = be.gfx.Gpu.texture_mipped(std.num.max(width / 4, 1), std.num.max(height / 4, 1), .Rgba16f)?
     let w = std.num.max(width / 2, 1)
     let h = std.num.max(height / 2, 1)
     let half_depth = be.gfx.Gpu.texture(w, h, .Depth32f, true, true, 1)?
     let shade_raw = be.gfx.Gpu.texture(w, h, .Rgba16f, true, true, 1)?
     let shades = be.gfx.Gpu.texture(w, h, .Rgba16f, true, true, 1)?
-    if r.colour.id != be.gfx.NONE_TEXTURE.id { for t in [r.colour, r.depth, r.hist_a, r.hist_b, r.small, r.half_depth, r.shade_raw, r.shades] { be.gfx.Gpu.free_texture(t) } }
+    if r.colour.id != be.gfx.NONE_TEXTURE.id { for t in [r.colour, r.depth, r.hist_a, r.hist_b, r.small, r.bright, r.halo, r.half_depth, r.shade_raw, r.shades] { be.gfx.Gpu.free_texture(t) } }
     r.colour = colour
     r.depth = depth
     r.hist_a = hist_a
     r.hist_b = hist_b
     r.small = small
+    r.bright = bright
+    r.halo = halo
     r.frames = 0
     r.half_depth = half_depth
     r.shade_raw = shade_raw
@@ -340,6 +351,10 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
     env_glass.attributes = attrs.clone()
     let down = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_down")
     down.color = .Some(.Rgba8Srgb)
+    let bright_pass = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_bright")
+    bright_pass.color = .Some(.Rgba16f)
+    let halo_pass = be.gfx.PipelineDesc.new(MSL, "vs_sky", "fs_halo")
+    halo_pass.color = .Some(.Rgba16f)
     // Puts the finished picture in the window.
     let present = be.gfx.PipelineDesc.new(MSL, "vs_sky", if still { "fs_crisp" } else { "fs_present" })
     present.color = .Some(.Bgra8Srgb)
@@ -483,7 +498,7 @@ priv fn made(width: u32, height: u32, offscreen: bool, still: bool) -> Renderer 
         width, height, samples, offscreen, inner: 1.0, shown_w: width, shown_h: height, out: be.gfx.NONE_TEXTURE
         up_win: be.gfx.Gpu.pipeline(up_win)?, up_out: be.gfx.Gpu.pipeline(up_out)?
         shadow_map: be.gfx.Gpu.texture(SHADOW_SIZE, SHADOW_SIZE, .Depth32f, true, true, 1)?
-        colour: be.gfx.NONE_TEXTURE, depth: be.gfx.NONE_TEXTURE, hist_a: be.gfx.NONE_TEXTURE, hist_b: be.gfx.NONE_TEXTURE, small: be.gfx.NONE_TEXTURE, down: be.gfx.Gpu.pipeline(down)?, cur: 0, frames: 0
+        colour: be.gfx.NONE_TEXTURE, depth: be.gfx.NONE_TEXTURE, hist_a: be.gfx.NONE_TEXTURE, hist_b: be.gfx.NONE_TEXTURE, small: be.gfx.NONE_TEXTURE, bright: be.gfx.NONE_TEXTURE, halo: be.gfx.NONE_TEXTURE, bright_pass: be.gfx.Gpu.pipeline(bright_pass)?, halo_pass: be.gfx.Gpu.pipeline(halo_pass)?, down: be.gfx.Gpu.pipeline(down)?, cur: 0, frames: 0
         last_vp: be.core.Float4x4.IDENTITY, last_at: be.core.Vec3.ZERO, last_dir: be.core.Vec3.ZERO, face: 0
         cube: be.gfx.Gpu.texture_mipped(CUBE_FACE * 3, CUBE_FACE * 2, .Rgba16f)?, cube_depth: be.gfx.Gpu.texture(CUBE_FACE * 3, CUBE_FACE * 2, .Depth32f, false, true, 1)?
         env_sky: be.gfx.Gpu.pipeline(env_sky)?, env_lit: be.gfx.Gpu.pipeline(env_lit)?, env_city: be.gfx.Gpu.pipeline(env_city)?, env_paint: be.gfx.Gpu.pipeline(env_paint)?, env_floor: be.gfx.Gpu.pipeline(env_floor)?, env_glass: be.gfx.Gpu.pipeline(env_glass)?, present: be.gfx.Gpu.pipeline(present)?
@@ -1170,6 +1185,26 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
         r.last_turn = turn
         r.drawn += 1
     }
+    let glare = r.glare && r.still && scene.reflections
+    if glare {
+        let bp = be.gfx.Pass.new()
+        bp.color = r.bright
+        be.gfx.Gpu.label("glare")
+        be.gfx.Gpu.begin_pass(bp)?
+        be.gfx.Gpu.set_pipeline(r.bright_pass)
+        be.gfx.Gpu.set_texture(0, r.small)
+        be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+        be.gfx.Gpu.end_pass()
+        be.gfx.Gpu.mipmaps(r.bright)?
+        let hp = be.gfx.Pass.new()
+        hp.color = r.halo
+        be.gfx.Gpu.begin_pass(hp)?
+        be.gfx.Gpu.set_pipeline(r.halo_pass)
+        be.gfx.Gpu.set_texture(0, r.bright)
+        be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+        be.gfx.Gpu.end_pass()
+    }
+    let shown = [r.shown_w.to_f32(), r.shown_h.to_f32(), if glare { 1.0 } else { 0.0 }, 0.0]
     if r.offscreen && (r.inner != 1.0 || r.still) {
         let up = be.gfx.Pass.new()
         up.color = r.out
@@ -1177,7 +1212,8 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
         be.gfx.Gpu.begin_pass(up)?
         be.gfx.Gpu.set_pipeline(if r.still { r.copy_out } else { r.up_out })
         be.gfx.Gpu.set_texture(0, if r.still { r.clean } else { writing })
-        be.gfx.Gpu.fragment_constants(0, [r.shown_w.to_f32(), r.shown_h.to_f32()])
+        be.gfx.Gpu.fragment_constants(0, shown)
+        if r.still { be.gfx.Gpu.set_texture(1, r.halo) }
         be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
         be.gfx.Gpu.end_pass()
     }
@@ -1186,7 +1222,8 @@ priv fn Renderer.draw(mut r: Renderer, scene: Scene, camera: Camera, all_faces: 
         show.window = true
         be.gfx.Gpu.begin_pass(show)?
         be.gfx.Gpu.set_pipeline(if r.inner != 1.0 && !r.still { r.up_win } else { r.present })
-        be.gfx.Gpu.fragment_constants(0, [r.shown_w.to_f32(), r.shown_h.to_f32()])
+        be.gfx.Gpu.fragment_constants(0, shown)
+        if r.still { be.gfx.Gpu.set_texture(1, r.halo) }
         be.gfx.Gpu.set_texture(0, if r.still { r.clean } else { writing })
         be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
         be.gfx.Gpu.end_pass()

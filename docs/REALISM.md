@@ -1,7 +1,7 @@
 # Realism: suggestions
 
 Lessons from making an offline film look less like a game, checked against this engine's documents and shaders on
-29 December 2026. Suggestions only: nothing here is built, and no cost has been measured in this engine.
+29 December 2026. Suggestions, of which the table says what has been built since.
 
 The materials are already strong: measured metals, scanned surfaces, AgX, soft shade, wear, rounded edges.
 What's left is mostly **light, air, lens and variety**.
@@ -11,7 +11,7 @@ What's left is mostly **light, air, lens and variety**.
 | # | Suggestion | Now | Why it matters |
 |---|---|---|---|
 | 1 | Shadows of clouds moving over the land | Missing (`SKY.md`) | An evenly lit city reads as a model. Broad patches of sun and shade give it size. |
-| 2 | Glare round lamps, sun glints and bright windows | None found | Real lenses and eyes scatter light. Without it, bright things look like white paint. |
+| 2 | Glare round lamps, sun glints and bright windows | Done: `fs_bright`, `fs_halo`, `glared`, from the finished picture with its curve undone | Real lenses and eyes scatter light. Without it, bright things look like white paint. |
 | 3 | Exposure that adapts, and white balance | Manual; metering is only proposed (`LIGHTING.md`) | Walking from a corridor into sun should overwhelm for a moment. The 17:00 room is noted as too amber. |
 | 4 | Lost relief turned into roughness | Relief fades out with distance; no replacement found | Far roads, walls and leaves go too smooth, then shine or sparkle. |
 | 5 | Variety in every repeated thing | Some, such as wall tints by seed | The eye finds copies very quickly. |
