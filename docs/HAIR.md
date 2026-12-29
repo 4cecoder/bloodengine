@@ -54,14 +54,32 @@ Kept: strands widened to a pixel with their true share as coverage, roots on the
 ## 4. What we do now (`Cut.Long`; the other cuts are still the old way)
 
 `engine/human/scalp.blood`: a distance field of the real skin (8 mm grid round head, neck, shoulders); the hairline as a curve on the skin through measured
-landmarks; the combing direction at each place (away from the parting, round the whorl, then down). `engine/human/tress.blood`: about 900 guides 8 mm apart, walked along that
+landmarks; the combing direction at each place (away from the parting, round the whorl, then down). `engine/human/tress.blood`: about 700 guides 6 to 7 mm apart, walked along that
 direction and lying on the hair rooted below them (section 1); the cut as a surface they end at; strands bound to guides on their own side of the
-parting, drawn into clumps, 12 percent strays; a narrow card for each guide as mass; an undercoat of the skin's own triangles. All levels use the same guides.
+parting, drawn into clumps, 12 percent strays; two cards for each guide as mass, but none near an edge; an undercoat of the skin's own triangles. All levels use the same guides.
 
 To look at one head: `crowd_demo.main --people 1 --who 14 --cut 12 --shoulders 0 --size 900x900 --round out/hair` (eight pictures, no window; `--walk` for the same head walking).
 
-**Cost in full detail** (one near head, stage A): 1.17 million vertices, 85 MB, 1.0 s to grow (0.6 to 0.8 s for the farther levels: nearly all of it the
-field and the guides, which the levels do not share yet), and about 10 ms of the card at 1920x1080 with the head filling the picture. Too much to ship: stage B comes first.
+**Cost.** Full detail (the reference look, commit "third round"): 1.8 to 2 million vertices of 72 bytes, 1.4 s to grow. Now, for one near head, brows included:
+
+| | near | middle | far |
+|---|---|---|---|
+| vertices | about 120,000 | under a quarter of that | under a quarter of the middle |
+| memory | 5.2 MB with indices | | |
+| time to grow | 0.16 s in about 440 slices | 0.12 s | 0.11 s |
+
+A slice is about a third of a millisecond, the longest 2.2 to 2.5 ms (building the undercoat's and roots' lists). In play a frame spends 2 ms on hair (`HAIR_MS`), so a
+near head takes a second or so to fill in, showing the coarser level until then. A beard adds about 45,000 vertices: it is still the old way.
+On the card, in the game's own picture at 1920x1080 on a busy machine (quickest tenth of 90 frames, with and without hair): 2.5 and 3.0 ms at 0.6 m,
+1.3 and 2.2 ms at 3 m. The target of 2 ms is not met close up.
+
+**What made it small**, in order of worth:
+- *Strands nobody sees are not grown.* Each guide knows the light its best lit part gets under the hair above it; of 52,000 strands 22,000 never got a tenth. The rest are
+  thinned to some 3,600, a little wider (0.42 mm against 0.32): the cards underneath fill in.
+- *Points where hair bends:* 12 for a strand, close together over the round of the head. Ten put too far down drew corners in the outline.
+- *32 bytes a vertex* (`Hair.pack` in be.render): directions as bytes, width with side and length with kind in one number each.
+- *The hairline test* took a third of the time: the line's angles are now worked out once.
+- *Shadows* come from the far level's cards.
 
 **Learned while building it:**
 - *A strand's width in pixels must not turn with the camera.* It was read from one number of the view matrix, so looking one way strands came out 2 cm wide
@@ -72,6 +90,11 @@ field and the guides, which the levels do not share yet), and about 10 ms of the
 - *Hair is stiff:* it bridges the hollow above the ear. Following the skull in and out again gave a tent with a bulge at the ears.
 - *At the hairline locks gather* from a few hairs; full width at the root draws a stepped edge.
 
+- *A wide card may not be rooted near a hairline or a parting* (15 mm): its edge shows as a plank, whatever its texture. Tufts of 2 to 4 mm go there. This was what
+  made the front read as a wig, not the hairline's shape.
+- *A parting closes itself:* strands rooted beside it fall to both sides. Within 2 cm of the forehead they must not, or they hang before the eye.
+- *The highlight's place* came from the band alone; the sky off the strands is even, and about four fifths of dark hair's brightness.
+
 **How the other kinds come out of the same guides and field** (a plan, not built):
 - *Afro and coily volume:* guides leave along the skin's outward direction instead of the combing one, short, each with its own lean; the cut is a surface at a
   distance from the skin (a rounded shape), not a height. Strands coil round their guide, clumps are 3 to 8 mm, and length along the coil is several times the reach.
@@ -81,10 +104,9 @@ field and the guides, which the levels do not share yet), and about 10 ms of the
   are gathered into a ring, and a second walk starts from the tie: a falling bundle that fans out, or a coil for a bun.
 What this asks of the structure: the field, the cut and the clump areas are separate parts that a style supplies; the walk, layers, binding and drawing are shared.
 
-**Order of work.** Stage A: the look in full detail, lighting by depth included, with no limit on points, only a record of ms, MB, vertices and time to
-grow. The approved head, with its settings and cameras, becomes the reference. Stage B: smaller and faster, one change at a time, compared with the reference side by side
-and as a difference, stopping where the eye starts to see it. Targets for B: 120,000 vertices and 6 MB for a near head, the nearest two or three
-people only, a blend to the middle level that does not jump, at most 2 ms of a frame to grow one.
+**Order of work.** Done: the look in full detail, then its compression, compared side by side and as a difference at 0.6, 1.5, 3 and 8 m. Next, with this generator: men's fade with a
+textured top, women's long layered waves, curls, coils, tied back; the old cuts go as theirs come. Open for long hair: the change from the middle to the near level is a jump, not a
+blend; the far level is a flat grey patch from behind at 8 m; every other cut is still made in one go, which holds up a frame.
 
 ## 5. Physics: later, but the shape is ready for it
 
