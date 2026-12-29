@@ -6,36 +6,45 @@
 
 [![MIT licence](https://img.shields.io/badge/licence-MIT-dc1f3a)](LICENSE)
 
-**An open source, multiplayer-first 3D game engine, written in [Blood](https://github.com/anomalyco/blood).** Every machine runs the
-same simulation from the same inputs, so a game only has to send inputs. It predicts ahead and rolls back when it guessed wrong
-(rollback netcode). The first game it is built for is a city where you cannot tell who is a player and who is a computer-controlled
-person.
+**A free, open source 3D engine for believable people and places. It is multiplayer from the start and written in
+[Blood](https://github.com/anomalyco/blood).**
 
-**Status: early.** Parts work and parts are only planned. There is no release yet, so nothing to download. Pictures draw on macOS
-with Metal today. [docs/project/PORTING.md](docs/project/PORTING.md) says what works in the netcode, and [docs/project/ROADMAP.md](docs/project/ROADMAP.md) what comes next.
+The first game made with it is set in a seaside part of Rio de Janeiro. You can walk around it, and the goal is that you can't tell the
+players from the locals.
 
-If this sounds useful, [star it on GitHub](https://github.com/4cecoder/bloodengine) so others can find it.
+**What works today**
+
+- A town to walk around in, with a beach, a hotel, a hospital and a shopping mall
+- People with faces, hair, clothes and everyday behaviour: they walk, chat, sit down and have a drink
+- Physics for objects, joints, cloth and hair
+- Realistic light, shadows, sky and weather
+- Cars, buses, bicycles and boats
+- Scripts that play the game and take pictures, for testing and for AI coding agents
+
+**What is still to come:** online matches between real players, a packaged download, Windows and Linux, a visual editor, and a guide to
+making your own game. The [roadmap](docs/project/ROADMAP.md) has the details.
+
+It needs a Mac with Apple silicon to draw pictures. It is early, so expect rough edges. If you like where it is going,
+[a star on GitHub](https://github.com/4cecoder/bloodengine) helps others find it.
 
 ## Quick start
 
-New to this? Read [Your first 10 minutes](docs/start/GETTING_STARTED.md). It explains each step. In short:
+New to this? [Your first 10 minutes](docs/start/GETTING_STARTED.md) explains each step. In short:
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh   # Installs Blood, the language: see https://github.com/anomalyco/blood
 export PATH="$HOME/.blood/bin:$PATH"
 git clone https://github.com/4cecoder/bloodengine && cd bloodengine
-blood run loopback_demo.main                        # Two machines, a bad network, one world: no window
+blood run loopback_demo.main                        # Plays two machines over a bad connection and checks they agree
 ```
 
-More, from the engine's own notes:
+Then try the tests and the demos with people in them:
 
 ```sh
-blood test
+blood test                              # Runs every test
 
-tools/human/build.sh                    # Once: downloads Google's models, 170 MB
-blood run --release anim_demo.main      # Saves a walk to out/, frame by frame
-blood run --release human_demo.main     # Saves four people to out/people.obj
-blood run --release viewer.main         # Opens a window with someone walking: drag to look round, F for the face
+tools/human/build.sh                    # Once: downloads the human models, 170 MB
+blood run --release viewer.main         # Opens a window with someone walking. Drag to look around, F for the face
 ```
 
 ## Docs
