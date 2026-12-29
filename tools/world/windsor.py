@@ -400,13 +400,14 @@ EXT = {
     'toilet': (-0.4, 0.3, -0.25, 0.25),
     'treadmill': (-0.9, 0.96, -0.38, 0.38),
     'tv_desk': (-0.25, 0.25, -0.8, 0.8),
+    'tv_desk_stand': (-0.25, 0.25, -0.8, 0.8),
     'twin_beds': (-1.08, 1.04, -1.71, 1.71),
     'wardrobe': (-0.3, 0.33, -0.7, 0.7),
     'washer': (-0.43, 0.44, -0.46, 0.46),
     'weight_bench': (-0.65, 0.65, -1.08, 1.08),
 }
 # end extents
-ESSENTIAL = {'double_bed', 'twin_beds', 'toilet', 'shower', 'bathtub', 'basin', 'reception_desk', 'pool', 'pool_small', 'jacuzzi', 'wardrobe', 'tv_desk', 'bar', 'buffet', 'range', 'stage'}
+ESSENTIAL = {'double_bed', 'twin_beds', 'toilet', 'shower', 'bathtub', 'basin', 'reception_desk', 'pool', 'pool_small', 'jacuzzi', 'wardrobe', 'tv_desk', 'tv_desk_stand', 'bar', 'buffet', 'range', 'stage'}
 
 
 def spread(t):
@@ -580,6 +581,39 @@ def join(l):
     return walls, doors, windows, links
 
 
+def clear_of_windows(l, windows):
+    """A hotel TV panel is 1.6 m wide and hangs on the wall behind its desk; where a window is on that wall, slide the desk along the wall to the nearest
+    stretch with none, inside its room, out of the bath and 1 m from the other things."""
+    for i, (k, x, y, h) in enumerate(l.things):
+        if k != 'tv_desk': continue
+        import math
+        c, sn = math.cos(math.radians(h)), math.sin(math.radians(h))
+        along_y = abs(c) > .5                   # faces +-x, so its wall runs along y
+        wall = (x - .27 * (1 if c > 0 else -1)) if along_y else (y - .27 * (1 if sn > 0 else -1))
+        here = x if not along_y else y
+        spans = [(cc - w / 2 - .1, cc + w / 2 + .1) for ax, q, cc, w, sill, hh in windows if (ax == 'x') == along_y and abs(q - wall) < .35]
+        def free(v): return all(v + .8 < a or v - .8 > b for a, b in spans)
+        if free(here): continue
+        room = next((r for n, r in l.rooms.items() if r[0] in ('guest_room', 'suite') and r[1] <= x <= r[3] and r[2] <= y <= r[4]), None)
+        if not room: continue
+        lo, hi = (room[2], room[4]) if along_y else (room[1], room[3])
+        baths = [r for r in l.rooms.values() if r[0] == 'bath']
+        others = [(ox, oy) for kk, ox, oy, hh in l.things if kk not in ('tv_desk', 'floor_lamp', 'armchair')]
+        for step in range(1, 200):
+            for v in (here + .05 * step, here - .05 * step):
+                if v - .85 < lo or v + .85 > hi or not free(v): continue
+                px, py = (x, v) if along_y else (v, y)
+                if any(r[1] - .85 < px < r[3] + .85 and r[2] - .85 < py < r[4] + .85 for r in baths): continue
+                if any((ox - px) ** 2 + (oy - py) ** 2 < 1.0 for ox, oy in others): continue
+                l.things[i] = (k, round(px, 2), round(py, 2), h)
+                break
+            else: continue
+            break
+        else:
+            # No clear stretch is long enough: the TV stands on the desk, in front of the window, and no panel is hung.
+            l.things[i] = ('tv_desk_stand', x, y, h)
+
+
 def check(levels, joined):
     """No rooms overlap, and every room can be reached from the street."""
     near = collections.defaultdict(set)
@@ -624,6 +658,7 @@ def write(path, levels, joined):
         g = lambda v: f'{round(v, 2):g}'
         xy = lambda ax, q, v: f'{g(q)},{g(v)}' if ax == 'x' else f'{g(v)},{g(q)}'
         for i, (l, (walls, doors, windows, links)) in enumerate(zip(levels, joined)):
+            clear_of_windows(l, windows)
             p(f'level {l.name} floor={g(l.floor)} h={g(l.h)}')
             for n, (k, x0, y0, x1, y1) in l.rooms.items(): p(f'room {n} {g(x0)},{g(y0)} {g(x1)},{g(y0)} {g(x1)},{g(y1)} {g(x0)},{g(y1)} kind={k} group=windsor')
             for ax, q, a, b, h, t in walls: p(f'wall {xy(ax, q, a)} {xy(ax, q, b)} h={g(h)} t={g(t)}' + look(l, ax, q, a, b, t))
