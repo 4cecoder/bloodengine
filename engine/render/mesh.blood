@@ -33,7 +33,7 @@ pub struct Part {
     pub eye: Option<Eye> = .None
     /// Draws it as skin rather than with `material`: the mesh needs `give_skin` first.
     pub skin: Option<SkinLook> = .None
-    /// Draws it as hair (`hair_shader.blood`) rather than with `material`: the mesh needs `give_hair` first.
+    /// Draws it as hair (`hair_shader.blood`) rather than with `material`: the mesh comes from `Mesh.strands`.
     pub hair: Option<HairLook> = .None
     /// Some of its pixels are left out: a house of the city changing over between near and far, or its trim where that thins out. It
     /// costs more than its share, for the card then can't skip what other things hide.
@@ -49,8 +49,8 @@ pub struct Mesh {
     priv index_buffer: be.gfx.Buffer
     /// `give_skin` sets it.
     pub skin: Option<SkinBuffers>
-    /// `give_hair` sets it: what each vertex of a hair mesh knows about its strand.
-    priv hair: Option<be.gfx.Buffer> = .None
+    /// `Mesh.strands` sets it: this is hair, and what each vertex knows about its strand is where the normals would be.
+    priv strands: bool = false
     /// Set for a mesh that the card poses (`Mesh.posed`): its weights, shared with others of the same topology.
     priv rig: Option<Rig>
     priv palette: Option<Palette>
@@ -102,6 +102,13 @@ pub fn Mesh.new(positions: [be.core.Vec3], normals: [be.core.Vec3], indices: [u3
     Mesh { vertices: positions.len().to_u32(), indices: indices.len().to_u32(), parts: ps, positions: p, normals: n, index_buffer: ib, skin: .None, rig: .None, palette: .None, slot: 0, ball: if dynamic { .None } else { .Some(ball_of(positions)) } , hull: if dynamic { .None } else { .Some(hull_of(positions)) } }
 }
 
+/// Hair keeps its directions beside its strands' numbers, in `faces`, where other meshes have normals.
+fn Mesh.of_strands(positions: be.gfx.Buffer, faces: be.gfx.Buffer, index_buffer: be.gfx.Buffer, at: [be.core.Vec3], indices: u32, parts: [Part]) -> Mesh {
+    let ps: Vec<Part> = []
+    for part in parts { ps.push(part.clone()) }
+    Mesh { vertices: at.len().to_u32(), indices, parts: ps, positions, normals: faces, index_buffer, skin: .None, strands: true, rig: .None, palette: .None, slot: 0, ball: .Some(ball_of(at)) }
+}
+
 /// Moves the vertices: the same count, and so the same triangles.
 pub fn Mesh.update(m: Mesh, positions: [be.core.Vec3], normals: [be.core.Vec3]) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     if positions.len() != m.vertices.to_u64() || normals.len() != m.vertices.to_u64() {
@@ -113,7 +120,6 @@ pub fn Mesh.update(m: Mesh, positions: [be.core.Vec3], normals: [be.core.Vec3]) 
 
 /// Frees the mesh's buffers. A rig's are shared and stay until `Rig.free`.
 pub fn Mesh.free(mut m: Mesh) needs { be.gfx.Gpu } {
-    if m.hair is .Some(h) { be.gfx.Gpu.free_buffer(h) }
     be.gfx.Gpu.free_buffer(m.positions)
     be.gfx.Gpu.free_buffer(m.normals)
     if m.rig is .None { be.gfx.Gpu.free_buffer(m.index_buffer) }
@@ -147,6 +153,9 @@ pub fn Mesh.set_slot(mut m: Mesh, slot: u32) { m.slot = slot }
 /// The number of its buffer of places on the card, which no other mesh there has.
 fn Mesh.number(m: Mesh) -> u64 { m.positions.id.to_u64() }
 
+/// Whether it is hair.
+pub fn Mesh.is_hair(m: Mesh) -> bool { m.strands }
+
 /// Whether the card poses this mesh.
 pub fn Mesh.is_posed(m: Mesh) -> bool { m.rig is .Some(_) }
 
@@ -171,12 +180,11 @@ pub enum Draw { Shadow, Lit, Cut, City, CityCut, Paint, Eyes, Skin, Glass, Hair,
 /// Binds the mesh and draws its parts.
 pub fn Mesh.draw(m: Mesh, kind: Draw) needs { be.gfx.Gpu } {
     be.gfx.Gpu.set_vertices(0, m.positions, 0)
-    if kind != .Shadow && kind != .Moved || kind == .Shadow && m.rig is .Some(_) { be.gfx.Gpu.set_vertices(1, m.normals, 0) }
+    if kind != .Shadow && kind != .Moved || kind == .Shadow && m.rig is .Some(_) || kind == .Moved && m.strands { be.gfx.Gpu.set_vertices(1, m.normals, 0) }
     if m.rig is .Some(r) {
         r.bind()
         if m.palette is .Some(p) { p.bind(m.slot); if kind == .Moved { p.bind_before(m.slot) } }
     } else if kind == .Skin && m.skin is .Some(s) { s.bind() }
-    if kind == .Hair && m.hair is .Some(h) { be.gfx.Gpu.set_vertices(2, h, 0) }
     for part in m.parts {
         if if kind == .Shadow || kind == .Moved { part.kind() == .Glass } else { kind != part.kind() } { continue }
         if kind == .Eyes && part.eye is .Some(eye) { be.gfx.Gpu.fragment_constants(1, eye.constants()) }
@@ -206,7 +214,7 @@ priv fn Part.kind(p: Part) -> Draw { if p.eye is .Some(_) { .Eyes } else if p.ha
 /// Whether any part shows in a draw of this kind.
 pub fn Mesh.has(m: Mesh, kind: Draw) -> bool {
     if kind == .Skin && m.skin is .None && m.rig is .None { return false }
-    if kind == .Hair && m.hair is .None { return false }
+    if kind == .Hair && !m.strands { return false }
     for part in m.parts { if part.kind() == kind { return true } }
     false
 }

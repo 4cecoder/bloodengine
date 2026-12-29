@@ -1,0 +1,308 @@
+/// What a head of long hair must be, measured on the finished strands and against the skin's own triangles.
+namespace be.human
+
+priv struct Head { m:Model,s:Shape,skin:Vec<be.core.Vec3>,f:SkinField,k:Scalp,p:Resident,id:u32 }
+
+/// The adult whose first number is `seed`, or nothing where the full body isn't there to read.
+priv fn head_of(seed:i64) -> Option<Head> needs { std.sys.Fs } fails { std.sys.IoError,BadModel } {
+    if !std.sys.Fs.exists("assets/human/body.behuman")? { return .None }
+    let m=Model.load(std.sys.Fs.read("assets/human/body.behuman")?)?
+    let rng=be.core.Random.seeded(seed)
+    let id=rng.next()
+    let p=resident(m,id,id,id)
+    let s=p.shape(m)
+    let e=s.joints[m.joint("left_eye") ?? 0].add(s.joints[m.joint("right_eye") ?? 0]).scale(0.5)
+    let skin=m.normals(s.vertices)
+    let f=skin_field(m,s,skin,e)
+    let k=scalp_of(mut f,s,p,e,id)
+    .Some(Head {m,s,skin,f,k,p,id})
+}
+
+/// The points along each strand or card that hangs (not the fine hairs of the hairline and the crown, which are under 7 cm).
+priv fn hanging(h:Head) -> Vec<Vec<be.core.Vec3>> {
+    let g=groom_coloured(h.m,h.s,h.p,.Long,0,h.id,0x2a1f1a)
+    let out:Vec<Vec<be.core.Vec3>>=[]
+    let run:Vec<be.core.Vec3>=[]
+    let was:f32=2.0
+    let i:u64=0
+    while i+1<g.fibres.len() {
+        let f=g.fibres[i]
+        if f.kind!=0.0 && f.kind!=6.0 || f.length<0.07 { i+=1; continue }
+        if f.along<=was && run.len()>1 { out.push(run.clone()); run.clear() }
+        run.push(g.points[i].add(g.points[i+1]).scale(0.5))
+        was=f.along
+        i+=2
+    }
+    if run.len()>1 { out.push(run) }
+    out
+}
+
+test "the distance to the skin is that of the nearest triangle, and tells inside from outside" {
+    provide { std.sys.Host } {
+        let .Some(h)=head_of(3)? else { return }
+        let tris:Vec<[be.core.Vec3;3]>=[]
+        for t in h.m.skin_triangles() {
+            let a=h.s.vertices[t[0].to_u64()]
+            if a.y>h.k.e.y-0.14 { tris.push([a,h.s.vertices[t[1].to_u64()],h.s.vertices[t[2].to_u64()]]) }
+        }
+        let rng=be.core.Random.seeded(8)
+        let tried:u64=0
+        let far:u64=0
+        let wrong:u64=0
+        while tried<400 {
+            let v=(rng.next_float()*h.s.vertices.len().to_f32()).to_u64()
+            // The head above the mouth and behind the face, where hair is.
+            if h.k.inside[v]< -0.02 || h.s.vertices[v].y<h.k.e.y-0.08 { continue }
+            tried+=1
+            let out=0.002+0.010*rng.next_float()
+            let p=h.s.vertices[v].add(h.skin[v].scale(out))
+            let d:f32=9.0
+            for t in tris { if t[0].sub(p).length()<0.05 { d=be.core.min(d,tri_distance(p,t[0],t[1],t[2])) } }
+            if be.core.abs(h.f.at(p).d-d)>0.002 { far+=1 }
+            if h.f.at(h.s.vertices[v].sub(h.skin[v].scale(0.006))).d>0.0 { wrong+=1 }
+        }
+        assert far*100<=tried*4
+        assert wrong*100<=tried*4
+    }
+}
+
+test "the hairline stands 5 to 6 cm above a woman's brows, hair reaches past the temple, and forehead, cheek and ear are bare" {
+    provide { std.sys.Host } {
+        let women:u64=0
+        for seed in 1..14i64 {
+            let .Some(h)=head_of(seed)? else { return }
+            if !h.p.feminine || h.p.age>60 { continue }
+            women+=1
+            // Along the skin from the brow, as it is measured with a tape.
+            let at=h.f.on_skin(h.k.e.add(v3(0.0,0.020,0.035)))
+            let gone:f32=0.0
+            while gone<0.12 && h.f.haired(at)<0.0 {
+                let near=h.f.at(at)
+                let next=h.f.on_skin(at.add(v3(0.0,1.0,0.0).sub(near.out.scale(near.out.y)).normalize().scale(0.002)))
+                gone+=next.sub(at).length()
+                at=next
+            }
+            assert gone>0.045 && gone<0.066
+            for side in [1.0f32,-1.0] {
+                // Before the ear above it, over it, and behind it; then the middle of the forehead, the cheekbone and the lobe.
+                for q in [v3(0.074,0.030,-0.050),v3(0.076,0.035,-0.085),v3(0.060,0.0,-0.130)] { assert h.f.haired(h.f.on_skin(h.k.e.add(v3(q.x*side,q.y,q.z))))>0.0 }
+                for q in [v3(0.020,0.035,0.030),v3(0.060,-0.020,0.0),v3(0.080,-0.045,-0.080)] { assert h.f.haired(h.f.on_skin(h.k.e.add(v3(q.x*side,q.y,q.z))))<0.0 }
+            }
+        }
+        assert women>2
+    }
+}
+
+test "combing changes smoothly from root to root, but at the parting and the whorl" {
+    provide { std.sys.Host } {
+        let .Some(h)=head_of(3)? else { return }
+        let pairs:u64=0
+        let sharp:u64=0
+        for t in h.m.skin_triangles() {
+            for q in 0..3u64 {
+                let a=t[q].to_u64()
+                let b=t[(q+1)%3].to_u64()
+                if h.k.inside[a]<0.004 || h.k.inside[b]<0.004 { continue }
+                let va=h.s.vertices[a]
+                let vb=h.s.vertices[b]
+                if va.sub(h.k.crown).length()<0.03 || h.k.side_of(va)!=h.k.side_of(vb) { continue }
+                let gap=vb.sub(va).length()
+                pairs+=1
+                // 9 degrees for every millimetre between them, and the skin's own turn.
+                let turn=be.core.acos(be.core.clamp(h.k.flow(va,h.skin[a],h.k.side_of(va)).dot(h.k.flow(vb,h.skin[b],h.k.side_of(vb))),-1.0,1.0))
+                let bend=be.core.acos(be.core.clamp(h.skin[a].dot(h.skin[b]),-1.0,1.0))
+                if turn>bend+0.05+gap*100.0 { sharp+=1 }
+            }
+        }
+        assert pairs>300
+        assert sharp*100<=pairs*2
+    }
+}
+
+test "no strand of long hair runs through the face, an ear or the neck" {
+    provide { std.sys.Host } {
+        for seed in [3i64,7,12] {
+            let .Some(h)=head_of(seed)? else { return }
+            let points:u64=0
+            let under:u64=0
+            for run in hanging(h) {
+                for i in 1..run.len() {
+                    let mid=run[i-1].add(run[i]).scale(0.5)
+                    if mid.y<h.k.e.y-0.09 && be.core.abs(mid.x-h.k.e.x)>0.075 { continue }
+                    points+=1
+                    if h.f.at(mid).d< -0.0015 { under+=1 }
+                }
+            }
+            assert points>10000
+            assert under*1000<=points*5
+        }
+    }
+}
+
+test "strands from both sides of the parting close it, and none rooted further off crosses it" {
+    provide { std.sys.Host } {
+        let .Some(h)=head_of(3)? else { return }
+        let far:u64=0
+        let strayed:u64=0
+        let near:[u64;2]=[0,0]
+        let over:[u64;2]=[0,0]
+        for run in hanging(h) {
+            let side=h.k.side_of(run[0])
+            if side==0.0 || run[0].z<h.k.crown.z+0.02 { continue }
+            let crosses=for p in run { if p.y>h.k.e.y+0.06 && p.z>h.k.crown.z+0.02 && h.k.from_part(p)*side< -0.005 { break true } } else { false }
+            if be.core.abs(h.k.from_part(run[0]))>0.009 { far+=1; if crosses { strayed+=1 } }
+            else { let q:u64=if side>0.0 { 1 } else { 0 }; near[q]+=1; if crosses { over[q]+=1 } }
+        }
+        assert far>500
+        assert strayed*100<=far
+        for q in 0..2u64 { assert near[q]>20; assert over[q]*100>=near[q]*20; assert over[q]*100<=near[q]*70 }
+    }
+}
+
+test "no wide card of long hair is rooted within 15 mm of the hairline or the parting" {
+    provide { std.sys.Host } {
+        for seed in [3i64,7] {
+            let .Some(h)=head_of(seed)? else { return }
+            for lod in 0..3u64 {
+                let g=groom_coloured(h.m,h.s,h.p,.Long,lod,h.id,0x2a1f1a)
+                let wide:u64=0
+                let wrong:u64=0
+                let i:u64=0
+                while i+1<g.fibres.len() {
+                    let q=g.fibres[i]
+                    if q.kind!=0.0 || q.along>0.0 || q.width<0.006 { i+=1; continue }
+                    let at=g.points[i].add(g.points[i+1]).scale(0.5)
+                    let least:f32=9.0
+                    for l in h.k.line { least=be.core.min(least,l.sub(at).length()) }
+                    wide+=1
+                    if least<0.0145 || h.k.side_of(at)!=0.0 && be.core.abs(h.k.from_part(at))<0.0145 { wrong+=1 }
+                    i+=2
+                }
+                assert wide>20
+                assert wrong==0
+            }
+        }
+    }
+}
+
+test "no strand of long hair hangs in front of the eyes" {
+    provide { std.sys.Host } {
+        for seed in [3i64,7,12] {
+            let .Some(h)=head_of(seed)? else { return }
+            let seen:u64=0
+            for run in hanging(h) {
+                for p in run {
+                    let q=p.sub(h.k.e)
+                    // The eyes sit 31 mm either side of the middle; from the brow to under the lid, and out past the tail of the brow.
+                    if be.core.abs(q.x)<0.058 && q.y> -0.020 && q.y<0.030 && q.z> -0.010 { seen+=1 }
+                }
+            }
+            assert seen==0
+        }
+    }
+}
+
+test "the ends of long hair are uneven by 1 to 3 cm" {
+    provide { std.sys.Host } {
+        let .Some(h)=head_of(3)? else { return }
+        // Ends by height, in millimetres down from the eyes.
+        let at:Vec<u64>=Vec.filled(400,0)
+        let ends:u64=0
+        for run in hanging(h) { at[be.core.clamp((h.k.e.y-run[run.len()-1].y)*1000.0,0.0,399.0).to_u64()]+=1; ends+=1 }
+        let gone:u64=0
+        let low:u64=0
+        let high:u64=0
+        for i in 0..400u64 { gone+=at[i]; if gone*10<ends { low=i }; if gone*10<ends*9 { high=i } }
+        assert ends>1000
+        assert high-low>=10
+        assert high-low<=30
+    }
+}
+
+test "hair lies over every root but the first row's, and stands no more than 3 cm off the head at the ears" {
+    provide { std.sys.Host } {
+        let .Some(h)=head_of(3)? else { return }
+        let cells:Vec<bool>=Vec.filled(80*80*80,false)
+        let lo=h.k.e.add(v3(-0.16,-0.12,-0.26))
+        let band:u64=0
+        let proud:u64=0
+        for run in hanging(h) {
+            for i in 1..run.len() {
+                for q in 0..4u64 {
+                    let p=run[i-1].add(run[i].sub(run[i-1]).scale(q.to_f32()/4.0))
+                    let r=p.sub(lo).scale(250.0)
+                    if r.x>=0.0 && r.y>=0.0 && r.z>=0.0 && r.x<80.0 && r.y<80.0 && r.z<80.0 && i>1 { cells[(r.z.to_u64()*80+r.y.to_u64())*80+r.x.to_u64()]=true }
+                }
+                let y=run[i].y-h.k.e.y
+                if y> -0.06 && y<0.01 && be.core.abs(run[i].x-h.k.e.x)>0.05 {
+                    band+=1
+                    // The field reaches 3 cm.
+                    if h.f.at(run[i]).d>0.0285 { proud+=1 }
+                }
+            }
+        }
+        assert band>1000 && proud*100<=band*2
+        // From each root look out along the skin's normal: hair of other roots must cross within 1.4 cm.
+        let roots:u64=0
+        let bare:u64=0
+        let at=""
+        for i in 0..h.k.inside.len() {
+            let v=h.s.vertices[i]
+            // Nothing is rooted above the first row, at the parting and round the whorl.
+            if h.k.inside[i]<0.012 || h.k.side_of(v)!=0.0 && be.core.abs(h.k.from_part(v))<0.012 || v.sub(h.k.crown).length()<0.015 { continue }
+            roots+=1
+            let covered=for q in 1..14u64 {
+                let r=v.add(h.skin[i].scale(q.to_f32()*0.001)).sub(lo).scale(250.0)
+                if r.x>=0.0 && r.y>=0.0 && r.z>=0.0 && r.x<80.0 && r.y<80.0 && r.z<80.0 && cells[(r.z.to_u64()*80+r.y.to_u64())*80+r.x.to_u64()] { break true }
+            } else { false }
+            if !covered { bare+=1; if bare%6==1 { let q=v.sub(h.k.e); at.push("(${(q.x*1000.0).to_i64()} ${(q.y*1000.0).to_i64()} ${(q.z*1000.0).to_i64()}, ${(h.k.inside[i]*1000.0).to_i64()} in) ") } }
+        }
+        assert roots>100
+        assert bare*100<=roots*2 || at==""
+    }
+}
+
+test "long hair is cut to one line round the shoulders" {
+    provide { std.sys.Host } {
+        let .Some(h)=head_of(3)? else { return }
+        let ends:u64=0
+        let near:u64=0
+        let least:f32=9.0
+        for run in hanging(h) { least=be.core.min(least,run[run.len()-1].y) }
+        for run in hanging(h) { ends+=1; if run[run.len()-1].y<least+0.055 { near+=1 } }
+        // Nearly all end within the last 5.5 cm; strays, broken shorter, need not.
+        assert near*100>=ends*85
+    }
+}
+
+test "long hair grown in slices keeps to its size, and each level is far lighter than the one before" {
+    provide { std.sys.Host } {
+        let .Some(h)=head_of(3)? else { return }
+        let was:u64=0
+        for lod in 0..3u64 {
+            let .Some(w)=long_growth(h.m,h.s,Groom {},h.id,lod,0x2a1f1a) else { return }
+            let slices:u64=1
+            while !w.step(h.m,h.s,h.p) { slices+=1 }
+            let g=Groom {}
+            g.tresses(h.m,h.s,h.p,h.id,lod,0x2a1f1a)
+            assert g.points==w.groom.points && g.indices==w.groom.indices
+            // Enough slices that each is short.
+            assert slices>100
+            let size=g.points.len()
+            assert size>300
+            if lod==0 { assert size<=120000; assert size*32+g.indices.len()*4<=6000000 } else { assert size*4<=was }
+            was=size
+        }
+    }
+}
+
+test "the same person has the same long hair every time" {
+    provide { std.sys.Host } {
+        let .Some(h)=head_of(3)? else { return }
+        let a=groom_coloured(h.m,h.s,h.p,.Long,0,h.id,0x2a1f1a)
+        let b=groom_coloured(h.m,h.s,h.p,.Long,0,h.id,0x2a1f1a)
+        assert a.points.len()==b.points.len()
+        let i:u64=0
+        while i<a.points.len() { assert a.points[i]==b.points[i]; i+=101 }
+    }
+}
