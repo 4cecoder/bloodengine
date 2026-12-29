@@ -1,0 +1,192 @@
+namespace be.crowd
+
+/// What is wrong with a hand, counted: thumb's last joint bent back over 10 degrees, thumb pointing over 45 degrees away from the index, thumb lying in the palm's plane
+/// like a fifth finger (its direction within 20 degrees of the palm's plane and over 30 away from the index; the nails are not in the model, so this stands for "nail
+/// within 30 degrees of the others"), the curl not rising from index to little finger (by 3 degrees), a hand flat open (under 8 degrees a joint), a wrist bent over 35.
+@derive(Copy)
+pub struct HandFaults { pub back: u64, pub away: u64, pub flat: u64, pub curl: u64, pub open: u64, pub wrist: u64, pub seen: u64 }
+
+fn HandFaults.add(mut a: HandFaults, b: HandFaults) {
+    a.back += b.back
+    a.away += b.away
+    a.flat += b.flat
+    a.curl += b.curl
+    a.open += b.open
+    a.wrist += b.wrist
+    a.seen += b.seen
+}
+
+fn HandFaults.none() -> HandFaults { HandFaults { back: 0, away: 0, flat: 0, curl: 0, open: 0, wrist: 0, seen: 0 } }
+
+/// The bend of joint `j` in degrees along the way the fist bends it: negative is bent back.
+fn flexion(pose: be.anim.Pose, fist: be.anim.Pose, j: u64) -> f32 {
+    let a = fist.turns[j].to_axis_angle()
+    if a.length() < 1.0e-6 { return 0.0 }
+    pose.turns[j].to_axis_angle().dot(a.scale(1.0 / a.length())) * 180.0 / be.core.PI
+}
+
+fn degrees_between(a: be.core.Vec3, b: be.core.Vec3) -> f32 {
+    be.core.acos(be.core.clamp(a.dot(b) / std.f32.max(a.length() * b.length(), 1.0e-9), -1.0, 1.0)) * 180.0 / be.core.PI
+}
+
+fn hand_faults(m: be.human.Model, body: be.ik.Body, g: Grip, pose: be.anim.Pose, fist: be.anim.Pose) -> HandFaults {
+    let out = HandFaults.none()
+    let js = finger_joints(m, g.left)
+    if js.len() < 15 { return out }
+    let fk = body.forward(pose)
+    out.seen = 1
+    let side = if g.left { be.ik.Side.Left } else { be.ik.Side.Right }
+    if flexion(pose, fist, js[2]) < -10.0 { out.back = 1 }
+    let thumb = fk.at[js[2]].sub(fk.at[js[0]])
+    let index = fk.at[js[5]].sub(fk.at[js[3]])
+    let away = degrees_between(thumb, index)
+    if away > 45.0 { out.away = 1 }
+    let normal = be.ik.rotate(fk.turns[g.hand], g.face)
+    let out_of_plane = be.core.asin(be.core.clamp(be.core.abs(thumb.dot(normal)) / std.f32.max(thumb.length(), 1.0e-9), 0.0, 1.0)) * 180.0 / be.core.PI
+    if out_of_plane < 20.0 && away > 30.0 { out.flat = 1 }
+    let curls: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    for f in 1..5u64 { curls[f] = flexion(pose, fist, js[f * 3]) + flexion(pose, fist, js[f * 3 + 1]) + flexion(pose, fist, js[f * 3 + 2]) }
+    let mean = (curls[1] + curls[2] + curls[3] + curls[4]) / 4.0
+    // A hand shut tight (a run's loose fist, a held grip) is not asked to rise.
+    if mean < 150.0 && !(curls[4] > curls[1] + 3.0) { out.curl = 1 }
+    if mean < 24.0 { out.open = 1 }
+    let (flex, dev) = wrist_angles(body, fk, side, g)
+    if be.core.max(be.core.abs(flex), be.core.abs(dev)) > 35.0 * be.core.PI / 180.0 { out.wrist = 1 }
+    out
+}
+
+/// The pose as played: the hands of a resting clip settled (`settle_hands`), every other clip as it is.
+fn played_pose(ks: [Knuckle], name: str, pose: be.anim.Pose, fist: be.anim.Pose, seed: u32, clock: f32, speed: f32) -> be.anim.Pose {
+    let out = be.ik.copy(pose)
+    if !rest_clip(name) { return out }
+    let turns = pose.rotations()
+    let last: Vec<be.core.Vec3> = []
+    settle_hands(ks, mut turns, fist.rotations(), [true, true], seed, clock, speed, mut last, 0.0)
+    for k in ks {
+        let v = turns[k.joint]
+        out.turns[k.joint] = if v.length() < 1.0e-7 { be.anim.Quat.IDENTITY } else { be.ik.about(v.scale(1.0 / v.length()), v.length()) }
+    }
+    out
+}
+
+fn percent(a: u64, n: u64) -> f32 { 100.0 * a.to_f32() / std.f32.max(n.to_f32(), 1.0) }
+
+test "hands: survey of every clip, both hands, eight adults, as the clip has them and as they are played (loosened): the share of frames with each fault" {
+    provide { std.sys.Host } {
+        let .Some((m, kit)) = doings_kit()? else { return }
+        let ks = knuckles(m)
+        let fist = kit.lib.sample(kit.lib.clip("Idle_Loop") ?? 0, 0.0, true)
+        let people: Vec<Sitter> = []
+        let seed: i64 = 40
+        while people.len() < 8 && seed < 120 {
+            seed += 1
+            if street(m, seed).person.age < 18 { continue }
+            let s = sitter(m, kit, seed) catch { be.ik.NoJoint { name } => return } ?? return
+            people.push(s)
+        }
+        let raw_all = HandFaults.none()
+        let played_all = HandFaults.none()
+        for c in 0..kit.lib.clip_names.len() {
+            let raw = HandFaults.none()
+            let played = HandFaults.none()
+            let frames = kit.lib.frames(c)
+            for pi in 0..people.len() {
+                let s = people[pi]
+                for f in 0..8u64 {
+                    let pose = kit.lib.frame(c, f * (frames - 1) / 7)
+                    for side in 0..2u64 {
+                        raw.add(hand_faults(m, s.body, s.grips[side], pose, fist))
+                    }
+                    let loose = played_pose(ks, kit.lib.clip_names[c], pose, fist, (pi * 7 + 3).to_u32(), f.to_f32() * 0.9, 1.4)
+                    for side in 0..2u64 {
+                        played.add(hand_faults(m, s.body, s.grips[side], loose, fist))
+                    }
+                }
+            }
+            if rest_clip(kit.lib.clip_names[c]) { raw_all.add(raw); played_all.add(played) }
+            std.sys.Stdio.eprintln("ZZ clip ${kit.lib.clip_names[c]}: raw back ${percent(raw.back, raw.seen)} away ${percent(raw.away, raw.seen)} flat ${percent(raw.flat, raw.seen)} curl ${percent(raw.curl, raw.seen)} open ${percent(raw.open, raw.seen)} wrist ${percent(raw.wrist, raw.seen)} | played back ${percent(played.back, played.seen)} away ${percent(played.away, played.seen)} flat ${percent(played.flat, played.seen)} curl ${percent(played.curl, played.seen)} open ${percent(played.open, played.seen)} wrist ${percent(played.wrist, played.seen)}")
+        }
+        std.sys.Stdio.eprintln("ZZ resting clips: ${raw_all.seen} hand frames; played back ${percent(played_all.back, played_all.seen)} away ${percent(played_all.away, played_all.seen)} flat ${percent(played_all.flat, played_all.seen)} curl ${percent(played_all.curl, played_all.seen)} open ${percent(played_all.open, played_all.seen)} wrist ${percent(played_all.wrist, played_all.seen)}")
+        // After the resting hand: not one of the faults on the clips whose hands are resting ones (the wrist is the arm's, not the hand's).
+        assert played_all.back == 0 && played_all.flat == 0 && played_all.open == 0 && played_all.curl == 0
+    }
+}
+
+test "hands: after everything, every finger joint is in its human range, the thumb's last joint is never more than 10 degrees back and no joint turns faster than 600 degrees a second, at 30 and 60 frames, through a flip between a fist, a flat hand and a bent-back thumb and between free and held" {
+    provide { std.sys.Host } {
+        let .Some((m, kit)) = doings_kit()? else { return }
+        let ks = knuckles(m)
+        let fist = kit.lib.sample(kit.lib.clip("Idle_Loop") ?? 0, 0.0, true)
+        let flat = kit.lib.sample(kit.lib.clip("Sitting_Idle_Loop") ?? 0, 0.0, true)
+        let fr = fist.rotations()
+        let rad = be.core.PI / 180.0
+        for fps in [30.0f32, 60.0] {
+            let dt = 1.0 / fps
+            let last: Vec<be.core.Vec3> = []
+            let before: Vec<be.core.Vec3> = []
+            let fastest: f32 = 0.0
+            let worst_back: f32 = 0.0
+            let beyond: f32 = 0.0
+            for frame in 0..240u64 {
+                // Every 0.4 s the input jumps: fist, flat, and a thumb bent far back; every 0.7 s the hand is held or free.
+                let kind = (frame.to_f32() * dt / 0.4).to_u64() % 3
+                let pose = if kind == 0 { fist } else { flat }
+                let turns = pose.rotations()
+                if kind == 2 { for k in ks { if k.finger == 0 && k.along == 2 { turns[k.joint] = fr[k.joint].scale(-0.9) } } }
+                let free = (frame.to_f32() * dt / 0.7).to_u64() % 2 == 0
+                settle_hands(ks, mut turns, fr, [free, !free], 5, frame.to_f32() * dt, 0.0, mut last, dt)
+                for i in 0..ks.len() {
+                    let k = ks[i]
+                    let a = fr[k.joint]
+                    let flex = turns[k.joint].dot(a.scale(1.0 / a.length())) / rad
+                    let (back, fwd) = joint_range(k.finger, k.along)
+                    beyond = be.core.max(beyond, be.core.max(back - flex, flex - fwd))
+                    if k.finger == 0 && k.along == 2 { worst_back = be.core.max(worst_back, -flex) }
+                    if before.len() == ks.len() && frame > 0 { fastest = be.core.max(fastest, turns[k.joint].sub(before[i]).length() / rad / dt) }
+                }
+                before = turns.clone()
+            }
+            std.sys.Stdio.eprintln("ZZ limits at ${fps} fps: beyond range ${beyond} deg, thumb last joint back ${worst_back} deg, fastest joint ${fastest} deg/s")
+            assert beyond < 0.01 && worst_back <= 10.0 && fastest <= 601.0
+        }
+    }
+}
+
+test "hands: the resting hand curls more from the index finger to the little finger, softly (thumb 10 to 25 degrees a joint), differs between people and moves a little over time" {
+    provide { std.sys.Host } {
+        let .Some((m, kit)) = doings_kit()? else { return }
+        let ks = knuckles(m)
+        let fist = kit.lib.sample(kit.lib.clip("Idle_Loop") ?? 0, 0.0, true)
+        let fr = fist.rotations()
+        let rad = be.core.PI / 180.0
+        let seen: Vec<f32> = []
+        for seed in 0..30u32 {
+            let turns: Vec<be.core.Vec3> = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+            let last: Vec<be.core.Vec3> = []
+            settle_hands(ks, mut turns, fr, [true, true], seed * 7 + 1, 2.0, 0.0, mut last, 0.0)
+            let curl: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+            for k in ks {
+                if k.left { continue }
+                let a = fr[k.joint]
+                let flex = turns[k.joint].dot(a.scale(1.0 / a.length())) / rad
+                curl[k.finger] += flex
+                if k.finger == 0 { assert flex >= 8.0 && flex <= 25.0 }
+                if k.finger > 0 && k.along == 2 { assert flex >= 3.0 && flex <= 20.0 }
+                if k.finger > 0 && k.along < 2 { assert flex >= 20.0 && flex <= 55.0 }
+            }
+            assert curl[1] < curl[2] && curl[2] < curl[3] && curl[3] < curl[4]
+            seen.push(curl[2])
+            // A moment later it has moved, a little.
+            let later: Vec<be.core.Vec3> = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+            let last2: Vec<be.core.Vec3> = []
+            settle_hands(ks, mut later, fr, [true, true], seed * 7 + 1, 4.0, 0.0, mut last2, 0.0)
+            let moved: f32 = 0.0
+            for k in ks { moved = be.core.max(moved, later[k.joint].sub(turns[k.joint]).length() / rad) }
+            assert moved > 0.3 && moved < 8.0
+        }
+        let lo: f32 = 999.0
+        let hi: f32 = 0.0
+        for v in seen { lo = be.core.min(lo, v); hi = be.core.max(hi, v) }
+        assert hi - lo > 6.0
+    }
+}
