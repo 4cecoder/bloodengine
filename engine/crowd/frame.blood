@@ -142,6 +142,9 @@ fn Longest.took(mut l: Longest, what: str, began: u64) {
     if ms > l.ms { l.ms = ms; l.what = what.clone() }
 }
 
+/// How long a frame may be held up by sewing.
+priv const SEWING_NS: u64 = 2500000
+
 /// Nobody further than this has a top that swings, in metres.
 priv const TOPS_BELOW: f32 = 14.0
 
@@ -199,7 +202,16 @@ priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Ve
     // Fingers close round what is held once for each person and kind of vessel, and stay so.
     if p.intent.sip >= 0.0 && p.grips.len() == 2 && p.intent.held.round() {
         let k: u64 = if p.intent.held.left { 1 } else { 0 }
-        if p.grips[k].wrapped != p.intent.held.vessel.index() + 1 { p.grips[k] = p.grips[k].wrapped(s.m, p.neutral, p.intent.held, fist_of(kit)) }
+        let vessel = p.intent.held.vessel.index() + 1
+        if p.grips[k].wrapped != vessel {
+            let known = false
+            for w in p.wraps { if w.wrapped == vessel && w.left == p.intent.held.left { p.grips[k] = w; known = true; break } }
+            if !known {
+                if p.wrapping.is_empty() || p.wrapping[0].vessel != vessel || p.wrapping[0].g.left != p.intent.held.left { p.wrapping = [p.grips[k].wrapping(s.m, p.neutral, p.intent.held, fist_of(kit))] }
+                for _ in 0..2u64 { if p.wrapping[0].step < WRAP_STEPS { p.wrapping[0].on(s.m, p.neutral) } }
+                if p.wrapping[0].step >= WRAP_STEPS { p.grips[k] = p.wrapping[0].out; p.wraps.push(p.wrapping[0].out); p.wrapping = [] }
+            }
+        }
     }
     if p.intent.seat >= 0.0 || p.intent.ground > 0 {
         let holding: u64 = if p.intent.sip >= 0.0 && p.grips.len() == 2 { if p.intent.held.left { 2 } else { 1 } } else { 0 }
@@ -212,9 +224,16 @@ priv fn sample(s: Shared, mut p: Person, near: bool, dt: f32, camera: be.core.Ve
         } else if p.intent.seat > 0.3 {
             // The hips are set so that the flesh just presses the seat: worked out once for each seat and way of sitting, and kept.
             let key = (p.intent.seat * 1000.0).to_u64() * 1000003 + p.intent.sit.way * 8191 + (p.intent.edge * 1000.0).to_u64() + (p.intent.top * 1000.0).to_u64() * 65537
+            let on = Furniture { seat: p.intent.seat, edge: p.intent.edge, top: p.intent.top, table: 0, back: -9.0, arm: 0.0 }
             if p.fit_key != key {
-                p.fit_hip = fit_hip(kit, s.m, s.limits, p.body, p.neutral, p.legs, Furniture { seat: p.intent.seat, edge: p.intent.edge, top: p.intent.top, table: 0, back: -9.0, arm: 0.0 }, p.intent.sit)
+                p.fitting = [HipFit.new(p.body, p.neutral, on)]
                 p.fit_key = key
+            }
+            // Two tries a pose: they settle in a few frames, by millimetres after the first.
+            if !p.fitting.is_empty() {
+                for _ in 0..2u64 { p.fitting[0].step(kit, s.m, s.limits, p.body, p.neutral, p.legs, on, p.intent.sit) }
+                p.fit_hip = p.fitting[0].at
+                if p.fitting[0].tries == 0 { p.fitting = [] }
             }
             perch_pose(kit, s.limits, p.body, p.neutral, p.legs, p.intent.seat, p.fit_hip, p.intent.sit, p.intent.edge, p.intent.top, p.grips, drink, p.intent.twist, p.intent.wave)
         } else {
@@ -398,7 +417,13 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
             if !c.people[i].have[0] && !c.people[i].have[1] && !c.people[i].have[2] { level = 2 }
             else if !c.people[i].have[1 - level] && c.people[i].seams.is_empty() {
                 let began_sewing = std.perf.now_ns()
-                c.people[i].seams = sew(s, c.people[i], 0)
+                if c.people[i].sewing.is_empty() { c.people[i].sewing.push(s.styles[c.people[i].style].patterns[0].sewing(c.people[i].neutral.vertices, c.people[i].normals)) }
+                let more = true
+                while more && std.perf.now_ns() - began_sewing < SEWING_NS { more = s.styles[c.people[i].style].patterns[0].stitch(mut c.people[i].sewing[0]) }
+                if !more {
+                    c.people[i].seams = s.styles[c.people[i].style].patterns[0].finish(c.people[i].sewing[0], c.people[i].neutral.vertices, c.people[i].normals)
+                    c.people[i].sewing = []
+                }
                 longest.took("clothes", began_sewing)
                 built = true
                 level = 2
