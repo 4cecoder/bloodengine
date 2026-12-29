@@ -1,0 +1,215 @@
+namespace be.crowd
+
+priv fn qa_shape_file() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("assets/human/body.behuman")?
+}
+
+priv fn qa_shape(m: be.human.Model, seed: i64) -> be.human.Shape {
+    be.human.resident(m, seed.to_u32(), seed.to_u32(), seed.to_u32()).shape(m)
+}
+
+priv fn qa_pattern(m: be.human.Model, sk: Skeleton, average: be.human.Shape, indices: [u32], c: Cutting) -> Pattern {
+    cut(m, sk, average, [], indices, c)
+}
+
+test "qa shape garment triangles have no zero area or extreme aspect ratio" {
+    provide { std.sys.Host } {
+        let file = qa_shape_file()?
+        let m = be.human.Model.load(file.clone())?
+        let sk = Skeleton.read(file)?
+        let average = m.shape([])
+        let idx: Vec<u32> = []
+        for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+        let p = qa_pattern(m, sk, average, idx, Cutting { top: .Long, bottom: .Long, top_fit: .Easy, bottom_fit: .Easy, coat: true, bra: true })
+        let worst: f32 = 0.0
+        let bad: u64 = 0
+        for seed in 0..60i64 {
+            let who = qa_shape(m, seed)
+            let cloth = p.sew(who.vertices, vertex_normals(who.vertices, idx))
+            for g in [UNDER, TROUSERS, SHIRT, OUTER] {
+                let (first, count) = p.parts[g]
+                for i in first.to_u64() / 3..(first + count).to_u64() / 3 {
+                    let a = cloth[p.indices[i * 3].to_u64()]
+                    let b = cloth[p.indices[i * 3 + 1].to_u64()]
+                    let c = cloth[p.indices[i * 3 + 2].to_u64()]
+                    let x = b.sub(a).length()
+                    let y = c.sub(b).length()
+                    let z = a.sub(c).length()
+                    let longest = be.core.max(x, be.core.max(y, z))
+                    let area2 = b.sub(a).cross(c.sub(a)).length()
+                    let quality = area2 / (longest * longest + 0.000000001)
+                    if quality < 0.00001 { bad += 1; worst = be.core.max(worst, quality) }
+                }
+            }
+        }
+        assert bad == 0
+    }
+}
+
+test "qa shape shoe soles do not sink or float more than five millimetres" {
+    provide { std.sys.Host } {
+        let file = qa_shape_file()?
+        let m = be.human.Model.load(file.clone())?
+        let sk = Skeleton.read(file)?
+        let average = m.shape([])
+        let idx: Vec<u32> = []
+        for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+        let p = qa_pattern(m, sk, average, idx, Cutting { top: .Tee, bottom: .Long, top_fit: .Easy, bottom_fit: .Easy, coat: false, bra: false })
+        let worst: f32 = 0.0
+        let worst_seed: i64 = 0
+        let failed_seeds: u64 = 0
+        for seed in 0..60i64 {
+            let who = qa_shape(m, seed)
+            let cloth = p.sew(who.vertices, vertex_normals(who.vertices, idx))
+            let bad = false
+            for side in 0..2u64 {
+                let floor: f32 = 9.0
+                for station in 0..STATIONS { for v in p.round[side * STATIONS + station] { floor = be.core.min(floor, who.vertices[v.to_u64()].y) } }
+                // The toe is turned up by design (a shoe's toe spring, 1 cm), so the soles are held to the floor from the heel to the ball.
+                for station in 0..12u64 {
+                    let low: f32 = 9.0
+                    let first = p.shoes + (side * STATIONS + station) * RING
+                    for r in 0..RING { low = be.core.min(low, cloth[first + r].y) }
+                    let error = be.core.abs(low - floor)
+                    if error > worst { worst = error; worst_seed = seed }
+                    if error > 0.005 { bad = true }
+                }
+            }
+            if bad { failed_seeds += 1 }
+        }
+        // The integer part is the seed; the remaining amount is measured millimetres against the 5 mm limit.
+        assert worst_seed.to_f32() * 1000.0 + worst * 1000.0 <= worst_seed.to_f32() * 1000.0 + 5.0
+    }
+}
+
+test "qa shape sampled residents cover both sexes and every build" {
+    provide { std.sys.Host } {
+        let file = qa_shape_file()?
+        let m = be.human.Model.load(file.clone())?
+        let sexes: [u64; 2] = [0; 2]
+        let builds: [u64; 4] = [0; 4]
+        let adults: u64 = 0
+        for seed in 0..60u32 {
+            let person = be.human.resident(m, seed, seed, seed)
+            sexes[if person.feminine { 1 } else { 0 }] += 1
+            if person.age >= 18 {
+                adults += 1
+                for i in 0..be.human.BUILDS.len() { if person.build == be.human.BUILDS[i] { builds[i] += 1 } }
+            }
+        }
+        assert sexes[0] > 0 && sexes[1] > 0
+        assert adults > 0
+        assert builds[0] > 0 && builds[1] > 0 && builds[2] > 0 && builds[3] > 0
+    }
+}
+
+test "qa shape resident body vertices and normals stay finite across sixty seeds" {
+    provide { std.sys.Host } {
+        let file = qa_shape_file()?
+        let m = be.human.Model.load(file.clone())?
+        let idx: Vec<u32> = []
+        for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+        for seed in 0..60i64 {
+            let who = qa_shape(m, seed)
+            let normals = vertex_normals(who.vertices, idx)
+            for v in who.vertices { assert be.core.is_finite(v.x) && be.core.is_finite(v.y) && be.core.is_finite(v.z) }
+            for n in normals { assert be.core.is_finite(n.x) && be.core.is_finite(n.y) && be.core.is_finite(n.z) }
+        }
+    }
+}
+
+test "qa shape layered clothes keep finite vertices across sixty residents" {
+    provide { std.sys.Host } {
+        let file = qa_shape_file()?
+        let m = be.human.Model.load(file.clone())?
+        let sk = Skeleton.read(file)?
+        let average = m.shape([])
+        let idx: Vec<u32> = []
+        for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+        let p = qa_pattern(m, sk, average, idx, Cutting { top: .Long, bottom: .Long, top_fit: .Easy, bottom_fit: .Easy, coat: true, bra: true })
+        for seed in 0..60i64 {
+            let who = qa_shape(m, seed)
+            let cloth = p.sew(who.vertices, vertex_normals(who.vertices, idx))
+            for v in cloth { assert be.core.is_finite(v.x) && be.core.is_finite(v.y) && be.core.is_finite(v.z) }
+        }
+    }
+}
+
+test "qa shape level files report no more than fifteen millimetres of body error" {
+    provide { std.sys.Host } {
+        let m = be.human.Model.load(qa_shape_file()?)?
+        let levels = Level.read(std.sys.Fs.read("assets/human/body_lod.belod")?, m.vertex_count())?
+        for level in levels { assert level.error[0] <= 15.0 && level.error[1] <= 15.0 && level.error[2] <= 15.0 && level.error[3] <= 15.0 }
+    }
+}
+
+test "qa shape body triangles stay nondegenerate at rest stride and raised arms" {
+    provide { std.sys.Host } {
+        let file = qa_shape_file()?
+        let m = be.human.Model.load(file.clone())?
+        let idx: Vec<u32> = []
+        for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+        let worst_ratio: f32 = 9.0
+        for seed in 0..60i64 {
+            let who = qa_shape(m, seed)
+            let rest = who.vertices
+            let poses: Vec<Vec<be.core.Vec3>> = []
+            poses.push(Vec.filled(m.joint_count(), be.core.Vec3.ZERO))
+            let stride = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+            stride[m.joint("left_leg") ?? 0] = be.core.Vec3.new(0.0, 0.0, 0.65)
+            stride[m.joint("right_leg") ?? 0] = be.core.Vec3.new(0.0, 0.0, -0.65)
+            poses.push(stride)
+            let raised = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+            raised[m.joint("left_arm") ?? 0] = be.core.Vec3.new(0.0, 0.0, -1.3)
+            raised[m.joint("right_arm") ?? 0] = be.core.Vec3.new(0.0, 0.0, 1.3)
+            poses.push(raised)
+            for turns in poses {
+                let points = m.pose(who, turns, be.core.Vec3.ZERO)
+                for i in 0..idx.len() / 3 {
+                    let a = points[idx[i * 3].to_u64()]
+                    let b = points[idx[i * 3 + 1].to_u64()]
+                    let c = points[idx[i * 3 + 2].to_u64()]
+                    let ra = rest[idx[i * 3].to_u64()]
+                    let rb = rest[idx[i * 3 + 1].to_u64()]
+                    let rc = rest[idx[i * 3 + 2].to_u64()]
+                    let base_area = rb.sub(ra).cross(rc.sub(ra)).length()
+                    let posed_area = b.sub(a).cross(c.sub(a)).length()
+                    if base_area > 0.000000001 { worst_ratio = be.core.min(worst_ratio, posed_area / base_area) }
+                }
+            }
+        }
+        assert worst_ratio > 0.01
+    }
+}
+
+test "qa shape garments remain finite on resting striding and arms-raised bodies" {
+    provide { std.sys.Host } {
+        let file = qa_shape_file()?
+        let m = be.human.Model.load(file.clone())?
+        let sk = Skeleton.read(file)?
+        let average = m.shape([])
+        let idx: Vec<u32> = []
+        for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+        let p = qa_pattern(m, sk, average, idx, Cutting { top: .Long, bottom: .Long, top_fit: .Easy, bottom_fit: .Easy, coat: true, bra: true })
+        for seed in 0..60i64 {
+            let who = qa_shape(m, seed)
+            let poses: Vec<Vec<be.core.Vec3>> = []
+            poses.push(Vec.filled(m.joint_count(), be.core.Vec3.ZERO))
+            let stride = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+            stride[m.joint("left_leg") ?? 0] = be.core.Vec3.new(0.0, 0.0, 0.65)
+            stride[m.joint("right_leg") ?? 0] = be.core.Vec3.new(0.0, 0.0, -0.65)
+            poses.push(stride)
+            let raised = Vec.filled(m.joint_count(), be.core.Vec3.ZERO)
+            raised[m.joint("left_arm") ?? 0] = be.core.Vec3.new(0.0, 0.0, -1.3)
+            raised[m.joint("right_arm") ?? 0] = be.core.Vec3.new(0.0, 0.0, 1.3)
+            poses.push(raised)
+            for turns in poses {
+                let skin = m.pose(who, turns, be.core.Vec3.ZERO)
+                let cloth = p.sew(skin, vertex_normals(skin, idx))
+                for v in cloth { assert be.core.is_finite(v.x) && be.core.is_finite(v.y) && be.core.is_finite(v.z) }
+            }
+        }
+    }
+}
+
+
