@@ -40,6 +40,10 @@ pub enum Form {
     Fine(f32)
     /// Not drawn near (the fine boxes that fill it are); from afar a plain box. Still a box for bodies to stop at.
     Hull
+    /// A timber with its arrises planed to a flat chamfer of so much, which the wood drawing takes the grain from (see `grain_code`).
+    Board(f32)
+    /// The same, for a board of a table's top: glasses leave rings on it.
+    Top(f32)
 }
 
 /// Takes a point of the box's own space, from its middle, to where it stands.
@@ -117,7 +121,8 @@ priv fn turned(b: Block, up: u64, line: [(f32, f32)], mut out: Solid) {
     let p = (up + 1) % 3
     let q = (up + 2) % 3
     let wide = be.core.max(h[p], h[q])
-    let n: u64 = if b.form is .FarRing { 12 } else if wide > 0.3 { 28 } else if wide > 0.05 { 18 } else if wide > 0.02 { 10 } else { 7 }
+    let clear = b.stuff == .Pane || b.stuff == .Ceramic || b.stuff == .Cream
+    let n: u64 = if b.form is .FarRing { 12 } else if clear && wide > 0.015 { 24 } else if wide > 0.3 { 28 } else if wide > 0.05 { 18 } else if wide > 0.02 { 10 } else { 7 }
     let slopes: Vec<(f32, f32)> = []
     for i in 0..line.len() - 1 {
         let dr = (line[i + 1].0 - line[i].0) * wide
@@ -292,6 +297,100 @@ priv fn neck(b: Block,mut out: Solid) {
     let _ = out.runs.pop() ?? (b.stuff,0u32,0u32)
 }
 
+/// What the wood drawing is told of a board, in the length of its normals (1 plus 0.0004 a step, so 0 is "nothing told"): how its
+/// long side runs (the angle in 31 steps of a half turn, or 31 for upright or sloping), and a number from 1 to 63 of its own,
+/// 64 to 127 for the boards of a table's top. It sets where in the grain the board is cut, its tone and the rings on it.
+pub fn grain_code(b: Block, top: bool) -> u64 {
+    let s = b.size
+    let way: u64 = if b.rise != 0.0 || s.y > s.x && s.y > s.z { 31 } else {
+        let t = if s.x >= s.z { b.turn } else { b.turn + 0.5 * be.core.PI }
+        let turns = t / be.core.PI
+        let k = ((turns - be.core.floor(turns)) * 31.0).to_u64()
+        std.num.min(k, 30)
+    }
+    let key = be.core.abs(b.at.x * 37.0 + b.at.y * 11.0 + b.at.z * 61.0 + s.x * 3.0 + s.z * 5.0) * 100.0
+    let id = key.to_u64() % 63 + 1 + (if top { 63 } else { 0 })
+    way * 128 + id
+}
+
+/// A box with flat chamfers `c` wide on its edges and corners, each facet with its own normal, which carries the board's grain code.
+priv fn board(b: Block, c: f32, code: u64, mut out: Solid) {
+    let a = b.axes()
+    let h: [f32; 3] = [b.size.x * 0.5, b.size.y * 0.5, b.size.z * 0.5]
+    let r = be.core.min(c, be.core.min(h[0], be.core.min(h[1], h[2])) * 0.98)
+    let scale = 1.0 + code.to_f32() * 0.0004
+    // Eight corners, each with three points: one on each of the faces that meet there.
+    for i in 0..3u64 {
+        let j = (i + 1) % 3
+        let k = (i + 2) % 3
+        for si in [-1.0f32, 1.0] {
+            // The face.
+            let pts: Vec<be.core.Vec3> = []
+            for (sj, sk) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let s: [f32; 3] = [0.0, 0.0, 0.0]
+                s[i] = si
+                s[j] = sj
+                s[k] = sk
+                pts.push(chamfer_point(h, r, s, i))
+            }
+            let d: [f32; 3] = [0.0, 0.0, 0.0]
+            d[i] = si
+            facet(b, a, pts, be.core.Vec3.new(d[0], d[1], d[2]), scale, mut out)
+            // The strip along the edge with axis j, between this face and the one at sign sj.
+            for sj in [-1.0f32, 1.0] {
+                let strip: Vec<be.core.Vec3> = []
+                for sk in [-1.0f32, 1.0] {
+                    let s: [f32; 3] = [0.0, 0.0, 0.0]
+                    s[i] = si
+                    s[j] = sj
+                    s[k] = sk
+                    if sk < 0.0 { strip.push(chamfer_point(h, r, s, i)); strip.push(chamfer_point(h, r, s, j)) } else { strip.push(chamfer_point(h, r, s, j)); strip.push(chamfer_point(h, r, s, i)) }
+                }
+                let e: [f32; 3] = [0.0, 0.0, 0.0]
+                e[i] = si
+                e[j] = sj
+                facet(b, a, strip, be.core.Vec3.new(e[0], e[1], e[2]).normalize(), scale, mut out)
+                // The corner, once for each.
+                if i == 0 {
+                    for sk in [-1.0f32, 1.0] {
+                        let s: [f32; 3] = [0.0, 0.0, 0.0]
+                        s[i] = si
+                        s[j] = sj
+                        s[k] = sk
+                        facet(b, a, [chamfer_point(h, r, s, 0), chamfer_point(h, r, s, 1), chamfer_point(h, r, s, 2)], be.core.Vec3.new(s[0], s[1], s[2]).normalize(), scale, mut out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The point at corner `s` (signs) that lies on the face of axis `axis`: full out on that axis, a chamfer in on the others.
+priv fn chamfer_point(h: [f32; 3], r: f32, s: [f32; 3], axis: u64) -> be.core.Vec3 {
+    let p: [f32; 3] = [0.0, 0.0, 0.0]
+    for m in 0..3u64 { p[m] = s[m] * (if m == axis { h[m] } else { h[m] - r }) }
+    be.core.Vec3.new(p[0], p[1], p[2])
+}
+
+/// One flat polygon of a board, turned so that its triangles face along `n` (in the box's own axes).
+priv fn facet(b: Block, a: [be.core.Vec3; 3], local: [be.core.Vec3], n: be.core.Vec3, scale: f32, mut out: Solid) {
+    let first = out.points.len().to_u32()
+    let world: Vec<be.core.Vec3> = []
+    for p in local { world.push(b.out(a, p)) }
+    let facing = b.facing(a, n)
+    let flip = world[1].sub(world[0]).cross(world[2].sub(world[0])).dot(facing) < 0.0
+    for p in world {
+        out.points.push(p)
+        out.normals.push(facing.scale(scale))
+    }
+    let m = world.len().to_u32()
+    for t in 1..m - 1 {
+        out.indices.push(first)
+        out.indices.push(first + (if flip { t + 1 } else { t }))
+        out.indices.push(first + (if flip { t } else { t + 1 }))
+    }
+}
+
 fn formed(b: Block, mut out: Solid) {
     let s = b.size
     match b.form {
@@ -301,8 +400,10 @@ fn formed(b: Block, mut out: Solid) {
         .Flask => { turned(b,1,[(0.0,0.0),(0.89,0.0),(1.0,0.07),(1.0,0.54),(0.48,0.78),(0.42,0.95),(0.52,1.0),(0.0,1.0)],mut out) }
         .FarRing => { turned(b,if s.x<=s.y && s.x<=s.z { 0 } else if s.y<=s.z { 1 } else { 2 },[(0.60,0.0),(1.0,0.0),(1.0,1.0),(0.60,1.0),(0.60,0.0)],mut out) }
         .Soft(r) => { soft(b, r, mut out) }
-        .Fine(r) => { soft(b, r, mut out) }
+        .Fine(r) => { if b.stuff == .Wood || b.stuff == .Walnut { board(b, r, grain_code(b, false), mut out) } else { soft(b, r, mut out) } }
         .Hull => {}
+        .Board(c) => { board(b, c, grain_code(b, false), mut out) }
+        .Top(c) => { board(b, c, grain_code(b, true), mut out) }
         .Drum => { turned(b, 1, [(0.0, 0.0), (1.0, 0.0), (1.0, 0.96), (0.96, 1.0), (0.0, 1.0)], mut out) }
         .Taper(t) => { turned(b, 1, if t > 1.0 { [(0.0, 0.0), (1.0 / t, 0.0), (1.0, 1.0), (0.0, 1.0)] } else { [(0.0, 0.0), (1.0, 0.0), (t, 1.0), (0.0, 1.0)] }, mut out) }
         .Rod => { turned(b, if s.x >= s.y && s.x >= s.z { 0 } else if s.y >= s.z { 1 } else { 2 }, [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], mut out) }
