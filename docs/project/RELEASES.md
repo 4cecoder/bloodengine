@@ -19,9 +19,19 @@ One Mac app that a person opens and walks around in: the hospital's campus on it
 | 8 | An app to download | Opens on a Mac without tools or a network, with its licences inside | 3 |
 | 9 | Checked | Every test passes; an hour's scripted walk without a crash; notes that say what is unfinished | 1 |
 
-0.2.0 leads with **every place you walk, up close**: alleys, back lanes, service yards, shop fronts, garden walls, corridors and rooms,
-judged from eye height, with the power lines, wires and pipes that serve them, the debris and wear that time leaves, and scanned models. Nothing else in it counts as done while a place on the walking route looks bare.
+## 0.2.0: the same town on Linux — PROPOSED, not locked
 
-Out, and in 0.2.0: Rio's whole road network with its lanes, dirt roads and trails; bridges; city buildings up close and solid; loose
-objects with weight; furnished rooms and their lamps; a patient's whole journey; 16 ms a frame. Later: other players in the town, weather
-that changes the day, boats and aircraft to fly well, Windows and Linux.
+One promise for players and one for whoever wants to help. Everything else waits, however good it is.
+
+| # | In | Done when |
+| --- | --- | --- |
+| 1 | Linux draws | The town runs in a window on Linux through Vulkan; the fixed views (`tools/art/views.txt`) beside the Mac's show no difference a person would name |
+| 2 | Linux is heard | Footsteps and doors sound on Linux |
+| 3 | As fast on both | The speed gate runs on Linux with limits of its own, and neither system may get slower |
+| 4 | Every place you walk, up close | On the walk from the hotel to the beach, no bare stretch over 4 m, and a judge who hasn't seen it before scores the fixed views 5 of 10 or more for realism (3.4 on 30 December 2026) |
+| 5 | One command to begin | On a fresh Mac or Linux machine, somebody new sees the town within 10 minutes, timed |
+| 6 | Downloads | A Mac app and a Linux archive with the same version, licences inside and sums beside them |
+
+Out, and later: alleys, service yards and city buildings up close beyond that walk; Rio's whole road network with its lanes, dirt roads and trails; bridges;
+loose objects with weight; furnished rooms and their lamps; a patient's whole journey; other players in the town; weather that changes the day;
+boats and aircraft to fly well; Windows; an editor.
