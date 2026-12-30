@@ -1237,15 +1237,16 @@ int bg_steady(int color, int depth, int motion, int out, float jx, float jy, int
 }
 int bg_heat(void) { return 0; }
 
-/* Instructions this program has carried out, if the system lets us count them; else 0. */
+/* Instructions this program has carried out, if the system lets us count them; else 0 (containers, virtual machines, a stricter system).
+ * Opened before `main`: a counter is inherited only by threads started after it, and the crowd's and the compilers' are to be counted. */
+static int counter = -1;
+__attribute__((constructor)) static void start_counting(void) {
+    struct perf_event_attr a = { .type = PERF_TYPE_HARDWARE, .size = sizeof a, .config = PERF_COUNT_HW_INSTRUCTIONS, .exclude_kernel = 1, .exclude_hv = 1, .inherit = 1 };
+    counter = (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
+}
 static double instructions(void) {
-    static int fd = -2;
-    if (fd == -2) {
-        struct perf_event_attr a = { .type = PERF_TYPE_HARDWARE, .size = sizeof a, .config = PERF_COUNT_HW_INSTRUCTIONS, .exclude_kernel = 1, .exclude_hv = 1, .inherit = 1 };
-        fd = (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
-    }
     uint64_t n = 0;
-    if (fd < 0 || read(fd, &n, sizeof n) != sizeof n) return 0;
+    if (counter < 0 || read(counter, &n, sizeof n) != sizeof n) return 0;
     return (double)n;
 }
 void bg_stats(double *out) {
