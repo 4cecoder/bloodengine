@@ -25,8 +25,8 @@ The far stripe counts down 20 seconds to study the crowd. When the rim turns gre
 you have 25 seconds to tap Tag beside the other player. It picks the nearest person
 within 1.5 metres. A wrong guess or empty reach shows your colour and disables tagging
 for two seconds. A simultaneous success or timeout is a draw. Both colours appear for
-1.5 seconds between rounds. Light all three balls on your side to win. Escape closes
-the window. Run the same command to play again.
+1.5 seconds between rounds. Light all three balls on your side to win, then press Tag
+to play again. Escape closes the window.
 
 ## Five edits
 
