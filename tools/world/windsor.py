@@ -168,7 +168,8 @@ def guest_floor(n):
         if suite and i == SLOTS - 1:
             l.room(f'suite{n}_living', 'suite', x0, D - DEEP, x1, D)
             l.door(f'suite{n}', f'suite{n}_living', 1.0, at=D - 1.6)
-            l.thing('sofa', x0 + 0.7, D - 4.6, 0); l.thing('coffee_table', x0 + 2.0, D - 4.6, 0); l.thing('armchair', x0 + 3.3, D - 4.6, 180)
+            l.thing('sofa', x0 + 0.7, D - 4.6, 0); l.thing('coffee_table', x0 + 2.0, D - 4.6, 0); l.thing('armchair', x0 + 2.0, D - 6.2, 90)
+            l.thing('tv_desk', x1 - 0.33, D - 4.6, 180); l.thing('picture', x0 + 0.09, D - 2.2, 0)
             l.thing('desk', x1 - 0.6, D - 1.6, 180); l.thing('chair', x1 - 1.4, D - 1.6, 0); l.thing('floor_lamp', x1 - 0.4, D - 6.4)
             continue
         k += 1
@@ -180,6 +181,8 @@ def guest_floor(n):
     for x in (1.3, W - 1.3): l.thing('planter', x, D - DEEP - 0.4, 90)
     l.thing('coffee_table', LX0 + 0.5, BACKS + SHAFT + 3, 0)
     for i in range(3): l.thing('shelf', CX0 + 0.35, BACKS + 3.4 + 1.7 * i, 0)
+    for i in range(3): l.thing('shelf', LX0 - 0.35, BACKS + 1.2 + 1.7 * i, 180)
+    l.thing('laundry_cart', CX0 + 1.6, BACKS + 1.0, 0)
     l.thing('laundry_cart', LX0 - 1.2, CY1 - 1.6, 90); l.thing('service_cart', LX1 + 1.2, CY0 + 2.6, 90)
     return l
 
@@ -287,6 +290,8 @@ def lobby_floor():
     for i in range(2): l.thing('fridge', x1 - 0.6, 2.0 + 1.0 * i, 180)
     for r in ('security', 'back_office', 'housekeeping_office'):
         x0, y0, x1, y1 = l.size(r); l.thing('desk', (x0 + x1) / 2, 2.4, 90); l.thing('chair', (x0 + x1) / 2, 3.3, 270)
+        fill(l, r, 'shelf', 1.6, 0, .28)
+        l.thing('picture', x1 - .09, 3.0, 180); l.thing('planter', x1 - .4, 5.4, 0); l.thing('ash_bin', x1 - .35, 1.6, 0)
     fill(l, 'luggage_room', 'shelf', 1.7, 90, .35); fill(l, 'concierge_store', 'shelf', 1.7, 0, .35); fill(l, 'pantry', 'shelf', 1.7, 180, .35)
     washroom(l, 'wc_lobby')
     l.thing('sink', W - 3.0, 0.4, 90)
@@ -755,16 +760,16 @@ LOOKS = {
     'guest_room': 'wall=Outside',
     'suite': 'wall=Outside',
     'bath': 'wall=Ceramic floor=Granite',
-    'toilet': 'wall=Ceramic dado=Granite dado_h=1.1',
+    'toilet': 'wall=Ceramic',
     'kitchen': 'wall=Ceramic door=Metal',
-    'corridor': 'wall=Outside dado=Walnut dado_h=0.95 rail=Brass',
-    'lift_lobby': 'wall=Walnut floor=Granite rail=Brass dado_h=1.0',
-    'foyer': 'wall=Outside dado=Walnut dado_h=1.1 rail=Brass',
-    'lounge': 'wall=Outside dado=Walnut dado_h=1.1 rail=Brass',
-    'bar': 'dado=Walnut dado_h=1.1 rail=Brass',
+    'corridor': 'wall=Outside dado=Walnut dado_h=0.95 rail=Wood',
+    'lift_lobby': 'wall=Walnut floor=Granite',
+    'foyer': 'wall=Outside dado=Walnut dado_h=1.1 rail=Wood',
+    'lounge': 'wall=Outside dado=Walnut dado_h=1.1 rail=Wood',
+    'bar': 'dado=Walnut dado_h=1.1 rail=Wood',
     'restaurant': 'dado=Brick dado_h=1.2 rail=Walnut',
-    'ballroom': 'wall=Outside dado=Walnut dado_h=1.4 rail=Brass',
-    'meeting': 'wall=Outside dado=Walnut dado_h=0.9 rail=Walnut',
+    'ballroom': 'wall=Outside dado=Walnut dado_h=1.4 rail=Wood',
+    'meeting': 'wall=Outside dado=Walnut dado_h=0.9',
     'below': 'wall=Plaster dado=Drape dado_h=1.2 rail=Yellow door=Metal',
 }
 
@@ -787,7 +792,13 @@ def write(path, levels, joined):
             for n, (k, x0, y0, x1, y1) in l.rooms.items(): p(f'room {n} {g(x0)},{g(y0)} {g(x1)},{g(y0)} {g(x1)},{g(y1)} {g(x0)},{g(y1)} kind={k} group=windsor')
             for ax, q, a, b, h, t in walls: p(f'wall {xy(ax, q, a)} {xy(ax, q, b)} h={g(h)} t={g(t)}' + look(l, ax, q, a, b, t))
             for j, (s, t, ax, q, a, w) in enumerate(doors): p(f'door {l.name}.door{j + 1} rooms={s},{t} hinge={xy(ax, q, a)} width={g(w)} heading={90 if ax == "x" else 0}')
-            for ax, q, c, w, sill, h in windows: p(f'window {xy(ax, q, c)} width={g(w)} heading={90 if ax == "x" else 0} sill={g(sill)} h={g(h)}')
+            def hung(ax, q, c):
+                # The rooms for events have curtains, whatever their windows would get by chance.
+                for side in (-.3, .3):
+                    x, y = (q + side, c) if ax == 'x' else (c, q + side)
+                    if any(r[0] in ('ballroom', 'meeting') and r[1] < x < r[3] and r[2] < y < r[4] for r in l.rooms.values()): return ' dress=curtains'
+                return ''
+            for ax, q, c, w, sill, h in windows: p(f'window {xy(ax, q, c)} width={g(w)} heading={90 if ax == "x" else 0} sill={g(sill)} h={g(h)}' + hung(ax, q, c))
             for s, t, ax, q, c in links: p(f'link rooms={s},{t} at={xy(ax, q, c)}')
             for j, (k, x, y, h) in enumerate(l.things): p(f'thing {l.name}.{k}{j + 1} kind={k} at={g(x)},{g(y)} heading={h}')
             if i + 1 < len(levels):
