@@ -1,0 +1,101 @@
+namespace be.game
+
+priv struct Options {
+    steps: Option<u64> = .None
+    script: str = ""
+    shot: str = ""
+}
+
+priv fn options(args: [str]) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 >= args.len() || args[i + 1].is_empty() { return .None }
+        let value = args[i + 1].clone()
+        if args[i] == "--steps" { o.steps = .Some(std.num.parse_u64(value) ?? return .None) }
+        else if args[i] == "--script" { o.script = value }
+        else if args[i] == "--shot" { o.shot = value }
+        else { return .None }
+        i += 2
+    }
+    .Some(o)
+}
+
+priv fn play<T>(mut state: T, step: fn(mut T, move [Input; 2]) -> (), draw: fn(T, f32, mut Picture) -> (), digest: fn(T) -> u64, o: Options) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, be.gfx.Gpu } fails { be.gfx.GpuError, std.sys.IoError } {
+    let batch = o.steps.is_some() || o.script != "" || o.shot != ""
+    if batch {
+        let limit = o.steps ?? std.u64.MAX
+        let done: u64 = 0
+        if o.script != "" {
+            let script = std.sys.Fs.read_text(o.script) catch {
+                std.Malformed => { std.sys.Stdio.eprintln("Expected a UTF-8 script"); return 2 }
+                _ => ?
+            }
+            for line in script.lines() {
+                let s = line.trim()
+                if s.is_empty() || s.starts_with("#") { continue }
+                let .Some(row) = parse_row(s) else {
+                    std.sys.Stdio.eprintln("Expected steps and two controls, e.g. 60 ur - (got '$s')")
+                    return 2
+                }
+                for _ in 0..std.num.min(row.count, limit - done) {
+                    step(mut state, row.keys)
+                    done += 1
+                }
+            }
+        }
+        if o.steps.is_some() {
+            for _ in done..limit { step(mut state, [Input {}, Input {}]) }
+        }
+        std.sys.Stdio.write_out("${digest(state)}\n")?
+        if o.shot == "" { return 0 }
+    }
+
+    let k = be.gfx.Input.new()
+    if !batch {
+        be.gfx.Gpu.open_window(1100, 850, "Blood Engine", true, true)?
+        be.gfx.Gpu.poll(mut k)
+    }
+    defer { if !batch { be.gfx.Gpu.close_window() } }
+    let (w, h) = if batch { (1100u32, 850u32) } else { (k.width, k.height) }
+    let renderer = be.render.Renderer.new(w, h, batch)?
+    let picture = Picture.new()?
+    defer { picture.free() }
+    if batch {
+        draw(state, 1.0, mut picture)
+        renderer.frame(picture.scene, picture.camera)?
+        renderer.save_png(o.shot)?
+        return 0
+    }
+
+    let timer = Timer {}
+    let last = std.perf.now_ns()
+    let keys = [Input {}, Input {}]
+    while !k.closed && !k.pressed(be.gfx.KEY_ESCAPE) {
+        keyboard(k, mut keys)
+        let now = std.perf.now_ns()
+        let ticks = timer.advance(now - last)
+        last = now
+        for _ in 0..ticks { step(mut state, keys) }
+        if ticks > 0 { keys = [Input {}, Input {}] }
+        picture.clear()
+        draw(state, timer.remainder.to_f32() / 1.0e9, mut picture)
+        renderer.resize(k.width, k.height)?
+        renderer.frame(picture.scene, picture.camera)?
+        be.gfx.Gpu.poll(mut k)
+    }
+    0
+}
+
+pub fn run<T>(move state: T, step: fn(mut T, move [Input; 2]) -> (), draw: fn(T, f32, mut Picture) -> (), digest: fn(T) -> u64) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, be.gfx.Gpu } {
+    let .Some(o) = options(std.os.args()) else {
+        std.sys.Stdio.eprintln("Usage: [--steps N] [--script FILE] [--shot PNG]")
+        return 2
+    }
+    try { play(mut state, step, draw, digest, o)? } catch {
+        be.gfx.GpuError { why } => { std.sys.Stdio.eprintln("graphics: $why"); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("I/O error: $path"); 1 }
+    }
+}
