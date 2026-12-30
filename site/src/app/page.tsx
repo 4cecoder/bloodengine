@@ -20,10 +20,12 @@ const jsonLd = {
 }
 
 const gallery = [
-  { src: 'pictures/deck-1.jpg', w: 1440, h: 900, alt: 'People at a table on a beach deck with a red parasol, the promenade and towers behind', cap: 'A table on a beach deck, with the promenade and towers of Barra behind.' },
-  { src: 'pictures/deck-2.jpg', w: 1440, h: 900, alt: 'A man and a woman at a table on a deck above a crowded beach, a rail in front of them', cap: 'The same deck, looking out over a busy beach.' },
-  { src: 'pictures/deck-3.jpg', w: 1240, h: 775, alt: 'A woman in an orange top drinking at a table beside a kiosk, a mosaic promenade beside her', cap: 'Beside a kiosk, on a mosaic promenade.' },
-  { src: 'game/pictures/hospital/1.waiting.jpg', w: 864, h: 540, alt: 'A hospital waiting room with rows of blue chairs and bags left on seats', cap: 'The waiting room of the hospital, which has 13 floors.' },
+  { src: 'pictures/sunset.jpg', w: 1600, h: 900, alt: 'Two people on a red cycle path at sunset, a woman in a straw hat sitting on the verge beside it', cap: 'Sunset on the promenade.' },
+  { src: 'pictures/coast.jpg', w: 1600, h: 900, alt: 'Waves, a long beach with parasols, white towers and mountains, seen from the air', cap: 'The same coast from the air.' },
+  { src: 'pictures/dusk.jpg', w: 1600, h: 900, alt: 'A promenade at dusk, palms, lit windows in the towers and a street lamp', cap: 'Dusk, as the windows light up.' },
+  { src: 'pictures/rooftop.jpg', w: 1600, h: 900, alt: 'A hotel roof terrace with green sofas and a glass rail, looking along the coast into the sun', cap: 'The roof terrace of the hotel.' },
+  { src: 'pictures/lobby.jpg', w: 1600, h: 900, alt: 'A hotel lobby with a long front desk, evening sun through tall windows across a polished floor', cap: 'Evening sun in the hotel lobby.' },
+  { src: 'pictures/mountains.jpg', w: 1600, h: 900, alt: 'Hundreds of towers with a lagoon and mountains behind them under heavy cloud', cap: 'The city, the lagoon and the mountains.' },
   { src: 'game/pictures/rio-network.png', w: 900, h: 900, alt: 'A map of Barra da Tijuca in green relief with roads in white, yellow and red and the sea in blue', cap: 'The demo world from above. Map data © OpenStreetMap contributors; relief from Copernicus GLO-30.' },
 ]
 
@@ -53,9 +55,9 @@ export default function Home() {
             Blood Engine
           </h1>
           <p className="pitch">
-            Build <span className="hl">multiplayer</span> 3D worlds
+            Build <span className="hl">multiplayer</span> 3D worlds{' '}
             <br />
-            filled with <span className="hl">believable people</span>.
+            filled with <span className="hl">believable people</span>.{' '}
             <br />
             Free and <span className="hl">open source</span>.
           </p>
@@ -68,8 +70,8 @@ export default function Home() {
           </div>
         </div>
         <figure className="wrap shot">
-          <img src={pic('pictures/hero.jpg')} width={1130} height={706} alt="A bearded man in a cream shirt drinks from a red cup at a wooden table on a beach deck; a second man sits behind him, and the beach and towers of Barra da Tijuca stretch away" fetchPriority="high" />
-          <figcaption>A beach bar in Rio, rendered in real time. <Badge variant="outline">Work in progress</Badge></figcaption>
+          <img src={pic('pictures/hero.jpg')} width={1600} height={900} alt="Evening on the beach at Barra da Tijuca: people on the sand and on a mosaic promenade, two palms, and towers in low sun" fetchPriority="high" />
+          <figcaption>Evening in Barra da Tijuca, rendered in real time. <Badge variant="outline">Work in progress</Badge></figcaption>
         </figure>
       </section>
 
@@ -107,7 +109,7 @@ export default function Home() {
         </p>
       </Row>
 
-      <Row label="Screenshots" note="Straight from the engine, not retouched.">
+      <Row label="Screenshots" note="Straight from the engine, only cropped.">
         <ul className="gallery">
           {gallery.map((g) => (
             <li key={g.src}>

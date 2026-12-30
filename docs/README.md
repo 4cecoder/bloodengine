@@ -68,6 +68,7 @@ Notes for the one game we are making: a city where you cannot tell who is a play
 ## Art
 
 - [Art direction](art/ART.md): the look we aim for and the fixed views we judge by
+- [How boxy things are](art/BOXY.md): a score for every object, worst first
 - [Realism](art/REALISM.md): suggestions for what to improve
 
 ## The project

@@ -38,7 +38,7 @@ export const metadata: Metadata = {
     title: NAME,
     description: TAGLINE,
     url: abs('/'),
-    images: [{ url: abs('/og.png'), width: 1200, height: 630, alt: 'Two men at a wooden table on a beach deck, drawn by Blood Engine, beside the words Blood Engine' }],
+    images: [{ url: abs('/og.png'), width: 1200, height: 630, alt: 'The words Blood Engine over an evening beach in Rio, drawn by the engine' }],
   },
   twitter: { card: 'summary_large_image', title: NAME, description: TAGLINE, images: [abs('/og.png')] },
 }

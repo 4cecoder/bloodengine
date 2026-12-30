@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/pictures/hero.jpg" alt="Two men at a wooden table on a beach deck, one drinking from a red cup, with the beach and towers of Barra da Tijuca behind them, drawn by the engine" width="860">
+  <img src="docs/pictures/hero.jpg" alt="Evening on the beach at Barra da Tijuca: people on the sand and on a mosaic promenade, two palms, and towers in low sun, drawn by the engine" width="860">
 </p>
 
 # Blood Engine
@@ -11,6 +11,19 @@
 
 The first game made with it is set in a seaside part of Rio de Janeiro. You can walk around it, and the goal is that you can't tell the
 players from the locals.
+
+<table>
+  <tr>
+    <td><img src="docs/pictures/sunset.jpg" alt="Two people on the red cycle path at sunset, a woman in a straw hat sitting on the verge"></td>
+    <td><img src="docs/pictures/coast.jpg" alt="The coast from the air: waves, the beach, towers and mountains"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/pictures/dusk.jpg" alt="The promenade at dusk with lit windows and a street lamp"></td>
+    <td><img src="docs/pictures/rooftop.jpg" alt="A hotel roof terrace with sofas, looking along the coast into the evening sun"></td>
+  </tr>
+</table>
+
+Every picture is straight from the engine, only cropped. All of them show work in progress.
 
 **What works today**
 
