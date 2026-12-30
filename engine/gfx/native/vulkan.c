@@ -190,7 +190,7 @@ typedef struct Chunk { Raw raw; struct Chunk *next; } Chunk;
 typedef struct {
     VkCommandBuffer cb, up;
     VkFence fence;
-    int in_flight, cb_open, up_open;
+    int in_flight, cb_open, up_open, timed;
     Trash *trash;
     Pool *pools, *pool;
     Chunk *chunks, *chunk;
@@ -222,7 +222,8 @@ static void settle(Slot *s) {
     vkResetFences(dev, 1, &s->fence);
     s->in_flight = 0;
     uint64_t q[2];
-    if (vkGetQueryPoolResults(dev, s->query, 0, 2, sizeof q, q, sizeof q[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+    /* A slot that only sent uploads wrote no times, and asking for them would be a fault. */
+    if (s->timed && vkGetQueryPoolResults(dev, s->query, 0, 2, sizeof q, q, sizeof q[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
         gpu_ms_last = (double)(q[1] - q[0]) * props.limits.timestampPeriod / 1e6;
 }
 static Slot *slot_ready(void) {
@@ -273,6 +274,7 @@ static void submit(int wait) {
         vkEndCommandBuffer(s->cb);
         list[n++] = s->cb;
     }
+    s->timed = s->cb_open;
     s->up_open = s->cb_open = 0;
     VkSubmitInfo info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = n, .pCommandBuffers = list };
     if (vkQueueSubmit(queue, 1, &info, s->fence) != VK_SUCCESS) { lost = 1; fprintf(stderr, "graphics: the card refused a frame\n"); return; }
