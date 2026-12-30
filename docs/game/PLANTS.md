@@ -144,3 +144,20 @@ Sources for the three new trees: only the photographs above. Their sizes (mango 
 - Small plants (heliconia, bromeliads, pes-caprae) were not reworked and their far levels do not match well in outline.
 - Forest edge picture: 1.5 million triangles, flowering ipê and quaresmeira together (they do not flower at the same time), little mid-canopy, and bare ground (no grass).
 - The jerivá skirt of old leaves is hard to see.
+
+## The coconut, made against photographs
+
+`coconut.blood`, its own grower. Seed 7 stands 13 m; the front grows 9.5 to 14.5 m, and no coconut is scaled by less than 0.75 or more than 1.3.
+
+- Trunk 8 to 10 m, radius 17 cm to 12.5 cm, swollen foot, a mat of 46 roots, leaning at the foot and straightening upwards; each copy leans its own way on the card.
+- 30 live fronds of 4.5 to 5.4 m and 4 dead. The older one is, the lower it starts and the further it arches; stalks twist; 96 leaflets a side near (30 further off), 4 to 5 cm wide, hanging more towards the tip, with torn and broken ones.
+- Brown fibre, stalk stumps, a flower spray, three bunches of nuts, a fallen frond, husks and dry leaflets.
+- Levels: at most 34,000 / 6,800 / 1,100 / 200 triangles. The far two are saws of hanging teeth on the same arches.
+- Bark: the palm photograph turned grey, with scars and cracks drawn by the shader.
+
+Looked at (Wikimedia Commons, not copied): crowns and trunks from the Bahamas, Sanibel Island, Maui and Oahu.
+
+Still not right: leaflets have no picture (no midrib or wax streak), no sand is blown against the foot, and every coconut is one model turned, scaled and leaned.
+
+Seen but not yet done for the next round: scanned island trees have leaves as big as plates, too few and too light (`LEVELS` in `plant.py`: more leaves, less growth);
+the potted lobby palm is blocks. Sea almond, fig, flamboyant and ipê are untouched.

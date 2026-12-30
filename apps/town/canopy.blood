@@ -130,7 +130,7 @@ fn shoots(tiles:[Grove],eye:be.core.Vec3) -> Vec<Shoot> {
                 list.push(Shoot { at,angle:b.turn[i],size:q.size,key:SCAN_KEY+q.key*SCAN_STEP,distance:d,near:true,look:q.look })
                 continue
             }
-            list.push(Shoot { at:b.position[i],angle:b.turn[i],size:b.size[i],key:b.plant[i]*be.plants.LEVELS+b.level[i],distance:d,look:if b.plant[i]==3 { 12.0 } else { 0.0 } })
+            list.push(Shoot { at:b.position[i],angle:b.turn[i],size:b.size[i],key:b.plant[i]*be.plants.LEVELS+(if b.far[i]==1.0 { level_for(d) } else { b.level[i] }),distance:d,look:if b.plant[i]==3 { 12.0 } else { 0.0 } })
         }
     }
     list.sort_by_key({ p => (p.distance*10.0).to_u64() })
@@ -159,6 +159,12 @@ fn near_start(lv:u64,d:f32) -> bool { lv>0 && d<level_end(lv-1)*1.12 }
 /// Triangles that trees may cost in a frame, nearest first, and how many different models they may draw.
 const TREE_LIMIT:u64=120000
 const TREE_DRAWS:u64=45
+/// A coconut palm (species 3) of so few triangles is never left out for want of budget: it would vanish from the skyline to save next to
+/// nothing. Not every small plant: the thousands in the yards would cost more to send than they show.
+const CHEAP_TREE:u64=1100
+
+/// Whether `tris` may still be drawn with `left` triangles to spend.
+fn affords(left:u64,tris:u64,key:u64) -> bool { tris<=left || (tris<=CHEAP_TREE && key/be.plants.LEVELS==3) }
 
 /// Start with the closest instance. Grow at most one missing prototype in a
 /// frame. All copies of that species and level then share its index buffer.
@@ -217,7 +223,7 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
                     if !added { key=base+lv; found=true; break }
                     continue
                 }
-                if scene.foliage[k].count.to_u64()/3<=trees { key=base+lv; found=true; break }
+                if affords(trees,scene.foliage[k].count.to_u64()/3,base+lv) { key=base+lv; found=true; break }
             }
             if !found { continue }
             own=true
@@ -251,12 +257,12 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
         let tris=scene.foliage[k].count.to_u64()/3
         if poses[k].len()>=be.render.MAX_STEMS*8 { continue }
         if own {
-            if tris>trees { continue }
+            if !affords(trees,tris,key) { continue }
             if poses[k].is_empty() {
                 if tree_draws>=TREE_DRAWS { continue }
                 tree_draws+=1
             }
-            trees-=tris
+            trees=if tris>trees { 0 } else { trees-tris }
             let lv=key%be.plants.LEVELS
             if key<100 {
                 if scene.cross && near_end(lv,p.distance) { let n=v.slots.get(key+1) ?? scene.foliage.len(); if n<scene.foliage.len() && poses[n].len()<be.render.MAX_STEMS*8 { p.place(mut poses[n]) } }
@@ -282,10 +288,20 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
         let j=k+1
         while j<level.len() && scene.foliage[j].twin { level[j]=lv; j+=1 }
     }
+    // A level whose neighbour is not grown has nothing to cross over with: it must not fade on that side, or the plant is gone.
+    let grown:Map<u64,u64> = Map.new()
+    for key in v.slots.keys_view() {
+        let k=v.slots.get(key) ?? continue
+        if k<level.len() && level[k]<4 { grown.insert(k,key) }
+    }
     for i in 0..scene.foliage.len() {
         if level[i]<4 && scene.cross {
-            scene.foliage[i].lo=if level[i]==0 { 0.0 } else { level_end(level[i]-1) }
-            scene.foliage[i].hi=level_end(level[i])
+            // Twins (a trunk, twigs) take their leaves' range.
+            if scene.foliage[i].twin && i>0 { scene.foliage[i].lo=scene.foliage[i-1].lo; scene.foliage[i].hi=scene.foliage[i-1].hi; continue }
+            let key=grown.get(i) ?? continue
+            let step:u64=4
+            scene.foliage[i].lo=if level[i]==0 || !v.slots.contains(key-1) { 0.0 } else { level_end(level[i]-1) }
+            scene.foliage[i].hi=if level[i]+1<step && !v.slots.contains(key+1) { 1.0e9 } else { level_end(level[i]) }
         }
     }
     let last:Vec<f32>=[]
