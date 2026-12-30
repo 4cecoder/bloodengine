@@ -3,8 +3,8 @@ namespace be.render
 
 const EDGES_MSL: str = """
 // How far a value that rises to 1 at an edge is from it, in metres, and which way the edge lies on the face.
-float edge_far(float a, float3 Px, float3 Py, float3 N, thread float3& to) {
-    float3 g = (dfdx(a) * cross(Py, N) - dfdy(a) * cross(Px, N)) / (dot(Px, cross(Py, N)) + 1e-12);
+float edge_far(float a, float2 da, float3 Px, float3 Py, float3 N, thread float3& to) {
+    float3 g = (da.x * cross(Py, N) - da.y * cross(Px, N)) / (dot(Px, cross(Py, N)) + 1e-12);
     float s = max(length(g), 1e-5);
     to = g / s;
     return max(1.0 - a, 0.0) / s;
@@ -17,37 +17,42 @@ void box_edges(int kind, float3 local, float3 world, float far, thread float3& l
     // How far the nearest edge is, how high above the box's foot, how tall the box, and whether any of that is known.
     edge = float4(9.0, 0.0, 0.0, 0.0);
     float len = length(ln);
+    // Every slope across the screen is taken before any return or branch: the four pixels of a block are worked out together, and one that has
+    // left, as a helper just past an edge may, leaves the others' slopes undefined (dark dots along the joints on a card under Vulkan).
+    bool flat_top = abs(ln.y) > 0.7;
+    float turned = (abs(ln.y) - 1.08) * 15.707963;
+    float tc = cos(turned), ts = sin(turned);
+    float au = flat_top ? abs(ln.x * tc + ln.z * ts) * 10.0 : sqrt(max(dot(ln.xz, ln.xz) - 1.1664, 0.0)) * 10.0;
+    float av = flat_top ? abs(ln.z * tc - ln.x * ts) * 10.0 : abs(ln.y) * 10.0;
+    float cu = min(au, 1.0), cv = min(av, 1.0), at_foot = 0.5 - 5.0 * ln.y, at_head = 0.5 + 5.0 * ln.y;
+    float2 du_s = float2(dfdx(cu), dfdy(cu)), dv_s = float2(dfdx(cv), dfdy(cv));
+    float2 foot_s = float2(dfdx(at_foot), dfdy(at_foot)), head_s = float2(dfdx(at_head), dfdy(at_head));
+    float3 Px = dfdx(world), Py = dfdy(world);
+    float3 slope = cross(dfdx(local), dfdy(local));
     if (len < 1.07 || len > 1.2) return;
-    float au, av;
-    bool side = abs(ln.y) <= 0.7;
-    float up_ = ln.y;
-    if (abs(ln.y) > 0.7) {
-        float a = (abs(ln.y) - 1.08) * 15.707963;
-        float c = cos(a), s = sin(a);
-        au = abs(ln.x * c + ln.z * s) * 10.0; av = abs(ln.z * c - ln.x * s) * 10.0;
+    bool side = !flat_top;
+    if (flat_top) {
         ln = float3(0.0, sign(ln.y), 0.0);
     } else {
-        au = sqrt(max(dot(ln.xz, ln.xz) - 1.1664, 0.0)) * 10.0; av = abs(ln.y) * 10.0;
         // Exactly upright and square again: patterns are laid out from this, metres from the middle, so a lean of a hair would smear them. How far it
         // leans is known, and the face's own slope across the screen tells which way.
-        float3 f = cross(dfdx(local), dfdy(local));
+        float3 f = slope;
         if (dot(f, ln) < 0.0) f = -f;
         float lean = 0.1 * au / 1.08 * sign(f.z * ln.x - f.x * ln.z);
         ln = normalize(float3(ln.x - ln.z * lean, 0.0, ln.z + ln.x * lean));
         if (abs(ln.x) < 0.003) ln = float3(0.0, 0.0, sign(ln.z)); else if (abs(ln.z) < 0.003) ln = float3(sign(ln.x), 0.0, 0.0);
     }
-    float3 Px = dfdx(world), Py = dfdy(world);
     float3 N = normalize(cross(Px, Py));
     if (dot(N, n) < 0.0) N = -N;
     float3 eu, ev;
-    float du = edge_far(min(au, 1.0), Px, Py, N, eu), dv = edge_far(min(av, 1.0), Px, Py, N, ev);
+    float du = edge_far(cu, du_s, Px, Py, N, eu), dv = edge_far(cv, dv_s, Px, Py, N, ev);
     n = N;
     if (far > 70.0) return;
     edge = float4(min(du, dv), 0.0, 0.0, 1.0);
     if (side && far < 8.0) {
         // The lean up and down runs evenly from foot to head, with no crease in the middle: the distances to both come from it.
         float3 to;
-        float foot = edge_far(0.5 - 5.0 * up_, Px, Py, N, to), head = edge_far(0.5 + 5.0 * up_, Px, Py, N, to);
+        float foot = edge_far(at_foot, foot_s, Px, Py, N, to), head = edge_far(at_head, head_s, Px, Py, N, to);
         edge.y = foot; edge.z = foot + head;
     }
     bool cloth = kind == 13 || kind == 31, wood = kind == 1 || kind == 2, stony = kind == 6 || kind == 12 || kind == 16;
@@ -75,6 +80,7 @@ void box_edges(int kind, float3 local, float3 world, float far, thread float3& l
 // `box_edges` (all noughts for what has no edges, whose own height then stands for the height above the floor). `inside` is how far indoors, where
 // things are cared for. Close up only, where it can be seen.
 void wear(int kind, float metal, float3 p, float3 ln, float3 world, float far, float4 edge, float inside, thread float3& base, thread float& rough, thread float3& n) {
+    float w = max(length(dfdx(p)), length(dfdy(p)));   // before any return, for the reason `box_edges` gives
     if (far > 10.0 || (metal > 0.5 && rough < 0.08)) return;
     bool wood = kind == 1 || kind == 2, tile = kind == 4 || kind == 9, wall = kind == 10 || kind == 17, stony = kind == 3 || kind == 6 || kind == 12 || kind == 14 || kind == 16;
     bool steely = kind == 11, plain = kind == 0 || kind == 15;
@@ -85,7 +91,6 @@ void wear(int kind, float metal, float3 p, float3 ln, float3 world, float far, f
     bool flat_ = a.y > 0.7;
     float3 tu = flat_ || a.z > a.x ? float3(1, 0, 0) : float3(0, 0, 1), tv = flat_ ? float3(0, 0, 1) : float3(0, 1, 0);
     float2 q = float2(dot(p, tu), dot(p, tv));
-    float w = max(length(dfdx(p)), length(dfdy(p)));
     // How high up the thing this is, how near an edge, and how rough a life it has: more in the street, and more in some places than others.
     bool boxed = edge.w > 0.5;
     float high = boxed && !flat_ ? edge.y : p.y;
