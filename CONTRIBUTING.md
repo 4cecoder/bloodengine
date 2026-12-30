@@ -2,11 +2,14 @@
 
 Thanks for looking. Blood Engine is early, and small, careful help is welcome.
 
+**You don't need a Mac.** On Linux you can work on people's minds, physics, netcode, the world and the tests; only pictures need one. Open a
+pull request and GitHub checks, builds and tests it on both systems. A maintainer takes the pictures for a change that can be seen.
+
 ## Ways to help
 
 - Say what confused you. Docs that lose a beginner are bugs: open an issue or send a fix.
-- Run [Your first 10 minutes](docs/start/GETTING_STARTED.md) and tell us where it failed, with your Mac model.
-- Take a step from the table in [docs/project/PORTING.md](docs/project/PORTING.md), or something from [docs/project/ROADMAP.md](docs/project/ROADMAP.md). Say in an issue first
+- Run [Your first 10 minutes](docs/start/GETTING_STARTED.md) and tell us where it failed, with your machine and system.
+- Pick an issue marked [good first issue](https://github.com/4cecoder/bloodengine/issues?q=is%3Aopen+label%3A%22good+first+issue%22), a step from the table in [docs/project/PORTING.md](docs/project/PORTING.md), or something from [docs/project/ROADMAP.md](docs/project/ROADMAP.md). Say so in an issue first,
   so two people do not build the same thing.
 
 ## Rules in short
@@ -44,6 +47,7 @@ The one map of the repository. Inside `engine/`, the folder table in the [README
 | `anim` | Fits recorded clips to the body |
 | `art` | Draws the fixed views the look is judged by |
 | `car` | Zebra-stripe check of a car body's surface |
+| `ci` | Deals the tests out over the machines that check a pull request |
 | `cloth` | Reference and export code for the cloth solver |
 | `docs` | `check.py`: checks the docs |
 | `golden` | Runs the original C and C++ code to make the tests the ports must pass |
