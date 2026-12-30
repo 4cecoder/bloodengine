@@ -13,6 +13,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <linux/perf_event.h>
+#include <pthread.h>
 #include <shaderc/shaderc.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -291,7 +292,32 @@ static Trash *trash(void) {
 /* ---- resources ---- */
 typedef struct { int dynamic, copies; Raw r[FRAMES + 1]; int size; long born, blocks, *wrote; } Buf;
 typedef struct { VkImage image; VkImageView view, target; Mem mem; int fmt, w, h, mips, samples, usage; } Tex;
-typedef struct { VkPipeline p; } Pipe;
+/* A pipeline is made by a thread of its own, and waited for only when first drawn with: the lit shaders take NVIDIA's compiler up to
+ * a quarter of a minute each, and the town has eight of them. `v`, `f` and `d` say what it is. */
+typedef struct Pipe { VkPipeline p; VkShaderModule v, f; int d[9 + 4 + 3 * 16], nd, done; struct Pipe *same, *older; } Pipe;
+static pthread_mutex_t making = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t made_one = PTHREAD_COND_INITIALIZER;
+static int free_cores;
+static Pipe *pipes_made;
+
+static void wait_for(Pipe *p) {
+    pthread_mutex_lock(&making);
+    while (!p->done) pthread_cond_wait(&made_one, &making);
+    pthread_mutex_unlock(&making);
+}
+
+/* A program that ends with compilers still at work would take the driver down under them. */
+static void wait_for_all(void) {
+    for (Pipe *p = pipes_made; p; p = p->older) wait_for(p);
+}
+
+/* Others may be waiting on this one's work, so all of it is let finish before one is taken away. */
+static void forget_pipeline(Pipe *p) {
+    wait_for_all();
+    for (Pipe **at = &pipes_made; *at; at = &(*at)->older)
+        if (*at == p) { *at = p->older; return; }
+}
+
 typedef struct { void **at; int n, cap; } Table;
 static Table bufs, texs, pipes;
 static int add(Table *t, void *o) {
@@ -696,6 +722,7 @@ void bg_free(int kind, int ix) {
     } else {
         Pipe *p = get(&pipes, ix);
         if (!p) return;
+        forget_pipeline(p);
         trash()->pipeline = p->p;
         free(p); pipes.at[ix] = NULL;
     }
@@ -846,12 +873,63 @@ static VkSampler sampler(int i) {
     return samplers[i];
 }
 
+/* The processors this program may use, which under `taskset` are fewer than the machine's. */
+static int cores(void) {
+    unsigned long set[16] = { 0 };
+    int n = 0;
+    long got = syscall(SYS_sched_getaffinity, 0, sizeof set, set);
+    for (long i = 0; i < got / (long)sizeof set[0]; i++) n += __builtin_popcountl(set[i]);
+    return n > 0 ? n : 1;
+}
+
+static void build(Pipe *p);
+
+static void *make_pipeline(void *arg) {
+    Pipe *p = arg;
+    /* The same one again is waited for, then found in the cache. */
+    if (p->same) wait_for(p->same);
+    pthread_mutex_lock(&making);
+    while (free_cores == 0) pthread_cond_wait(&made_one, &making);
+    free_cores--;
+    pthread_mutex_unlock(&making);
+    build(p);
+    pthread_mutex_lock(&making);
+    keep_pipeline_cache();
+    free_cores++;
+    p->done = 1;
+    pthread_cond_broadcast(&made_one);
+    pthread_mutex_unlock(&making);
+    return NULL;
+}
+
 int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigned char *fs, const int *d, int nd) {
     if (!bg_init()) return 0;
     if (nd < 9 || d[7] < 0 || d[7] > 4 || d[8] < 0 || d[8] > 16 || nd != 9 + d[7] + 3 * d[8]) { fail("bad pipeline description"); return 0; }
     VkShaderModule v = shader((const char *)src, (const char *)vs, (const char *)fs, 0), f = VK_NULL_HANDLE;
     if (!v) return 0;
     if (fs[0] && !(f = shader((const char *)src, (const char *)vs, (const char *)fs, 1))) return 0;
+    for (int i = 0; i < d[8]; i++) {
+        const int *a = d + 9 + d[7] + 3 * i;
+        if (a[0] < 1 || a[0] > 5 || a[2] < 0 || a[2] >= d[7]) { fail("bad vertex attribute"); return 0; }
+    }
+    static int started;
+    if (!started) { started = 1; free_cores = cores(); pipeline_cache(); atexit(wait_for_all); }
+    Pipe *p = calloc(1, sizeof *p);
+    p->v = v; p->f = f; p->nd = nd;
+    memcpy(p->d, d, (size_t)nd * sizeof *d);
+    for (Pipe *q = pipes_made; q; q = q->older)
+        if (q->v == v && q->f == f && q->nd == nd && !memcmp(q->d, d, (size_t)nd * sizeof *d)) { p->same = q; break; }
+    p->older = pipes_made;
+    pipes_made = p;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, make_pipeline, p) == 0) pthread_detach(thread);
+    else { build(p); p->done = 1; }
+    return add(&pipes, p);
+}
+
+static void build(Pipe *p) {
+    const int *d = p->d;
+    VkShaderModule v = p->v, f = p->f;
     VkPipelineShaderStageCreateInfo stages[2] = {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = v, .pName = "main" },
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = f, .pName = "main" } };
@@ -861,7 +939,6 @@ int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigne
     for (int i = 0; i < d[7]; i++) binds[i] = (VkVertexInputBindingDescription){ (uint32_t)i, (uint32_t)d[9 + i], VK_VERTEX_INPUT_RATE_VERTEX };
     for (int i = 0; i < d[8]; i++) {
         const int *a = d + 9 + d[7] + 3 * i;
-        if (a[0] < 1 || a[0] > 5 || a[2] < 0 || a[2] >= d[7]) { fail("bad vertex attribute"); return 0; }
         attrs[i] = (VkVertexInputAttributeDescription){ (uint32_t)i, (uint32_t)a[2], vf[a[0]], (uint32_t)a[1] };
     }
     VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
@@ -895,10 +972,7 @@ int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigne
     VkGraphicsPipelineCreateInfo info = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rc, .stageCount = f ? 2 : 1, .pStages = stages,
         .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms,
         .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy, .layout = layout };
-    Pipe *p = calloc(1, sizeof *p);
-    if (vkCreateGraphicsPipelines(dev, pipeline_cache(), 1, &info, NULL, &p->p) != VK_SUCCESS) { free(p); fail("pipeline: the card refused it"); return 0; }
-    keep_pipeline_cache();
-    return add(&pipes, p);
+    if (vkCreateGraphicsPipelines(dev, pipeline_cache(), 1, &info, NULL, &p->p) != VK_SUCCESS) p->p = VK_NULL_HANDLE;
 }
 
 /* ---- passes ---- */
@@ -955,6 +1029,8 @@ static VkCommandBuffer pass_cb(void) { return slots[frame_no % FRAMES].cb; }
 void bg_set_pipeline(int ix) {
     Pipe *p = get(&pipes, ix);
     if (!in_pass || !p) return;
+    wait_for(p);
+    if (!p->p) { fail("pipeline: the card refused it"); have_pipeline = 0; return; }
     vkCmdBindPipeline(pass_cb(), VK_PIPELINE_BIND_POINT_GRAPHICS, p->p);
     have_pipeline = 1;
 }
