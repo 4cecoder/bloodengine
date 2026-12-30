@@ -35,6 +35,9 @@ How what differs is carried over:
   nought: those edge pixels are darker than the Mac's. The mend belongs in the shader.
 - Precision and fused sums are the driver's; pictures can differ by a level or two.
 - The first run after a shader changes is slow: about a minute in NVIDIA's compiler for the town's pipelines, seconds after that.
+  That is past a test's 30 s, so on a card **viewer tests time out until the pipelines are kept** (`pipelines.bin`, beside the
+  shaders). Run `blood test --release apps/viewer` until it passes, three times at most here, then the gate. Compiling pipelines
+  on several threads would mend it.
 - `tools/perf/gate.py` has no limits of its own for Linux yet.
 - No scaler (`can_steady` is no, so four samples a pixel), no window, no sound.
 - Every image stays in the general layout and every pass waits for the one before. Simple and safe, and not the fastest.

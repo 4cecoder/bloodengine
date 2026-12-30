@@ -42,7 +42,7 @@
     X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer) \
     X(vkQueueSubmit) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceStatus) X(vkCreateDescriptorSetLayout) \
     X(vkCreatePipelineLayout) X(vkCreateDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) \
-    X(vkCreateShaderModule) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCreateQueryPool) X(vkGetQueryPoolResults) \
+    X(vkCreateShaderModule) X(vkCreateGraphicsPipelines) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkDestroyPipeline) X(vkCreateQueryPool) X(vkGetQueryPoolResults) \
     X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) \
     X(vkCmdCopyImageToBuffer) X(vkCmdBlitImage) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdSetViewport) \
@@ -719,6 +719,49 @@ static const char *cache_dir(void) {
     return dir;
 }
 
+/* The driver's own cache is kept for each program apart, so a new test binary would compile the town from cold, which takes longer than a test
+ * may. This one is shared, and written after every pipeline so that a run cut short still leaves what it did. */
+static VkPipelineCache pipeline_cache(void) {
+    static VkPipelineCache cache;
+    if (cache) return cache;
+    char path[600];
+    snprintf(path, sizeof path, "%s/pipelines.bin", cache_dir());
+    void *data = NULL;
+    size_t size = 0;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        rewind(f);
+        if (n > 32 && (data = malloc((size_t)n)) && fread(data, 1, (size_t)n, f) == (size_t)n) size = (size_t)n;
+        fclose(f);
+    }
+    VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = size, .pInitialData = data };
+    if (vkCreatePipelineCache(dev, &ci, NULL, &cache) != VK_SUCCESS) cache = VK_NULL_HANDLE;
+    free(data);
+    return cache;
+}
+
+static void keep_pipeline_cache(void) {
+    static size_t kept;
+    size_t size = 0;
+    VkPipelineCache cache = pipeline_cache();
+    if (!cache || vkGetPipelineCacheData(dev, cache, &size, NULL) != VK_SUCCESS || size == kept) return;
+    void *data = malloc(size);
+    if (data && vkGetPipelineCacheData(dev, cache, &size, data) == VK_SUCCESS) {
+        char path[600], tmp[640];
+        snprintf(path, sizeof path, "%s/pipelines.bin", cache_dir());
+        snprintf(tmp, sizeof tmp, "%s.%d", path, (int)getpid());
+        FILE *f = fopen(tmp, "wb");
+        if (f) {
+            int whole = fwrite(data, 1, size, f) == size;
+            if (fclose(f) == 0 && whole && rename(tmp, path) == 0) kept = size;
+            else remove(tmp);
+        }
+    }
+    free(data);
+}
+
 /* The module for one stage, from the cache of compiled ones or compiled now. */
 static VkShaderModule module(const char *glsl, int stage) {
     char path[600], tmp[640];
@@ -853,7 +896,8 @@ int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigne
         .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms,
         .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy, .layout = layout };
     Pipe *p = calloc(1, sizeof *p);
-    if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &info, NULL, &p->p) != VK_SUCCESS) { free(p); fail("pipeline: the card refused it"); return 0; }
+    if (vkCreateGraphicsPipelines(dev, pipeline_cache(), 1, &info, NULL, &p->p) != VK_SUCCESS) { free(p); fail("pipeline: the card refused it"); return 0; }
+    keep_pipeline_cache();
     return add(&pipes, p);
 }
 
