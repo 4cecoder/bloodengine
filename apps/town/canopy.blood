@@ -91,6 +91,8 @@ struct Shoot {
     near:bool=false
     /// Planting that covers soil (`cover_level`).
     cover:bool=false
+    /// Its level is not chosen by its true distance, so the card must not fade it by that distance.
+    plain:bool=false
     /// What a scanned tree is: 0 as it is, 4 an ipe in yellow flower, 8 a quaresmeira in magenta flower (added to its tint).
     look:f32=0.0
 }
@@ -128,7 +130,9 @@ fn shoots(tiles:[Grove],eye:be.core.Vec3) -> Vec<Shoot> {
             let id=b.plant[i]
             let h=(be.core.abs(at.x)*13.7).to_u64()%9973*31+(be.core.abs(at.z)*9.1).to_u64()%7919
             if b.cover[i] {
-                list.push(Shoot { at,angle:b.turn[i],size:b.size[i],key:id*be.plants.LEVELS+cover_level(d),distance:d,cover:true })
+                // Past this a bed is a few pixels deep, and every batch of them is another draw seen from the beach.
+                if d>60.0 { continue }
+                list.push(Shoot { at,angle:b.turn[i],size:b.size[i],key:id*be.plants.LEVELS+cover_level(d),distance:d,cover:true,plain:true })
                 continue
             }
             let q=scanned(id,b.size[i]*GROWN[id],h)
@@ -136,7 +140,7 @@ fn shoots(tiles:[Grove],eye:be.core.Vec3) -> Vec<Shoot> {
                 list.push(Shoot { at,angle:b.turn[i],size:q.size,key:SCAN_KEY+q.key*SCAN_STEP,distance:d,near:true,look:q.look })
                 continue
             }
-            list.push(Shoot { at:b.position[i],angle:b.turn[i],size:b.size[i],key:b.plant[i]*be.plants.LEVELS+(if b.far[i]==1.0 { level_for(d) } else { b.level[i] }),distance:d,look:if b.plant[i]==3 { 12.0 } else { 0.0 } })
+            list.push(Shoot { at:b.position[i],angle:b.turn[i],size:b.size[i],key:b.plant[i]*be.plants.LEVELS+(if b.far[i]==1.0 { level_for(d) } else { b.level[i] }),distance:d,look:if b.plant[i]==3 { 12.0 } else { 0.0 },plain:b.far[i]!=1.0 })
         }
     }
     list.sort_by_key({ p => (p.distance*10.0).to_u64() })
@@ -161,6 +165,18 @@ fn level_end(lv:u64) -> f32 { if lv==0 { 15.0 } else if lv==1 { 40.0 } else if l
 /// card's 6% and its 6% of jitter.
 fn near_end(lv:u64,d:f32) -> bool { lv<3 && d>level_end(lv)*0.88 }
 fn near_start(lv:u64,d:f32) -> bool { lv>0 && d<level_end(lv-1)*1.12 }
+
+/// Added to the slot of a batch that the card never fades. The card fades a level's batch by each plant's true distance: a plant placed
+/// in a level by any other measure, as the hotel street's are, was faded out of sight.
+const PLAIN_KEY:u64=1099511627776
+
+fn batch_key(plain:bool,key:u64) -> u64 { if plain { PLAIN_KEY+key } else { key } }
+
+/// The level that the card fades the batch in this slot by, if it fades it at all.
+fn level_held(slot:u64) -> Option<u64> {
+    if slot>=PLAIN_KEY || (slot>=100 && slot<SCAN_KEY) { return .None }
+    .Some(if slot>=SCAN_KEY { slot%SCAN_STEP } else { slot%be.plants.LEVELS })
+}
 
 /// Triangles that trees may cost in a frame, nearest first, and how many different models they may draw.
 const TREE_LIMIT:u64=120000
@@ -223,7 +239,7 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
             let want=level_for(p.distance)
             let found=false
             for lv in want..be.plants.LEVELS {
-                let k=v.slots.get(base+lv) ?? scene.foliage.len()
+                let k=v.slots.get(batch_key(p.plain,base+lv)) ?? scene.foliage.len()
                 if k==scene.foliage.len() {
                     // Not grown yet: grow this one if the frame has room, else try a coarser one.
                     if !added { key=base+lv; found=true; break }
@@ -234,7 +250,7 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
             if !found { continue }
             own=true
         }
-        let k=v.slots.get(key) ?? scene.foliage.len()
+        let k=v.slots.get(batch_key(p.plain,key)) ?? scene.foliage.len()
         if k==scene.foliage.len() {
             if added { continue }
             if key>=100 { scene.foliage.push(yard_batch(key-100)?) } else {
@@ -256,7 +272,7 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
                     scene.foliage.push(be.render.Foliage.new(leaves(model),model.index)?)
                 }
             }
-            v.slots.insert(key,k)
+            v.slots.insert(batch_key(p.plain,key),k)
             poses.push([])
             added=true
         }
@@ -270,7 +286,7 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
             }
             trees=if tris>trees { 0 } else { trees-tris }
             let lv=key%be.plants.LEVELS
-            if key<100 {
+            if key<100 && !p.plain {
                 if scene.cross && near_end(lv,p.distance) { let n=v.slots.get(key+1) ?? scene.foliage.len(); if n<scene.foliage.len() && poses[n].len()<be.render.MAX_STEMS*8 { p.place(mut poses[n]) } }
                 if scene.cross && near_start(lv,p.distance) { let n=v.slots.get(key-1) ?? scene.foliage.len(); if n<scene.foliage.len() && poses[n].len()<be.render.MAX_STEMS*8 { p.place(mut poses[n]) } }
             }
@@ -288,8 +304,8 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
     let level:Vec<u64>=Vec.filled(scene.foliage.len(),9)
     for key in v.slots.keys_view() {
         let k=v.slots.get(key) ?? continue
-        if k>=level.len() || (key>=100 && key<SCAN_KEY) { continue }
-        let lv=if key>=SCAN_KEY { key%SCAN_STEP } else { key%be.plants.LEVELS }
+        if k>=level.len() { continue }
+        let lv=level_held(key) ?? continue
         level[k]=lv
         let j=k+1
         while j<level.len() && scene.foliage[j].twin { level[j]=lv; j+=1 }
