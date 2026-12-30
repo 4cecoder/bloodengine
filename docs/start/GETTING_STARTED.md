@@ -1,7 +1,7 @@
 # Your first 10 minutes
 
 Blood Engine is an early, open source, multiplayer-first 3D game engine. This page takes you from nothing to a running demo,
-then one small change. You need a Mac and a terminal. You do not need to know Blood (the programming language it is written in)
+then one small change. You need a Mac or a Linux machine, and a terminal. You do not need to know Blood (the programming language it is written in)
 yet: you will read about 60 lines of it.
 
 Be honest with yourself about the size of this: it is a young project, and Blood itself is early too. Some steps download a lot,
@@ -9,8 +9,8 @@ and the pictures only draw on macOS with Metal today. The first run below needs 
 
 ## What you need
 
-- A Mac with Apple Silicon, macOS 15 or newer, and the Xcode Command Line Tools (`xcode-select --install`). These are Blood's own
-  requirements; its [README](https://github.com/anomalyco/blood#get-started) lists Linux and Windows too. We have only run the engine on a Mac.
+- A Mac with Apple Silicon, macOS 15 or newer, and the Xcode Command Line Tools (`xcode-select --install`); or Linux on x86-64 with
+  Clang. On Linux every step without pictures works. If Blood warns there that your Clang compiles loops wrongly, point `BLOOD_CC` at another version.
 - `git` and `curl`.
 
 ## 1. Install Blood
