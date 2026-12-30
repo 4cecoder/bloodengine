@@ -28,8 +28,10 @@
 #define FRAMES 3
 #define BLOCK (64u << 20)
 #define RING (8u << 20)
-/* A desk's card is shared: beyond this we say the card is out of memory. */
+/* A desk's card is shared: beyond this much of its memory we say it is full. */
 #define BUDGET (3500ull << 20)
+/* Staging buffers waiting to be freed before the uploads are sent off to make room. */
+#define STAGED (192ull << 20)
 
 /* ---- the functions we call ---- */
 #define INSTANCE_CALLS(X) X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceFeatures2) \
@@ -44,7 +46,8 @@
     X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) \
     X(vkCmdCopyImageToBuffer) X(vkCmdBlitImage) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdSetViewport) \
-    X(vkCmdSetScissor) X(vkCmdSetDepthBias) X(vkCmdFillBuffer)
+    X(vkCmdSetScissor) X(vkCmdSetDepthBias) X(vkCmdFillBuffer) \
+    X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage)
 #define DECLARE(f) static PFN_##f f;
 INSTANCE_CALLS(DECLARE)
 DEVICE_CALLS(DECLARE)
@@ -89,7 +92,7 @@ static VkDescriptorSetLayout set_layout;
 static VkPipelineLayout layout;
 static VkSampler samplers[MSL_SAMPLERS];
 static uint32_t family;
-static unsigned long long held_memory;
+static unsigned long long held_memory, staged;
 static int lost;
 
 /* ---- memory: big blocks, cut up first-fit ---- */
@@ -128,7 +131,11 @@ static int reserve(VkMemoryRequirements r, VkMemoryPropertyFlags want, int image
     for (Slab *s = slabs; s; s = s->next)
         if (s->type == (uint32_t)type && s->images == images && take(s, r.size, align, out)) return 1;
     VkDeviceSize size = r.size > BLOCK ? r.size : BLOCK;
-    if (held_memory + size > BUDGET) return 0;
+    int card = (mems.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+    if (card && held_memory + size > BUDGET) {
+        if (getenv("BG_DEBUG")) fprintf(stderr, "gfx: %llu MB of the card held, %llu MB more asked\n", held_memory >> 20, (unsigned long long)size >> 20);
+        return 0;
+    }
     VkMemoryAllocateFlagsInfo flags = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
     VkMemoryAllocateInfo info = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, images ? NULL : &flags, size, (uint32_t)type };
     Slab *s = calloc(1, sizeof *s);
@@ -138,7 +145,7 @@ static int reserve(VkMemoryRequirements r, VkMemoryPropertyFlags want, int image
     s->gaps = malloc(sizeof *s->gaps);
     *s->gaps = (Gap){ 0, size, NULL };
     s->next = slabs; slabs = s;
-    held_memory += size;
+    if (card) held_memory += size;
     return take(s, r.size, align, out);
 }
 static void give_back(Mem m) {
@@ -478,6 +485,16 @@ int bg_buffer(int size, int dynamic) {
 }
 static int current(Buf *b) { return (int)(frame_no % b->copies); }
 
+/* What has been uploaded keeps its staging buffer until the card has copied it. Outside a pass, a lot of them is reason
+ * enough to send the work off now and wait. */
+static int in_pass;
+static void sent_off(VkDeviceSize n) {
+    staged += n;
+    if (staged < STAGED || in_pass) return;
+    submit(1);
+    recycle(slot_ready());
+    staged = 0;
+}
 /* A buffer on the card is written by way of one the processor can reach. */
 static int upload(Raw *to, VkDeviceSize offset, const void *data, VkDeviceSize n) {
     Raw from;
@@ -488,6 +505,7 @@ static int upload(Raw *to, VkDeviceSize offset, const void *data, VkDeviceSize n
     barrier(c);
     vkCmdCopyBuffer(c, from.b, to->b, 1, &r);
     trash()->raw = from;
+    sent_off(n);
     return 1;
 }
 
@@ -543,7 +561,16 @@ int bg_texture(int w, int h, int fmt, int usage, int samples) {
         v.subresourceRange.levelCount = 1;
         if (usage & 2) vkCreateImageView(dev, &v, NULL, &t->target);
     }
-    to_general(need_up(), t->image, aspect(fmt));
+    /* Metal's textures begin as noughts. Memory on the card begins as it was left, and one NaN in a picture that the next
+     * frame reflects spreads through its smaller sizes and stays. */
+    VkCommandBuffer up = need_up();
+    to_general(up, t->image, aspect(fmt));
+    VkImageSubresourceRange all = { aspect(fmt), 0, (uint32_t)mips, 0, 1 };
+    VkClearColorValue black = { 0 };
+    VkClearDepthStencilValue far_off = { 0 };
+    if (fmt == 5) vkCmdClearDepthStencilImage(up, t->image, VK_IMAGE_LAYOUT_GENERAL, &far_off, 1, &all);
+    else vkCmdClearColorImage(up, t->image, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &all);
+    barrier(up);
     return add(&texs, t);
 }
 
@@ -573,11 +600,12 @@ int bg_texture_write(int ix, const void *data, int n) {
     vkCmdCopyBufferToImage(c, from.b, t->image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
     make_mips(c, t);
     trash()->raw = from;
+    sent_off((VkDeviceSize)n);
     return 1;
 }
 
 /* ---- the pass that's open and what is bound in it ---- */
-static int in_pass, pass_w, pass_h;
+static int pass_w, pass_h;
 static uint64_t addrs[MSL_ADDRS];
 static int bound_tex[MSL_TEXTURES];
 static int set_dirty, push_dirty, have_pipeline;
