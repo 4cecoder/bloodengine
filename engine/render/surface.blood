@@ -135,6 +135,64 @@ float3 turf_sort(float2 xz) {
 // colour, height in metres, roughness
 struct Surf { float3 c; float h; float r; };
 
+// ---- What use leaves close up: scratches, fingerprints and chips, shared by the materials (see `wear` in edges.blood). ----
+
+// One layer of scratches, a chance of one in each cell: a thin line with a start and an end, a little bent, `ang` give or take `spread`.
+// The result is how much of the pixel it takes, its deepest in the middle and thinning to nothing at the ends; `across` is which way its flank
+// faces. Narrower than a pixel it is drawn a pixel wide and as much fainter, so nothing sparkles.
+float scratch_layer(float2 p, float cell, float wide, float w, float chance, float ang, float spread, float seed, thread float2& across) {
+    across = float2(0.0);
+    if (w > wide * 8.0) return 0.0;
+    float2 c = floor(p / cell), side = step(float2(0.5), fract(p / cell)) - 1.0;
+    float best = 0.0, drawn = max(wide, 0.7 * w);
+    for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+        float2 id = c + side + float2(i, j);
+        float r = hash21(id + seed);
+        if (r > chance) continue;
+        float a = ang + spread * (hash21(id + seed + 3.7) - 0.5);
+        float2 d = float2(cos(a), sin(a)), q = p - (id + 0.2 + 0.6 * float2(hash21(id + seed + 1.3), hash21(id + seed + 2.9))) * cell;
+        float along = dot(q, d), half_ = cell * (0.10 + 0.34 * hash21(id + seed + 9.1));
+        if (abs(along) > half_) continue;
+        float off = dot(q, float2(-d.y, d.x)) - along * along * (hash21(id + seed + 5.9) - 0.5) * 0.8 / cell;
+        float taper = 1.0 - smoothstep(0.35, 1.0, abs(along) / half_);
+        float depth = 0.35 + 0.65 * hash21(id + seed + 7.7);
+        float s = (1.0 - smoothstep(0.3 * drawn, drawn, abs(off))) * taper * depth * wide / drawn;
+        if (s > best) { best = s; across = float2(-d.y, d.x) * (off < 0.0 ? -1.0 : 1.0); }
+    }
+    return best;
+}
+
+// Fingerprints: here and there a hand's few ovals side by side, each with its ridges where a pixel is small enough to hold them.
+float fingerprints(float2 p, float w, float chance, float seed) {
+    if (w > 0.008) return 0.0;
+    const float cell = 0.13;
+    float2 c = floor(p / cell), q = p - (c + 0.5) * cell;
+    if (hash21(c + seed) > chance) return 0.0;
+    q -= (float2(hash21(c + seed + 1.0), hash21(c + seed + 2.0)) - 0.5) * 0.05;
+    float turn = (hash21(c + seed + 3.0) - 0.5) * 1.6, cs = cos(turn), sn = sin(turn);
+    q = float2(cs * q.x + sn * q.y, cs * q.y - sn * q.x);
+    float best = 0.0;
+    for (int i = 0; i < 4; i++) {
+        float2 at = float2((float(i) - 1.5) * 0.019, 0.010 * sin(float(i) * 1.1 + 0.4));
+        float2 e = (q - at) / float2(0.0065, 0.0095);
+        float r = length(e);
+        if (r > 1.2) continue;
+        float ridge = 0.5 + 0.5 * sin(length(e - float2(0.1, -0.2)) * 62.0 + 3.0 * noise2(q * 300.0));
+        float k = 1.0 - smoothstep(0.00025, 0.0007, w);
+        best = max(best, (1.0 - smoothstep(0.7, 1.15, r)) * mix(0.55, ridge, k));
+    }
+    return best;
+}
+
+// Where paint has been knocked off: ragged flakes, most along an edge. `near_` is how far the nearest edge is, in metres.
+float chips(float2 p, float w, float near_, float much) {
+    float rim = 1.0 - smoothstep(0.001, 0.016, near_);
+    float n = noise2(p * 70.0) * 0.55 + noise2(p * 230.0 + 9.0) * 0.45;
+    float cut = 1.02 - 0.42 * rim * much - 0.10 * much;
+    float soft = 0.015 + w * 40.0;
+    return smoothstep(cut - soft, cut + soft, n) * (1.0 - smoothstep(0.003, 0.012, w));
+}
+
 // How much of something `size` metres across shows when a pixel covers `w`.
 float shows(float size, float w) { return 1.0 - smoothstep(size * 0.35, size * 1.1, w); }
 
@@ -381,10 +439,11 @@ Surf surface_at(int id, float2 p, float3 base, float rough, float w, float2 fq) 
         s.h = (noise2(p * 190.0) * 0.6 + noise2(p * 90.0) * 0.4) * 0.00022 * k;
         s.c = base * (0.975 + 0.04 * cloud2(p * 0.7));
     } else if (id == 11) {
-        float k = shows(0.002, w);
-        float scratch = noise2(float2(p.x * 14.0, p.y * 1300.0));
-        s.c = base * (1.0 + 0.10 * (scratch - 0.5) * k);
-        s.r = rough + 0.14 * (scratch - 0.5) * k + 0.10 * (cloud2(p * 6.0) - 0.5);
+        // Brushed: hair lines of two finenesses, long along the grain.
+        float a = shows(0.0016, w), b = shows(0.0006, w);
+        float line = (noise2(float2(p.x * 9.0, p.y * 900.0)) - 0.5) * a + (noise2(float2(p.x * 37.0 + 5.0, p.y * 2600.0)) - 0.5) * b;
+        s.c = base * (1.0 + 0.09 * line);
+        s.r = rough + 0.16 * line + 0.025 * (cloud2(p * 3.0) - 0.5);
     } else if (id == 13) {
         float2 q = p * 6.2831853 / 0.0032;
         float k = shows(0.0032, w);
