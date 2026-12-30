@@ -135,6 +135,103 @@ float3 turf_sort(float2 xz) {
 // colour, height in metres, roughness
 struct Surf { float3 c; float h; float r; };
 
+// ---- What use leaves close up: scratches, fingerprints and chips, shared by the materials (see `wear` in edges.blood). ----
+
+// One layer of scratches, a chance of one in each cell: a thin line with a start and an end, a little bent, `ang` give or take `spread`.
+// The result is how much of the pixel it takes, its deepest in the middle and thinning to nothing at the ends; `across` is which way its flank
+// faces. Narrower than a pixel it is drawn a pixel wide and as much fainter, so nothing sparkles.
+float scratch_layer(float2 p, float cell, float wide, float w, float chance, float ang, float spread, float seed, thread float2& across) {
+    across = float2(0.0);
+    if (w > wide * 8.0) return 0.0;
+    float2 c = floor(p / cell), side = step(float2(0.5), fract(p / cell)) - 1.0;
+    float best = 0.0, drawn = max(wide, 0.7 * w);
+    for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+        float2 id = c + side + float2(i, j);
+        float r = hash21(id + seed);
+        if (r > chance) continue;
+        float a = ang + spread * (hash21(id + seed + 3.7) - 0.5);
+        float2 d = float2(cos(a), sin(a)), q = p - (id + 0.2 + 0.6 * float2(hash21(id + seed + 1.3), hash21(id + seed + 2.9))) * cell;
+        float along = dot(q, d), half_ = cell * (0.10 + 0.34 * hash21(id + seed + 9.1));
+        if (abs(along) > half_) continue;
+        float off = dot(q, float2(-d.y, d.x)) - along * along * (hash21(id + seed + 5.9) - 0.5) * 0.08 / cell;
+        float taper = 1.0 - smoothstep(0.35, 1.0, abs(along) / half_);
+        float depth = 0.35 + 0.65 * hash21(id + seed + 7.7);
+        float s = (1.0 - smoothstep(0.3 * drawn, drawn, abs(off))) * taper * depth * wide / drawn;
+        if (s > best) { best = s; across = float2(-d.y, d.x) * (off < 0.0 ? -1.0 : 1.0); }
+    }
+    return best;
+}
+
+// Fingerprints: here and there a hand's few ovals side by side, each with its ridges where a pixel is small enough to hold them.
+float fingerprints(float2 p, float w, float chance, float seed) {
+    if (w > 0.0008) return 0.0;
+    const float cell = 0.13;
+    float2 c = floor(p / cell), q = p - (c + 0.5) * cell;
+    if (hash21(c + seed) > chance) return 0.0;
+    q -= (float2(hash21(c + seed + 1.0), hash21(c + seed + 2.0)) - 0.5) * 0.05;
+    float turn = (hash21(c + seed + 3.0) - 0.5) * 1.6, cs = cos(turn), sn = sin(turn);
+    q = float2(cs * q.x + sn * q.y, cs * q.y - sn * q.x);
+    float best = 0.0;
+    for (int i = 0; i < 4; i++) {
+        float2 at = float2((float(i) - 1.5) * 0.019, 0.010 * sin(float(i) * 1.1 + 0.4));
+        float2 e = (q - at) / float2(0.0065, 0.0095);
+        float r = length(e);
+        if (r > 1.2) continue;
+        float ridge = 0.5 + 0.5 * sin(length(e - float2(0.1, -0.2)) * 62.0 + 3.0 * noise2(q * 300.0));
+        float k = 1.0 - smoothstep(0.00025, 0.0007, w);
+        best = max(best, (1.0 - smoothstep(0.7, 1.15, r)) * ridge * k);
+    }
+    return best;
+}
+
+// What stands in the street and is drawn as one of the alleys' models (see `fs_grass`): splashes and dirt at its foot, paint off where things
+// knock it, rust under that, and on a pole the grey remains of bills, their tape and staples. `high` is metres above its own foot.
+void post_wear(bool pole, float high, float3 p, float3 n, float far, float w, thread float3& colour) {
+    if (far > 25.0 || high > 2.2) return;
+    float2 side = normalize(float2(-n.z, n.x) + float2(1e-5, 0.0));
+    float2 q = float2(dot(p.xz, side), high);
+    float ragged = high + 0.22 * (noise2(q * float2(19.0, 9.0)) - 0.5) + 0.07 * (noise2(q * 75.0) - 0.5);
+    float grime = 1.0 - smoothstep(0.03, 0.45, ragged);
+    float run = smoothstep(0.55, 0.8, noise2(float2(q.x * 45.0, q.y * 2.5))) * (1.0 - smoothstep(0.5, 1.8, high));
+    colour = mix(colour, float3(0.10, 0.075, 0.048), saturate(0.75 * grime + 0.2 * run));
+    if (far > 9.0) return;
+    float low = 1.0 - smoothstep(0.08, 0.6, ragged);
+    float n_ = noise2(q * 38.0) * 0.6 + noise2(q * 140.0 + 5.0) * 0.4;
+    float soft = 0.02 + w * 25.0;
+    float off = smoothstep(0.80 - 0.26 * low - soft, 0.80 - 0.26 * low + soft, n_);
+    float rust = smoothstep(0.45, 0.75, noise2(q * 17.0 + 11.0));
+    colour = mix(colour, mix(float3(0.17, 0.165, 0.155), float3(0.16, 0.055, 0.018), rust), off * (0.25 + 0.75 * low));
+    colour = mix(colour, float3(0.19, 0.07, 0.02), 0.6 * rust * (1.0 - smoothstep(0.0, 0.16, ragged)));
+    float splash = step(0.78, noise2(q * 120.0)) * (1.0 - smoothstep(0.15, 0.55, high)) * (1.0 - smoothstep(0.004, 0.012, w));
+    colour *= 1.0 - 0.4 * splash;
+    if (!pole || high < 1.0 || high > 1.9) return;
+    float2 cell = floor(q / float2(0.17, 0.23)), at = q - cell * float2(0.17, 0.23);
+    float h = hash21(cell + 3.0);
+    if (h < 0.3) {
+        // What is left of a bill: a torn corner of paper, a strip of tape over it.
+        float torn = 0.02 * (noise2(q * 55.0) - 0.5);
+        float2 e = float2(0.045 + 0.03 * h, 0.06) - abs(at - float2(0.085, 0.115));
+        float paper = smoothstep(-w, w, min(e.x, e.y) + torn) * smoothstep(0.3, 0.55, noise2(q * 23.0 + 7.0));
+        colour = mix(colour, float3(0.33, 0.31, 0.26) * (0.8 + 0.3 * noise2(q * 90.0)), paper * 0.7);
+        float2 t = float2(0.035, 0.009) - abs(at - float2(0.085, 0.175));
+        colour = mix(colour, float3(0.20, 0.15, 0.07), 0.6 * smoothstep(-w, w, min(t.x, t.y)));
+    }
+    float2 sc = floor(q / 0.055), s = q - (sc + 0.5) * 0.055;
+    if (hash21(sc + 17.0) < 0.16) {
+        float2 e = float2(0.0065, 0.0011) - abs(s);
+        colour = mix(colour, float3(0.06, 0.04, 0.03), smoothstep(-w, w, min(e.x, e.y)));
+    }
+}
+
+// Where paint has been knocked off: ragged flakes, most along an edge. `near_` is how far the nearest edge is, in metres.
+float chips(float2 p, float w, float near_, float much) {
+    float rim = 1.0 - smoothstep(0.001, 0.016, near_);
+    float n = noise2(p * 70.0) * 0.55 + noise2(p * 230.0 + 9.0) * 0.45;
+    float cut = 1.02 - 0.42 * rim * much - 0.10 * much;
+    float soft = 0.015 + w * 40.0;
+    return smoothstep(cut - soft, cut + soft, n) * (1.0 - smoothstep(0.003, 0.012, w));
+}
+
 // How much of something `size` metres across shows when a pixel covers `w`.
 float shows(float size, float w) { return 1.0 - smoothstep(size * 0.35, size * 1.1, w); }
 
@@ -381,10 +478,11 @@ Surf surface_at(int id, float2 p, float3 base, float rough, float w, float2 fq) 
         s.h = (noise2(p * 190.0) * 0.6 + noise2(p * 90.0) * 0.4) * 0.00022 * k;
         s.c = base * (0.975 + 0.04 * cloud2(p * 0.7));
     } else if (id == 11) {
-        float k = shows(0.002, w);
-        float scratch = noise2(float2(p.x * 14.0, p.y * 1300.0));
-        s.c = base * (1.0 + 0.10 * (scratch - 0.5) * k);
-        s.r = rough + 0.14 * (scratch - 0.5) * k + 0.10 * (cloud2(p * 6.0) - 0.5);
+        // Brushed: hair lines of two finenesses, long along the grain.
+        float a = shows(0.0011, w), b = shows(0.0004, w);
+        float line = (noise2(float2(p.x * 9.0, p.y * 900.0)) - 0.5) * a + (noise2(float2(p.x * 37.0 + 5.0, p.y * 2600.0)) - 0.5) * b;
+        s.c = base * (1.0 + 0.03 * line);
+        s.r = rough + 0.05 * line + 0.025 * (cloud2(p * 3.0) - 0.5);
     } else if (id == 13) {
         float2 q = p * 6.2831853 / 0.0032;
         float k = shows(0.0032, w);
@@ -487,31 +585,33 @@ constexpr sampler sand_sampler(filter::linear, mip_filter::linear, address::repe
 
 void beach(float2 p, float sea, float far, float w, float mid, float small, thread float3& base, thread float& rough, thread float3& n, SandMaps sm, float4 lie) {
     float wetness = 1.0 - smoothstep(0.35, 0.85, sea + 0.25 * (mid - 0.5));
-    float3 dryc = mix(float3(0.60, 0.50, 0.36), float3(0.70, 0.60, 0.45), small) * (0.92 + 0.16 * mid);
+    // Barra's sand is fine, pale and warm, and darker only where the water has had it.
+    float3 dryc = mix(float3(0.47, 0.39, 0.28), float3(0.53, 0.45, 0.33), small) * (0.94 + 0.12 * mid);
+    const float3 soaked = float3(0.52, 0.50, 0.47);
     // The grain: fine specks of dark and light, only where a pixel is small enough to see them.
     float close = 1.0 - smoothstep(0.02, 0.35, w);
     float grain = noise2(p * 240.0) * 0.6 + noise2(p * 61.0 + 3.0) * 0.4;
     if (sm.dry.get_width() <= 4) dryc *= 1.0 + close * (grain - 0.5) * 0.55;
-    float3 sc = mix(dryc, dryc * float3(0.46, 0.44, 0.43), wetness);
+    float3 sc = mix(dryc, dryc * soaked, wetness);
     float2 photo_slope = float2(0);
     if (sm.dry.get_width() > 4) {
         // Two copies of each picture, the second turned and bigger, blended by a slow noise: the repeat isn't seen.
         float2 q1 = p / 1.4, q2 = float2(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8) / 2.3 + 0.37;
         float k = smoothstep(0.35, 0.65, noise2(p * 0.11 + 5.0));
-        float damp = smoothstep(0.1, 0.9, wetness + 0.35 * (1.0 - smoothstep(1.2, 2.4, sea)));
+        float damp = saturate(wetness + 0.25 * (1.0 - smoothstep(0.8, 1.2, sea)));
         float3 cd = mix(sm.dry.sample(sand_sampler, q1).rgb, sm.dry.sample(sand_sampler, q2).rgb, k);
         float3 cw = mix(sm.damp.sample(sand_sampler, q1).rgb, sm.damp.sample(sand_sampler, q2).rgb, k);
         float3 nd = mix(sm.dry_n.sample(sand_sampler, q1).rgb, sm.dry_n.sample(sand_sampler, q2).rgb, k) * 2.0 - 1.0;
         float3 nw = mix(sm.damp_n.sample(sand_sampler, q1).rgb, sm.damp_n.sample(sand_sampler, q2).rgb, k) * 2.0 - 1.0;
-        float3 pc = mix(cd, cw, damp) * (0.9 + 0.2 * mid);
-        // Rio's sand is pale: less colour, more light than the photographs' own.
-        pc = mix(float3(dot(pc, float3(0.3, 0.5, 0.2))), pc, 0.55) * 1.3;
-        // From afar one aerial photograph of 40 m, which has the sheen and the colour drift of a whole beach.
-        float3 fc = sm.far.sample(sand_sampler, p / 40.0).rgb;
-        float lum = dot(pc, float3(0.3, 0.5, 0.2));
-        float3 farc = mix(pc, fc * (lum / max(dot(fc, float3(0.3, 0.5, 0.2)), 0.05)) * 0.6 + fc * 0.4, 0.35);
-        sc = mix(pc, farc, smoothstep(25.0, 90.0, far)) ;
-        photo_slope = mix(nd.xy, nw.xy, damp) * 0.9 * (1.0 - smoothstep(6.0, 40.0, far));
+        // The photographs are of a browner, coarser beach: only their light and dark are kept, softly, on our own colour.
+        const float3 luma = float3(0.3, 0.5, 0.2);
+        float grit = mix(dot(cd, luma) / max(dot(sm.dry.sample(sand_sampler, float2(0.5), level(12.0)).rgb, luma), 0.02),
+                         dot(cw, luma) / max(dot(sm.damp.sample(sand_sampler, float2(0.5), level(12.0)).rgb, luma), 0.02), damp);
+        // From afar one aerial photograph of 40 m, which has the colour drift of a whole beach.
+        float drift = dot(sm.far.sample(sand_sampler, p / 40.0).rgb, luma) / max(dot(sm.far.sample(sand_sampler, float2(0.5), level(12.0)).rgb, luma), 0.02);
+        float light = mix(1.0 + 0.45 * (grit - 1.0), 1.0 + 0.35 * (drift - 1.0), smoothstep(25.0, 90.0, far));
+        sc = mix(dryc, dryc * soaked, damp) * clamp(light, 0.75, 1.2);
+        photo_slope = mix(nd.xy, nw.xy, damp) * 0.35 * (1.0 - smoothstep(6.0, 40.0, far));
     }
     // Ripples: wind ripples run along the shore, which is the land's own x axis and not the place's, and are fine; those the water
     // leaves are wide and soft. Both come in patches: most of a beach is trodden or smooth.
@@ -528,7 +628,7 @@ void beach(float2 p, float sea, float far, float w, float mid, float small, thre
     float dark; float2 tilt;
     beach_marks(p, far, w, dark, tilt);
     float dryness = smoothstep(0.8, 1.3, sea);
-    sc *= 1.0 - dark * 0.45 * dryness;
+    sc *= 1.0 - dark * 0.3 * dryness;
     grad += tilt * dryness * 0.8;
     // The tide line: shells, weed and the odd bit of litter.
     float band = smoothstep(0.50, 0.68, sea + 0.12 * (mid - 0.5)) * (1.0 - smoothstep(0.78, 1.0, sea + 0.12 * (mid - 0.5)));
@@ -844,6 +944,13 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
     sand = saturate(sand + 0.35 * smoothstep(0.55, 0.8, noise2(p.xz * 0.35 + 11.0)) * (1.0 - smoothstep(3.6, 5.5, sea)));
     // Low ground well inland of the water is lawn, not beach: the town fills in how far the sea is (blue of the heights map).
     if (sand > 0.01 && gm.grass_a.get_width() > 4) sand *= 1.0 - smoothstep(1.8, 3.0, sea) * smoothstep(0.2, 0.35, gm.high.sample(mask_sampler, p.xz / 160.0).b);
+    // The beach is sand right up to the walk, however high it has drifted there: by the town's own mark close by, where the alpha of the
+    // heights map is 0, and by being low and near the water farther off.
+    if (gm.grass_a.get_width() > 4) {
+        float4 told = gm.high.sample(mask_sampler, p.xz / 160.0);
+        float beachy = far < 65.0 ? 1.0 - smoothstep(0.35, 0.65, told.a) : (1.0 - smoothstep(0.36, 0.48, told.b)) * (1.0 - smoothstep(4.3, 4.8, sea));
+        sand = max(sand, beachy * (1.0 - smoothstep(0.09, 0.2, steep)));
+    }
     rough = 0.95;
     if (pictured) {
         float flat_ = (1.0 - woods) * (1.0 - bare);

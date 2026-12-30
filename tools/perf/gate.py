@@ -8,7 +8,8 @@ Counts (draws, triangles, memory, bytes sent) are the same on every run, so they
 `work` is millions of instructions a frame: unlike time, it does not change with how fast or hot the processor runs. Times (the processor's
 and the card's) are only judged against the accepted build, run in turns with this one.
 Even so the count moves with the state of the machine: one binary took 43 and, some hours later and short of memory, 52. So the last build
-that passed is kept, with what it took; when `work` is over, it is run again, and the limits move by as much as its own numbers did.
+that passed is kept, with what it took; when `work` is over, both builds are run again in turns, so that they meet the same machine, and the
+limits move by as much as the kept one's own numbers did. (Run one after the other, two builds of the very same files failed, once each.)
 `goals` are where the numbers have to get to (60 pictures a second); missing one is said, and is not a failure until it is met once.
 """
 import json, pathlib, re, shutil, subprocess, sys
@@ -91,6 +92,15 @@ def drift(then, again):
     return {n: {k: min(max(again[n][k] / then[n][k], 1.0), 1.4) for k in WORK} for n in again if n in then}
 
 
+def in_turns(now, then, mine, kept):
+    """Both builds again, twice each and in turns: this one with its work as it is now, and how much more the kept one takes than it did."""
+    ours, theirs = [], []
+    for go, into in [(kept, theirs), (mine, ours), (mine, ours), (kept, theirs)]:
+        into.append(go())
+    fresh = best(ours)
+    return {n: {**got, **{k: fresh[n][k] for k in WORK}} for n, got in now.items()}, drift(then, best(theirs))
+
+
 def moved(limits, by):
     scenes = {n: {k: v * by.get(n, {}).get(k, 1.0) for k, v in one.items() if not isinstance(v, str)} for n, one in limits["scenes"].items()}
     return {**limits, "scenes": scenes}
@@ -127,6 +137,15 @@ def test():
     assert judge({"street": {**one, "work": 61}}, moved(limits, by)) == [] and len(judge({"street": {**one, "work": 67}}, moved(limits, by))) == 1
     assert drift({"street": one}, {"street": {**one, "work": 40}})["street"]["work"] == 1.0
     print("ok: the gate's own rules")
+    # The machine slows by a sixth after the first look. The same build still passes, measured in turns; one that is a tenth worse still fails.
+    def on(slow, own):
+        turn = iter(slow)
+        return lambda: {"street": {**one, **{k: one[k] * next_ * own for next_ in [next(turn)] for k in WORK}}}
+    first = {"street": {**one, "work": 57}}
+    for own, wrong in [(1.0, 0), (1.10, 1)]:
+        again, by = in_turns(first, {"street": one}, on([1.16, 1.18], own), on([1.17, 1.19], 1.0))
+        assert len([b for b in judge(again, moved(limits, by)) if ": work " in b]) == wrong, (own, again, by)
+
 
 
 def main(args):
@@ -160,7 +179,8 @@ def main(args):
     bad = judge(now, limits, before)
     slower = {}
     if any(f": {k} " in b for b in bad for k in WORK) and (KEPT / "accepted.json").exists():
-        slower = drift(json.loads((KEPT / "accepted.json").read_text()), run(KEPT / "accepted"))
+        now, slower = in_turns(now, json.loads((KEPT / "accepted.json").read_text()), lambda: run(args[0]), lambda: run(KEPT / "accepted"))
+        print("work, both builds in turns:", ", ".join(f"{n} {got['work']:.1f}" for n, got in now.items()))
         print("the machine, by the last build that passed:", ", ".join(f"{n} x{v['work']:.2f}" for n, v in slower.items()))
         bad = judge(now, moved(limits, slower), before)
     if bad:

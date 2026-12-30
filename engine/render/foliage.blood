@@ -23,6 +23,8 @@ pub struct Foliage {
     /// The distances the level this batch holds begins and ends at, for crossing over into the next (`plant_fade`); `hi` 0 for none.
     pub lo:f32 = 0.0
     pub hi:f32 = 0.0
+    /// Its placements are another batch's (`stand_with`), which frees them.
+    lent:bool = false
 }
 
 pub const MAX_STEMS:u64=512
@@ -48,6 +50,15 @@ pub fn Foliage.place(mut b:Foliage,poses:[f32]) needs { be.gfx.Gpu } fails { be.
     if b.live>0 { be.gfx.Gpu.write_f32(b.copies,0,poses)? }
 }
 
+/// Stands wherever `first` does, by the same placements: leaves, twigs and trunk of one tree are placed and sent once. Call it after each
+/// `first.place`.
+pub fn Foliage.stand_with(mut b:Foliage,first:Foliage) needs { be.gfx.Gpu } {
+    if !b.lent { be.gfx.Gpu.free_buffer(b.copies) }
+    b.lent=true
+    b.copies=first.copies
+    b.live=first.live
+}
+
 fn Foliage.draw(b:Foliage,time:f32,eye:be.core.Vec3) needs { be.gfx.Gpu } {
     if b.live==0 { return }
     if b.scan {
@@ -65,12 +76,18 @@ fn Foliage.draw(b:Foliage,time:f32,eye:be.core.Vec3) needs { be.gfx.Gpu } {
 }
 
 pub fn Foliage.free(b:Foliage) needs { be.gfx.Gpu } {
-    for buf in [b.points,b.indices,b.copies] { be.gfx.Gpu.free_buffer(buf) }
+    for buf in [b.points,b.indices] { be.gfx.Gpu.free_buffer(buf) }
+    if !b.lent { be.gfx.Gpu.free_buffer(b.copies) }
 }
 
 const FOLIAGE_MSL:str = """
 struct PlantVertex { float4 point; float4 normal; float4 colour; };
 struct PlantPose { float4 root; float4 turn; };
+float2 palm_lean(float ph, float high, float size) {
+    float way = ph * 4.7, far = (fract(ph * 2.71) - 0.35) * 1.8 * size;
+    return float2(cos(way), sin(way)) * far * high * high;
+}
+
 vertex GOut vs_foliage(uint vid [[vertex_id]], uint iid [[instance_id]],
                        device const PlantVertex* corners [[buffer(0)]], device const PlantPose* places [[buffer(1)]],
                        constant Frame& f [[buffer(4)]], constant float4& clock_p [[buffer(5)]], constant float4& watch [[buffer(6)]]) {
@@ -88,6 +105,8 @@ vertex GOut vs_foliage(uint vid [[vertex_id]], uint iid [[instance_id]],
     float crosswind = 0.01375*sin(2.7*a+ph+2.11)*gust;
     q.xz += float2(along,crosswind)*max(q.y,0.0)*v.colour.w;
     q.y += 0.028*v.point.w*sin(11.0*clock_p.x+ph+6.283*v.normal.w);
+    // Coconuts share one model: each leans a little further or back its own way, more the higher up (scantree does the trunk).
+    if (p.turn.w >= 12.0) q.xz += palm_lean(ph, v.colour.w, p.root.w);
     GOut o;
     o.world = q + p.root.xyz;
     o.clip = on_screen(f, o.world);
@@ -124,8 +143,55 @@ vertex GOut vs_foliage(uint vid [[vertex_id]], uint iid [[instance_id]],
         o.colour = mix(float3(0.11), float3(0.018), clamp(thick / radius, 0.0, 1.0));
     }
     o.up = 0.55 + 0.45*v.colour.w;
+    // What stands in the street is marked by its corners (`stands_marked`): it says how high above its foot instead, below nought.
+    if (v.normal.w < 0.0 && p.turn.w >= 0.0) o.up = -(v.normal.w < -1.5 ? 100.0 : 1.0) - max(q.y, 0.0);
     o.fade = plant_fade(p.root.xyz, watch.xyz, clock_p.z, clock_p.w);
     if (o.fade == 0.0) o.clip = float4(2.0, 2.0, 2.0, 1.0);
     return o;
+}
+
+// Plants of the engine's own geometry. A leaf is one sheet seen from both sides: the side towards the eye is lit by what falls on it,
+// and what falls on the other side comes through, warmer and yellower than what bounces off. Its wax mirrors a little sky.
+fragment float4 fs_plant(GOut in [[stage_in]], constant Frame& f [[buffer(0)]], depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]]) {
+    plant_cut(in.fade, in.clip.xy, f.still.x);
+    float3 n = normalize(in.n), v = normalize(f.cam.xyz - in.world), l = f.sun_dir.xyz;
+    if (dot(n, v) < 0.0) n = -n;
+    float4 lp = f.light_view_proj * float4(in.world + n * 0.04, 1.0);
+    float2 uv = float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    float sh = 1.0;
+    if (all(uv > 0.0) && all(uv < 1.0) && lp.z < 1.0) {
+        float phi = 6.2831853 * hash21(floor(in.clip.xy)), wide = 0.05 / (f.params.y * f.shadow.y);
+        sh = 0.0;
+        float2 round_ = float2(cos(phi), sin(phi));
+        for (int i = 0; i < 3; i++) { sh += sun_map(map, uv + round_ * sqrt((float(i) + 0.5) / 3.0) * wide, lp.z - 0.03 / f.shadow.x, 0.0); round_ = golden(round_); }
+        sh = sh / 3.0 * near_lit(map, uv, lp.z - 0.03 / f.shadow.x, f);
+    }
+    // Leaves stand in each other's way only partly: what reaches one has been through others, softened.
+    float shl = mix(0.3, 1.0, sh);
+    // What stands in the street comes this way too: below nought `up` is its height above its foot, not a leaf's place (see vs_foliage).
+    float up = in.up;
+    float3 colour = in.colour;
+    bool leaf = up >= -0.5;
+    if (!leaf) {
+        bool pole = up < -50.0;
+        post_wear(pole, -up - (pole ? 100.0 : 1.0), in.world, n, length(f.cam.xyz - in.world), length(fwidth(in.world)), colour);
+        up = 0.55;
+    }
+    float deep = mix(0.6, 1.0, up);
+    float3 sun = f.sun_color.rgb * cloud_shade(in.world, f);
+    float ndl = dot(n, l);
+    float shade = soft_shade(in.clip.xy, shades, f);
+    float3 amb = ambient_at(in.world, n, f) * mix(0.6, 1.0, up) * shade;
+    float3 c = colour * (sun * shl * saturate(ndl * 0.85 + 0.15) * deep + amb);
+    // Through the leaf: green things only, the more when the sun stands behind it. Grey concrete is green enough to count, so posts say no.
+    float green = !leaf ? 0.0 : smoothstep(0.0, 0.25, (colour.g - colour.r * 0.8) / max(colour.g, 1e-3));
+    float behind = saturate(-ndl) * (0.55 + 1.1 * pow(saturate(dot(-v, l)), 3.0));
+    c += colour * float3(1.35, 1.4, 0.4) * sun * mix(0.45, 1.0, sh) * deep * behind * green * 0.6;
+    float fres = 0.03 + 0.5 * pow(1.0 - saturate(dot(n, v)), 5.0);
+    c += amb * fres * 0.3 * green;
+    float3 h = normalize(l + v);
+    c += sun * shl * pow(saturate(dot(n, h)), 28.0) * 0.06 * saturate(ndl * 3.0) * up;
+    c = fog(c, in.world, f);
+    return float4(finish(c, in.clip.xy, f), 1.0);
 }
 """
