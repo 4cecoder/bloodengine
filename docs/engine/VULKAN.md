@@ -40,6 +40,8 @@ How what differs is carried over:
   second run passes.
 - Dots along some paving joints (`pole-1m`), black, two pixels apart, which the Mac hasn't. The lit shader draws them; its values
   are finite and its normal whole. Not found.
+- Black specks in the planters' concrete (`street`), where the Mac's is soft. Also not found; `surface.blood`'s bumps, which
+  take slopes after branches, are the first place to look.
 - Derivatives after branches in `facade.blood`, `surface.blood`, `skin_shader.blood` and others are not audited.
 - `tools/perf/gate.py` keeps Linux's limits in `budgets_linux.json`; they were taken on a loaded machine and are provisional. At 1440x900, the town's own size, on a GTX 1070 the card takes 27 ms a frame in the
   street, 14 in the lobby and 15 at the beach; 1.1 GB is held.
