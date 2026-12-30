@@ -13,8 +13,8 @@ run the demos, and change them. [RELEASES.md](../project/RELEASES.md) lists what
 
 ## What platforms does it run on?
 
-The picture is drawn with Metal, so seeing anything is macOS only today. Code that does not draw (the netcode, maths, physics tests)
-has a stand-in graphics card for other systems, but we have only run the engine on a Mac. See [RENDERING.md](../engine/RENDERING.md).
+macOS on Apple silicon, in full. On Linux everything builds, the tests pass and the game plays from scripts, checked on every change, but it
+draws nothing and is silent, because drawing is Metal only so far. A Vulkan layer is the work of [0.2.0](../project/RELEASES.md). See [RENDERING.md](../engine/RENDERING.md).
 
 ## Is it a multiplayer game engine in the usual sense?
 
