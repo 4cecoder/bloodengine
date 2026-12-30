@@ -12,6 +12,7 @@
 #define VK_NO_PROTOTYPES
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/perf_event.h>
 #include <pthread.h>
 #include <shaderc/shaderc.h>
@@ -19,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -43,7 +45,7 @@
     X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer) \
     X(vkQueueSubmit) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceStatus) X(vkCreateDescriptorSetLayout) \
     X(vkCreatePipelineLayout) X(vkCreateDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) \
-    X(vkCreateShaderModule) X(vkCreateGraphicsPipelines) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkDestroyPipeline) X(vkCreateQueryPool) X(vkGetQueryPoolResults) \
+    X(vkCreateShaderModule) X(vkCreateGraphicsPipelines) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkDestroyPipelineCache) X(vkDestroyPipeline) X(vkCreateQueryPool) X(vkGetQueryPoolResults) \
     X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) \
     X(vkCmdCopyImageToBuffer) X(vkCmdBlitImage) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdSetViewport) \
@@ -293,11 +295,11 @@ static Trash *trash(void) {
 typedef struct { int dynamic, copies; Raw r[FRAMES + 1]; int size; long born, blocks, *wrote; } Buf;
 typedef struct { VkImage image; VkImageView view, target; Mem mem; int fmt, w, h, mips, samples, usage; } Tex;
 /* A pipeline is made by a thread of its own, and waited for only when first drawn with: the lit shaders take NVIDIA's compiler up to
- * a quarter of a minute each, and the town has eight of them. `v`, `f` and `d` say what it is. */
-typedef struct Pipe { VkPipeline p; VkShaderModule v, f; int d[9 + 4 + 3 * 16], nd, done; struct Pipe *same, *older; } Pipe;
+ * a quarter of a minute each, and the town has eight of them. `v`, `f` and `d` say what it is, and `key` is the same for the same one in any
+ * program. */
+typedef struct Pipe { VkPipeline p; VkShaderModule v, f; int d[9 + 4 + 3 * 16], nd, done; unsigned long long key; struct Pipe *older; } Pipe;
 static pthread_mutex_t making = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t made_one = PTHREAD_COND_INITIALIZER;
-static int free_cores;
 static Pipe *pipes_made;
 
 static void wait_for(Pipe *p) {
@@ -746,49 +748,6 @@ static const char *cache_dir(void) {
     return dir;
 }
 
-/* The driver's own cache is kept for each program apart, so a new test binary would compile the town from cold, which takes longer than a test
- * may. This one is shared, and written after every pipeline so that a run cut short still leaves what it did. */
-static VkPipelineCache pipeline_cache(void) {
-    static VkPipelineCache cache;
-    if (cache) return cache;
-    char path[600];
-    snprintf(path, sizeof path, "%s/pipelines.bin", cache_dir());
-    void *data = NULL;
-    size_t size = 0;
-    FILE *f = fopen(path, "rb");
-    if (f) {
-        fseek(f, 0, SEEK_END);
-        long n = ftell(f);
-        rewind(f);
-        if (n > 32 && (data = malloc((size_t)n)) && fread(data, 1, (size_t)n, f) == (size_t)n) size = (size_t)n;
-        fclose(f);
-    }
-    VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = size, .pInitialData = data };
-    if (vkCreatePipelineCache(dev, &ci, NULL, &cache) != VK_SUCCESS) cache = VK_NULL_HANDLE;
-    free(data);
-    return cache;
-}
-
-static void keep_pipeline_cache(void) {
-    static size_t kept;
-    size_t size = 0;
-    VkPipelineCache cache = pipeline_cache();
-    if (!cache || vkGetPipelineCacheData(dev, cache, &size, NULL) != VK_SUCCESS || size == kept) return;
-    void *data = malloc(size);
-    if (data && vkGetPipelineCacheData(dev, cache, &size, data) == VK_SUCCESS) {
-        char path[600], tmp[640];
-        snprintf(path, sizeof path, "%s/pipelines.bin", cache_dir());
-        snprintf(tmp, sizeof tmp, "%s.%d", path, (int)getpid());
-        FILE *f = fopen(tmp, "wb");
-        if (f) {
-            int whole = fwrite(data, 1, size, f) == size;
-            if (fclose(f) == 0 && whole && rename(tmp, path) == 0) kept = size;
-            else remove(tmp);
-        }
-    }
-    free(data);
-}
-
 /* The module for one stage, from the cache of compiled ones or compiled now. */
 static VkShaderModule module(const char *glsl, int stage) {
     char path[600], tmp[640];
@@ -838,7 +797,7 @@ static VkShaderModule module(const char *glsl, int stage) {
 }
 
 /* A stage of a source is translated once; most sources are shared by many pipelines. */
-typedef struct Made { char *source, *vs, *fs; int stage; VkShaderModule m; struct Made *next; } Made;
+typedef struct Made { char *source, *vs, *fs; int stage; VkShaderModule m; struct Made *next; unsigned long long key; } Made;
 static Made *made_list;
 static VkShaderModule shader(const char *source, const char *vs, const char *fs, int stage) {
     const char *other = stage ? fs : "";
@@ -848,10 +807,11 @@ static VkShaderModule shader(const char *source, const char *vs, const char *fs,
     char *glsl = msl_to_glsl(source, vs, fs, stage, why, sizeof why);
     if (!glsl) { char all[1000]; snprintf(all, sizeof all, "shader: %s", why); fail(all); return VK_NULL_HANDLE; }
     VkShaderModule mod = module(glsl, stage);
+    unsigned long long key = hash(glsl);
     free(glsl);
     if (!mod) return VK_NULL_HANDLE;
     Made *m = calloc(1, sizeof *m);
-    *m = (Made){ strdup(source), strdup(vs), strdup(other), stage, mod, made_list };
+    *m = (Made){ strdup(source), strdup(vs), strdup(other), stage, mod, made_list, key };
     made_list = m;
     return mod;
 }
@@ -873,33 +833,62 @@ static VkSampler sampler(int i) {
     return samplers[i];
 }
 
-/* The processors this program may use, which under `taskset` are fewer than the machine's. */
-static int cores(void) {
-    unsigned long set[16] = { 0 };
-    int n = 0;
-    long got = syscall(SYS_sched_getaffinity, 0, sizeof set, set);
-    for (long i = 0; i < got / (long)sizeof set[0]; i++) n += __builtin_popcountl(set[i]);
-    return n > 0 ? n : 1;
-}
+static void build(Pipe *p, VkPipelineCache cache);
 
-static void build(Pipe *p);
+/* The driver keeps what it compiles for each program apart, so every new test binary would compile the town from cold. So each pipeline has a
+ * file of its own, and a lock: of all the programs that want one at once, as a run of the tests does, one compiles it and the rest load it. */
+static void build_shared(Pipe *p) {
+    char path[600], lock[640], tmp[640];
+    snprintf(path, sizeof path, "%s/%016llx.pipeline", cache_dir(), p->key);
+    snprintf(lock, sizeof lock, "%s.lock", path);
+    int held = open(lock, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (held >= 0) while (flock(held, LOCK_EX) != 0 && errno == EINTR) {}
+    void *had = NULL;
+    size_t size = 0;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        rewind(f);
+        if (n > 32 && (had = malloc((size_t)n)) && fread(had, 1, (size_t)n, f) == (size_t)n) size = (size_t)n;
+        fclose(f);
+    }
+    VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = size, .pInitialData = had };
+    VkPipelineCache cache = VK_NULL_HANDLE;
+    if (vkCreatePipelineCache(dev, &ci, NULL, &cache) != VK_SUCCESS) cache = VK_NULL_HANDLE;
+    build(p, cache);
+    size_t now = 0;
+    if (cache && p->p && vkGetPipelineCacheData(dev, cache, &now, NULL) == VK_SUCCESS) {
+        void *data = malloc(now);
+        if (data && vkGetPipelineCacheData(dev, cache, &now, data) == VK_SUCCESS && (now != size || memcmp(data, had, now))) {
+            snprintf(tmp, sizeof tmp, "%s.%d", path, (int)getpid());
+            if ((f = fopen(tmp, "wb"))) {
+                int whole = fwrite(data, 1, now, f) == now;
+                if (fclose(f) != 0 || !whole || rename(tmp, path) != 0) remove(tmp);
+            }
+        }
+        free(data);
+    }
+    free(had);
+    if (cache) vkDestroyPipelineCache(dev, cache, NULL);
+    if (held >= 0) close(held);
+}
 
 static void *make_pipeline(void *arg) {
     Pipe *p = arg;
-    /* The same one again is waited for, then found in the cache. */
-    if (p->same) wait_for(p->same);
+    build_shared(p);
     pthread_mutex_lock(&making);
-    while (free_cores == 0) pthread_cond_wait(&made_one, &making);
-    free_cores--;
-    pthread_mutex_unlock(&making);
-    build(p);
-    pthread_mutex_lock(&making);
-    keep_pipeline_cache();
-    free_cores++;
     p->done = 1;
     pthread_cond_broadcast(&made_one);
     pthread_mutex_unlock(&making);
     return NULL;
+}
+
+/* What a module was made from, as a number. */
+static unsigned long long made_from(VkShaderModule mod) {
+    for (Made *m = made_list; m; m = m->next)
+        if (m->m == mod) return m->key;
+    return 0;
 }
 
 int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigned char *fs, const int *d, int nd) {
@@ -913,21 +902,23 @@ int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigne
         if (a[0] < 1 || a[0] > 5 || a[2] < 0 || a[2] >= d[7]) { fail("bad vertex attribute"); return 0; }
     }
     static int started;
-    if (!started) { started = 1; free_cores = cores(); pipeline_cache(); atexit(wait_for_all); }
+    if (!started) { started = 1; cache_dir(); atexit(wait_for_all); }
     Pipe *p = calloc(1, sizeof *p);
     p->v = v; p->f = f; p->nd = nd;
     memcpy(p->d, d, (size_t)nd * sizeof *d);
-    for (Pipe *q = pipes_made; q; q = q->older)
-        if (q->v == v && q->f == f && q->nd == nd && !memcmp(q->d, d, (size_t)nd * sizeof *d)) { p->same = q; break; }
+    p->key = 0xcbf29ce484222325ull;
+    for (int i = 0; i < nd; i++) p->key = (p->key ^ (unsigned)d[i]) * 0x100000001b3ull;
+    p->key = (p->key ^ made_from(v)) * 0x100000001b3ull;
+    p->key = (p->key ^ (f ? made_from(f) : 0)) * 0x100000001b3ull;
     p->older = pipes_made;
     pipes_made = p;
     pthread_t thread;
     if (pthread_create(&thread, NULL, make_pipeline, p) == 0) pthread_detach(thread);
-    else { build(p); p->done = 1; }
+    else { build_shared(p); p->done = 1; }
     return add(&pipes, p);
 }
 
-static void build(Pipe *p) {
+static void build(Pipe *p, VkPipelineCache cache) {
     const int *d = p->d;
     VkShaderModule v = p->v, f = p->f;
     VkPipelineShaderStageCreateInfo stages[2] = {
@@ -972,7 +963,7 @@ static void build(Pipe *p) {
     VkGraphicsPipelineCreateInfo info = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rc, .stageCount = f ? 2 : 1, .pStages = stages,
         .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms,
         .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy, .layout = layout };
-    if (vkCreateGraphicsPipelines(dev, pipeline_cache(), 1, &info, NULL, &p->p) != VK_SUCCESS) p->p = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(dev, cache, 1, &info, NULL, &p->p) != VK_SUCCESS) p->p = VK_NULL_HANDLE;
 }
 
 /* ---- passes ---- */
