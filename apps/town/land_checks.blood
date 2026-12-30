@@ -1,0 +1,142 @@
+/// Checks of the land that a program can make over the whole map (`landcheck` in a script prints them): what stands on it, where a
+/// campus meets it, which way its water runs, and whether it is steeper than what it's made of would lie.
+namespace town
+
+/// How far something may stand above or below the ground, or one side of a join above the other, in metres.
+const LAND_GAP: f32 = 0.15
+
+/// What one check tried, how many of those failed, the worst by how much, and where that was (the survey's x and z).
+struct LandCheck {
+    name: str
+    tried: u64 = 0
+    bad: u64 = 0
+    worst: f32 = 0.0
+    x: f32 = 0.0
+    z: f32 = 0.0
+}
+
+fn LandCheck.take(mut c: LandCheck, off: f32, allowed: f32, x: f32, z: f32) {
+    c.tried += 1
+    if off <= allowed { return }
+    c.bad += 1
+    if off > c.worst { c.worst = off; c.x = x; c.z = z }
+}
+
+fn LandCheck.line(c: LandCheck) -> str {
+    if c.bad == 0 { return "${c.name}: ${c.bad} of ${c.tried}" }
+    "${c.name}: ${c.bad} of ${c.tried}, worst ${round(c.worst)} at ${round(c.x)} ${round(c.z)}"
+}
+
+/// The feet of the trees in every `every`th 32 m square each way, against the ground as it's drawn close by.
+fn Landscape.check_feet(l: Landscape, every: i32) -> LandCheck {
+    let c = LandCheck { name: "tree feet off the drawn ground by over 0.15 m" }
+    let tz: i32 = -180
+    while tz < 180 {
+        let tx: i32 = -180
+        while tx < 180 {
+            for p in l.footed(l.plants(tx, tz)) {
+                if p.diameter <= 0.0 { continue }
+                let w = l.world(p.at.x, p.at.z)
+                c.take(be.core.abs(p.at.y - l.drawn(p.at.x, p.at.z)), LAND_GAP, w.x, w.z)
+            }
+            tx += every
+        }
+        tz += every
+    }
+    c
+}
+
+fn Landscape.check_posts(l: Landscape) -> LandCheck {
+    let c = LandCheck { name: "lamp posts off the drawn ground by over 0.15 m" }
+    for (at, _) in l.posts {
+        let w = l.world(at.x, at.z)
+        c.take(be.core.abs(at.y - l.drawn(at.x, at.z)), LAND_GAP, w.x, w.z)
+    }
+    c
+}
+
+/// The step all round the loaded campus between its own ground and the mountain's just outside, every 2 m.
+fn Landscape.check_edge(l: Landscape) -> LandCheck {
+    let c = LandCheck { name: "campus edge meeting the land with a step over 0.15 m" }
+    let g = l.grade
+    let wide = l.high.x - g.x
+    let deep = l.high.y - g.z
+    for side in 0..4 {
+        let long = if side < 2 { wide } else { deep }
+        for i in 0..(long * 0.5).to_u64() {
+            let t = i.to_f32() * 2.0
+            let (x, z, ox, oz): (f32, f32, f32, f32) = if side == 0 { (g.x + t, g.z, 0.0, -0.05) } else if side == 1 { (g.x + t, l.high.y, 0.0, 0.05) } else if side == 2 { (g.x, g.z + t, -0.05, 0.0) } else { (l.high.x, g.z + t, 0.05, 0.0) }
+            let w = l.world(x + ox, z + oz)
+            c.take(be.core.abs(g.height(x, z) - (l.map.height(w.x, w.z) - l.altitude())), LAND_GAP, w.x, w.z)
+        }
+    }
+    c
+}
+
+/// Running water that rises along its own flow, over every edge of its surface that runs mostly with the flow.
+fn Landscape.check_rivers(l: Landscape) -> LandCheck { rising(l.map.ribbons()) }
+
+fn rising(r: be.land.Ribbon) -> LandCheck {
+    let c = LandCheck { name: "running water rising along its flow by over 0.15 m" }
+    for t in 0..r.indices.len() / 3 {
+        for k in 0..3 {
+            let i = r.indices[3 * t + k].to_u64()
+            let j = r.indices[3 * t + (k + 1) % 3].to_u64()
+            let a = r.positions[i]
+            let b = r.positions[j]
+            let dx = b.x - a.x
+            let dz = b.z - a.z
+            let along = dx * r.flow[4 * i] + dz * r.flow[4 * i + 1]
+            let far = (dx * dx + dz * dz) * (r.flow[4 * i] * r.flow[4 * i] + r.flow[4 * i + 1] * r.flow[4 * i + 1])
+            if along <= 0.0 || along * along < 0.8 * far { continue }
+            c.take(b.y - a.y, LAND_GAP, a.x, a.z)
+        }
+    }
+    c
+}
+
+/// The least that the ground's normal may point up, by what it's made of: sand lies to 35 degrees, grass to 50, a road to 15, wet
+/// ground to 20, soil to 45 and forest to 60. Rock may stand as it likes.
+fn least_up(g: be.land.Ground) -> f32 {
+    match g {
+        .Sand => 0.82
+        .Grass => 0.64
+        .Road => 0.966
+        .Wet => 0.94
+        .Soil => 0.70
+        .Forest => 0.5
+        .Rock => -1.0
+    }
+}
+
+/// The survey every `step` metres: each kind of ground against how steep it may lie. One result a kind, rock left out.
+fn Landscape.check_steep(l: Landscape, step: f32) -> Vec<LandCheck> {
+    let kinds = [be.land.Ground.Sand, .Grass, .Road, .Wet, .Soil, .Forest]
+    let names = ["sand", "grass", "road", "wet ground", "soil", "forest floor"]
+    let out: Vec<LandCheck> = []
+    for k in 0..6 { out.push(LandCheck { name: "${names[k]} steeper than it lies" }) }
+    let z: f32 = -5900.0
+    while z < 5900.0 {
+        let x: f32 = -5900.0
+        while x < 5900.0 {
+            if l.map.height(x, z) > 0.0 {
+                let g = l.map.ground(x, z)
+                for k in 0..6 {
+                    if g != kinds[k] { continue }
+                    let up = l.map.normal(x, z).y
+                    // The worst is kept as degrees past the limit's cosine, as a difference of cosines.
+                    out[k].take(least_up(g) - up, 0.0, x, z)
+                }
+            }
+            x += step
+        }
+        z += step
+    }
+    out
+}
+
+fn Landscape.land_checks(l: Landscape) -> Vec<LandCheck> {
+    let out = [l.check_feet(9), l.check_posts(), l.check_edge(), l.check_rivers()].to_vec()
+    for c in l.check_steep(11.0) { out.push(c.clone()) }
+    out
+}
