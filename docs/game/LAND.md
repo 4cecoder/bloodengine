@@ -289,3 +289,29 @@ the outdoor instance budget. The campus retains its own triangle allowance. Dens
 the gust harmonics and trunk response in Bloodshot's MIT `tree_wind.blood` at
 4 m/s. The CPU pictures show placement only. Check swaying and leaf lighting on
 Metal. A still capture waits for nearby building, paving and plant batches.
+
+## Checks over the whole map
+
+`landcheck` in a town script prints them; `apps/town/land_checks_tests.blood` holds the ones that must be clean.
+
+| Check | Tried | Found |
+|---|---|---|
+| Trunk feet off the drawn ground by over 0.15 m (every 9th 32 m square) | 39930 | 0 (was 1811, up to 3.6 m) |
+| Lamp posts off the drawn ground | 5 | 0 |
+| Campus edge stepping from the mountain (every 2 m) | the loaded site | 0 |
+| Running water rising along its flow | 380018 edges | 0 |
+| Grass, forest floor steeper than it lies | 450964 points | 0 |
+| Sand over 35 degrees | 8226 | 39 |
+| Soil over 45 degrees | 20565 | 5314, all but a little over |
+| Road over 15 degrees | 28286 | 3478, some nearly upright, at the survey's edges |
+| Wet ground over 20 degrees | 10125 | 3443 |
+
+The last four are in the land's data and are not mended. Not checked: cracks between levels of the ground, kerbs, and houses
+(`skirt_tests.blood` covers lot walls).
+
+## The other campus from the hotel
+
+The hospital's walls, windows and roofs stand on its patch when the hotel is loaded (`apps/town/shell.blood`, from
+`python3 tools/world/shell.py`). There are no rooms, doors or garages, its walls stop a walker, aircraft pass through them, and
+none of its grounds (roads, car parks, walls, lamps) comes with it. One program still loads one place: entering needs the
+places' rooms, lifts, people and grounds to be kept by site rather than one to a `Town`, and streamed by distance.
