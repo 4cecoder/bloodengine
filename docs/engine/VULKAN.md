@@ -31,13 +31,28 @@ How what differs is carried over:
 - NaN: GLSL promises nothing about `min` and `max` of one. NVIDIA gives the other number, as Metal does; not tested. One NaN in
   the picture is spread by its smaller sizes into black blocks in every reflection, so look for those.
   `normalize` of nought gives nought for this reason.
-- Derivatives after an early `return` that neighbouring pixels took (`box_edges`) are undefined in both, and NVIDIA gives
-  nought: those edge pixels are darker than the Mac's. The mend belongs in the shader.
+- Derivatives after an early `return` that neighbouring pixels took are undefined, and NVIDIA gives nought. `box_edges` and
+  `wear` take theirs first; keep it so.
 - Precision and fused sums are the driver's; pictures can differ by a level or two.
-- The first run after a shader changes is slow: about a minute in NVIDIA's compiler for the town's pipelines, seconds after that.
-  That is past a test's 30 s, so on a card **viewer tests time out until the pipelines are kept** (`pipelines.bin`, beside the
-  shaders). Run `blood test --release apps/viewer` until it passes, three times at most here, then the gate. Compiling pipelines
-  on several threads would mend it.
-- `tools/perf/gate.py` has no limits of its own for Linux yet.
+- Cold start: the lit shaders take NVIDIA's compiler up to 14 s each, so pipelines are made on threads of their own, one cache
+  file and lock each (`*.pipeline`), and one program compiles what many want. Cold 24 s against 82 s before, warm 7 s, on 8
+  processors with the machine's load above 50. **From cold the viewer tests can still run past their 30 s** on such a machine; a
+  second run passes.
+- Dots along some paving joints (`pole-1m`), black, two pixels apart, which the Mac hasn't. The lit shader draws them; its values
+  are finite and its normal whole. Not found.
+- Derivatives after branches in `facade.blood`, `surface.blood`, `skin_shader.blood` and others are not audited.
+- `tools/perf/gate.py` keeps Linux's limits in `budgets_linux.json`; they were taken on a loaded machine and are provisional.
 - No scaler (`can_steady` is no, so four samples a pixel), no window, no sound.
 - Every image stays in the general layout and every pass waits for the one before. Simple and safe, and not the fastest.
+
+## With no driver
+
+With no Vulkan headers `vulkan.c` is `none.c`. With headers but no driver, a software driver only, or no loader, the same
+happens while running: the program links nothing but libc.
+
+## What a window and sound need
+
+- Window: a surface and swapchain (X11 or Wayland through SDL3, zlib licence, loaded while running like the rest), `bg_window` and
+  its input functions, frames in flight that do not wait for one another, and barriers per image in place of the general layout.
+- Sound is not the graphics code's: `engine/sound` links CoreAudio on the Mac only. Linux needs the same functions of its
+  `native/shim.c` over ALSA or PipeWire (or SDL3 again), loaded while running and silent when absent.
