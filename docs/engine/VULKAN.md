@@ -41,7 +41,7 @@ How what differs is carried over:
 - Dots along some paving joints (`pole-1m`), black, two pixels apart, which the Mac hasn't. The lit shader draws them; its values
   are finite and its normal whole. Not found.
 - Derivatives after branches in `facade.blood`, `surface.blood`, `skin_shader.blood` and others are not audited.
-- `tools/perf/gate.py` keeps Linux's limits in `budgets_linux.json`; they were taken on a loaded machine and are provisional. At 1600x900 on a GTX 1070 the card takes 27 ms a frame in the
+- `tools/perf/gate.py` keeps Linux's limits in `budgets_linux.json`; they were taken on a loaded machine and are provisional. At 1440x900, the town's own size, on a GTX 1070 the card takes 27 ms a frame in the
   street, 14 in the lobby and 15 at the beach; 1.1 GB is held.
 - No scaler (`can_steady` is no, so four samples a pixel), no window, no sound.
 - Every image stays in the general layout and every pass waits for the one before. Simple and safe, and not the fastest.
