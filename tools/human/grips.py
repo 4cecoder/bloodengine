@@ -102,8 +102,20 @@ class Ball:
     def __init__(s,r,k): s.r=r; s.k=k      # radius and half height
     def dist(s,p,c,ax):
         o=p-c; y=o@ax; rad=np.linalg.norm(o-np.outer(y,ax),axis=1); k0=np.sqrt((rad/s.r)**2+(y/s.k)**2)+1e-9; k1=np.sqrt((rad/s.r**2)**2+(y/s.k**2)**2)+1e-9; return k0*(k0-1)/k1
+# Half a finger's width at its middle joint and near its tip, from the mesh. Fingers that curl come together (Kapandji: their lines meet at the wrist's thumb side), so in
+# a grip each lies along the next; the model rests with them apart, which is no hand's shape round a glass.
+WIDE=np.array([[8.5,7.7],[8.8,7.5],[8.1,6.7],[7.3,6.2]])*1e-3
+def apart(P):
+    """Air between neighbouring fingers, at the middle joint, the end joint and the tip of the shorter one: three pairs by three, in metres."""
+    out=[]
+    for f in range(1,4):
+        a=[P[idx[x]] for x in F[f]]; b=[P[idx[x]] for x in F[f+1]]
+        for k in (1,2,3):
+            p=b[k]; near=min(np.linalg.norm(p-(a[i]+(a[i+1]-a[i])*np.clip((p-a[i])@(a[i+1]-a[i])/((a[i+1]-a[i])@(a[i+1]-a[i])),0,1))) for i in range(3))
+            t=(k-1)/2; out.append(near-(WIDE[f-1][0]*(1-t)+WIDE[f-1][1]*t)-(WIDE[f][0]*(1-t)+WIDE[f][1]*t))
+    return np.array(out).reshape(3,3)
 # q: 16 finger, 5 thumb, vessel: tilt in the palm's plane, tilt out of it, centre (front, face, across)
-lo=np.array([-10,-12,0,0]*4+[-45,-45,-50,0,-5]+[-5,-14,0,0,0],float); hi=np.array([90,12,105,70]*4+[45,60,50,50,60]+[50,14,0,0,0],float)
+lo=np.array([-10,-18,0,0]*4+[-45,-45,-50,0,-5]+[-5,-14,0,0,0],float); hi=np.array([90,18,105,70]*4+[45,60,50,50,60]+[50,14,0,0,0],float)
 lo*=D; hi*=D; lo[23:]=[0.02,0.02,-0.05]; hi[23:]=[0.092,0.14,0.05]
 def ax_of(q): 
     a=np.array([np.cos(q[21]),-np.sin(q[21]),0.]); return unit(a+FACE*np.tan(q[22]))
@@ -125,8 +137,9 @@ def solve(o,q0,natural,opp=140,tilt=24):
         # The thumb's pad faces the surface, and lies along it, no higher up the vessel than the index.
         dirn,bend,pd=axes[0]; i=idx[14]; n=R[i]@pd; out.append([1.2*(1+n@t)]); 
         yt=(V[pi[2]].mean(0)-c)@ax; yi=(V[pi[5]].mean(0)-c)@ax; out.append([150*np.clip((yt-yi)-0.008,0,None), 100*np.clip((yi-yt)-0.02,0,None)]); u=R[i]@unit(P0[idx[15]]-P0[idx[14]]); u0=R[idx[13]]@unit(P0[idx[14]]-P0[idx[13]]); out.append([4*max(0,abs(u@ax)-.35), 3*max(0,abs(u0@ax)-.6)])
-        # neighbours bend alike, end joints two thirds of the middle ones, and near what's natural
-        fq=q[:16].reshape(4,4); out.append(2.0*np.diff(fq[:,0])); out.append(2.0*np.diff(fq[:,2])); out.append(0.8*(fq[:,3]-0.62*fq[:,2])); out.append(2.5*fq[:,1]); out.append(2.5*np.diff(fq[:,1]))
+        # A finger's root goes sideways up to 17 degrees while it is nearly straight and not at all at a right angle (its side ligaments tighten);
+        # neighbours bend alike, no more than 28 degrees apart all told, end joints two thirds of the middle ones, and near what's natural
+        fq=q[:16].reshape(4,4); tot=fq[:,0]+fq[:,2]+fq[:,3]; out.append(2.0*np.diff(fq[:,0])); out.append(2.0*np.diff(fq[:,2])); out.append(15*np.maximum(np.abs(np.diff(tot))-28*D,0)); out.append(0.8*(fq[:,3]-0.62*fq[:,2])); air=apart(P); w=0.25 if isinstance(o,Ball) else 1.; out.append(w*250*np.maximum(air-0.0010,0).ravel()); out.append(500*np.minimum(air,0).ravel()); side=0.29*np.clip(1-(fq[:,0]-0.35)/1.22,0,1); out.append(40*np.maximum(np.abs(fq[:,1])-side+0.01,0)); out.append(0.5*fq[1,1:2])
         out.append(0.35*(q[16:21]-natural[16:21])); out.append([3.0*(q[21]-tilt*D),1.0*(q[22]-(38*D if isinstance(o,Ball) else 0))]); out.append(0.10*(q[:16]-natural[:16]))
         return np.concatenate([np.ravel(x) for x in out])
     s=least_squares(res,np.clip(q0,lo+1e-4,hi-1e-4),bounds=(lo,hi),max_nfev=80,x_scale=np.where(np.arange(26)<23,.2,.01)); return s.x,s.cost
@@ -154,7 +167,7 @@ def draw(q,o,size=420):
     return im
 def report(q,o):
     V,R,P=skin(locals_(q)); g=o.dist(V,np.array([q[25],q[23],q[24]]),ax_of(q)); t=[round(float(g[p].min()*1e3),1) for p in pads]
-    print('deep %.1f mm | pads'%(-g.min()*1e3),t,'| palm %.1f'%(np.sort(g[palm])[:10].mean()*1e3),'| q',np.round(q[:23]/D).astype(int).tolist(),np.round(q[23:]*1e3).tolist())
+    print('deep %.1f mm | pads'%(-g.min()*1e3),t,'| air',np.round(apart(P)*1e3,1).tolist(),'| palm %.1f'%(np.sort(g[palm])[:10].mean()*1e3),'| q',np.round(q[:23]/D).astype(int).tolist(),np.round(q[23:]*1e3).tolist())
 OPP=lambda r:float(np.interp(r,[.018,.026,.034,.042,.07],[125,105,88,72,50]))
 def chain(job):
     kind,rs,q=job; out=[]
@@ -178,7 +191,7 @@ if __name__=='__main__':
     import multiprocessing as mp, time
     t0=time.time(); q=start(.030); q[16:21]=np.array([0,30,20,15,20])*D; q,c=solve(Cyl(.030),q,NAT,opp=OPP(.030)); report(q,Cyl(.03)); print('base %.1f'%c,'%.0fs'%(time.time()-t0))
     ball=q.copy(); ball[24]=.090; ball[:16]=np.array([12,0,18,8]*4)*D; ball[25]=.01; ball[22]=38*D; ball[21]=0
-    with mp.get_context('fork').Pool(3) as p: A=p.map(chain,[('cyl',[.026,.022],q),('cyl',[.034,.038,.042],q),('ball',[.062,.070,.078],ball)])
+    with mp.get_context('spawn').Pool(3) as p: A=p.map(chain,[('cyl',[.026,.022],q),('cyl',[.034,.038,.042],q),('ball',[.062,.070,.078],ball)])
     R=A[0][::-1]+[(.030,q,c,'cyl')]+A[1]+A[2]
     ims=[]
     for r,q,c,k in R:
