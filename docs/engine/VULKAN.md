@@ -30,6 +30,9 @@ How what differs is carried over:
 
 - NaN: GLSL promises nothing about `min` and `max` of one. NVIDIA gives the other number, as Metal does; not tested. One NaN in
   the picture is spread by its smaller sizes into black blocks in every reflection, so look for those.
+  `normalize` of nought gives nought for this reason.
+- Derivatives after an early `return` that neighbouring pixels took (`box_edges`) are undefined in both, and NVIDIA gives
+  nought: those edge pixels are darker than the Mac's. The mend belongs in the shader.
 - Precision and fused sums are the driver's; pictures can differ by a level or two.
 - No scaler (`can_steady` is no, so four samples a pixel), no window, no sound.
 - Every image stays in the general layout and every pass waits for the one before. Simple and safe, and not the fastest.

@@ -527,7 +527,7 @@ static int library(const char *name, Val *a, int n, int line, Val *r) {
         { "cosh", "cosh", 1, 'g' }, { "asinh", "asinh", 1, 'g' }, { "acosh", "acosh", 1, 'g' }, { "atanh", "atanh", 1, 'g' }, { "exp", "exp", 1, 'g' }, { "exp2", "exp2", 1, 'g' }, { "log", "log", 1, 'g' },
         { "log2", "log2", 1, 'g' }, { "sqrt", "sqrt", 1, 'g' }, { "rsqrt", "inversesqrt", 1, 'g' }, { "floor", "floor", 1, 'g' },
         { "ceil", "ceil", 1, 'g' }, { "trunc", "trunc", 1, 'g' }, { "fract", "fract", 1, 'g' }, { "sign", "sign", 1, 'g' },
-        { "dfdx", "dFdx", 1, 'g' }, { "dfdy", "dFdy", 1, 'g' }, { "fwidth", "fwidth", 1, 'g' }, { "normalize", "normalize", 1, 'g' },
+        { "dfdx", "dFdx", 1, 'g' }, { "dfdy", "dFdy", 1, 'g' }, { "fwidth", "fwidth", 1, 'g' }, { "normalize", "m_normalize", 1, 'g' },
         { "pow", "m_pow", 2, 'g' }, { "atan2", "atan", 2, 'g' }, { "step", "step", 2, 'g' }, { "mix", "mix", 3, 'g' }, { "reflect", "reflect", 2, 'g' },
         { "round", "m_round", 1, 'g' }, { "fmod", "m_fmod", 2, 'g' }, { "smoothstep", "m_smoothstep", 3, 'g' },
         { "length", "length", 1, 's' }, { "distance", "distance", 2, 's' }, { "dot", "dot", 2, 's' } };
@@ -1418,6 +1418,8 @@ static void helpers(Text *out, int stage) {
         put(out, "%s m_round(%s x) { return sign(x) * floor(abs(x) + 0.5); }\n", t, t);
         put(out, "%s m_fmod(%s x, %s y) { return x - y * trunc(x / y); }\n", t, t, t);
         put(out, "%s m_smoothstep(%s a, %s b, %s x) { %s t = min(max((x - a) / (b - a), %s(0.0)), %s(1.0)); return t * t * (3.0 - 2.0 * t); }\n", t, t, t, t, t, t, t);
+        /* Nought stays nought: a NaN here would be spread by the picture's smaller sizes over everything that shines. */
+        put(out, "%s m_normalize(%s x) { float d = dot(x, x); return d > 0.0 ? x * inversesqrt(d) : %s(0.0); }\n", t, t, t);
         put(out, "%s m_imod(%s a, %s b) { return a - (a / b) * b; }\n", I[i], I[i], I[i]);
         /* A negative number to a whole power, which Metal gives and GLSL leaves undefined (a NaN on NVIDIA). */
         if (i == 0) put(out, "float m_pow(float x, float y) { float r = pow(abs(x), y); if (x >= 0.0) return r; if (y != floor(y)) return uintBitsToFloat(0x7fc00000u); return mod(y, 2.0) == 0.0 ? r : -r; }\n");
