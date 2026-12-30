@@ -43,7 +43,7 @@ WIDE = {'ballroom': 2.4, 'meeting': 1.6, 'lift': 1.3, 'toilet': 0.95, 'kitchen':
 class Level:
     def __init__(s, name, floor, h, windows=True):
         s.name, s.floor, s.h, s.windows = name, floor, h, windows
-        s.rooms, s.things, s.own, s.pairs = {}, [], {}, []
+        s.rooms, s.things, s.own, s.pairs, s.fronts, s.doorat = {}, [], {}, [], {}, {}
 
     def room(s, name, kind, x0, y0, x1, y1, own=None):
         name = f'{s.name}.{name}'
@@ -52,6 +52,14 @@ class Level:
         s.rooms[name] = (kind, round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3))
         if own: s.own[name] = f'{s.name}.{own}'
         return name
+
+    def front(s, name, ax, p):
+        """Which wall of a room its door belongs in."""
+        s.fronts[f'{s.name}.{name}'] = (ax, round(p, 3))
+
+    def at(s, name, v):
+        """Where along its wall a bath's door goes."""
+        s.doorat[f'{s.name}.{name}'] = v
 
     def thing(s, kind, x, y, heading=0):
         s.things.append((kind, round(x, 2), round(y, 2), round(heading) % 360))
@@ -99,6 +107,8 @@ class Turned:
     """A storey with x and y changed about, so that a room drawn with its window to the side can have it at the front or back."""
     def __init__(s, l): s.l = l
     def room(s, name, kind, x0, y0, x1, y1, own=None): return s.l.room(name, kind, y0, x0, y1, x1, own)
+    def front(s, name, ax, p): s.l.front(name, 'y' if ax == 'x' else 'x', p)
+    def at(s, name, v): s.l.at(name, v)
     def thing(s, kind, x, y, heading=0): s.l.thing(kind, y, x, 90 - heading)
 
 
@@ -109,9 +119,11 @@ def guest_room(l, name, x0, x1, y0, y1, west, flip, kind='guest_room', twin=Fals
     s = 1 if west else -1
     wx, cx = (x0, x1) if west else (x1, x0)
     u = lambda d: wx + s * d                      # x at distance d from the window
-    bx = sorted((u(4.8), cx))
+    bx = sorted((u(4.5), cx))
     by0, by1 = (y1 - 1.9, y1) if flip else (y0, y0 + 1.9)
     l.room(name, kind, x0, y0, x1, y1)
+    l.front(name, 'x', cx)
+    l.at(name + '_bath', u(6.0))
     l.room(name + '_bath', 'bath', bx[0], by0, bx[1], by1, own=name)
     b = 1 if flip else -1                         # which way the bath lies along y
     head, foot = (y0, y1) if flip else (y1, y0)   # the bed's head wall and the other
@@ -131,8 +143,8 @@ def guest_room(l, name, x0, x1, y0, y1, west, flip, kind='guest_room', twin=Fals
         l.thing('basin', u(5.25), q(0.5), dirs[-b])
         l.thing('toilet', u(6.0), q(0.5), dirs[-b])
     else:
-        l.thing('shower', u(5.15), q(0.5), 0 if s > 0 else 180)
-        l.thing('toilet', u(6.2), q(0.45), dirs[-b])
+        l.thing('shower', u(4.85), q(0.5), 0 if s > 0 else 180)
+        l.thing('toilet', u(6.75), q(0.45), dirs[-b])
         l.thing('basin', u(6.95), q(1.4), 180 if s > 0 else 0)
 
 
@@ -165,11 +177,21 @@ def guest_floor(n):
     for i in range(3):
         k += 1
         guest_room(l, f'r{n}{k:02}', 0, DEEP, CY0 + SIDE * i, CY0 + SIDE * (i + 1), True, i % 2 == 0)
-    for x, h in ((0.45, 0), (W - 0.45, 180)): l.thing('planter', x, (CY1 + D - DEEP) / 2, h)
+    for x in (1.3, W - 1.3): l.thing('planter', x, D - DEEP - 0.4, 90)
     l.thing('coffee_table', LX0 + 0.5, BACKS + SHAFT + 3, 0)
     for i in range(3): l.thing('shelf', CX0 + 0.35, BACKS + 3.4 + 1.7 * i, 0)
     l.thing('laundry_cart', LX0 - 1.2, CY1 - 1.6, 90); l.thing('service_cart', LX1 + 1.2, CY0 + 2.6, 90)
     return l
+
+
+def washroom(l, name):
+    """Stalls down one wall, basins under their mirrors down the other, a dryer and a bin by the door."""
+    x0, y0, x1, y1 = l.size(name)
+    for i in range(int(min(3, (y1 - y0 - 1.6) // 1.25))):
+        for kind in ('stall', 'toilet'): l.thing(kind, x0 + .5, y0 + .9 + 1.45 * i, 0)
+    for i in range(2 if y1 - y0 > 5 else 1): l.thing('basins', x1 - .33, y0 + .9 + 1.3 * i, 180)
+    l.thing('hand_dryer', x1 - .12, y0 + (3.5 if y1 - y0 > 5 else 1.9), 180)
+    l.thing('ash_bin', x1 - .25, y0 + (4.1 if y1 - y0 > 5 else 2.4), 180)
 
 
 # ---- the maintenance levels, which only the back lifts and the stairs reach --------------------------------------------------
@@ -210,16 +232,17 @@ def maintenance():
     return [
         below(-3, -10.2, [('fire_pumps', 'plant', 17.8), ('fire_tank', 'plant', CY1)], [('water_tanks', 'plant', 13), ('water_pumps', 'plant', 22), ('water_heating', 'plant', W)],
               [('switch_room', 'plant', 17.8), ('transformers', 'plant', CY1)], [('chillers', 'plant', 15), ('generator', 'plant', 26), ('fuel_store', 'store', 32), ('sump', 'plant', W)],
-              [('water_tanks', 'chiller', 2.0, 90, .6), ('water_pumps', 'air_handler', 2.4, 90, .9), ('water_heating', 'chiller', 2.2, 90, .6), ('chillers', 'chiller', 1.9, 270, .6), ('generator', 'air_handler', 2.6, 270, .9),
-               ('switch_room', 'locker', 2.6, 180, .4), ('transformers', 'chiller', 2.2, 180, .6), ('fire_pumps', 'air_handler', 2.6, 0, .9), ('fire_tank', 'chiller', 2.2, 0, .6)]),
+              [('water_tanks', 'water_tank', 2.0, 90, .9), ('water_pumps', 'pump_set', 2.4, 90, .6), ('water_heating', 'boiler', 2.2, 90, .7), ('chillers', 'chiller_set', 3.0, 270, .8), ('generator', 'genset', 3.6, 270, .9),
+               ('switch_room', 'switchboard', 2.4, 0, .4), ('transformers', 'transformer', 2.2, 180, .7), ('fire_pumps', 'pump_set', 2.4, 0, .6), ('fire_tank', 'water_tank', 2.0, 0, .9),
+               ('sump', 'pump_set', 2.6, 270, .7), ('lift_pit', 'pump_set', 3.5, 270, .7)]),
         below(-2, -6.8, [('carpentry', 'staff', 17.8), ('paint_store', 'store', CY1)], [('cold_store', 'store', 12), ('dry_goods', 'store', 24), ('wine_store', 'store', 31), ('bottle_store', 'store', W)],
               [('electrical_shop', 'staff', 17.8), ('plumbing_shop', 'staff', CY1)], [('furniture_store', 'store', 16), ('event_store', 'store', 28), ('archive', 'store', W)],
-              [('cold_store', 'fridge', 1.1, 90, .55), ('dry_goods', 'shelf', 1.7, 90, .35, 2), ('wine_store', 'shelf', 1.7, 90, .35, 2), ('bottle_store', 'shelf', 1.7, 90, .35, 2), ('carpentry', 'prep_table', 2.4, 0, .6), ('paint_store', 'shelf', 1.7, 0, .35),
+              [('cold_store', 'fridge', 1.1, 90, .55), ('lift_pit', 'switchboard', 2.6, 270, .4), ('dry_goods', 'shelf', 1.7, 90, .35, 2), ('wine_store', 'shelf', 1.7, 90, .35, 2), ('bottle_store', 'shelf', 1.7, 90, .35, 2), ('carpentry', 'prep_table', 2.4, 0, .6), ('paint_store', 'shelf', 1.7, 0, .35),
                ('electrical_shop', 'prep_table', 2.4, 180, .6), ('plumbing_shop', 'prep_table', 2.4, 180, .6), ('furniture_store', 'lounge_chair', 1.3, 270, .7), ('event_store', 'banquet_table', 3.7, 270, 2.0), ('archive', 'shelf', 1.7, 270, .35)]),
         below(-1, -3.4, [('housekeeping', 'store', 17.8), ('engineering', 'office', CY1)], [('laundry', 'laundry', 17), ('linen_store', 'store', 27), ('uniforms', 'store', W)],
               [('it_room', 'plant', 15), ('security_store', 'store', 20), ('waste_store', 'store', CY1)], [('staff_changing_men', 'changing', 9), ('staff_changing_women', 'changing', 18), ('staff_canteen', 'staff', 31), ('receiving', 'store', W)],
               [('laundry', 'washer', 1.1, 90, .55), ('laundry', 'dryer', 1.1, 270, .6), ('linen_store', 'shelf', 1.7, 90, .35, 2), ('uniforms', 'shelf', 1.7, 90, .35), ('housekeeping', 'service_cart', 1.5, 0, .7), ('engineering', 'desk', 2.2, 0, .6),
-               ('it_room', 'locker', 2.6, 180, .4), ('security_store', 'shelf', 1.7, 180, .35), ('waste_store', 'laundry_cart', 1.5, 180, .7), ('staff_changing_men', 'locker', 2.6, 270, .4), ('staff_changing_women', 'locker', 2.6, 270, .4),
+               ('it_room', 'switchboard', 2.4, 180, .4), ('lift_pit', 'switchboard', 2.6, 270, .4), ('security_store', 'shelf', 1.7, 180, .35), ('waste_store', 'laundry_cart', 1.5, 180, .7), ('staff_changing_men', 'locker', 2.6, 270, .4), ('staff_changing_women', 'locker', 2.6, 270, .4),
                ('staff_canteen', 'dining_table', 2.6, 270, 2.0), ('receiving', 'shelf', 1.7, 270, .35)]),
     ]
 
@@ -245,7 +268,7 @@ def lobby_floor():
     l.thing('reception_desk', 7.0, 17.0, 180)
     for y in (8.6, 25.0): l.thing('column', 4.6, y, 0)
     for x in (11.6, 19.3, 27.0): l.thing('column', x, 31.0, 0)
-    for i in range(2): l.thing('luggage_trolley', 1.2, 9.4 + 1.4 * i, 90)
+    for i in range(2): l.thing('luggage_trolley', 1.2, 8.4 + 1.2 * i, 90)
     for y in (11.4, 23.6): l.thing('palm', 0.8, y, 0)
     l.thing('lounge_sofa', 2.4, 24.9, 270); l.thing('planter', 8.7, 24.4, 0)
     for i in range(4):
@@ -257,7 +280,7 @@ def lobby_floor():
     for i in range(2): l.thing('lounge_sofa', 1.2, 29.6 + 3.2 * i, 0); l.thing('coffee_table', 2.6, 29.6 + 3.2 * i, 90); l.thing('lounge_chair', 4.0, 29.6 + 3.2 * i, 180)
     for i in range(3):
         for j in range(8): l.thing('dining_table', CX1 + 2.0 + 2.7 * i, 11.0 + 2.9 * j, 0)
-    l.thing('buffet', CX1 + 0.8, 24.2, 0)
+    l.thing('buffet', CX1 + 0.55, 24.2, 0)
     x0, y0, x1, y1 = l.size('kitchen')
     for i in range(5): l.thing('range', x0 + 1.6 + 2.1 * i, 0.8, 90)
     for i in range(3): l.thing('prep_table', x0 + 3.0 + 3.0 * i, 3.4, 0)
@@ -265,7 +288,8 @@ def lobby_floor():
     for r in ('security', 'back_office', 'housekeeping_office'):
         x0, y0, x1, y1 = l.size(r); l.thing('desk', (x0 + x1) / 2, 2.4, 90); l.thing('chair', (x0 + x1) / 2, 3.3, 270)
     fill(l, 'luggage_room', 'shelf', 1.7, 90, .35); fill(l, 'concierge_store', 'shelf', 1.7, 0, .35); fill(l, 'pantry', 'shelf', 1.7, 180, .35)
-    fill(l, 'wc_lobby', 'toilet', 1.2, 90, .5)
+    washroom(l, 'wc_lobby')
+    l.thing('sink', W - 3.0, 0.4, 90)
     return l
 
 
@@ -290,9 +314,9 @@ def events_floor():
     for i in range(2):
         l.thing('desk', 1.6, 11.4 + 3.2 * i, 0); l.thing('chair', 2.6, 11.4 + 3.2 * i, 180)
         l.thing('lounge_sofa', 1.2, 20.0 + 3.6 * i, 0); l.thing('coffee_table', 2.6, 20.0 + 3.6 * i, 90); l.thing('lounge_chair', 4.0, 20.0 + 3.6 * i, 180)
-    for r in ('wc_men', 'wc_women'): fill(l, r, 'toilet', 1.2, 90, .5)
+    for r in ('wc_men', 'wc_women'): washroom(l, r)
     for r in ('cloakroom', 'av_store'): fill(l, r, 'shelf', 1.7, 180 if r == 'cloakroom' else 0, .35)
-    for x, h in ((0.45, 0), (W - 0.45, 180)): l.thing('planter', x, (CY1 + D - DEEP) / 2, h)
+    for x in (1.3, W - 1.3): l.thing('planter', x, D - DEEP - 0.4, 90)
     return l
 
 
@@ -320,7 +344,7 @@ def rooftop():
     l.thing('pool', W - 3.0, 16.4, 90)
     l.thing('jacuzzi', W - 1.9, 25.6, 0)
     for i in range(6): l.thing('sunbed', CX1 + 1.5, 1.6 + 2.5 * i, 0)
-    for i in range(3): l.thing('parasol', CX1 + 0.6, 2.85 + 5.0 * i, 0)
+    for i in range(3): l.thing('parasol', CX1 + 1.5, 2.85 + 5.0 * i, 0)
     for i in range(3): l.thing('sunbed', W - 1.6, 2.0 + 2.6 * i, 180)
     for i in range(3): l.thing('lounge_sofa', CX1 + 1.0, 28.6 + 2.8 * i, 0); l.thing('coffee_table', CX1 + 2.4, 28.6 + 2.8 * i, 90)
     for i in range(6):
@@ -329,15 +353,15 @@ def rooftop():
     for x in (1.0, 13.8, 25.2, 28.6): l.thing('palm', x, D - 0.8, 0)
     for i in range(4): l.thing('planter', 5.0 + 6.4 * i, 0.6, 90)
     for i in range(3): l.thing('lounge_sofa', 8.4 + 6.4 * i, 2.7, 270)
-    l.thing('bar', 7.0, CY1 + 1.0, 90)
-    for i in range(4): l.thing('bar_stool', 5.7 + 0.9 * i, CY1 + 2.3, 270)
+    l.thing('bar', 7.0, CY1 + 2.4, 90)
+    for i in range(4): l.thing('bar_stool', 5.7 + 0.9 * i, CY1 + 3.7, 270)
     for x in (10.6, 13.4, 25.4, 27.6): l.thing('lounge_chair', x, DECK_Y - 1.0, 90); l.thing('coffee_table', x, DECK_Y - 2.0, 0)
     for i in range(5): l.thing('treadmill', WALK + 1.6, 9.0 + 1.5 * i, 180)
     for i in range(3): l.thing('weight_bench', CX0 - 1.6, 12.0 + 3.6 * i, 0)
     for r in ('changing_men', 'changing_women'): fill(l, r, 'locker', 2.6, 90, .4)
     for r in ('sauna', 'steam_room'):
         x0, y0, x1, y1 = l.size(r); l.thing('sauna_bench', (x0 + x1) / 2, 4.7, 90)
-    fill(l, 'wc', 'toilet', 1.2, 90, .5); fill(l, 'bar_store', 'shelf', 1.7, 0, .35); fill(l, 'towels', 'shelf', 1.7, 180, .35)
+    washroom(l, 'wc'); fill(l, 'bar_store', 'shelf', 1.7, 0, .35); fill(l, 'towels', 'shelf', 1.7, 180, .35)
     return l
 
 
@@ -347,6 +371,22 @@ def rooftop():
 # the test "nothing stands in the way of a door" is what it has to agree with.
 # begin extents
 EXT = {
+    'ash_bin': (-0.16, 0.16, -0.16, 0.16),
+    'basins': (-0.26, 0.29, -0.6, 0.6),
+    'boiler': (-0.5, 0.5, -0.5, 0.5),
+    'chiller_set': (-0.55, 0.55, -1.25, 1.25),
+    'console': (-0.12, 0.22, -0.63, 0.63),
+    'exit_sign': (-0.03, 0.04, -0.21, 0.21),
+    'extinguisher': (-0.03, 0.15, -0.15, 0.15),
+    'genset': (-0.6, 0.6, -1.4, 1.4),
+    'hand_dryer': (-0.05, 0.09, -0.13, 0.13),
+    'picture': (-0.012, 0.02, -0.4, 0.4),
+    'pump_set': (-0.45, 0.45, -0.95, 0.95),
+    'sconce': (-0.025, 0.13, -0.065, 0.065),
+    'stall': (-0.4, 1.2, -0.72, 0.72),
+    'switchboard': (-0.25, 0.27, -1.0, 1.0),
+    'transformer': (-0.5, 0.5, -0.85, 0.85),
+    'water_tank': (-0.75, 0.76, -0.75, 0.75),
     'armchair': (-0.23, 0.23, -0.23, 0.23),
     'balcony_set': (-0.28, 0.28, -0.84, 0.84),
     'banquet_table': (-1.7, 1.7, -1.7, 1.7),
@@ -455,6 +495,7 @@ def settle(l, doors):
         k, x, y, h = t
         start = home(t)
         for dx, dy in grid:
+            if k not in ESSENTIAL and abs(dy if h % 180 == 90 else dx) > EPS: continue
             u = (k, round(x + dx, 2), round(y + dy, 2), h)
             if home(u) != start or not inside(u) or not clear(u): continue
             b = spread(u)
@@ -465,6 +506,67 @@ def settle(l, doors):
             lost[k] += 1
     assert not lost.keys() & ESSENTIAL, ('no place for', l.name, dict(lost))
     return moved, dict(lost)
+
+
+def off_walls(l, walls):
+    """The plan is drawn to the walls' middles: whatever reaches into a wall's thickness comes out to its face."""
+    for i, (k, x, y, h) in enumerate(l.things):
+        for _ in range(2):
+            for ax, q, a, b, hh, t in walls:
+                x0, y0, x1, y1 = spread((k, x, y, h))
+                lo, hi, u0, u1 = (x0, x1, y0, y1) if ax == 'x' else (y0, y1, x0, x1)
+                if min(u1, b) - max(u0, a) < .03 or min(hi, q + t / 2) - max(lo, q - t / 2) < .005: continue
+                mid = x if ax == 'x' else y
+                d = (q + t / 2 + .005) - lo if mid > q else (q - t / 2 - .005) - hi
+                if ax == 'x': x = round(x + d, 3)
+                else: y = round(y + d, 3)
+        l.things[i] = (k, x, y, h)
+
+
+# What hangs along the halls, in turn.
+ALONG = ('sconce', 'picture', 'sconce', 'extinguisher', 'sconce', 'picture')
+
+
+def hang(l, walls, doors):
+    """Lamps, prints and extinguishers along the corridors so that no stretch is bare, a table and a bin by the lifts, and the way out
+    marked by the stairs."""
+    halls = [r for r in l.rooms.values() if r[0] in ('corridor', 'lift_lobby')]
+    ways = doorways(l, doors)
+    k = 0
+
+    def put(kind, ax, q, v, side, t):
+        h = (0 if side > 0 else 180) if ax == 'x' else (90 if side > 0 else 270)
+        d = q + side * (t / 2 + .006 - EXT[kind][0])
+        x, y = (d, v) if ax == 'x' else (v, d)
+        u = (kind, round(x, 3), round(y, 3), h)
+        x0, y0, x1, y1 = spread(u)
+        for a2, q2, a0, b0, _, t2 in walls:
+            r = (q2 - t2 / 2, a0, q2 + t2 / 2, b0) if a2 == 'x' else (a0, q2 - t2 / 2, b0, q2 + t2 / 2)
+            if meet((x0 + .003, y0 + .003, x1 - .003, y1 - .003), r): return False
+        if any(meet((x0, y0, x1, y1), z) for z in ways) or any(meet((x0, y0, x1, y1), spread(o)) for o in l.things): return False
+        l.things.append(u)
+        return True
+    lobby = set()
+    for ax, q, a, b, hh, t in walls:
+        for side in (-1, 1):
+            m = (a + b) / 2
+            px, py = (q + side * .4, m) if ax == 'x' else (m, q + side * .4)
+            room = next((r for r in halls if r[1] < px < r[3] and r[2] < py < r[4]), None)
+            if not room or b - a < 1.0: continue
+            if room[0] == 'lift_lobby' and b - a > 2.2:
+                for kind, at in (('console', .5), ('ash_bin', .15)):
+                    if (kind, room) not in lobby and put(kind, ax, q, a + (b - a) * at, side, t): lobby.add((kind, room))
+            n = max(1, round((b - a) / 3.2))
+            for i in range(n):
+                if put(ALONG[k % len(ALONG)], ax, q, a + (b - a) * (i + .5) / n, side, t): k += 1
+    for s, other, ax, q, a, w in doors:
+        if s.split('.')[1].startswith('stairs'):
+            x, y = (q, a + w + .35) if ax == 'x' else (a + w + .35, q)
+            for side in (-1, 1):
+                px, py = (x + side * .4, y) if ax == 'x' else (x, y + side * .4)
+                if any(r[1] < px < r[3] and r[2] < py < r[4] for r in halls):
+                    h = (0 if side > 0 else 180) if ax == 'x' else (90 if side > 0 else 270)
+                    l.things.append(('exit_sign', round(x + (side * .105 if ax == 'x' else 0), 3), round(y + (0 if ax == 'x' else side * .105), 2), h))
 
 
 # ---- walls, doors and windows ----------------------------------------------------------------------------------------------
@@ -511,7 +613,7 @@ def join(l):
                 if me in l.own: ok = other == l.own[me]
                 else: ok = kind(other) in OPEN
                 if not ok: continue
-                score = (b - a) + prefer(me, other) + (50 if kind(other) in ('corridor', 'lift_lobby') else 0)
+                score = (b - a) + prefer(me, other) + (300 if l.fronts.get(me) == (ax, round(p, 3)) and kind(other) == 'corridor' else 0) + (50 if kind(other) in ('corridor', 'lift_lobby') else 0)
                 # Stairs also open on to a garage or foyer: a second door, by the other's class.
                 cls = (me, k == 'stairs' and kind(other) in ('garage', 'foyer', 'lounge', 'restaurant', 'bar', 'cafe'))
                 if cls not in best or score > best[cls][0]: best[cls] = (score, ax, p, a, b, me, other)
@@ -529,6 +631,7 @@ def join(l):
             parts = [q for q in parts if q[1] - q[0] > .85]
             if not parts: continue
             q = max(parts, key=lambda q: q[1] - q[0]); c = (q[0] + q[1]) / 2; w = min(w, q[1] - q[0] - .1)
+        c = l.doorat.get(me, c)
         made[ax, p].append((c - w / 2, c + w / 2)); doors.append((me, other, ax, p, c - w / 2, w))
     for ax, p, a, b, s, t in extra:
         w = 3.0 if b - a > 6 else 1.8
@@ -646,6 +749,26 @@ def look(l, ax, q, a, b, t):
 def world(x, y): return EAST0 + x * math.cos(T) - y * math.sin(T), NORTH0 - x * math.sin(T) - y * math.cos(T)
 
 
+# One look for each kind of room: what faces its walls (`wall`), how high a panel runs and of what (`dado`, `dado_h`), the rail or
+# painted band on top of that, the floor, and the doors. `below` is every room of the three lowest levels. Names are assets/materials.txt's.
+LOOKS = {
+    'guest_room': 'wall=Outside',
+    'suite': 'wall=Outside',
+    'bath': 'wall=Ceramic floor=Granite',
+    'toilet': 'wall=Ceramic dado=Granite dado_h=1.1',
+    'kitchen': 'wall=Ceramic door=Metal',
+    'corridor': 'wall=Outside dado=Walnut dado_h=0.95 rail=Brass',
+    'lift_lobby': 'wall=Walnut floor=Granite rail=Brass dado_h=1.0',
+    'foyer': 'wall=Outside dado=Walnut dado_h=1.1 rail=Brass',
+    'lounge': 'wall=Outside dado=Walnut dado_h=1.1 rail=Brass',
+    'bar': 'dado=Walnut dado_h=1.1 rail=Brass',
+    'restaurant': 'dado=Brick dado_h=1.2 rail=Walnut',
+    'ballroom': 'wall=Outside dado=Walnut dado_h=1.4 rail=Brass',
+    'meeting': 'wall=Outside dado=Walnut dado_h=0.9 rail=Walnut',
+    'below': 'wall=Plaster dado=Drape dado_h=1.2 rail=Yellow door=Metal',
+}
+
+
 def write(path, levels, joined):
     with open(path, 'w') as f:
         p = lambda *a: print(*a, file=f)
@@ -655,6 +778,7 @@ def write(path, levels, joined):
         p(f'# Metres. This file\'s (x, y) are the map\'s: east = {EAST0} + x cos(T) - y sin(T), north = {NORTH0} - x sin(T) - y cos(T), T = 11.1 degrees;')
         p('# the world\'s x is east and its z is minus north. +x is from the side street, +y towards the sea.')
         p('place Torre Alvorada Hotel')
+        for kind, how in LOOKS.items(): p(f'finish {kind} {how}')
         g = lambda v: f'{round(v, 2):g}'
         xy = lambda ax, q, v: f'{g(q)},{g(v)}' if ax == 'x' else f'{g(v)},{g(q)}'
         for i, (l, (walls, doors, windows, links)) in enumerate(zip(levels, joined)):
@@ -699,8 +823,12 @@ def draw(folder, levels, joined):
 def main():
     levels = maintenance() + [lobby_floor(), events_floor()] + [guest_floor(n) for n in range(2, 18)] + [rooftop()]
     joined = [join(l) for l in levels]
+    for l, j in zip(levels, joined): off_walls(l, j[0])
     moved = [settle(l, j[1]) for l, j in zip(levels, joined)]
     print(sum(m[0] for m in moved), 'things moved off doorways; lost', sum((collections.Counter(m[1]) for m in moved), collections.Counter()))
+    for l, j in zip(levels, joined):
+        off_walls(l, j[0])
+        if l.name not in BELOW: hang(l, j[0], j[1])
     check(levels, joined)
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../assets/world/windsor.txt')
     write(out, levels, joined)
