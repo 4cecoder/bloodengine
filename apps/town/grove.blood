@@ -10,10 +10,42 @@ struct Instances {
     far: Vec<f32> = []
     /// The planting that covers the hotel street's soil: a level of its own, and never left out for want of budget.
     cover: Vec<bool> = []
+    /// The forest's own plants (`wild`): a budget of their own, and left out beyond `reach`.
+    wild: Vec<bool> = []
+    reach: Vec<f32> = []
 }
 
 /// Seeds from here are the ferns and bromeliads that cover the soil of the hotel street's planters and pits.
 const COVER_SEEDS: u64 = 6000000
+const COVER_END: u64 = 7000000
+/// Seeds of the sea front's creeper (beach morning glory) start here (`front_plants`).
+const CREEPER_SEEDS: u64 = 1099511627776
+/// Seeds from here are hashes: the plants `Terrain.forest` scatters. Plants that are laid by hand have small numbers.
+const HASHED_SEEDS: u64 = 4294967296
+
+priv fn creeper(seed: u64) -> bool { seed>=CREEPER_SEEDS && seed<CREEPER_SEEDS+HASHED_SEEDS }
+
+/// Planting that covers soil: the hotel street's ferns and bromeliads, and the sea front's creeper. A range, and not all from
+/// `COVER_SEEDS` up: the forest's seeds are hashes, and every one of its trees was once drawn as cover, plain far-level sheets
+/// beyond 25 m and nothing at all beyond 45.
+priv fn soil_cover(seed: u64) -> bool { (seed>=COVER_SEEDS && seed<COVER_END) || creeper(seed) }
+
+/// Whether a plant is the wood's own: a hashed seed, and not one of those that stand in streets, gardens and lawns.
+priv fn wild(p: be.land.Plant) -> bool {
+    p.seed>=HASHED_SEEDS && !creeper(p.seed) && p.group!=.StreetTree && p.group!=.Garden && p.group!=.Mown
+}
+
+/// How far off a plant is still drawn: the wood's trees to 70 m (beyond it the ground is painted as crowns), what grows under them
+/// to 40 m, the odd plant of a garden to 45 m, and all else to 150 m.
+priv fn reaches(p: be.land.Plant) -> f32 {
+    if p.group==.Garden { return 45.0 }
+    if !wild(p) { return 150.0 }
+    match p.group {
+        .Emergent | .Canopy | .Palm => 70.0
+        .Understorey | .TreeFern => 55.0
+        _ => 32.0
+    }
+}
 
 /// The level of a plant that covers soil: whole within 10 m, then a few hundred triangles, and the fewest beyond 25 m, where it must
 /// still be drawn or the bed reads as bare.
@@ -24,15 +56,17 @@ fn counts_farther(seed: u64) -> f32 { if seed>=4100 && seed<6000 { 2.6 } else if
 
 priv fn species(p: be.land.Plant) -> u64 {
     match p.group {
-        .Emergent => 8
-        .Canopy => 4+p.seed%4
-        .Palm => if p.seed>=4100 && p.seed<5000 { 1 } else if p.at.y<15.0 { 3 } else { 1 }
+        .Emergent => 24
+        // Dark and pale greens, an embaúba now and then, and one tree in a hundred in flower.
+        .Canopy => match p.seed%200 { 0 => 27, 1 => 28, 2|3|4|5|6|7|8|9|10|11 => 4, _ => 24+p.seed/256%2 }
+        // In the wood the palms are juçara and jerivá; coconuts belong to the shore and are laid by hand.
+        .Palm => if p.seed>=HASHED_SEEDS { if p.seed/256%3==0 { 0 } else { 1 } } else if p.seed>=4100 && p.seed<5000 { 1 } else if p.at.y<15.0 { 3 } else { 1 }
         .StreetTree => if p.seed%12==0 { 7 } else if p.seed%3==0 { 0 } else if p.seed%3==1 { 21 } else { 8 }
-        .Understorey => 5
+        .Understorey => 26
         .TreeFern => 10
         .Shrub => if p.seed>=HEDGE_SEEDS && p.seed<HEDGE_SEEDS+100 { 20 } else if p.seed>=5100 && p.seed<6000 { match p.seed%6 { 0|4 => 11, 1|3 => 14, 2 => 12, _ => 19 } } else { 9 }
         .Fern => 19
-        .Herb => if p.seed >= 1099511627776 { 18 } else { 11 }
+        .Herb => if creeper(p.seed) { 18 } else { 11 }
         .Liana => 12+p.seed%2
         .Epiphyte => 16
         .RockPlant => 15
@@ -118,7 +152,7 @@ fn instances(plants: [be.land.Plant],eye: be.core.Vec3) -> Instances {
         // The hotel street's plants (seeds 4100 to 5999) are drawn plainer sooner.
         let street = plants[i].seed>=4100 && plants[i].seed<6000
         let pit = plants[i].seed>=6000 && plants[i].seed<7000
-        let level: u64 = if plants[i].seed>=COVER_SEEDS { cover_level(d) } else if pit { level_for(d*counts_farther(plants[i].seed)) } else if street { if d<8.0 { 0 } else if d<22.0 { 1 } else if d<60.0 { 2 } else { be.plants.LEVELS-1 } } else if d<15.0 { 0 } else if d<45.0 { 1 } else if d<120.0 { 2 } else { be.plants.LEVELS-1 }
+        let level: u64 = if soil_cover(plants[i].seed) { cover_level(d) } else if pit { level_for(d*counts_farther(plants[i].seed)) } else if street { if d<8.0 { 0 } else if d<22.0 { 1 } else if d<60.0 { 2 } else { be.plants.LEVELS-1 } } else if d<15.0 { 0 } else if d<45.0 { 1 } else if d<120.0 { 2 } else { be.plants.LEVELS-1 }
         order.push((species(plants[i])*be.plants.LEVELS+level,i))
     }
     order.sort_by_key({ k => k.0 })
@@ -132,13 +166,15 @@ fn instances(plants: [be.land.Plant],eye: be.core.Vec3) -> Instances {
         // A coconut's fronds do not shrink with a short trunk or grow with a tall one.
         out.size.push(if id==3 { be.core.clamp(plants[i].height/GROWN[id],0.75,1.3) } else { plants[i].height/GROWN[id] })
         out.far.push(counts_farther(plants[i].seed))
-        out.cover.push(plants[i].seed>=COVER_SEEDS)
+        out.cover.push(soil_cover(plants[i].seed))
+        out.wild.push(wild(plants[i]))
+        out.reach.push(reaches(plants[i]))
     }
     out
 }
 
 /// How tall each species' model is, by its number in the catalogue.
-const GROWN: [f32;24] = [14.6,13.7,23.7,13.0,9.9,10.7,12.0,9.9,19.8,4.8,6.5,2.4,4.0,4.0,0.63,1.0,0.19,9.8,0.21,0.45,1.2,17.9,19.5,34.8]
+const GROWN: [f32;29] = [14.6,13.7,23.7,13.0,9.9,10.7,12.0,9.9,19.8,4.8,6.5,2.4,4.0,4.0,0.63,1.0,0.19,9.8,0.21,0.45,1.2,17.9,19.5,34.8,14.0,13.0,5.5,10.0,10.0]
 
 struct Stems {
     x: i32 = -999
