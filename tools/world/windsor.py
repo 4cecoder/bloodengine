@@ -180,8 +180,8 @@ def guest_floor(n):
         guest_room(l, f'r{n}{k:02}', 0, DEEP, CY0 + SIDE * i, CY0 + SIDE * (i + 1), True, i % 2 == 0)
     for x in (1.3, W - 1.3): l.thing('planter', x, D - DEEP - 0.4, 90)
     l.thing('coffee_table', LX0 + 0.5, BACKS + SHAFT + 3, 0)
+    for x in (LX0 + 0.55, LX1 - 0.55): l.thing('planter', x, CY1 - 1.2, 0)
     for i in range(3): l.thing('shelf', CX0 + 0.35, BACKS + 3.4 + 1.7 * i, 0)
-    for i in range(3): l.thing('shelf', LX0 - 0.35, BACKS + 1.2 + 1.7 * i, 180)
     l.thing('laundry_cart', CX0 + 1.6, BACKS + 1.0, 0)
     l.thing('laundry_cart', LX0 - 1.2, CY1 - 1.6, 90); l.thing('service_cart', LX1 + 1.2, CY0 + 2.6, 90)
     return l
@@ -561,7 +561,7 @@ def hang(l, walls, doors):
             if room[0] == 'lift_lobby' and b - a > 2.2:
                 for kind, at in (('console', .5), ('ash_bin', .15)):
                     if (kind, room) not in lobby and put(kind, ax, q, a + (b - a) * at, side, t): lobby.add((kind, room))
-            n = max(1, round((b - a) / 3.2))
+            n = max(1, round((b - a) / 3.8))
             for i in range(n):
                 if put(ALONG[k % len(ALONG)], ax, q, a + (b - a) * (i + .5) / n, side, t): k += 1
     for s, other, ax, q, a, w in doors:
@@ -762,15 +762,15 @@ LOOKS = {
     'bath': 'wall=Ceramic floor=Granite',
     'toilet': 'wall=Ceramic',
     'kitchen': 'wall=Ceramic door=Metal',
-    'corridor': 'wall=Outside dado=Walnut dado_h=0.95 rail=Wood',
+    'corridor': 'wall=Outside dado=Walnut dado_h=0.95 rail=Walnut',
     'lift_lobby': 'wall=Walnut floor=Granite',
-    'foyer': 'wall=Outside dado=Walnut dado_h=1.1 rail=Wood',
-    'lounge': 'wall=Outside dado=Walnut dado_h=1.1 rail=Wood',
-    'bar': 'dado=Walnut dado_h=1.1 rail=Wood',
+    'foyer': 'wall=Outside dado=Walnut dado_h=1.1 rail=Walnut',
+    'lounge': 'wall=Outside dado=Walnut dado_h=1.1 rail=Walnut',
+    'bar': 'dado=Walnut dado_h=1.1 rail=Walnut',
     'restaurant': 'dado=Brick dado_h=1.2 rail=Walnut',
-    'ballroom': 'wall=Outside dado=Walnut dado_h=1.4 rail=Wood',
+    'ballroom': 'wall=Outside dado=Walnut dado_h=1.4 rail=Walnut',
     'meeting': 'wall=Outside dado=Walnut dado_h=0.9',
-    'below': 'wall=Plaster dado=Drape dado_h=1.2 rail=Yellow door=Metal',
+    'below': 'wall=Plaster dado=Drape dado_h=1.2 door=Metal',
 }
 
 
