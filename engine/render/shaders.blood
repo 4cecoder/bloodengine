@@ -448,8 +448,7 @@ float3 street_light(float3 world, float3 n, constant Frame& f) {
 }
 
 // The light all around: the sky and ground outside, and the walls, floor and lamps inside.
-float3 ambient_at(float3 world, float3 n, constant Frame& f) {
-    float4 room = indoors(world, f);
+float3 ambient_at(float3 world, float3 n, constant Frame& f, float4 room) {
     float3 inside = room.rgb * (0.9 - 0.1 * n.y + 0.06 * n.x);
     if (room.w > 0.0 && f.lamp_n.x > 0.0) {
         float4 l = lamp_light(world, n, f);
@@ -457,6 +456,7 @@ float3 ambient_at(float3 world, float3 n, constant Frame& f) {
     }
     return mix(ambient_light(n, f) + street_light(world, n, f), inside, room.w);
 }
+float3 ambient_at(float3 world, float3 n, constant Frame& f) { return ambient_at(world, n, f, indoors(world, f)); }
 
 constexpr sampler smooth_s(filter::linear, address::clamp_to_edge);
 
@@ -616,7 +616,7 @@ float4 trace(float3 world, float3 r, float rough, float2 frag, constant Frame& f
 // n, blurred as `rough` (0 a mirror, 1 chalk) says: what's really there (the picture's own depth and last picture, then an
 // environment cube drawn round the viewer, then the sky and ground) and not a colour made up. Radiance, before tone mapping; the
 // caller multiplies by its own Fresnel and BRDF. `sky_vis` (0 to 1) darkens only the sky and cube part, for a place shut in.
-float3 mirror(float3 world, float3 n, float3 v, float rough, float sky_vis, float2 frag, constant Frame& f, Maps mp) {
+float3 mirror(float3 world, float3 n, float3 v, float rough, float sky_vis, float2 frag, constant Frame& f, Maps mp, float4 room) {
     float3 r = reflect(-v, n);
     float3 up = float3(r.x, max(r.y, 0.0), r.z);
     float3 env = f.screen.w > 0.0 ? sky_at(normalize(up + float3(0, 1e-4, 0)), mp.sky, f).rgb : sky_glow(up, f);
@@ -624,7 +624,6 @@ float3 mirror(float3 world, float3 n, float3 v, float rough, float sky_vis, floa
     float w = f.refl.x > 0.5 ? 1.0 - smoothstep(0.3, 0.55, rough) : 0.0;
     env *= sky_vis;
     // Indoors the sky and ground give way to the room altogether; the cube shows the room itself, though without its small things.
-    float4 room = indoors(world, f);
     env = mix(env, room.rgb, room.w);
     if (w > 0.0 && f.cube_at.w > 0.5) {
         float3 round_ = cube_colour(cube_direction(world, r, f), rough * 4.0, f, mp.cube) * sky_vis;
@@ -634,6 +633,10 @@ float3 mirror(float3 world, float3 n, float3 v, float rough, float sky_vis, floa
     float near_ = 1.0 - smoothstep(30.0, 70.0, distance(world, f.cam.xyz));
     if (w > 0.0 && near_ > 0.0 && f.refl.z > 0.5) { float4 s = trace(world, r, rough, frag, f, mp); env = mix(env, s.rgb, s.a * w * near_); }
     return env;
+}
+
+float3 mirror(float3 world, float3 n, float3 v, float rough, float sky_vis, float2 frag, constant Frame& f, Maps mp) {
+    return mirror(world, n, v, rough, sky_vis, frag, f, mp, indoors(world, f));
 }
 
 // Pale things pass light on into their own corners, so those are less dark and more coloured (Jimenez et al. 2016).
@@ -655,13 +658,14 @@ struct Look {
     float pearl;        // 0 to 1
     float sheen;        // cloth's fuzz at the edges, 0 to 1, which also softens the line between light and dark
     float sun;          // how much of the sun gets past what touches the ground close by, 0 to 1 (`contact_shade`)
+    float4 room;        // `indoors` at this place, where it is already known: w below 0 where it isn't
 };
 
 Look no_look() {
     Look l;
     l.coat = 0.0; l.coat_rough = 0.05; l.coat_n = float3(0, 1, 0);
     l.aniso = 0.0; l.tangent = float3(0.0);
-    l.flake = 0.0; l.flake_n = float3(0, 1, 0); l.pearl = 0.0; l.sheen = 0.0; l.sun = 1.0;
+    l.flake = 0.0; l.flake_n = float3(0, 1, 0); l.pearl = 0.0; l.sheen = 0.0; l.sun = 1.0; l.room = float4(0.0, 0.0, 0.0, -1.0);
     return l;
 }
 
@@ -768,19 +772,20 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
         flake_light = tone * lk.flake * (spark * ndl * sh * f.sun_color.rgb * PI * 0.012 + seen * 0.05 * ao) * keep;
     }
     // Sky light: diffuse from the hemisphere, specular from what's mirrored.
-    float3 amb = ambient_at(world, n, f) * base * (1.0 - metal) * shade_colour(ao, base) * keep;
+    float4 room = lk.room.w < 0.0 ? indoors(world, f) : lk.room;
+    float3 amb = ambient_at(world, n, f, room) * base * (1.0 - metal) * shade_colour(ao, base) * keep;
     float occl = mix(1.0, saturate(0.4 + 0.6 * sh), 0.5) * ao;
     // Under a coat the paint's own gloss is dull, and the coat's is what's sharp.
-    float3 env = mirror(world, bent, v, cs > 0.0 ? max(rough, 0.72) : rough, occl, frag, f, mp);
+    float3 env = mirror(world, bent, v, cs > 0.0 ? max(rough, 0.72) : rough, occl, frag, f, mp, room);
     // Rough dielectrics seen very aslant (a road under a low sun) mirror less than the fit says: their own relief hides the rest.
     float aslant = mix(1.0, saturate(0.3 + 2.0 * ndv), saturate((rough - 0.55) * 2.5) * (1.0 - metal));
     float3 amb_spec = env * (f0 * ab.x + ab.y) * comp * keep * aslant;
-    if (cs > 0.0) amb_spec += mirror(world, nc, v, lk.coat_rough, occl, frag, f, mp) * (0.04 * abc.x + abc.y) * cs;
+    if (cs > 0.0) amb_spec += mirror(world, nc, v, lk.coat_rough, occl, frag, f, mp, room) * (0.04 * abc.x + abc.y) * cs;
     // Fuzz: loose fibres at the edge of a form catch light from every side.
     float3 fuzz = float3(0.0);
     if (lk.sheen > 0.0) {
         float rim = pow(1.0 - ndv, 3.0);
-        fuzz = mix(float3(1.0), base, 0.5) * lk.sheen * rim * (sh * saturate(dot(n, l) * 0.5 + 0.5) * f.sun_color.rgb * PI * 0.22 + ambient_at(world, n, f) * 0.7 * ao);
+        fuzz = mix(float3(1.0), base, 0.5) * lk.sheen * rim * (sh * saturate(dot(n, l) * 0.5 + 0.5) * f.sun_color.rgb * PI * 0.22 + ambient_at(world, n, f, room) * 0.7 * ao);
     }
     return direct + amb + amb_spec + flake_light + fuzz;
 }
@@ -1012,7 +1017,8 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
         // Painted metal and plastic wear as other painted things do, and what scratches them scratches the clear coat too.
         float3 was = base, scratched = n;
         float before = rough;
-        wear(0, metal, in.local, ln, in.world, far, edge, f, base, rough, scratched);
+        lk.room = indoors(in.world, f);
+        wear(0, metal, in.local, ln, in.world, far, edge, lk.room.w, base, rough, scratched);
         lk.coat_n = normalize(lk.coat_n + scratched - n);
         lk.coat_rough = clamp(lk.coat_rough + abs(rough - before) * 0.6, 0.02, 1.0);
         lk.coat *= 1.0 - saturate(length(base - was) * 2.5);
@@ -1091,7 +1097,9 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
     else if (kind == 31) cloth(m.base, m.pbr, in.local, ln, in.tag, in.tag2, in.world, base, rough, n, lk, weave);
     else {
         dress(kind, in.local, ln, in.world, base, rough, n, lk.tangent);
-        if (far < 12.0) wear(kind, metal, in.local, ln, in.world, far, edge, f, base, rough, n);
+        // Found once, for the wear here and for the light below.
+        lk.room = indoors(in.world, f);
+        if (far < 10.0) wear(kind, metal, in.local, ln, in.world, far, edge, lk.room.w, base, rough, n);
         if (kind == 5 || kind == 18) street(kind == 18, in.world, far, f.cam.xyz, base, rough, n, gm);
     }
     // Brushed metal's highlight is a streak across the grooves.

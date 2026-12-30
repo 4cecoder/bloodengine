@@ -153,13 +153,43 @@ float scratch_layer(float2 p, float cell, float wide, float w, float chance, flo
         float2 d = float2(cos(a), sin(a)), q = p - (id + 0.2 + 0.6 * float2(hash21(id + seed + 1.3), hash21(id + seed + 2.9))) * cell;
         float along = dot(q, d), half_ = cell * (0.10 + 0.34 * hash21(id + seed + 9.1));
         if (abs(along) > half_) continue;
-        float off = dot(q, float2(-d.y, d.x)) - along * along * (hash21(id + seed + 5.9) - 0.5) * 0.8 / cell;
+        float off = dot(q, float2(-d.y, d.x)) - along * along * (hash21(id + seed + 5.9) - 0.5) * 0.08 / cell;
         float taper = 1.0 - smoothstep(0.35, 1.0, abs(along) / half_);
         float depth = 0.35 + 0.65 * hash21(id + seed + 7.7);
         float s = (1.0 - smoothstep(0.3 * drawn, drawn, abs(off))) * taper * depth * wide / drawn;
         if (s > best) { best = s; across = float2(-d.y, d.x) * (off < 0.0 ? -1.0 : 1.0); }
     }
     return best;
+}
+
+// Straight scratches, as wiping, sleeves and dragged things leave them: each cell is as long as its line may be and holds it whole, so no line
+// is cut off and only one cell is looked at. `ang` is the way they run; each strays a little. Up to `most` lie side by side where something was
+// dragged. Most are very faint and few are deep.
+float rub_lines(float2 p, float ang, float len, float band, float wide, float w, float chance, float most, float seed, thread float2& across) {
+    across = float2(0.0);
+    if (w > wide * 7.0) return 0.0;
+    float2 d = float2(cos(ang), sin(ang));
+    float u = dot(p, d), v = dot(p, float2(-d.y, d.x));
+    float row = floor(v / band);
+    u += hash21(float2(row, seed)) * len;
+    float2 id = float2(floor(u / len), row);
+    float h = hash21(id + seed);
+    if (h > chance) return 0.0;
+    float half_ = len * (0.12 + 0.34 * hash21(id + seed + 9.1));
+    float mid = half_ + (len - 2.0 * half_) * hash21(id + seed + 1.3);
+    float t = u - id.x * len - mid;
+    if (abs(t) > half_) return 0.0;
+    float slope = (hash21(id + seed + 5.9) - 0.5) * 0.3 * band / half_;
+    float off = v - row * band - band * (0.2 + 0.25 * hash21(id + seed + 2.9)) - slope * t;
+    float gap = wide * 7.0;
+    float k = clamp(round(off / gap), 0.0, floor(hash21(id + seed + 4.4) * most));
+    off -= k * gap;
+    float taper = 1.0 - smoothstep(0.4, 1.0, abs(t) / half_);
+    float deep = hash21(id + seed + 7.7 + k);
+    deep = 0.15 + 0.85 * deep * deep * deep;
+    float drawn = max(wide, 0.7 * w);
+    across = float2(-d.y, d.x) * (off < 0.0 ? -1.0 : 1.0);
+    return (1.0 - smoothstep(0.3 * drawn, drawn, abs(off))) * taper * deep * wide / drawn;
 }
 
 // Fingerprints: here and there a hand's few ovals side by side, each with its ridges where a pixel is small enough to hold them.
@@ -182,6 +212,45 @@ float fingerprints(float2 p, float w, float chance, float seed) {
         best = max(best, (1.0 - smoothstep(0.7, 1.15, r)) * mix(0.55, ridge, k));
     }
     return best;
+}
+
+// What stands in the street and is drawn as one of the alleys' models (see `fs_grass`): splashes and dirt at its foot, paint off where things
+// knock it, rust under that, and on a pole the grey remains of bills, their tape and staples. `high` is metres above its own foot.
+void post_wear(bool pole, float high, float3 p, float3 n, float far, float w, thread float3& colour) {
+    if (far > 25.0 || high > 2.2) return;
+    float2 side = normalize(float2(-n.z, n.x) + float2(1e-5, 0.0));
+    float2 q = float2(dot(p.xz, side), high);
+    float ragged = high + 0.22 * (noise2(q * float2(19.0, 9.0)) - 0.5) + 0.07 * (noise2(q * 75.0) - 0.5);
+    float grime = 1.0 - smoothstep(0.03, 0.45, ragged);
+    float run = smoothstep(0.55, 0.8, noise2(float2(q.x * 45.0, q.y * 2.5))) * (1.0 - smoothstep(0.5, 1.8, high));
+    colour = mix(colour, float3(0.10, 0.075, 0.048), saturate(0.75 * grime + 0.2 * run));
+    if (far > 9.0) return;
+    float low = 1.0 - smoothstep(0.08, 0.6, ragged);
+    float n_ = noise2(q * 38.0) * 0.6 + noise2(q * 140.0 + 5.0) * 0.4;
+    float soft = 0.02 + w * 25.0;
+    float off = smoothstep(0.80 - 0.26 * low - soft, 0.80 - 0.26 * low + soft, n_);
+    float rust = smoothstep(0.45, 0.75, noise2(q * 17.0 + 11.0));
+    colour = mix(colour, mix(float3(0.17, 0.165, 0.155), float3(0.16, 0.055, 0.018), rust), off * (0.25 + 0.75 * low));
+    colour = mix(colour, float3(0.19, 0.07, 0.02), 0.6 * rust * (1.0 - smoothstep(0.0, 0.16, ragged)));
+    float splash = step(0.78, noise2(q * 120.0)) * (1.0 - smoothstep(0.15, 0.55, high)) * (1.0 - smoothstep(0.004, 0.012, w));
+    colour *= 1.0 - 0.4 * splash;
+    if (!pole || high < 1.0 || high > 1.9) return;
+    float2 cell = floor(q / float2(0.17, 0.23)), at = q - cell * float2(0.17, 0.23);
+    float h = hash21(cell + 3.0);
+    if (h < 0.3) {
+        // What is left of a bill: a torn corner of paper, a strip of tape over it.
+        float torn = 0.02 * (noise2(q * 55.0) - 0.5);
+        float2 e = float2(0.045 + 0.03 * h, 0.06) - abs(at - float2(0.085, 0.115));
+        float paper = smoothstep(-w, w, min(e.x, e.y) + torn) * smoothstep(0.3, 0.55, noise2(q * 23.0 + 7.0));
+        colour = mix(colour, float3(0.50, 0.47, 0.39) * (0.8 + 0.3 * noise2(q * 90.0)), paper * 0.85);
+        float2 t = float2(0.035, 0.009) - abs(at - float2(0.085, 0.175));
+        colour = mix(colour, float3(0.30, 0.22, 0.10), 0.7 * smoothstep(-w, w, min(t.x, t.y)));
+    }
+    float2 sc = floor(q / 0.055), s = q - (sc + 0.5) * 0.055;
+    if (hash21(sc + 17.0) < 0.16) {
+        float2 e = float2(0.0065, 0.0011) - abs(s);
+        colour = mix(colour, float3(0.06, 0.04, 0.03), smoothstep(-w, w, min(e.x, e.y)));
+    }
 }
 
 // Where paint has been knocked off: ragged flakes, most along an edge. `near_` is how far the nearest edge is, in metres.
