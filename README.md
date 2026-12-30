@@ -4,6 +4,7 @@
 
 # Blood Engine
 
+[![Checks on Linux and macOS](https://github.com/4cecoder/bloodengine/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/4cecoder/bloodengine/actions/workflows/check.yml)
 [![MIT licence](https://img.shields.io/badge/licence-MIT-dc1f3a)](LICENSE)
 
 **A free, open source 3D engine for believable people and places. It is multiplayer from the start and written in
@@ -34,10 +35,11 @@ Every picture is straight from the engine, only cropped. All of them show work i
 - Cars, buses, bicycles and boats
 - Scripts that play the game and take pictures, for testing and for AI coding agents
 
-**What is still to come:** online matches between real players, a packaged download, Windows and Linux, a visual editor, and a guide to
+**What is still to come:** online matches between real players, a packaged download, pictures and sound on Linux, Windows, a visual editor, and a guide to
 making your own game. The [roadmap](docs/project/ROADMAP.md) has the details.
 
-It needs a Mac with Apple silicon to draw pictures. It is early, so expect rough edges. If you like where it is going,
+It needs a Mac with Apple silicon to draw pictures. On Linux it builds, passes its tests and plays from scripts, but doesn't draw or make a
+sound yet: that is what [0.2.0](docs/project/RELEASES.md) is for. It is early, so expect rough edges. If you like where it is going,
 [a star on GitHub](https://github.com/4cecoder/bloodengine) helps others find it.
 
 ## Quick start
