@@ -299,7 +299,7 @@ static void *get(Table *t, int ix) { return ix > 0 && ix < t->n ? t->at[ix] : NU
 /* What has been asked of the card since the start (`bg_stats`). */
 static double tally_draws, tally_triangles, tally_sent, tally_held;
 static Raw blank; /* what an unbound buffer reads: noughts, so that a mistake is wrong and not a lost card */
-static int blank_tex;
+static int blank_tex, blank_depth;
 
 static VkFormat pf(int f) {
     switch (f) {
@@ -411,10 +411,11 @@ static int start(void) {
 #define DGET(f) f = (PFN_##f)vkGetDeviceProcAddr(dev, #f);
     DEVICE_CALLS(DGET)
     vkGetDeviceQueue(dev, family, 0, &queue);
-    VkDescriptorSetLayoutBinding bind[2] = {
+    VkDescriptorSetLayoutBinding bind[3] = {
         { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MSL_TEXTURES, VK_SHADER_STAGE_ALL_GRAPHICS, NULL },
-        { 1, VK_DESCRIPTOR_TYPE_SAMPLER, MSL_SAMPLERS, VK_SHADER_STAGE_ALL_GRAPHICS, NULL } };
-    VkDescriptorSetLayoutCreateInfo sl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bind };
+        { 1, VK_DESCRIPTOR_TYPE_SAMPLER, MSL_SAMPLERS, VK_SHADER_STAGE_ALL_GRAPHICS, NULL },
+        { 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MSL_TEXTURES, VK_SHADER_STAGE_ALL_GRAPHICS, NULL } };
+    VkDescriptorSetLayoutCreateInfo sl = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = bind };
     vkCreateDescriptorSetLayout(dev, &sl, NULL, &set_layout);
     VkPushConstantRange push = { VK_SHADER_STAGE_ALL_GRAPHICS, 0, MSL_ADDRS * 8 };
     VkPipelineLayoutCreateInfo pl = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &set_layout,
@@ -446,6 +447,7 @@ int bg_init(void) {
     blank_tex = bg_texture(1, 1, 1, 1, 1);
     const unsigned char none[4] = { 0 };
     bg_texture_write(blank_tex, none, 4);
+    blank_depth = bg_texture(1, 1, 5, 1, 1);
     return 1;
 }
 
@@ -658,7 +660,7 @@ void bg_free(int kind, int ix) {
         free(b->wrote); free(b); bufs.at[ix] = NULL;
     } else if (kind == 1) {
         Tex *t = get(&texs, ix);
-        if (!t || ix == blank_tex) return;
+        if (!t || ix == blank_tex || ix == blank_depth) return;
         Trash *d = trash();
         d->image = t->image; d->view = t->view; d->target = t->target; d->mem = t->mem;
         for (int i = 0; i < MSL_TEXTURES; i++) if (bound_tex[i] == ix) { bound_tex[i] = 0; set_dirty = 1; }
@@ -710,7 +712,7 @@ static VkShaderModule module(const char *glsl, int stage) {
         free(code); code = NULL;
         shaderc_compile_options_t o = sc_options();
         sc_target(o, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
-        sc_optimize(o, shaderc_optimization_level_performance);
+        sc_optimize(o, shaderc_optimization_level_zero);
         shaderc_compilation_result_t r = sc_compile(compiler, glsl, strlen(glsl), stage ? shaderc_fragment_shader : shaderc_vertex_shader, "shader", "main", o);
         if (sc_status(r) != shaderc_compilation_status_success) {
             char why[900];
@@ -948,7 +950,7 @@ static int new_set(VkDescriptorSet *out) {
             if (vkAllocateDescriptorSets(dev, &a, out) == VK_SUCCESS) return 1;
             if (s->pool->next) { s->pool = s->pool->next; continue; }
         }
-        VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 256 * MSL_TEXTURES }, { VK_DESCRIPTOR_TYPE_SAMPLER, 256 * MSL_SAMPLERS } };
+        VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512 * MSL_TEXTURES }, { VK_DESCRIPTOR_TYPE_SAMPLER, 256 * MSL_SAMPLERS } };
         VkDescriptorPoolCreateInfo info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 256, .poolSizeCount = 2, .pPoolSizes = sizes };
         Pool *p = calloc(1, sizeof *p);
         if (vkCreateDescriptorPool(dev, &info, NULL, &p->p) != VK_SUCCESS) { free(p); return 0; }
@@ -964,16 +966,19 @@ static int ready(void) {
     if (set_dirty) {
         VkDescriptorSet set;
         if (!new_set(&set)) return 0;
-        VkDescriptorImageInfo images[MSL_TEXTURES], sams[MSL_SAMPLERS];
+        VkDescriptorImageInfo images[MSL_TEXTURES], depths[MSL_TEXTURES], sams[MSL_SAMPLERS];
         for (int i = 0; i < MSL_TEXTURES; i++) {
             Tex *t = get(&texs, bound_tex[i] ? bound_tex[i] : blank_tex);
             images[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, t->view, VK_IMAGE_LAYOUT_GENERAL };
+            Tex *d = t->fmt == 5 ? t : get(&texs, blank_depth);
+            depths[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, d->view, VK_IMAGE_LAYOUT_GENERAL };
         }
         for (int i = 0; i < MSL_SAMPLERS; i++) sams[i] = (VkDescriptorImageInfo){ sampler(i), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
-        VkWriteDescriptorSet w[2] = {
+        VkWriteDescriptorSet w[3] = {
             { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = MSL_TEXTURES, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = images },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1, .descriptorCount = MSL_SAMPLERS, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = sams } };
-        vkUpdateDescriptorSets(dev, 2, w, 0, NULL);
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1, .descriptorCount = MSL_SAMPLERS, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = sams },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 2, .descriptorCount = MSL_TEXTURES, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = depths } };
+        vkUpdateDescriptorSets(dev, 3, w, 0, NULL);
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
         set_dirty = 0;
     }

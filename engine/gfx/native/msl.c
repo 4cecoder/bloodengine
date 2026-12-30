@@ -303,7 +303,7 @@ static const char *const RESERVED[] = { "in", "out", "inout", "input", "output",
     "inline", "volatile", "public", "static", "extern", "using", "namespace", "sizeof", "main", "layout", "uniform", "varying", "attribute", "centroid",
     "readonly", "writeonly", "restrict", "subroutine", "invariant", "precise", "demote", "vec2", "vec3", "vec4", "ivec2", "uvec2", "mat2", "mat3",
     "mat4", "sampler2D", "texture2D", "samplerShadow", "sampler", "image2D", "atomic_uint", "hvec2", "fvec2", "dvec2", "double", "enum", "typedef",
-    "switch", "default", "length", "mod", "mix", "step", "T", "S", "SS", "pc", "PC" };
+    "switch", "default", "length", "mod", "mix", "step", "T", "D", "S", "SS", "pc", "PC" };
 static const char *ident(const char *s) {
     if (!strncmp(s, "gl_", 3) || strstr(s, "__")) return format("m%s_m", s);
     for (size_t i = 0; i < sizeof RESERVED / sizeof *RESERVED; i++) if (!strcmp(s, RESERVED[i])) return format("%s_m", s);
@@ -1387,29 +1387,31 @@ static const char *const PRELUDE =
     "layout(set = 0, binding = 0) uniform texture2D T[" "64" "];\n"
     "layout(set = 0, binding = 1) uniform sampler S[" "32" "];\n"
     "layout(set = 0, binding = 1) uniform samplerShadow SS[" "32" "];\n"
+    /* Depth textures apart: only they may be compared. */
+    "layout(set = 0, binding = 2) uniform texture2D D[" "64" "];\n"
     "struct Tex2D { uint i; };\n"
     "struct Depth2D { uint i; };\n"
     "struct Sam { uint i; };\n"
     "vec4 m_sample(Tex2D t, Sam s, vec2 uv) { return texture(sampler2D(T[t.i], S[s.i]), uv); }\n"
-    "float m_sample(Depth2D t, Sam s, vec2 uv) { return texture(sampler2D(T[t.i], S[s.i]), uv).x; }\n"
+    "float m_sample(Depth2D t, Sam s, vec2 uv) { return texture(sampler2D(D[t.i], S[s.i]), uv).x; }\n"
     "vec4 m_sample_lod(Tex2D t, Sam s, vec2 uv, float l) { return textureLod(sampler2D(T[t.i], S[s.i]), uv, l); }\n"
-    "float m_sample_lod(Depth2D t, Sam s, vec2 uv, float l) { return textureLod(sampler2D(T[t.i], S[s.i]), uv, l).x; }\n"
+    "float m_sample_lod(Depth2D t, Sam s, vec2 uv, float l) { return textureLod(sampler2D(D[t.i], S[s.i]), uv, l).x; }\n"
     "vec4 m_sample_grad(Tex2D t, Sam s, vec2 uv, vec2 x, vec2 y) { return textureGrad(sampler2D(T[t.i], S[s.i]), uv, x, y); }\n"
-    "float m_sample_grad(Depth2D t, Sam s, vec2 uv, vec2 x, vec2 y) { return textureGrad(sampler2D(T[t.i], S[s.i]), uv, x, y).x; }\n"
-    "float m_compare(Depth2D t, Sam s, vec2 uv, float z) { return textureLod(sampler2DShadow(T[t.i], SS[s.i]), vec3(uv, z), 0.0); }\n"
+    "float m_sample_grad(Depth2D t, Sam s, vec2 uv, vec2 x, vec2 y) { return textureGrad(sampler2D(D[t.i], S[s.i]), uv, x, y).x; }\n"
+    "float m_compare(Depth2D t, Sam s, vec2 uv, float z) { return textureLod(sampler2DShadow(D[t.i], SS[s.i]), vec3(uv, z), 0.0); }\n"
     "vec4 m_read(Tex2D t, uvec2 p, uint l) { return texelFetch(sampler2D(T[t.i], S[0]), ivec2(p), int(l)); }\n"
-    "float m_read(Depth2D t, uvec2 p, uint l) { return texelFetch(sampler2D(T[t.i], S[0]), ivec2(p), int(l)).x; }\n"
+    "float m_read(Depth2D t, uvec2 p, uint l) { return texelFetch(sampler2D(D[t.i], S[0]), ivec2(p), int(l)).x; }\n"
     "uvec2 m_size(Tex2D t, uint l) { return uvec2(textureSize(sampler2D(T[t.i], S[0]), int(l))); }\n"
-    "uvec2 m_size(Depth2D t, uint l) { return uvec2(textureSize(sampler2D(T[t.i], S[0]), int(l))); }\n"
+    "uvec2 m_size(Depth2D t, uint l) { return uvec2(textureSize(sampler2D(D[t.i], S[0]), int(l))); }\n"
     "uint m_levels(Tex2D t) { return uint(textureQueryLevels(sampler2D(T[t.i], S[0]))); }\n"
-    "uint m_levels(Depth2D t) { return uint(textureQueryLevels(sampler2D(T[t.i], S[0]))); }\n";
+    "uint m_levels(Depth2D t) { return uint(textureQueryLevels(sampler2D(D[t.i], S[0]))); }\n";
 
 /* Metal's own where GLSL's differ: round goes away from nought, fmod keeps the sign of the first, smoothstep works with its edges
  * either way round. */
 static void helpers(Text *out, int stage) {
     /* A bias to the level means nothing outside a fragment shader, and GLSL refuses it there. */
     put(out, "vec4 m_sample_bias(Tex2D t, Sam s, vec2 uv, float b) { return %s; }\n", stage ? "texture(sampler2D(T[t.i], S[s.i]), uv, b)" : "textureLod(sampler2D(T[t.i], S[s.i]), uv, 0.0)");
-    put(out, "float m_sample_bias(Depth2D t, Sam s, vec2 uv, float b) { return m_sample_bias(Tex2D(t.i), s, uv, b).x; }\n");
+    put(out, "float m_sample_bias(Depth2D t, Sam s, vec2 uv, float b) { return %s; }\n", stage ? "texture(sampler2D(D[t.i], S[s.i]), uv, b).x" : "textureLod(sampler2D(D[t.i], S[s.i]), uv, 0.0).x");
     static const char *const V[] = { "float", "vec2", "vec3", "vec4" }, *const I[] = { "int", "ivec2", "ivec3", "ivec4" };
     for (int i = 0; i < 4; i++) {
         const char *t = V[i];
