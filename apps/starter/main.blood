@@ -1,0 +1,159 @@
+/// Two strangers. Find your feet, blend in, then tag the other player.
+namespace starter
+
+const COUNT: u64 = 24
+const SPEED: i32 = 42
+const TEAM: [u32; 2] = [0xff5738, 0x297cff]
+
+@derive(Copy)
+struct Walker {
+    x: i32 = 0, z: i32 = 0
+    dx: i32 = 0, dz: i32 = 0
+    plan: be.game.Input = be.game.Input {}
+    phase: u64 = 0
+    hold: u64 = 0
+    shown: u64 = 0
+}
+
+struct Match {
+    rng: be.core.Random
+    people: Vec<Walker> = []
+    playing: [bool; 2] = [false, false]
+    pressed: [bool; 2] = [false, false]
+    score: [u64; 2] = [0, 0]
+    tick: u64 = 0
+    pause: u64 = 0
+}
+
+fn match_start(seed: i64) -> Match {
+    let s = Match { rng: be.core.Random.seeded(seed) }
+    for i in 0..COUNT {
+        s.people.push(Walker { phase: i, x: s.rng.next_int_between(-6800, 6801), z: s.rng.next_int_between(-6800, 6801) })
+    }
+    s
+}
+
+/// Hold a chord for a short walk, sometimes letting go altogether.
+fn wander(mut w: Walker, mut rng: be.core.Random) -> be.game.Input {
+    if w.hold == 0 {
+        w.hold = rng.next_int_between(18, 91).to_u64()
+        // Choose among the eight other chords so a change of mind always shows.
+        let old = (w.plan.z + 1) * 3 + w.plan.x + 1
+        let chord = rng.next_int_between(0, 8)
+        if chord >= old { chord += 1 }
+        w.plan = be.game.Input { x: chord % 3 - 1, z: chord / 3 - 1 }
+    }
+    w.hold -= 1
+    w.plan
+}
+
+/// Millimetres per step. A diagonal should take as long as walking straight.
+fn walk(mut w: Walker, k: be.game.Input) {
+    let speed = if k.x != 0 && k.z != 0 { SPEED * 707 / 1000 } else { SPEED }
+    w.dx = std.num.clamp(w.x + k.x * speed, -7300, 7300) - w.x
+    w.dz = std.num.clamp(w.z + k.z * speed, -7300, 7300) - w.z
+    w.x += w.dx
+    w.z += w.dz
+    if w.shown > 0 { w.shown -= 1 }
+}
+
+fn tag(mut s: Match, i: u64) -> bool {
+    let nearest = i
+    let best = 1500 * 1500
+    for j in 0..s.people.len() {
+        if j == i { continue }
+        let x = s.people[j].x - s.people[i].x
+        let z = s.people[j].z - s.people[i].z
+        let d = x * x + z * z
+        if d < best { best = d; nearest = j }
+    }
+    if nearest == 1 - i { return true }
+    s.people[i].shown = 120
+    false
+}
+
+fn step(mut s: Match, move keys: [be.game.Input; 2]) {
+    if s.score[0] == 3 || s.score[1] == 3 { return }
+    if s.pause > 0 {
+        s.pause -= 1
+        if s.pause == 0 {
+            let next = match_start(s.rng.next_int().to_i64())
+            next.score = s.score
+            s = next
+        }
+        return
+    }
+    // The first key chooses a stranger. Waiting a few beats changes who you get.
+    for i in 0..2u64 {
+        if !s.playing[i] && (keys[i].x != 0 || keys[i].z != 0 || keys[i].a) {
+            let j = s.rng.next_int_between(2, COUNT.to_i32()).to_u64()
+            let old = s.people[i]
+            s.people[i] = s.people[j]
+            s.people[j] = old
+            s.playing[i] = true
+        }
+    }
+    for i in 0..s.people.len() {
+        let k = wander(mut s.people[i], mut s.rng)
+        if i < 2 && s.playing[i] && !keys[i].b { k = keys[i] }
+        walk(mut s.people[i], k)
+    }
+    s.tick += 1
+    // The first twenty seconds are for spotting each other. Simultaneous tags tie.
+    let won: [bool; 2] = [false, false]
+    for i in 0..2u64 {
+        if s.tick >= 1200 && keys[i].a && !s.pressed[i] && s.people[i].shown == 0 { won[i] = tag(mut s, i) }
+        s.pressed[i] = keys[i].a
+    }
+    if won[0] != won[1] { s.score[if won[0] { 0 } else { 1 }] += 1 }
+    if won[0] || won[1] || s.tick == 2700 { s.pause = 90 }
+}
+
+fn draw(s: Match, between: f32, mut p: be.game.Picture) {
+    p.light(-0.6, 1.0, 0.4, 3.0)
+    p.floor(16.0, 16.0, 0xe4c493)
+    let rim: u32 = if s.tick < 1200 { 0x455264 } else { 0x15c789 }
+    for i in 0..2u64 {
+        let side: f32 = if i == 0 { -7.85 } else { 7.85 }
+        p.box(side, 0.1, 0.0, 0.3, 0.2, 15.4, rim)
+        p.box(0.0, 0.1, side, 16.0, 0.2, 0.3, rim)
+    }
+    // The far stripe empties once for scouting and once for the chase.
+    let left = if s.tick < 1200 { 1.0 - s.tick.to_f32() / 1200.0 } else { (2700 - s.tick).to_f32() / 1500.0 }
+    if left > 0.0 { p.box(0.0, 0.23, -7.85, 15.0 * left, 0.06, 0.28, 0xffeea4) }
+    for i in 0..2u64 {
+        for j in 0..3u64 {
+            let x = (5.9 - j.to_f32() * 0.9) * (2.0 * i.to_f32() - 1.0)
+            p.ball(x, 0.48, 7.85, 0.36, if j < s.score[i] { TEAM[i] } else { 0x343541 })
+        }
+    }
+    for i in 0..s.people.len() {
+        let w = s.people[i]
+        let blend = if s.pause > 0 { 1.0 } else { between }
+        let x = (w.x.to_f32() - w.dx.to_f32() * (1.0 - blend)) * 0.001
+        let z = (w.z.to_f32() - w.dz.to_f32() * (1.0 - blend)) * 0.001
+        let stride = if w.dx == 0 && w.dz == 0 { 0.0 } else { be.core.sin((s.tick.to_f32() + blend) * 0.21 + w.phase.to_f32()) }
+        p.figure(x, z, stride, 0x34606b)
+        if i < 2 && (w.shown > 0 || s.pause > 0) { p.ball(x, 2.2, z, 0.34, TEAM[i]) }
+    }
+}
+
+// Hash the decisions still in flight too. Two identical pictures can have different futures.
+fn digest(s: Match) -> u64 {
+    let h = be.core.hash_word(be.core.HASH_START, s.rng.state)
+    h = be.core.hash_word(h, s.tick * 100 + s.pause)
+    for i in 0..2u64 {
+        h = be.core.hash_word(h, s.score[i] * 4 + (if s.playing[i] { 2 } else { 0 }) + (if s.pressed[i] { 1 } else { 0 }))
+    }
+    for w in s.people {
+        for n in [w.x, w.z, w.dx, w.dz, w.plan.x, w.plan.z] { h = be.core.hash_word(h, n.to_u64()) }
+        h = be.core.hash_word(h, (w.phase * 100 + w.hold) * 256 + w.shown)
+    }
+    be.core.hash_end(h)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { be.gfx.Native, be.gfx.Gpu.Metal } {
+        be.game.run(match_start(42), step, draw, digest)
+    }
+}
