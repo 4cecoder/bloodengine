@@ -150,9 +150,9 @@ Sources for the three new trees: only the photographs above. Their sizes (mango 
 `coconut.blood`, its own grower. Seed 7 stands 13 m; the front grows 9.5 to 14.5 m, and no coconut is scaled by less than 0.75 or more than 1.3.
 
 - Trunk 8 to 10 m, radius 17 cm to 12.5 cm, swollen foot, a mat of 46 roots, leaning at the foot and straightening upwards; each copy leans its own way on the card.
-- 30 live fronds of 4.5 to 5.4 m and 4 dead. The older one is, the lower it starts and the further it arches; stalks twist; 96 leaflets a side, 4 to 5 cm wide, hanging more towards the tip, with torn and broken ones.
+- 30 live fronds of 4.5 to 5.4 m and 4 dead. The older one is, the lower it starts and the further it arches; stalks twist; 96 leaflets a side near (30 further off), 4 to 5 cm wide, hanging more towards the tip, with torn and broken ones.
 - Brown fibre, stalk stumps, a flower spray, three bunches of nuts, a fallen frond, husks and dry leaflets.
-- Levels: about 27,000 / 8,800 / 450 / 134 triangles. The far two are saws of hanging teeth on the same arches.
+- Levels: at most 34,000 / 6,800 / 1,100 / 200 triangles. The far two are saws of hanging teeth on the same arches.
 - Bark: the palm photograph turned grey, with scars and cracks drawn by the shader.
 
 Looked at (Wikimedia Commons, not copied): crowns and trunks from the Bahamas, Sanibel Island, Maui and Oahu.
