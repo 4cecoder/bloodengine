@@ -528,7 +528,7 @@ static int library(const char *name, Val *a, int n, int line, Val *r) {
         { "log2", "log2", 1, 'g' }, { "sqrt", "sqrt", 1, 'g' }, { "rsqrt", "inversesqrt", 1, 'g' }, { "floor", "floor", 1, 'g' },
         { "ceil", "ceil", 1, 'g' }, { "trunc", "trunc", 1, 'g' }, { "fract", "fract", 1, 'g' }, { "sign", "sign", 1, 'g' },
         { "dfdx", "dFdx", 1, 'g' }, { "dfdy", "dFdy", 1, 'g' }, { "fwidth", "fwidth", 1, 'g' }, { "normalize", "normalize", 1, 'g' },
-        { "pow", "pow", 2, 'g' }, { "atan2", "atan", 2, 'g' }, { "step", "step", 2, 'g' }, { "mix", "mix", 3, 'g' }, { "reflect", "reflect", 2, 'g' },
+        { "pow", "m_pow", 2, 'g' }, { "atan2", "atan", 2, 'g' }, { "step", "step", 2, 'g' }, { "mix", "mix", 3, 'g' }, { "reflect", "reflect", 2, 'g' },
         { "round", "m_round", 1, 'g' }, { "fmod", "m_fmod", 2, 'g' }, { "smoothstep", "m_smoothstep", 3, 'g' },
         { "length", "length", 1, 's' }, { "distance", "distance", 2, 's' }, { "dot", "dot", 2, 's' } };
     for (size_t i = 0; i < sizeof F / sizeof *F; i++) {
@@ -1419,6 +1419,13 @@ static void helpers(Text *out, int stage) {
         put(out, "%s m_fmod(%s x, %s y) { return x - y * trunc(x / y); }\n", t, t, t);
         put(out, "%s m_smoothstep(%s a, %s b, %s x) { %s t = min(max((x - a) / (b - a), %s(0.0)), %s(1.0)); return t * t * (3.0 - 2.0 * t); }\n", t, t, t, t, t, t, t);
         put(out, "%s m_imod(%s a, %s b) { return a - (a / b) * b; }\n", I[i], I[i], I[i]);
+        /* A negative number to a whole power, which Metal gives and GLSL leaves undefined (a NaN on NVIDIA). */
+        if (i == 0) put(out, "float m_pow(float x, float y) { float r = pow(abs(x), y); if (x >= 0.0) return r; if (y != floor(y)) return uintBitsToFloat(0x7fc00000u); return mod(y, 2.0) == 0.0 ? r : -r; }\n");
+        else {
+            put(out, "%s m_pow(%s x, %s y) { return %s(", t, t, t, t);
+            for (int k = 0; k <= i; k++) put(out, "%sm_pow(x[%d], y[%d])", k ? ", " : "", k, k);
+            put(out, "); }\n");
+        }
     }
 }
 

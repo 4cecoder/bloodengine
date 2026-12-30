@@ -24,11 +24,12 @@ How what differs is carried over:
 - Structs read from buffers are padded to Metal's sizes and alignments under the scalar layout. What can't be matched (a 3-row
   matrix or an array of `float3` in a buffer) is refused.
 - The viewport is upside down, so up, winding and depth 0 to 1 are Metal's.
-- `clamp` and `saturate` are `min` of `max`; `round`, `fmod`, `smoothstep` and signed `%` are written out; `discard_fragment` demotes.
+- `pow` of a negative number to a whole power gives that power; `clamp` and `saturate` are `min` of `max`; `round`, `fmod`, `smoothstep` and signed `%` are written out; `discard_fragment` demotes.
 
 ## Not the same, or not shown to be
 
-- NaN: GLSL promises nothing about `min` and `max` of one. NVIDIA gives the other number, as Metal does; not tested.
+- NaN: GLSL promises nothing about `min` and `max` of one. NVIDIA gives the other number, as Metal does; not tested. One NaN in
+  the picture is spread by its smaller sizes into black blocks in every reflection, so look for those.
 - Precision and fused sums are the driver's; pictures can differ by a level or two.
 - No scaler (`can_steady` is no, so four samples a pixel), no window, no sound.
 - Every image stays in the general layout and every pass waits for the one before. Simple and safe, and not the fastest.
