@@ -230,6 +230,7 @@ struct SkinSurface {
   float painted;    // 1: the map is a picture of this very skin, which has its own lips, nails and freckles
   float learned;    // 1: light spreads by the network, 0: the cheap way
   float time;       // seconds, for drops that run
+  float2 fold = float2(0.0);   // how much the skin rises from pixel to pixel by folds at the joints of the fingers, metres
 };
 struct SkinReady {
   SkinSurface s;
@@ -289,11 +290,11 @@ SkinReady skinReady(SkinSurface given, texture2d<float> grain) {
   // The way light spreads was learned for skin: with a colour whiter than any skin more would come out than went in.
   r.base = clamp(underWater(r.base, r.film.cover * bare), float3(0.002), float3(0.9));
 
-  r.fine = tilt(s.normal, s.atX, s.atY, float2(dot(slope, s.restX), dot(slope, s.restY)));
+  r.fine = tilt(s.normal, s.atX, s.atY, s.fold + float2(dot(slope, s.restX), dot(slope, s.restY)));
   // Red light has forgotten the bumps when it comes out again, blue still shows them.
   r.red = normalize(mix(s.normal, r.fine, 0.18)); r.green = normalize(mix(s.normal, r.fine, 0.50)); r.blue = normalize(mix(s.normal, r.fine, 0.68));
   auto drop = slope * (1.0 - r.film.smoother) * 0.5 + r.film.slope;
-  r.wetNormal = tilt(s.normal, s.atX, s.atY, float2(dot(drop, s.restX), dot(drop, s.restY)));
+  r.wetNormal = tilt(s.normal, s.atX, s.atY, s.fold + float2(dot(drop, s.restX), dot(drop, s.restY)));
 
   auto rough = clamp(mix(0.60, 0.37, s.oil) - 0.03 * one, 0.2, 0.8);
   r.rough = sqrt(sqrt(clamp(pow(rough, 4.0) + min(lost, 0.14), 0.00004, 1.0)));
@@ -436,6 +437,23 @@ fragment float4 fs_skin(SkinOut in [[stage_in]], constant Frame& f [[buffer(0)]]
     float fold = exp(-pow(beyond / 0.09, 2.0)) * (1.0 - smoothstep(0.75, 0.95, along)) * smoothstep(0.6, 0.95, in.shape.w);
     s.open *= 1.0 - 0.45 * fold;
     s.tint *= 1.0 - 0.25 * fold;
+    float deep = saturate(-in.shape.w);
+    if (deep > 0.002) {
+        // Folds over a finger's joint: five lines across it that bow away from the middle one and run together at the sides, a little uneven.
+        // Bending pulls them half flat: the skin is then larger than it was made.
+        float q = along * 10.0 * (1.0 + 0.45 * across * across) + 0.35 * sin(in.rest.x * 1900.0 + in.rest.y * 1300.0) + 0.2 * sin(in.rest.y * 3700.0 - in.rest.z * 2900.0);
+        float2 step = float2(dfdx(q), dfdy(q));
+        float grown = length(cross(s.atX, s.atY)) / max(length(cross(s.restX, s.restY)), 1e-14);
+        float amount = deep * (1.0 - smoothstep(0.35, 1.1, length(step))) * mix(1.0, 0.5, smoothstep(1.0, 1.7, grown));
+        float in_line = 0.0, rise = 0.0;
+        for (int i = -2; i <= 2; i++) {
+            float o = (q - 2.1 * float(i)) / 0.42, g = exp(-o * o) * (1.0 - 0.27 * abs(float(i)));
+            in_line += g; rise += 0.00024 * g * 2.0 * o / 0.42;
+        }
+        s.fold = rise * amount * step;
+        s.tint *= 1.0 - (float3(0.20, 0.27, 0.30) * in_line + float3(0.03, 0.06, 0.07)) * amount;
+        s.open *= 1.0 - 0.3 * saturate(in_line) * amount;
+    }
     SkinReady r = skinReady(s, grain);
     // On the side away from the sun, what counts is whether light reaches the other side of the flesh.
     float c = dot(s.normal, f.sun_dir.xyz), front = smoothstep(-0.12, 0.05, c), shown = 0.0;

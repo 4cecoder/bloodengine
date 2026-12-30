@@ -30,6 +30,7 @@ def ease_hands(data):
     hand = np.array(["_hand" in names[f] for f in follows])
     if not hand.any():
         return data
+    data = shape_knuckles(data)
     weights = data[key].T.astype(np.float64)
     share = weights[:, hand].sum(axis=1)
     give = 0.5 * np.clip((share - 0.2) / 0.6, 0, 1)
@@ -52,6 +53,50 @@ def ease_hands(data):
     result = data[key].copy()
     result[:, rows] = (eased / eased.sum(axis=1, keepdims=True)).T
     out[key] = result
+    return out
+
+
+def shape_knuckles(data):
+    """`data` with joints in its fingers: GNM's are smooth tubes, which look too long. A finger is widest at its middle joint, a little less so at the
+    end one and slim between, and the knuckles stand up from the back of the hand. How much was chosen by eye."""
+    names = [str(n) for n in data["joint_names"]]
+    if "right_hand_index_1" not in names:
+        return data
+    joints = data["template_joint_positions"].astype(np.float64)
+    points = data["template_vertex_positions"].astype(np.float64)
+    weights = data["skinning_weights"]
+    hill = lambda x, wide: np.exp(-((x / wide) ** 2))
+    for side in ("right", "left"):
+        at = lambda n: joints[names.index(f"{side}_hand{n}")]
+        back = np.cross(at("_index_1") - at(""), at("_pinky_1") - at("")) * (1 if side == "left" else -1)
+        back /= np.linalg.norm(back)
+        for finger in ("thumb", "index", "middle", "ring", "pinky"):
+            own = weights[[names.index(f"{side}_hand_{finger}_{k}") for k in (1, 2, 3, 4)]].sum(axis=0).astype(np.float64)
+            ids = np.flatnonzero(own > 0.02)
+            a, b, c, d = (at(f"_{finger}_{k}") for k in (1, 2, 3, 4))
+            move = np.zeros((len(ids), 3))
+            bends = [(c, d - b, 0.09, 0.0065)] if finger == "thumb" else [(b, c - a, 0.115, 0.0065), (c, d - b, 0.07, 0.005), ((a + b) / 2 + (b - a) * 0.12, b - a, -0.02, 0.008), ((b + c) / 2, c - b, -0.035, 0.006)]
+            for joint, way, more, wide in bends:
+                way = way / np.linalg.norm(way)
+                off = points[ids] - joint
+                along = off @ way
+                off -= along[:, None] * way
+                near = np.linalg.norm(off, axis=1) < 0.015
+                if finger != "thumb":  # Wide at the sides and the back; on the palm's side a joint is a crease between two pads.
+                    off -= 0.95 * np.minimum(off @ back, 0)[:, None] * back
+                move += off * (more * hill(along, wide) * near * np.clip(own[ids] / 0.6, 0, 1))[:, None]
+            points[ids] += move
+            if finger != "thumb":
+                way = (b - a) / np.linalg.norm(b - a)
+                across = np.cross(way, back)
+                off = points - a
+                up = np.clip((off @ back) / 0.008, 0, 1) * (np.linalg.norm(off, axis=1) < 0.03)
+                size = 0.0022 if finger != "pinky" else 0.0018
+                points += (size * up * hill(off @ across, 0.0065) * hill(off @ way, 0.009))[:, None] * back
+                # The hollow between this knuckle and the next.
+                points -= (0.0009 * up * hill(np.abs(off @ across) - 0.0105, 0.004) * hill(off @ way, 0.009))[:, None] * back
+    out = dict(data)
+    out["template_vertex_positions"] = points.astype(data["template_vertex_positions"].dtype)
     return out
 
 
