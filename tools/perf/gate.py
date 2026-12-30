@@ -16,8 +16,10 @@ import json, pathlib, re, shutil, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-FILE = HERE / "budgets.json"
-KEPT = pathlib.Path.home() / ".cache" / "bloodengine"
+# Another card and processor: Linux has limits of its own and keeps its own accepted build.
+MAC = sys.platform == "darwin"
+FILE = HERE / ("budgets.json" if MAC else "budgets_linux.json")
+KEPT = pathlib.Path.home() / ".cache" / ("bloodengine" if MAC else "bloodengine-linux")
 COUNTS = ["draws", "triangles", "held_mb", "sent_kb"]
 WORK = ["work", "work_slow", "work_worst"]
 TIMES = ["cpu_ms", "card_ms"]
@@ -190,4 +192,5 @@ def main(args):
     print("performance gate passed")
 
 
-main(sys.argv[1:])
+if __name__ == "__main__":
+    main(sys.argv[1:])
