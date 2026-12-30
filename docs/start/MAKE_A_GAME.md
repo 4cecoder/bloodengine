@@ -35,7 +35,7 @@ Open `apps/night_walk/main.blood`. Try one edit at a time, save and run again.
 so it can smooth the motion. Keep decisions in `step` so a replay can repeat them.
 
 1. Change `SPEED` from 42 to 60. Everyone crosses the square faster.
-2. Replace the coat colour `0x34606b` with `0x994466`. All coats turn berry red.
+2. Replace the coat colour `0x2b4a6b` with `0x994466`. All coats turn berry red.
 3. Change `COUNT` from 24 to 12. There are fewer strangers to hide behind.
 4. In `tag`, change `1500 * 1500` to `3000 * 3000`. Tags reach twice as far.
 5. Give the third button a rule. Just after `walk(mut s.people[i], k)` add
