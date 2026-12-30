@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs one part of the release tests: tools/ci/tests.sh PART OF. Whole packages are dealt out by weight, so that every test is in exactly
-# one part whatever is added later. Fails if a test it was dealt didn't run and pass.
+# one part whatever is added later. Fails if a test it was dealt neither passed nor skipped for want of the human models.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 part=$1 of=$2
@@ -15,6 +15,11 @@ want=$(awk '{ n += $1 } END { print n }' <<< "$mine")
 args=(); while read -r _ name; do args+=(-k "$name"); done <<< "$mine"
 echo "part $part of $of: $want tests in ${mine//$'\n'/, }"
 code=0; blood test --release "${args[@]}" 2>&1 | tee "$log" || code=$?
-passed=$(grep -ao 'passed=[0-9]*' "$log" | tail -1 | cut -d= -f2)
-[ "$code" = 0 ] && [ "${passed:-0}" -ge "$want" ] || { echo "part $part FAILED: ${passed:-0} of $want passed"; exit 1; }
-echo "part $part passed $passed, dealt $want"
+passed=$(grep -ao 'passed=[0-9]*' "$log" | tail -1 | cut -d= -f2) || passed=0
+skipped=$(grep -ao 'skipped=[0-9]*' "$log" | tail -1 | cut -d= -f2) || skipped=0
+# The human models are too big for the repository. Tests that need them may skip where they aren't, saying so; nothing else may skip.
+excused=0; [ -e assets/human ] || excused=$(grep -ac 'skip cases=1: needs assets/human' "$log") || excused=0
+if [ "$code" != 0 ] || [ "$skipped" -gt "$excused" ] || [ $((passed + skipped)) -lt "$want" ]; then
+    echo "part $part FAILED: $passed passed, $skipped skipped ($excused for want of the human models), dealt $want"; exit 1
+fi
+echo "part $part passed $passed of $want; $skipped skipped, as the human models aren't in the repository"
