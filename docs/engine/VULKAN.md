@@ -20,7 +20,7 @@ Turned down:
 How what differs is carried over:
 - `constant T&` of a struct bound whole, and `device`/`constant` pointers, are buffer references; constants are copied into a ring
   and their addresses pushed. So they pass to functions as they do in Metal.
-- Textures and samplers are numbers into two arrays (64 and 32), so they can sit in structs and go to functions.
+- Textures and samplers are numbers into arrays (64 of colour, 64 of depth that alone may be compared, 32 samplers), so they can sit in structs and go to functions.
 - Structs read from buffers are padded to Metal's sizes and alignments under the scalar layout. What can't be matched (a 3-row
   matrix or an array of `float3` in a buffer) is refused.
 - The viewport is upside down, so up, winding and depth 0 to 1 are Metal's.
@@ -34,5 +34,7 @@ How what differs is carried over:
 - Derivatives after an early `return` that neighbouring pixels took (`box_edges`) are undefined in both, and NVIDIA gives
   nought: those edge pixels are darker than the Mac's. The mend belongs in the shader.
 - Precision and fused sums are the driver's; pictures can differ by a level or two.
+- The first run after a shader changes is slow: about a minute in NVIDIA's compiler for the town's pipelines, seconds after that.
+- `tools/perf/gate.py` has no limits of its own for Linux yet.
 - No scaler (`can_steady` is no, so four samples a pixel), no window, no sound.
 - Every image stays in the general layout and every pass waits for the one before. Simple and safe, and not the fastest.
