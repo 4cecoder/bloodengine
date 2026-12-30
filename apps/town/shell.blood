@@ -1,0 +1,113 @@
+/// The other campus's building as it's seen from where the hotel is loaded: the hospital's walls, windows and roofs, standing where it
+/// belongs, with no rooms and no way in. The pieces come from `tools/world/shell.py` (`assets/world/hospital.shell`).
+namespace town
+
+/// A stretch of wall (or a roof, with `bottom` equal to `top`), its ends in the town's own coordinates.
+@derive(Copy)
+struct ShellPiece { a: be.core.Vec3, b: be.core.Vec3, c: be.core.Vec3, d: be.core.Vec3, wall: bool }
+
+/// How thick a shell wall is to whoever walks into it, and how far the ground floor's walls go down into the slope.
+const SHELL_WALL: f32 = 0.3
+const SHELL_FOOT: f32 = 3.0
+
+/// The pieces in the text, put on the ground of the hospital's patch (`map.sites[1]`, when the hotel's place is loaded). Lines that
+/// aren't pieces are passed over.
+fn Landscape.shell_pieces(l: Landscape, text: str) -> Vec<ShellPiece> {
+    let out: Vec<ShellPiece> = []
+    if l.map.sites.len() < 2 { return out }
+    let site = l.map.sites[1]
+    // The north tower's middle stands for the ground floor (docs/game/LAND.md).
+    let floor = site.height(be.core.Float2.new(57.0, 39.0).sub(site.minimum))
+    for line in text.lines() {
+        let w: Vec<str> = []
+        for part in line.split(" ") { if !part.is_empty() { w.push(part.clone()) } }
+        if w.len() < 6 { continue }
+        let n: Vec<f32> = []
+        for i in 1..w.len() { n.push(std.num.parse_f32(w[i]) ?? 0.0) }
+        let x0 = n[0]
+        let z0 = n[1]
+        let x1 = n[2]
+        let z1 = n[3]
+        if w[0] == "wall" && w.len() == 7 {
+            let low = floor + n[4] - (if n[4] == 0.0 { SHELL_FOOT } else { 0.0 })
+            let high = floor + n[5]
+            out.push(ShellPiece { a: l.shell_point(x0, z0, low), b: l.shell_point(x1, z1, low), c: l.shell_point(x1, z1, high), d: l.shell_point(x0, z0, high), wall: true })
+        } else if w[0] == "roof" {
+            let y = floor + n[4]
+            out.push(ShellPiece { a: l.shell_point(x0, z0, y), b: l.shell_point(x1, z0, y), c: l.shell_point(x1, z1, y), d: l.shell_point(x0, z1, y), wall: false })
+        }
+    }
+    out
+}
+
+/// A point of the hospital's plan at a height of the survey, in the town's coordinates.
+fn Landscape.shell_point(l: Landscape, x: f32, z: f32, y: f32) -> be.core.Vec3 {
+    let site = l.map.sites[1]
+    l.local(site.project(be.core.Float2.new(x, z).sub(site.minimum), y))
+}
+
+/// Four corners going round, seen from the side that `n` points to.
+priv fn quad(mut m: be.land.Mesh, a: be.core.Vec3, b: be.core.Vec3, c: be.core.Vec3, d: be.core.Vec3, n: be.core.Vec3) {
+    let base = m.positions.len().to_u32()
+    for p in [a, b, c, d] { m.positions.push(p); m.normals.push(n) }
+    let turned = b.sub(a).cross(c.sub(a)).dot(n) < 0.0
+    for k in (if turned { [0u32, 2, 1, 0, 3, 2] } else { [0u32, 1, 2, 0, 2, 3] }) { m.indices.push(base + k) }
+}
+
+/// Walls, windows and roofs, as three meshes in that order.
+fn shell_meshes(pieces: [ShellPiece]) -> Vec<be.land.Mesh> {
+    let walls = be.land.Mesh {}
+    let glass = be.land.Mesh {}
+    let roofs = be.land.Mesh {}
+    for p in pieces {
+        if !p.wall {
+            quad(mut roofs, p.a, p.b, p.c, p.d, be.core.Vec3.new(0.0, 1.0, 0.0))
+            continue
+        }
+        let run = p.b.sub(p.a)
+        let long = std.f32.sqrt(run.x * run.x + run.z * run.z)
+        if long < 0.01 { continue }
+        // The outside is to the left going along the wall.
+        let out = be.core.Vec3.new(run.z / long, 0.0, -run.x / long)
+        quad(mut walls, p.a, p.b, p.c, p.d, out)
+        let top = p.d.y
+        // The storey's floor: the ground floor's wall goes on below it.
+        let storey = be.core.max(p.a.y, top - 4.8)
+        let panes = be.core.floor(long / 2.4).to_u64()
+        let spare = long - panes.to_f32() * 2.4
+        for i in 0..panes {
+            let from = (spare * 0.5 + i.to_f32() * 2.4 + 0.45) / long
+            let to = from + 1.5 / long
+            let u = p.a.add(run.scale(from)).add(out.scale(0.04))
+            let v = p.a.add(run.scale(to)).add(out.scale(0.04))
+            let sill = storey + 1.0
+            let head = be.core.min(storey + 2.8, top - 0.4)
+            quad(mut glass, be.core.Vec3.new(u.x, sill, u.z), be.core.Vec3.new(v.x, sill, v.z), be.core.Vec3.new(v.x, head, v.z), be.core.Vec3.new(u.x, head, u.z), out)
+        }
+    }
+    [walls, glass, roofs].to_vec()
+}
+
+/// What can be walked into: a thin box along each wall.
+fn shell_blocks(pieces: [ShellPiece]) -> Vec<be.place.Block> {
+    let out: Vec<be.place.Block> = []
+    for p in pieces {
+        if !p.wall { continue }
+        let run = p.b.sub(p.a)
+        let long = std.f32.sqrt(run.x * run.x + run.z * run.z)
+        let mid = p.a.add(run.scale(0.5))
+        out.push(be.place.block(mid.x, p.a.y, mid.z, long, p.d.y - p.a.y, SHELL_WALL, be.core.atan2(run.z, run.x), .Plaster))
+    }
+    out
+}
+
+fn Landscape.stand_shell(l: Landscape, mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let meshes = shell_meshes(l.shell.view_of())
+    for i in 0..meshes.len() {
+        let m = meshes[i].clone()
+        if m.indices.is_empty() { continue }
+        let material = if i == 0 { be.render.Material.srgb(0.76, 0.72, 0.64, 0.88, 0.0).with(.Concrete) } else if i == 1 { be.render.Material.srgb(0.12, 0.16, 0.19, 0.12, 0.0) } else { be.render.Material.srgb(0.42, 0.40, 0.38, 0.93, 0.0).with(.Concrete) }
+        let count = m.indices.len().to_u32()
+        scene.objects.push(terrain_object(m, [be.render.Part { first: 0, count, material }], false)?)
+    }
+}
