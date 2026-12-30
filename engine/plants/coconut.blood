@@ -1,0 +1,330 @@
+/// The coconut palm of the promenade, Cocos nucifera, shaped from photographs (the numbers are in docs/game/PLANTS.md).
+/// It has its own grower because what makes it a coconut is not in the four numbers of `grow_palm`: each frond arches more the older it
+/// is, its stalk twists, its leaflets hang from the outer half, and the wind has torn gaps in it.
+namespace be.plants
+
+/// One frond: where it starts, which way it goes and how it bends. `age` is 0 for the spear in the middle and 1 for the oldest.
+priv struct Frond {
+    base: V3
+    az: f64
+    rise: f64
+    sag: f64
+    length: f64
+    twist: f64
+    age: f64
+    colour: V3
+    id: u64
+    dead: bool
+}
+
+/// The spine of a frond: points and directions at even steps, the direction turning further down the farther out it is.
+priv struct Spine { pts: Vec<V3>, tans: Vec<V3> }
+
+priv const STEPS: u64 = 16
+
+priv fn spine(f: Frond) -> Spine {
+    let s = Spine { pts: [f.base], tans: [] }
+    let at = f.base
+    for i in 0..=STEPS {
+        let t = i.to_f64() / STEPS.to_f64()
+        let e = fmax(f.rise - f.sag * pow(t, 1.5), 0.0 - 1.5)
+        let d = radial(f.az).mul(cos(e)).add(v3(0.0, sin(e), 0.0))
+        s.tans.push(d)
+        if i < STEPS {
+            at = at.add(d.mul(f.length / STEPS.to_f64()))
+            s.pts.push(at)
+        }
+    }
+    s
+}
+
+/// The frame of a frond at `t` of its length: where it is, the way it runs, its side and its upper face, turned by the stalk's twist.
+priv struct Frame3 { at: V3, tan: V3, side: V3, up: V3 }
+
+priv fn frame(f: Frond, s: Spine, t: f64) -> Frame3 {
+    let x = clamp01(t) * STEPS.to_f64()
+    let i = x.floor().to_u64()
+    if i >= STEPS { i = STEPS - 1 }
+    let u = x - i.to_f64()
+    let at = s.pts[i].lerp(s.pts[i + 1], u)
+    let tan = s.tans[i].lerp(s.tans[i + 1], u).unit()
+    // The side stays level whatever the frond does, then the twist turns it.
+    let side = v3(0.0 - sin(f.az), 0.0, cos(f.az))
+    side = side.sub(tan.mul(side.dot(tan))).unit()
+    let turn = f.twist * t * t
+    let side2 = side.turned(tan, turn)
+    let up = side2.cross(tan).unit()
+    if side.cross(tan).y < 0.0 { up = up.mul(0.0 - 1.0) }
+    Frame3 { at, tan, side: side2, up }
+}
+
+/// Where a leaflet goes from the stalk: out and forward near the trunk, and more and more straight down towards the end.
+priv fn leaflet_dir(f: Frond, fr: Frame3, u: f64, sg: f64, jit: f64) -> V3 {
+    let a = 1.15 - 0.7 * u + 0.12 * jit
+    let hang = 0.12 + 1.25 * u * (0.4 + 0.6 * f.age) + 0.25 * f.age
+    let lift = 0.45 * (1.0 - u) * (1.0 - f.age)
+    fr.tan.mul(cos(a)).add(fr.side.mul(sg * sin(a))).add(fr.up.mul(lift + 0.1 * jit)).add(v3(0.0, 0.0 - hang, 0.0)).unit()
+}
+
+/// The length of the leaflet at `u` of the way along the leafy part.
+priv fn reach(u: f64) -> f64 { 0.92 * (0.42 + 0.58 * pow(sin(PI * pow(clamp01(u * 0.9 + 0.06), 0.8)), 0.7)) }
+
+/// The part of a frond with no leaflets, from the trunk out.
+priv const STALK: f64 = 0.17
+
+priv fn coco_under(c: V3) -> V3 { c.lerp(v3(0.2, 0.22, 0.1), 0.25) }
+
+/// One leaflet: a narrow folded strip, widest before the middle, whose tip hangs. 4 triangles.
+priv fn Builder.leaflet(mut b: Builder, base: V3, dir: V3, face: V3, length: f64, width: f64, hang: f64, c0: V3, c1: V3, bend: f64, phase: f64) {
+    let s = face.cross(dir)
+    if s.length() < 1.0e-6 { s = dir.any_perp() }
+    s = s.unit()
+    let nrm = dir.cross(s).unit()
+    let mid = base.add(dir.mul(length * 0.48)).add(v3(0.0, 0.0 - hang * length * 0.16, 0.0))
+    let tip = base.add(dir.mul(length * (1.0 - 0.3 * hang))).add(v3(0.0, 0.0 - hang * length * 0.62, 0.0))
+    let w = width * 0.5
+    let under = coco_under(c0)
+    let sk0 = Skin { colour: c0.mul(0.9), under, bend, phase, stem: base }
+    let sk1 = Skin { colour: c0.lerp(c1, 0.35), under, bend: bend + (1.0 - bend) * 0.4, phase, stem: base }
+    let sk2 = Skin { colour: c1, under, bend: 1.0, phase, stem: base }
+    let nl = nrm.sub(s.mul(0.45))
+    let nr = nrm.add(s.mul(0.45))
+    let vb = b.leaf.vertex(base, nrm, sk0, 0.5, 0.0)
+    let vl = b.leaf.vertex(mid.add(s.mul(w)).add(nrm.mul(w * 0.45)), nl, sk1, 0.0, 0.48)
+    let vm = b.leaf.vertex(mid, nrm, sk1, 0.5, 0.48)
+    let vr = b.leaf.vertex(mid.sub(s.mul(w)).add(nrm.mul(w * 0.45)), nr, sk1, 1.0, 0.48)
+    let vt = b.leaf.vertex(tip, nrm, sk2, 0.5, 1.0)
+    b.leaf.tri(vb, vl, vm)
+    b.leaf.tri(vb, vm, vr)
+    b.leaf.tri(vl, vt, vm)
+    b.leaf.tri(vm, vt, vr)
+}
+
+/// The stalk of a frond as a ridge two faces wide, thick at the trunk.
+priv fn Builder.stalk(mut b: Builder, f: Frond, s: Spine, rows: u64, wide: f64, colour: V3) {
+    let l: Vec<u32> = []
+    let m: Vec<u32> = []
+    let r: Vec<u32> = []
+    for i in 0..=rows {
+        let t = i.to_f64() / rows.to_f64()
+        let fr = frame(f, s, t * 0.97)
+        let w = wide * (0.1 + 0.9 * pow(1.0 - t, 2.2))
+        let c = if t < 0.25 { colour.lerp(f.colour, t * 2.0) } else { colour.lerp(f.colour, 0.5) }
+        let sk = Skin { colour: c, under: c, bend: 0.3 + 0.7 * t, phase: 0.0, stem: f.base }
+        l.push(b.leaf.vertex(fr.at.add(fr.side.mul(w)), fr.up.add(fr.side), sk, 0.0, t))
+        m.push(b.leaf.vertex(fr.at.add(fr.up.mul(w * 0.7)), fr.up, sk, 0.5, t))
+        r.push(b.leaf.vertex(fr.at.sub(fr.side.mul(w)), fr.up.sub(fr.side), sk, 1.0, t))
+    }
+    for i in 0..rows {
+        b.leaf.tri(l[i], m[i], m[i + 1])
+        b.leaf.tri(l[i], m[i + 1], l[i + 1])
+        b.leaf.tri(m[i], r[i], r[i + 1])
+        b.leaf.tri(m[i], r[i + 1], m[i + 1])
+    }
+}
+
+/// A frond with its leaflets one by one (levels 0 and 1).
+priv fn Builder.coco_frond(mut b: Builder, f: Frond, seed: u64, lv: u64) {
+    let s = spine(f)
+    let pairs: u64 = if f.dead { 46 } else if lv == 0 { 86 } else { 26 }
+    let width = if lv == 0 { 0.052 } else if f.dead { 0.09 } else { 0.15 }
+    b.stalk(f, s, if lv == 0 { 10 } else { 5 }, 0.065, if f.dead { f.colour } else { srgb(138.0, 132.0, 58.0) })
+    for i in 0..pairs {
+        let u = (i.to_f64() + 0.5) / pairs.to_f64()
+        for side in 0..2 {
+            let sg = if side == 0 { 1.0 } else { 0.0 - 1.0 }
+            // Torn places: a stretch of a tenth of one side is missing or short, more often on old fronds.
+            let torn = rnd(seed, 60 + f.id, (u * 11.0).floor().to_u64(), side)
+            if torn < 0.05 + 0.1 * f.age { continue }
+            let jit = srnd(seed, 61 + f.id, i, side)
+            let t = STALK + (1.0 - STALK) * u + 0.006 * jit
+            let fr = frame(f, s, t)
+            // Leaflets lean together in twos and threes, so that there is sky between them.
+            let clump = srnd(seed, 62 + f.id, i / 3, side)
+            let d = leaflet_dir(f, fr, u, sg, clump)
+            let face = fr.tan.cross(d)
+            if face.dot(fr.up) < 0.0 { face = face.mul(0.0 - 1.0) }
+            let broken = rnd(seed, 63 + f.id, i, side) < 0.03 + 0.05 * f.age
+            let short = if torn < 0.14 + 0.1 * f.age { 0.55 } else { 1.0 }
+            let len = reach(u) * short * (0.86 + 0.24 * rnd(seed, 64 + f.id, i, side)) * if broken { 0.6 } else { 1.0 }
+            let shade = 0.84 + 0.32 * rnd(seed, 65 + f.id, i, side)
+            let c0 = f.colour.mul(shade)
+            let c1 = if f.dead { c0.mul(0.85) } else if broken { srgb(128.0, 104.0, 56.0).mul(shade) } else { c0.lerp(srgb(122.0, 118.0, 50.0), 0.3 + 0.3 * f.age) }
+            let hang = if broken { 1.0 } else { 0.22 + 0.4 * rnd(seed, 66 + f.id, i, side) }
+            b.leaflet(fr.at, d, face, len, width * (0.8 + 0.3 * rnd(seed, 67 + f.id, i, side)), hang, c0, c1, 0.3 + 0.7 * t, rnd(seed, 68 + f.id, i, side))
+        }
+    }
+}
+
+/// A frond as a saw of hanging teeth, for the far levels: the same arch and the same hang, with sky between the teeth.
+priv fn Builder.coco_saw(mut b: Builder, f: Frond, teeth: u64) {
+    let s = spine(f)
+    for i in 0..teeth {
+        let u0 = i.to_f64() / teeth.to_f64()
+        let u1 = (i.to_f64() + 0.92) / teeth.to_f64()
+        let a = frame(f, s, STALK + (1.0 - STALK) * u0)
+        let c = frame(f, s, STALK + (1.0 - STALK) * u1)
+        let um = (u0 + u1) * 0.5
+        let mid = frame(f, s, STALK + (1.0 - STALK) * um)
+        for side in 0..2 {
+            let sg = if side == 0 { 1.0 } else { 0.0 - 1.0 }
+            let d = leaflet_dir(f, mid, um, sg, 0.0)
+            let tip = mid.at.add(d.mul(reach(um))).add(v3(0.0, 0.0 - reach(um) * 0.2, 0.0))
+            let n = mid.tan.cross(d)
+            if n.dot(mid.up) < 0.0 { n = n.mul(0.0 - 1.0) }
+            let sk = Skin { colour: f.colour, under: coco_under(f.colour), bend: 0.3 + 0.7 * um, phase: 0.0, stem: f.base }
+            let p = b.leaf.vertex(a.at, n, sk, 0.0, u0)
+            let q = b.leaf.vertex(c.at, n, sk, 1.0, u1)
+            let r = b.leaf.vertex(tip, n, sk, 0.5, um)
+            b.leaf.tri(p, q, r)
+        }
+    }
+}
+
+/// The radius of the trunk at `y` metres up a trunk of `h`: a swollen foot, then nearly even.
+priv fn coco_radius(y: f64, h: f64) -> f64 {
+    let t = clamp01(y / h)
+    let foot = fmax(1.0 - y / 0.85, 0.0)
+    0.17 - 0.045 * t + 0.14 * foot * foot
+}
+
+/// The trunk leans as it leaves the ground and straightens up towards the light.
+priv fn coco_bend(seed: u64, h: f64, s: f64) -> V3 {
+    let lean = 0.07 + 0.05 * rnd(seed, 2, 0, 0)
+    v3(lean * h * (1.5 * s - 0.55 * s * s), 0.0, 0.0)
+}
+
+priv fn coco_at(seed: u64, h: f64, y: f64) -> V3 { v3(0.0, y, 0.0).add(coco_bend(seed, h, y / h)) }
+
+pub fn grow_coconut(seed: u64, lv: u64) -> Lod {
+    let b = Builder.new()
+    let h = between(seed, 1, 0, 0, 8.2, 9.8)
+    let grey = srgb(122.0, 112.0, 100.0)
+
+    // The trunk: close rings, each a little proud of the one under it.
+    let pts: Vec<V3> = []
+    let radii: Vec<f64> = []
+    let rings: u64 = if lv == 0 { 58 } else if lv == 1 { 14 } else if lv == 2 { 5 } else { 3 }
+    for i in 0..=rings {
+        // Closer at the foot, where the swelling is.
+        let s = i.to_f64() / rings.to_f64()
+        let y = h * (0.55 * s + 0.45 * s * s)
+        let lump = if lv == 0 { 1.0 + 0.045 * rnd(seed, 30, i, 0) } else { 1.0 }
+        pts.push(coco_at(seed, h, y))
+        radii.push(coco_radius(y, h) * lump)
+    }
+    b.tube(Tube { pts, radii, sides: if lv == 0 { 11 } else if lv == 1 { 7 } else if lv == 2 { 5 } else { 3 }, colour0: grey, colour1: grey, bend0: 0.0, bend1: 0.3, curve: 2.0 })
+    let top = coco_at(seed, h, h)
+
+    // The mat of roots at the foot.
+    if lv <= 1 {
+        let roots: u64 = if lv == 0 { 46 } else { 12 }
+        for k in 0..roots {
+            let a = TAU * (k.to_f64() + 0.6 * rnd(seed, 31, k, 0)) / roots.to_f64()
+            let y = 0.08 + 0.2 * rnd(seed, 32, k, 0)
+            let out = 0.33 + 0.2 * rnd(seed, 33, k, 0)
+            let p0 = coco_at(seed, h, y).add(radial(a).mul(coco_radius(y, h) * 0.85))
+            let p1 = radial(a).mul(out).add(v3(0.0, 0.015, 0.0))
+            let pm = p0.lerp(p1, 0.55).add(v3(0.0, 0.035, 0.0))
+            let r = if lv == 0 { 0.017 } else { 0.035 }
+            b.tube(Tube { pts: [p0, pm, p1], radii: [r, r * 0.8, r * 0.4], sides: 3, colour0: grey, colour1: grey, bend0: 0.0, bend1: 0.0 })
+        }
+    }
+
+    // The crown. The youngest stand up in the middle, the main ones arch out, the oldest hang, then a few dead ones against the trunk.
+    let live: u64 = if lv == 3 { 18 } else { 30 }
+    let dead: u64 = if lv == 3 { 2 } else { 4 }
+    for k in 0..live {
+        let age = k.to_f64() / (live - 1).to_f64()
+        let az = GOLDEN * k.to_f64() + 0.3 * srnd(seed, 3, k, 0)
+        let jit = srnd(seed, 4, k, 0)
+        let rise = mix(1.5, 0.0 - 0.55, pow(age, 0.85)) + 0.12 * jit
+        let sag = if age < 0.15 { 0.35 + 2.0 * age } else { 1.25 - 0.45 * age } + 0.15 * jit
+        let grown = if age < 0.15 { 0.62 + 2.4 * age } else { 1.0 }
+        let young = srgb(104.0, 118.0, 52.0)
+        let olive = srgb(74.0, 90.0, 44.0)
+        let worn = srgb(128.0, 112.0, 44.0)
+        let colour = if age < 0.35 { young.lerp(olive, age / 0.35) } else if age < 0.72 { olive } else { olive.lerp(worn, (age - 0.72) / 0.28) }
+        let f = Frond {
+            base: top.add(v3(0.0, 0.55 * (1.0 - age) - 0.15, 0.0)).add(radial(az).mul(0.12)), az, rise, sag,
+            length: grown * (4.5 + 0.9 * rnd(seed, 5, k, 0)), twist: srnd(seed, 6, k, 0) * 1.1, age,
+            colour: colour.mul(0.9 + 0.2 * rnd(seed, 7, k, 0)), id: k, dead: false,
+        }
+        if lv <= 1 { b.coco_frond(f, seed, lv) } else { b.coco_saw(f, if lv == 2 { 6 } else { 3 }) }
+    }
+    for k in 0..dead {
+        let az = GOLDEN * (k + 40).to_f64()
+        let f = Frond {
+            base: top.add(v3(0.0, 0.0 - 0.35, 0.0)).add(radial(az).mul(0.2)), az, rise: 0.0 - 0.55 - 0.3 * rnd(seed, 8, k, 0), sag: 0.95,
+            length: 3.2 + 1.2 * rnd(seed, 9, k, 0), twist: srnd(seed, 10, k, 0), age: 1.0,
+            colour: srgb(132.0, 102.0, 62.0).mul(0.75 + 0.4 * rnd(seed, 11, k, 0)), id: 40 + k, dead: true,
+        }
+        if lv <= 1 { b.coco_frond(f, seed, lv) } else { b.coco_saw(f, if lv == 2 { 5 } else { 2 }) }
+    }
+
+    // Under the fronds: the brown fibre that wraps their bases, the stumps of dead stalks, flower stalks and the nuts.
+    if lv <= 1 {
+        let fibres: u64 = if lv == 0 { 26 } else { 10 }
+        for k in 0..fibres {
+            let az = GOLDEN * k.to_f64() + 0.4 * srnd(seed, 12, k, 0)
+            let y = 0.0 - 0.75 + 1.1 * (k.to_f64() / fibres.to_f64())
+            let brown = srgb(112.0, 84.0, 52.0).mul(0.7 + 0.6 * rnd(seed, 13, k, 0))
+            let wide = if lv == 0 { 0.17 } else { 0.28 }
+            b.blade(Blade { base: top.add(v3(0.0, y, 0.0)).add(radial(az).mul(0.11)), dir: v3(0.0, 1.0, 0.0).add(radial(az).mul(0.45 + 0.4 * rnd(seed, 14, k, 0))).unit(), face: radial(az), length: 0.55, width: wide, droop: 0.06, rows: 2, shape: 4, fold: -0.5, colour0: brown, colour1: brown.mul(1.25), under: brown, bend0: 0.28, bend1: 0.32, phase: 0.0, stem: top })
+        }
+        for k in 0..5u64 {
+            let az = GOLDEN * (k + 7).to_f64()
+            let straw = srgb(150.0, 126.0, 76.0).mul(0.8 + 0.4 * rnd(seed, 15, k, 0))
+            b.blade(Blade { base: top.add(v3(0.0, 0.0 - 0.3, 0.0)).add(radial(az).mul(0.17)), dir: radial(az).add(v3(0.0, 0.0 - 0.2, 0.0)).unit(), face: UP, length: 0.6 + 0.5 * rnd(seed, 16, k, 0), width: 0.05, droop: 0.55, rows: 3, shape: 6, fold: 0.7, colour0: straw, colour1: straw, under: straw, bend0: 0.3, bend1: 0.4, phase: 0.0, stem: top })
+        }
+        // A flower stalk: a spray of thin strands that hang.
+        let strands: u64 = if lv == 0 { 22 } else { 7 }
+        let spray_az = TAU * rnd(seed, 17, 0, 0)
+        let spray = top.add(v3(0.0, 0.0 - 0.1, 0.0)).add(radial(spray_az).mul(0.42))
+        for k in 0..strands {
+            let d = radial(spray_az + 1.2 * srnd(seed, 18, k, 0)).add(v3(0.0, srnd(seed, 19, k, 0) * 0.5, 0.0)).unit()
+            let c = srgb(176.0, 158.0, 92.0)
+            b.blade(Blade { base: spray, dir: d, face: UP, length: 0.45 + 0.25 * rnd(seed, 20, k, 0), width: if lv == 0 { 0.016 } else { 0.045 }, droop: 0.7, rows: 2, shape: 6, fold: 0.6, colour0: c, colour1: c.mul(0.7), under: c, bend0: 0.32, bend1: 0.5, phase: 0.0, stem: spray })
+        }
+        // Three bunches of nuts, green ones and riper yellow-brown ones.
+        for q in 0..3u64 {
+            let az = spray_az + TAU * (q.to_f64() + 1.0) / 4.0
+            let ripe = if q == 2 { srgb(154.0, 112.0, 44.0) } else if q == 1 { srgb(130.0, 128.0, 42.0) } else { srgb(92.0, 116.0, 40.0) }
+            let root = top.add(v3(0.0, 0.0 - 0.3, 0.0)).add(radial(az).mul(0.36))
+            let nuts: u64 = 6 + q
+            for m in 0..nuts {
+                let a2 = GOLDEN * m.to_f64()
+                let out = 0.19 * sqrt((m.to_f64() + 0.3) / nuts.to_f64())
+                let c = root.add(radial(a2).mul(out)).add(v3(0.0, 0.0 - 0.34 * m.to_f64() / nuts.to_f64(), 0.0))
+                let size = 0.85 + 0.25 * rnd(seed, 21, q, m)
+                b.ovoid(c, v3(0.3 * cos(a2), 1.0, 0.3 * sin(a2)), 0.14 * size, 0.105 * size, if lv == 0 { 8 } else { 5 }, if lv == 0 { 5 } else { 3 }, ripe.mul(0.8 + 0.4 * rnd(seed, 22, q, m)), 0.3, 0.0, root, false)
+            }
+        }
+    }
+
+    // What has fallen: an old frond, two husks and dry leaflets. They lie still.
+    if lv <= 1 {
+        let dry = srgb(150.0, 122.0, 80.0)
+        let az = TAU * rnd(seed, 23, 0, 0)
+        let from = radial(az).mul(0.5)
+        let along = radial(az + 0.8)
+        let across = radial(az + 0.8 + PI * 0.5)
+        b.blade(Blade { base: from.add(v3(0.0, 0.05, 0.0)), dir: along, face: UP, length: 2.4, width: 0.07, droop: 0.0, rows: 3, shape: 6, fold: 0.6, colour0: dry.mul(0.8), colour1: dry.mul(0.65), under: dry, bend0: 0.0, bend1: 0.0, phase: 0.0, stem: from })
+        let bits: u64 = if lv == 0 { 70 } else { 18 }
+        for k in 0..bits {
+            let u = rnd(seed, 24, k, 0)
+            let sg = if k % 2 == 0 { 1.0 } else { 0.0 - 1.0 }
+            let loose = k % 4 == 3
+            let base = if loose { radial(TAU * rnd(seed, 25, k, 0)).mul(0.4 + 1.2 * rnd(seed, 26, k, 0)) } else { from.add(along.mul(2.2 * u)) }
+            let d = if loose { radial(TAU * rnd(seed, 27, k, 0)) } else { along.mul(0.6).add(across.mul(sg)).unit() }
+            let c = dry.mul(0.65 + 0.55 * rnd(seed, 28, k, 0))
+            let y = 0.015 + 0.04 * rnd(seed, 29, k, 0)
+            b.diamond(base.add(v3(0.0, y, 0.0)), d, UP, 0.3 + 0.35 * rnd(seed, 34, k, 0), if lv == 0 { 0.04 } else { 0.12 }, 0.02, c, c.mul(0.85), c, 0.0, 0.0, 0.0, base)
+        }
+        for k in 0..2u64 {
+            let p = radial(az + 2.2 + 1.9 * k.to_f64()).mul(0.6 + 0.3 * k.to_f64()).add(v3(0.0, 0.07, 0.0))
+            b.ovoid(p, radial(az * 3.0 + k.to_f64()), 0.14, 0.085, 7, 4, srgb(128.0, 96.0, 58.0), 0.0, 0.0, p, false)
+        }
+    }
+    b.finish()
+}
