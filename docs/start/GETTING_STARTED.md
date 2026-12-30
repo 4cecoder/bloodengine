@@ -23,7 +23,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
 
-The last line should print a version. The engine pins Blood `0.0.25` in `workspace.blood`; Blood downloads that version for you if
+The last line should print a version. The engine pins Blood `0.0.28` in `workspace.blood`; Blood downloads that version for you if
 you have another.
 
 ## 2. Get the engine
