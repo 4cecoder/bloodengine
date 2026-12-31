@@ -70,7 +70,7 @@ static __typeof__(shaderc_result_release) *sc_release;
 static shaderc_compiler_t compiler;
 
 /* ---- errors ---- */
-static char err[1024];
+static char err[4096];
 static void fail(const char *why) {
     snprintf(err, sizeof err, "%s", why);
     if (getenv("BG_DEBUG")) fprintf(stderr, "gfx: %s\n", err);

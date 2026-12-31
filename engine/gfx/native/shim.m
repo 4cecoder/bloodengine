@@ -15,7 +15,7 @@ static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
 static dispatch_semaphore_t inflight;
 static int frame_no;
-static char err[512];
+static char err[4096];
 static double gpu_ms_last, wait_ms_total;
 
 static double now_ms(void) { return CACurrentMediaTime() * 1000.0; }
@@ -49,7 +49,7 @@ static NSMutableDictionary<NSString *, id<MTLLibrary>> *libs;
 
 static int add(NSMutableArray *t, id o) { [t addObject:o]; return (int)t.count - 1; }
 
-int bg_error(char *out, size_t n) { strlcpy(out, err, n); return (int)strlen(err); }
+int bg_error(char *out, size_t n) { size_t k = strlcpy(out, err, n); return (int)(k < n ? k : n ? n - 1 : 0); }
 
 int bg_init(void) {
     if (dev) return 1;
@@ -428,7 +428,12 @@ int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigne
     if (!lib) {
         NSError *e = nil;
         lib = [dev newLibraryWithSource:source options:nil error:&e];
-        if (!lib) { fail([NSString stringWithFormat:@"shader: %@", e.localizedDescription]); return 0; }
+        if (!lib) {
+            // The compiler lists its warnings with its errors; what stopped it comes first here, in case the rest is cut off.
+            NSString *said = e.localizedDescription; NSRange at = [said rangeOfString:@" error: "];
+            if (at.location != NSNotFound) said = [said substringFromIndex:[said lineRangeForRange:at].location];
+            fail([NSString stringWithFormat:@"shader: %@", said]); return 0;
+        }
         libs[source] = lib;
     }
     id<MTLFunction> v = [lib newFunctionWithName:[NSString stringWithUTF8String:(const char *)vs]];
