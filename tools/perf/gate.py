@@ -25,6 +25,8 @@ KEPT = pathlib.Path.home() / ".cache" / ("bloodengine" if MAC else "bloodengine-
 COUNTS = ["draws", "triangles", "held_mb", "sent_kb"]
 WORK = ["work", "work_slow", "work_worst"]
 TIMES = ["cpu_ms", "card_ms"]
+# The parts of a frame's work, for saying which grew: told, never judged.
+STAGES = [s + "_work" for s in ("simulation", "follow", "rooms", "crowd", "encoding")]
 SLACK = {"counts": 1.03, "sent_kb": 1.08, "work": 1.05, "work_slow": 1.1, "work_worst": 1.6, "times": 1.15}
 # How far over the accepted card time a build may be before the kept one is run beside it.
 CARD_LOOK = 1.05
@@ -73,9 +75,16 @@ def best(runs):
     for name in runs[0]:
         out[name] = dict(runs[-1][name])
         for k, v in runs[0][name].items():
-            if k.endswith("_ms") or k in WORK:
+            if k.endswith("_ms") or k in WORK or k in STAGES:
                 out[name][k] = min(r[name][k] for r in runs)
     return out
+
+
+def grown(got, kept):
+    """Which stages take more work than in the kept build, the most first: "; encoding +0.55". Nothing if either doesn't say."""
+    more = sorted(((got[k] - kept[k], k) for k in STAGES if k in got and k in kept), reverse=True)
+    said = ", ".join(f"{k.removesuffix('_work')} +{by:.2f}" for by, k in more if by >= 0.05)
+    return "; " + said if said else ""
 
 
 def judge(now, limits, before=None):
@@ -94,7 +103,8 @@ def judge(now, limits, before=None):
         for k in WORK if got["work"] and limit["work"] else []:
             if got[k] > limit[k] * limits["slack"][k] + 0.5:
                 where = f" (in {got['worst_stage']}, frame {got['worst_frame']:.0f}; the crowd's longest job was {got.get('crowd_job', '?')})" if k == "work_worst" else ""
-                bad.append(f"{name}: {k} {got[k]:.1f}, limit {limit[k]:.1f}{where}")
+                stages = grown(got, (before or {}).get(name, {})) if k == "work" else ""
+                bad.append(f"{name}: {k} {got[k]:.1f}, limit {limit[k]:.1f}{where}{stages}")
         for k in TIMES if before and name in before else []:
             if got[k] > before[name][k] * limits["slack"]["times"] + 0.5:
                 bad.append(f"{name}: {k} {got[k]:.1f}, and {before[name][k]:.1f} for the accepted build beside it")
@@ -132,7 +142,7 @@ def in_turns(now, then, mine, kept, rounds=2):
     for go, into in [(kept, theirs), (mine, ours), (mine, ours), (kept, theirs)][:2 * rounds]:
         into.append(go())
     fresh, beside = best(ours), best(theirs)
-    return {n: {**got, **{k: fresh[n][k] for k in WORK}, **{k: min(got[k], fresh[n][k]) for k in TIMES}} for n, got in now.items()}, drift(then, beside), beside
+    return {n: {**got, **{k: fresh[n][k] for k in WORK + STAGES if k in fresh[n]}, **{k: min(got[k], fresh[n][k]) for k in TIMES}} for n, got in now.items()}, drift(then, beside), beside
 
 
 def compared(now, then, mine, kept, rounds):
@@ -163,7 +173,7 @@ def keep(binary, now):
 
 
 def table(now):
-    keys = WORK + ["card_ms", "cpu_ms", "cpu_slow_ms", "cpu_worst_ms", "first_ms", "crowd_job", "crowd_job_ms", "worst_stage", "worst_frame"] + COUNTS + [k + "_ms" for k in ("simulation", "follow", "rooms", "crowd", "encoding")]
+    keys = WORK + ["card_ms", "cpu_ms", "cpu_slow_ms", "cpu_worst_ms", "first_ms", "crowd_job", "crowd_job_ms", "worst_stage", "worst_frame"] + COUNTS + [k + "_ms" for k in ("simulation", "follow", "rooms", "crowd", "encoding")] + STAGES
     rows = [["", *now]] + [[k, *(str(now[n].get(k, "")) for n in now)] for k in keys]
     wide = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     return "\n".join("  ".join(c.ljust(w) for c, w in zip(r, wide)) for r in rows)
@@ -190,6 +200,12 @@ def test():
     assert unmeasured({"street": none, "beach": one}) == ["street"] and judge({"street": none}, limits) == []
     assert judge({"street": {**one, "work": 61}}, {"slack": SLACK, "scenes": {"street": none}}) == []
     assert drift({"street": none}, {"street": one})["street"]["work"] == 1.0
+    # Work that is over says which stage it went to, beside the kept build, the most first.
+    was = {**one, "encoding_work": 8.0, "crowd_work": 17.5, "rooms_work": 1.0}
+    is_ = {**one, "work": 56, "encoding_work": 8.55, "crowd_work": 17.9, "rooms_work": 1.0}
+    assert judge({"street": is_}, limits, {"street": was}) == ["street: work 56.0, limit 50.0; encoding +0.55, crowd +0.40"]
+    assert judge({"street": is_}, limits, {"street": one}) == ["street: work 56.0, limit 50.0"], "a kept build from before stages were said"
+    assert best([{"a": {"rooms_work": 2.0}}, {"a": {"rooms_work": 3.0}}]) == {"a": {"rooms_work": 2.0}}
     print("ok: the gate's own rules")
     # The machine slows by a sixth after the first look. The same build still passes, measured in turns; one that is a tenth worse still fails.
     def on(slow, own):
