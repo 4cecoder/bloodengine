@@ -161,3 +161,11 @@ Still not right: leaflets have no picture (no midrib or wax streak), no sand is 
 
 Seen but not yet done for the next round: scanned island trees have leaves as big as plates, too few and too light (`LEVELS` in `plant.py`: more leaves, less growth);
 the potted lobby palm is blocks. Sea almond, fig, flamboyant and ipê are untouched.
+
+## The forest's trees (`wild.blood`, ids 24 to 28)
+
+What `Terrain.forest` scatters is drawn as these, not as the garden species: two canopy trees, an understorey tree, and one in a
+hundred a quaresmeira or ipê in flower. Each is a trunk, limbs, lianas and clumps of two-triangle leaves, at most 9,000 triangles
+near. Up to 420,000 triangles of the wood are drawn a frame, nearest first, to 70 m; beyond it the ground is painted as crowns.
+Still wrong: leaves are flat diamonds with no picture, bark is one colour, there is no litter, no fallen wood and little between knee
+and head height, and yards' furniture stands among the trees where the forest is not cleared for it.

@@ -93,6 +93,8 @@ struct Shoot {
     cover:bool=false
     /// Its level is not chosen by its true distance, so the card must not fade it by that distance.
     plain:bool=false
+    /// The wood's own plants: their own budget.
+    wild:bool=false
     /// What a scanned tree is: 0 as it is, 4 an ipe in yellow flower, 8 a quaresmeira in magenta flower (added to its tint).
     look:f32=0.0
 }
@@ -101,7 +103,8 @@ struct Shoot {
 /// Small trees are pachira, big ones the island tree, shrubs the scanned shrub; `h` is a number from the place, for variety.
 fn scanned(id:u64,height:f32,h:u64) -> Shoot {
     let q=Shoot { at:be.core.Vec3.new(0.0,0.0,0.0),angle:0.0,size:1.0,key:SCAN_KINDS,distance:0.0 }
-    let broadleaf=(id>=4 && id<=8) || id>=21
+    // An embaúba's great lobed leaves are its own model's, and the forest's trees are made for the forest.
+    let broadleaf=(id>=5 && id<=8) || (id>=21 && id<24)
     if id==9 {
         q.key=3+h%2
         q.size=be.core.min(height/scan_height(q.key),3.6)
@@ -125,7 +128,7 @@ fn shoots(tiles:[Grove],eye:be.core.Vec3) -> Vec<Shoot> {
         let b=t.batch
         for i in 0..b.position.len() {
             let d=b.position[i].sub(eye).length()*b.far[i]
-            if d>150.0 { continue }
+            if d>b.reach[i] { continue }
             let at=b.position[i]
             let id=b.plant[i]
             let h=(be.core.abs(at.x)*13.7).to_u64()%9973*31+(be.core.abs(at.z)*9.1).to_u64()%7919
@@ -133,6 +136,10 @@ fn shoots(tiles:[Grove],eye:be.core.Vec3) -> Vec<Shoot> {
                 // Past this a bed is a few pixels deep, and every batch of them is another draw seen from the beach.
                 if d>45.0 { continue }
                 list.push(Shoot { at,angle:b.turn[i],size:b.size[i],key:id*be.plants.LEVELS+cover_level(d),distance:d,cover:true,plain:true })
+                continue
+            }
+            if b.wild[i] {
+                list.push(Shoot { at,angle:b.turn[i],size:b.size[i],key:id*be.plants.LEVELS+level_for(d),distance:d,wild:true })
                 continue
             }
             let q=scanned(id,b.size[i]*GROWN[id],h)
@@ -184,6 +191,8 @@ const TREE_DRAWS:u64=45
 /// A coconut palm (species 3) of so few triangles is never left out for want of budget: it would vanish from the skyline to save next to
 /// nothing. Not every small plant: the thousands in the yards would cost more to send than they show.
 const CHEAP_TREE:u64=1100
+/// Triangles that the wood's own plants may cost, nearest first.
+const WILD_LIMIT:u64=420000
 
 /// Whether `tris` may still be drawn with `left` triangles to spend.
 fn affords(left:u64,tris:u64,key:u64) -> bool { tris<=left || (tris<=CHEAP_TREE && key/be.plants.LEVELS==3) }
@@ -206,6 +215,7 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
     let poses=Vec.filled<Vec<f32>>(scene.foliage.len(),[])
     let remaining:u64=if urban { YARD_LIMIT } else { 360000 }
     let trees:u64=TREE_LIMIT
+    let wood:u64=WILD_LIMIT
     let draws:u64=0
     let tree_draws:u64=0
     for p in list {
@@ -233,7 +243,20 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
         if p.car() && (for at in v.full { if at==p.at { break true } } else { false }) { continue }
         let key=p.key
         let own=false
-        if p.near {
+        if p.wild {
+            // As a street tree, the finest level that's grown and affordable, but out of the wood's own triangles.
+            let base=p.key/be.plants.LEVELS*be.plants.LEVELS
+            let found=false
+            for lv in level_for(p.distance)..be.plants.LEVELS {
+                let k=v.slots.get(base+lv) ?? scene.foliage.len()
+                if k==scene.foliage.len() {
+                    if !added { key=base+lv; found=true; break }
+                    continue
+                }
+                if scene.foliage[k].count.to_u64()/3<=wood { key=base+lv; found=true; break }
+            }
+            if !found { continue }
+        } else if p.near {
             // Walk from the wanted level to the coarsest until one is there and fits.
             let base=p.key/be.plants.LEVELS*be.plants.LEVELS
             let want=level_for(p.distance)
@@ -278,7 +301,13 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
         }
         let tris=scene.foliage[k].count.to_u64()/3
         if poses[k].len()>=be.render.MAX_STEMS*8 { continue }
-        if own {
+        if p.wild {
+            if tris>wood { continue }
+            wood-=tris
+            let lv=key%be.plants.LEVELS
+            if scene.cross && near_end(lv,p.distance) { let n=v.slots.get(key+1) ?? scene.foliage.len(); if n<scene.foliage.len() && poses[n].len()<be.render.MAX_STEMS*8 { p.place(mut poses[n]) } }
+            if scene.cross && near_start(lv,p.distance) { let n=v.slots.get(key-1) ?? scene.foliage.len(); if n<scene.foliage.len() && poses[n].len()<be.render.MAX_STEMS*8 { p.place(mut poses[n]) } }
+        } else if own {
             if !affords(trees,tris,key) { continue }
             if poses[k].is_empty() {
                 if tree_draws>=TREE_DRAWS { continue }

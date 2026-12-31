@@ -35,13 +35,16 @@ How what differs is carried over:
   `wear` take theirs first; keep it so.
 - Precision and fused sums are the driver's; pictures can differ by a level or two.
 - Cold start: the lit shaders take NVIDIA's compiler up to 14 s each, so pipelines are made on threads of their own, one cache
-  file and lock each (`*.pipeline`), and one program compiles what many want. Cold 24 s against 82 s before, warm 7 s, on 8
-  processors with the machine's load above 50. **From cold the viewer tests can still run past their 30 s** on such a machine; a
-  second run passes.
-- Dots along some paving joints (`pole-1m`), black, two pixels apart, which the Mac hasn't. The lit shader draws them; its values
-  are finite and its normal whole. Not found.
-- Black specks in the planters' concrete (`street`), where the Mac's is soft. Also not found; `surface.blood`'s bumps, which
-  take slopes after branches, are the first place to look.
+  file and lock each (`*.pipeline`), and one program compiles what many want. A cold picture from the viewer takes 15 s, a warm
+  one 7. Tests that draw are given 120 s for this; from an empty cache the 13 viewer tests passed three times running, in 27 to
+  61 s with the build, at loads of 37 to 51. Smaller or split lit shaders would shorten it; asking the driver not to inline halved
+  the wait and made every frame five times dearer.
+- Relief can tip a normal past the eye, and `shade` then took the face for a thin thing's back and turned it over: black dots
+  along paving joints. Such a normal is now held just short of edge-on where the face itself is turned to the eye.
+- One long paving joint in `pole-3m` is beaded, light and dark pixels in turn, where the Mac's is a smooth groove. Not looked
+  into.
+- The planters' concrete shows its holes (`surface.blood`, material 6) and `wear`'s splash dots as sharp black specks, where the
+  Mac's picture has them soft or not at all. Both are meant to be drawn; why the two differ is not found.
 - Derivatives after branches in `facade.blood`, `surface.blood`, `skin_shader.blood` and others are not audited.
 - `tools/perf/gate.py` keeps Linux's limits in `budgets_linux.json`; they were taken on a loaded machine and are provisional. At 1440x900, the town's own size, on a GTX 1070 the card takes 27 ms a frame in the
   street, 14 in the lobby and 15 at the beach; 1.1 GB is held.
