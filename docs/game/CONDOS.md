@@ -27,7 +27,7 @@ bench, lamp, shelter) and rects (path, drive, bay, line, bed, deck, water, sand)
 
 ## What the engine does
 
-`apps/town/condos.blood` loads it (`Town.connect`), hands each tower its plot (`Parcel.condo`), and draws the fence, gates and furnishings
+`game/condos` reads it (`rio.condos.plan`, called from `apps/town/outside.blood`), hands each tower its plot (`Parcel.condo`), and draws the fence, gates and furnishings
 with the trims (near only). The fence is built within a budget of 8,000 vertices a plot: railings (18 mm bars, 11 cm apart) near the gates
 only, everything else a plastered wall over a tiled dado, with long panels between piers. Walls, shut gates, the guardhouse and the shelter
 are solid (`Landscape.condo_blocks`, in `Stems.nearby`); a pedestrian gate stands open. Paths, drives, bays, beds, decks, water and sand are
