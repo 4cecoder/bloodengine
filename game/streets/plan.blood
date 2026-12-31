@@ -1,0 +1,112 @@
+namespace rio.streets
+
+// The road and footway polygons meet on identical plan edges, including at intersections, so that only the tiles round the eye need
+// heights and meshes (apps/town/paving.blood).
+
+@derive(Copy)
+pub struct Paving {
+    x:f32
+    z:f32
+    offset:u64
+    road:u64
+    walk:u64
+}
+
+pub struct StreetPlan {
+    head:Vec<u32> = []
+    links:Vec<StreetLink> = []
+    data:Vec<u8> = []
+    tiles:Vec<Paving> = []
+}
+
+/// The plan out of `assets/world/streets.bin`.
+pub fn street_plan(move b:Vec<u8>) -> StreetPlan fails { be.land.BadMap } {
+    if b.len()<14 || be.core.u32_at(b,0)!=0x32525453 { fail be.land.BadMap {} }
+    let tiles:Vec<Paving> = []
+    let head=Vec.filled(768*768,0u32)
+    let links:Vec<StreetLink> = []
+    let seen=Vec.filled(48*48,false)
+    let pos:u64=4
+    while pos<b.len() {
+        if b.len()-pos<10 { fail be.land.BadMap {} }
+        let x=b[pos].to_u64()
+        let z=b[pos+1].to_u64()
+        let road=be.core.u32_at(b,pos+2)
+        let walk=be.core.u32_at(b,pos+6)
+        pos+=10
+        if x>=48 || z>=48 || seen[x*48+z] || road+walk==0 || (road+walk)*12>b.len()-pos { fail be.land.BadMap {} }
+        seen[x*48+z]=true
+        tiles.push(Paving { x:(x.to_f32()-24.0)*256.0,z:(z.to_f32()-24.0)*256.0,offset:pos,road,walk })
+        for j in 0..road+walk {
+            let k=pos+12*j
+            let kind=be.core.u16_at(b,k)/16384+4*(be.core.u16_at(b,k+2)/16384)
+            if kind>7 { fail be.land.BadMap {} }
+            let lowx:u64=12800
+            let lowz:u64=12800
+            let highx:u64=0
+            let highz:u64=0
+            for v in 0..3 {
+                let u=be.core.u16_at(b,k+4*v)&16383
+                let w=be.core.u16_at(b,k+4*v+2)&16383
+                lowx=std.num.min(lowx,u)
+                lowz=std.num.min(lowz,w)
+                highx=std.num.max(highx,u)
+                highz=std.num.max(highz,w)
+            }
+            if lowx>=12800 || lowz>=12800 || highx>(lowx/800+1)*800 || highz>(lowz/800+1)*800 { fail be.land.BadMap {} }
+            let cell=(z*16+lowz/800)*768+x*16+lowx/800
+            links.push(StreetLink { offset:k.to_u32(),next:head[cell] })
+            head[cell]=links.len().to_u32()
+        }
+        pos+=(road+walk)*12
+    }
+    StreetPlan { data:move b, tiles,head,links }
+}
+
+/// Corner `i` of the tile's triangles, counted from its first.
+pub fn Paving.point(t:Paving,b:[u8],i:u64) -> be.core.Vec3 {
+    let k=t.offset+4*i
+    be.shape.point(t.x+(be.core.u16_at(b,k)&16383).to_f32()*0.02,t.z+(be.core.u16_at(b,k+2)&16383).to_f32()*0.02)
+}
+
+@derive(Copy)
+pub struct StreetLink { offset:u32,next:u32 }
+
+/// The column or row of the 16 m bucket that holds `x`.
+pub fn cell_at(x: f32) -> u64 { be.core.clamp(384.0+x/16.0,0.0,767.0).to_u64() }
+
+/// How far above the ground each kind of paving lies.
+pub fn street_lift(kind:u64) -> f32 {
+    match kind {
+        1 => 0.12
+        4 | 5 => 0.051
+        6 => 0.012
+        7 => 0.046
+        _ => 0.035
+    }
+}
+
+/// The same 16 m buckets as drawing, queried in world metres. Paint has
+/// no collision of its own. Unpaved tracks have a lower wheel path.
+pub fn StreetPlan.contact(plan:StreetPlan,x:f32,z:f32) -> Option<u64> {
+    if plan.head.is_empty() || be.core.abs(x)>5990.0 || be.core.abs(z)>5990.0 { return .None }
+    let u=cell_at(x)
+    let v=cell_at(z)
+    let q=be.shape.point(x,z)
+    let j=plan.head[v*768+u]
+    while j!=0 {
+        let link=plan.links[j.to_u64()-1]
+        j=link.next
+        let k=link.offset.to_u64()
+        let kind=be.core.u16_at(plan.data,k)/16384+4*(be.core.u16_at(plan.data,k+2)/16384)
+        if kind==4 || kind==5 { continue }
+        let tile=Paving { x:(u/16).to_f32()*256.0-6144.0,z:(v/16).to_f32()*256.0-6144.0,offset:k,road:0,walk:0 }
+        let a=tile.point(plan.data,2)
+        for i in 0..3 {
+            let b=tile.point(plan.data,i)
+            if b.sub(a).cross(q.sub(a)).y<0.0 { break }
+            a=b
+        } else { return .Some(kind) }
+    }
+    .None
+}

@@ -33,6 +33,7 @@ The one map of the repository. Inside `engine/`, the folder table in the [README
 | Folder | What it holds |
 |---|---|
 | `engine/` | The engine, one package per part (`be.core`, `be.physics`, ...). No game rules |
+| `game/` | Rio's own parts of the game, one package per subject (`rio.streets`, ...) |
 | `apps/` | Programs you can run: `apps/town` is the game, the rest are demos of one part each |
 | `assets/` | Data the game reads: the world, scripts, scans, sounds, clips, materials |
 | `docs/` | These pages. Start at [docs/README.md](docs/README.md) |
