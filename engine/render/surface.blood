@@ -653,6 +653,20 @@ float4 lies_at(texture2d<float> t, float2 uv) { float4 q = t.sample(ground_sampl
 // How much of what lies over a surface covers it, for `much` of it about: the hollows fill first, the tops last.
 float settled(float much, float high) { return smoothstep(-0.14, 0.14, much * 1.3 - 0.15 - high); }
 
+// The grass at one's feet, over the flat photograph of turf: dead blades lying in it, crumbs of soil where it's thin and small stones.
+float3 underfoot(float3 colour, float2 xz, float far, float w, GroundMaps gm) {
+    float feet_ = 1.0 - smoothstep(7.0, 13.0, far);
+    if (feet_ <= 0.0) return colour;
+    float3 dead = gm.straw.sample(ground_sampler, xz / 0.83 + 0.21, bias(FINER)).rgb;
+    float thin = noise2(xz * 1.6 + 3.0) * 0.6 + noise2(xz * 7.0) * 0.4;
+    float blade = smoothstep(0.08, 0.26, dot(dead, float3(0.3, 0.55, 0.15))) * smoothstep(0.30, 0.75, thin);
+    colour = mix(colour, dead * float3(0.36, 0.38, 0.26), blade * feet_ * 0.65);
+    float soil_ = (1.0 - smoothstep(0.20, 0.34, thin)) * feet_;
+    colour = mix(colour, float3(0.090, 0.064, 0.040) * (0.6 + 0.8 * noise2(xz * 23.0)), soil_ * 0.45);
+    float grit = smoothstep(0.80, 0.92, noise2(xz * 31.0 + 5.0)) * (1.0 - smoothstep(0.01, 0.03, w));
+    return mix(colour, float3(0.22, 0.19, 0.14), grit * (0.25 + 0.6 * soil_) * feet_);
+}
+
 float3 lawn(float3 p, float far, float w, float big, float mid, float small, float earthy, GroundMaps gm, float3 eye, thread float& rough, thread float2& lean) {
     float2 xz = p.xz;
     float3 colour = float3(0.10, 0.12, 0.05);
@@ -704,6 +718,7 @@ float3 lawn(float3 p, float far, float w, float big, float mid, float small, flo
         rough = mix(0.96, 0.80 + 0.16 * turf.z, close);
         // Between the tufts it's dark and damp.
         colour *= mix(1.0, 0.62 + 0.62 * turf.w, close * 0.8);
+        colour = underfoot(colour, xz, far, w, gm);
         // A plot of bare earth keeps some weeds along its edges and in patches.
         float weeds = smoothstep(0.46, 0.62, noise2(xz * 0.55 + 31.0) * 0.6 + rag * 0.4);
         earthy = max(earthy, 0.8 * smoothstep(0.63, 0.72, cloud2(xz * 0.055 + 140.0)));
@@ -942,6 +957,7 @@ void land_use(int use, float path, float deep, float3 p, float2 spot, float far,
         float dry = smoothstep(0.50, 0.74, noise2(q * 0.19 + 13.0) * 0.6 + mid * 0.4 + 0.3 * rag);
         if (dry > 0.0) c = mix(c, float3(0.160, 0.140, 0.066) * grain_of(gm.straw, q, 1.9, far), settled(dry * (use == 12 ? 0.25 : 0.7), turf.w));
         if (use == 12) c *= float3(0.92, 1.1, 0.9) * (1.0 + 0.07 * sin(q.x * 0.8 + q.y * 0.6) * (1.0 - smoothstep(1.0, 3.0, w)));
+        if (use != 12) c = underfoot(c, q, far, w, gm);
         rough = 0.92;
         lean = turf.xy * 0.9 * close;
         // What is worn through on a golf course is its bunkers: raked pale sand, not earth.
@@ -1141,13 +1157,16 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
         float4 told = gm.high.sample(mask_sampler, p.xz / 160.0);
         beachy = far < 65.0 ? 1.0 - smoothstep(0.35, 0.65, told.a) : (1.0 - smoothstep(0.36, 0.48, told.b)) * (1.0 - smoothstep(4.3, 4.8, sea));
     }
+    float2 on_map = float2(lie.x * p.x - lie.y * p.z, lie.y * p.x + lie.x * p.z) + lie.zw;
+    float kept = 1.0 - smoothstep(-2.0, 2.0, campus_view(on_map, sea));
     bool used = named_land(use, steep, hard, beachy);
     if (used) {
         float2 spot = float2(lie.x * p.x - lie.y * p.z, lie.y * p.x + lie.x * p.z) + lie.zw;
         land_use(use, path, deep, p, spot, far, w, big, mid, small, gm, eye, grass, lean, turfy);
         woods = 0.0;
     }
-    else if (pictured && steep < 0.2 && hard < 0.999) grass = lawn(p, far, w, big, mid, small, earthy, gm, eye, turfy, lean);
+    else if (pictured && (steep < 0.2 || kept > 0.0) && hard < 0.999)
+        grass = lawn(p, far, w, big, mid, small, max(earthy, 0.12 * kept), gm, eye, turfy, lean);
     // On the low land what the map calls wood is left as rough grass and scrub.
     if (use == 3 && p.y >= 25.0) woods = max(woods, smoothstep(3.0, 9.0, sea));
     float bare = smoothstep(0.31, 0.40, steep + 0.18 * (mid - 0.5) + 0.12 * (slab - 0.5));
@@ -1155,15 +1174,18 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
     bare *= 1.0 - 0.8 * smoothstep(0.56, 0.66, cloud2(p.xz * 0.075 + 3.0)) * (1.0 - smoothstep(0.42, 0.62, steep));
     float dirt = smoothstep(0.25, 0.33, steep + 0.24 * (mid - 0.5) + 0.10 * (small - 0.5)) * smoothstep(0.50, 0.66, big) * (1.0 - bare);
     // The hospital's view: a mown slope, the grass in bands the way it is cut, with its clumps of low bushes.
-    float2 on_map = float2(lie.x * p.x - lie.y * p.z, lie.y * p.x + lie.x * p.z) + lie.zw;
-    float kept = 1.0 - smoothstep(-2.0, 2.0, campus_view(on_map, sea));
     if (kept > 0.0) {
-        // Guinea grass gone rank: the ground between and under the tufts, green turning to straw, in streaks down the fall of the
-        // slope and with no outlines a bush could be read into. The tufts and bushes that stand give the shapes.
-        float clump = noise2(on_map * float2(0.45, 0.8)) * 0.6 + noise2(on_map * 1.9 + 7.0) * 0.4;
+        // Guinea grass gone rank: under and between the tufts the same photographed turf as any lawn, duller where it has seeded, in
+        // streaks down the fall of the slope and with no outlines a bush could be read into. The tufts and bushes that stand give
+        // the shapes.
         float broad = noise2(on_map / float2(37.0, 13.0) + 17.0) * 0.65 + mid * 0.35;
-        float3 mown = mix(float3(0.050, 0.070, 0.020), float3(0.128, 0.120, 0.046), smoothstep(0.35, 0.68, broad));
-        mown *= 0.62 + 0.76 * mix(0.5, clump, 1.0 - smoothstep(0.6, 2.5, w)) + 0.10 * (small - 0.5);
+        float3 mown = (used || !pictured ? float3(0.075, 0.085, 0.030) : grass) * mix(float3(0.68, 0.86, 0.70), float3(1.02, 0.98, 0.80), smoothstep(0.35, 0.68, broad));
+        // Dead blades lying in it.
+        if (pictured && far < 30.0) {
+            float3 thatch = gm.straw.sample(ground_sampler, on_map / 1.1, bias(FINER)).rgb * float3(0.34, 0.33, 0.24);
+            float lies = smoothstep(0.45, 0.75, noise2(on_map * 1.9 + 7.0) * 0.6 + noise2(on_map * 0.45) * 0.4);
+            mown = mix(mown, thatch, lies * 0.7 * (1.0 - smoothstep(20.0, 30.0, far)));
+        }
         // The path, trodden to pale earth with a ragged edge, and the slide's red soil, darker in the runnels the rain cut.
         float trodden = 1.0 - smoothstep(0.35, 1.0 + 0.5 * w, slope_path(on_map) + 0.5 * (small - 0.5));
         mown = mix(mown, float3(0.200, 0.135, 0.078) * (0.85 + 0.3 * small), trodden);
