@@ -172,8 +172,9 @@ pachira rosettes, the small one under them a shrub's long leaves, and a sapling 
 flower are the dark tree again, tinted. An embauba wears the palms' ringed bark, and its roots and foot go on under the ground, so
 that neither ends in the air on a slope. Under gaps in the crowns (nearly half the wood, in 7 m patches) saplings and clumps of
 fern come up together. Under a tall tree the ground wears photographed leaf litter on any slope, only the leaves and twigs of the
-picture kept so that it doesn't repeat in rows, and the grass thins. Up to 380,000 triangles of the wood are drawn a frame, to 62 m.
+picture kept so that it doesn't repeat in rows, and the grass thins. The wood's levels end at 10, 22 and 45 m, nearer than the streets', in batches of their own, so that up to
+700,000 triangles of it reach 62 m; under the standing trees the ground is shaded as wood however gently it lies. The wood's edge by
+a path or a road has more saplings. Leaves let the light through, yellow-green, and take a green share of the sky.
 
-Still wrong: the understorey is far thinner than the Atlantic forest's wall of green and the sky shows through the crowns; ferns
-and palm fronds are flat colour; past the forest's edge there are still fields of red earth; the first frame after a jump has no
-litter.
+Still wrong: the understorey is still thinner than the Atlantic forest's wall of green; ferns and palm fronds have no picture;
+beyond 62 m a gently sloping wood is still drawn as open ground; the first frame after a jump has no litter.
