@@ -68,8 +68,8 @@ To look at one head: `crowd_demo.main --people 1 --who 14 --cut 12 --shoulders 0
 | memory | 5.2 MB with indices | | |
 | time to grow | 0.16 s in about 440 slices | 0.12 s | 0.11 s |
 
-Every cut, with its brows and beard, is grown in slices, and then packed and sent to the card 6,000 points at a time (`Packing`). Measured on the Mac, the longest slice of a cut worn in the street is about 1.1 ms (the skin's normals) and the longest piece sent 0.3 ms; two tests hold the points of a slice and of a piece to 6,000. In play a frame spends 2 ms on hair (`HAIR_MS`), so a
-near head takes a second or so to fill in, showing the coarser level until then. A beard adds at most 6,800 hairs near and 1,100 at the middle level, over some 3,200 and 1,500 triangles of paint.
+Every cut, with its brows and beard, is grown in slices, and then packed and sent to the card 6,000 points at a time (`Packing`). Measured on the Mac, the longest slice of a cut worn in the street is about 1.1 ms (the skin's normals) and the longest piece sent 0.3 ms; two tests hold the points of a slice and of a piece to 6,000. In play a picture takes one step of hair (`HAIR_STEPS`), if it has time to spare, so a
+near head takes some while to fill in, showing the coarser level until then. A beard adds at most 6,800 hairs near and 1,100 at the middle level, over some 3,200 and 1,500 triangles of paint.
 On the card, in the game's own picture at 1920x1080 on a busy machine (quickest tenth of 90 frames, with and without hair): 2.5 and 3.0 ms at 0.6 m,
 1.3 and 2.2 ms at 3 m. The target of 2 ms is not met close up.
 
