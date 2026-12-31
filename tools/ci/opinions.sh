@@ -46,6 +46,11 @@ cindex.Config.set_library_file(lib)
 from blood_bindgen.cli import main
 sys.exit(main())' "$tools/blood-bindgen/src" "$tools/llvm-$major/clang/bindings/python" "$lib" check "$1" "$2" --format text || failed=1
     }
+    # GitHub's machine has no Vulkan or SDL3 headers, and code that stands aside for want of them is counted "unchecked".
+    if [ -n "${RUNNER_TEMP:-}" ]; then
+        CPATH=$(tools/ci/headers.sh "$tools/headers")
+        export CPATH
+    fi
     failed=0
     run engine/gfx/native/vulkan.c engine/gfx/gfx.blood
     run engine/gfx/native/none.c engine/gfx/gfx.blood
