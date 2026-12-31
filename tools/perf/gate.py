@@ -116,14 +116,15 @@ def card_over(now, limits, then):
     return bad
 
 
-def in_turns(now, then, mine, kept):
-    """Both builds again, twice each and in turns: this one with its work and times as they are now, how much more work the kept one
-    takes than it did, and what the kept one measured beside."""
+def in_turns(now, then, mine, kept, rounds=2):
+    """Both builds again in turns, `rounds` times each: this one with its work as it is now and the quickest of all its times, how much
+    more work the kept one takes than it did, and what the kept one measured beside. A card alone gets one round, as every run takes
+    most of a minute."""
     ours, theirs = [], []
-    for go, into in [(kept, theirs), (mine, ours), (mine, ours), (kept, theirs)]:
+    for go, into in [(kept, theirs), (mine, ours), (mine, ours), (kept, theirs)][:2 * rounds]:
         into.append(go())
     fresh, beside = best(ours), best(theirs)
-    return {n: {**got, **{k: fresh[n][k] for k in WORK + TIMES}} for n, got in now.items()}, drift(then, beside), beside
+    return {n: {**got, **{k: fresh[n][k] for k in WORK}, **{k: min(got[k], fresh[n][k]) for k in TIMES}} for n, got in now.items()}, drift(then, beside), beside
 
 
 def moved(limits, by):
@@ -181,10 +182,10 @@ def test():
     assert card_over(card(12.5)(), limits, {}) == ["street"] and card_over(card(10.6)(), limits, {}) == []
     assert card_over(card(11)(), limits, {"street": {**one, "card_ms": 9}}) == ["street"], "the kept build was quicker than the file says"
     for theirs, wrong in [(10.0, 1), (12.4, 0)]:
-        again, by, beside = in_turns(card(12.5)(), {"street": one}, card(12.5), card(theirs))
+        again, by, beside = in_turns(card(12.5)(), {"street": one}, card(12.5), card(theirs), 1)
         assert len([b for b in judge(again, moved(limits, by), beside) if ": card_ms " in b]) == wrong, (theirs, again, beside)
     # Slow only at the first look: in turns it is as quick as ever, and passes.
-    again, by, beside = in_turns(card(12.5)(), {"street": one}, card(10.0), card(10.0))
+    again, by, beside = in_turns(card(12.5)(), {"street": one}, card(10.0), card(10.0), 1)
     assert judge(again, moved(limits, by), beside) == [], (again, beside)
     print("ok: a slower card is judged beside the kept build")
 
@@ -225,8 +226,9 @@ def main(args):
     warm = card_over(now, limits, then) if not before else []
     if warm:
         print("card over what was accepted, so the last build that passed is run beside: " + ", ".join(warm))
-    if then and (warm or any(f": {k} " in b for b in bad for k in WORK)):
-        now, slower, beside = in_turns(now, then, lambda: run(args[0]), lambda: run(KEPT / "accepted"))
+    worked = any(f": {k} " in b for b in bad for k in WORK)
+    if then and (warm or worked):
+        now, slower, beside = in_turns(now, then, lambda: run(args[0]), lambda: run(KEPT / "accepted"), 2 if worked else 1)
         before = before or beside
         print("work, both builds in turns:", ", ".join(f"{n} {got['work']:.1f}" for n, got in now.items()))
         print("the machine, by the last build that passed:", ", ".join(f"{n} x{v['work']:.2f}" for n, v in slower.items()))
