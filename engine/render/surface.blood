@@ -892,7 +892,14 @@ void pitch_paint(int sort, float4 at, float far, float3 p, float3 earth, thread 
 }
 
 // A photograph's own light and dark at its true size, about its mean: what gives a colour of ours the grain of the real thing.
-float3 grain_of(texture2d<float> t, float2 q, float metres) { return clamp(photo(t, q, metres) / max(photo_mean(t), float3(0.02)), 0.35, 2.4); }
+// Past 60 m its grain is finer than a pixel and isn't looked up; nor, past 40 m, are its slopes: a view inland is mostly far ground.
+float3 grain_of(texture2d<float> t, float2 q, float metres, float far) {
+    if (far >= 60.0) return float3(1.0);
+    // One lookup: the stuffs are mixed two at a time, at sizes that don't divide, which hides each one's repeats.
+    float3 g = clamp(t.sample(ground_sampler, q / metres, bias(FINER)).rgb / max(photo_mean(t), float3(0.02)), 0.35, 2.4);
+    return mix(g, float3(1.0), smoothstep(35.0, 60.0, far));
+}
+float4 slope_of(texture2d<float> t, float2 uv, float far) { return far < 40.0 ? lies_at(t, uv) : float4(0.0, 0.0, 0.9, 0.5); }
 
 // Thickets of restinga: bushes grown into one another, about five metres apart, at places both the card and the town work out
 // alike (`be.land`'s `thicket`, in whole numbers). How far outside the nearest one a place is, in metres; `m` is on the map.
@@ -922,8 +929,17 @@ void land_use(int use, float path, float3 p, float2 spot, float far, float w, fl
     // Turned off the axes, or the noise's own squares show.
     float2 r = float2(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8);
     float rag = (noise2(r * 2.3) - 0.5) * 0.6 + (noise2(r.yx * 9.0 + 4.0) - 0.5) * 0.4 * fine;
-    float3 soil = grain_of(gm.soil, q, 2.2), stones = grain_of(gm.path, q, 1.2);
-    float2 soil_lean = lies_at(gm.soil_n, q / 2.2).xy, stone_lean = lies_at(gm.path_n, q / 1.2).xy;
+    bool bare_ground = use != 6 && use != 9 && use != 4 && use != 5 && use != 12;
+    bool mown = use == 4 || use == 5 || use == 12;
+    // A mown field shows its earth only where it's worn through.
+    float worn = 0.0;
+    if (mown) {
+        worn = smoothstep(0.66, 0.80, noise2(q * 0.11 + 41.0) * 0.75 + small * 0.25 + 0.35 * rag);
+        if (use == 12) worn = smoothstep(0.73, 0.76, noise2(q * 0.045 + 61.0) + 0.06 * rag);
+    }
+    bool earthen = bare_ground || worn > 0.0 || path > 0.0;
+    float3 soil = earthen ? grain_of(gm.soil, q, 2.2, far) : float3(1.0), stones = earthen ? grain_of(gm.path, q, 1.2, far) : float3(1.0);
+    float2 soil_lean = earthen ? slope_of(gm.soil_n, q / 2.2, far).xy : float2(0.0), stone_lean = earthen ? slope_of(gm.path_n, q / 1.2, far).xy : float2(0.0);
     float speck = mix(1.0, 0.78 + 0.44 * (noise2(q * 61.0) * 0.6 + noise2(q * 23.0 + 3.0) * 0.4), fine);
     // Pale sand with its small stones, greyed by dead leaves in places, never red clay.
     float3 sand = mix(float3(0.250, 0.208, 0.146), float3(0.165, 0.145, 0.108), smoothstep(0.40, 0.66, mid * 0.6 + small * 0.4 + 0.3 * rag))
@@ -933,35 +949,33 @@ void land_use(int use, float path, float3 p, float2 spot, float far, float w, fl
     lean = sand_lean * close;
     if (use == 1) {
         float3 mud = float3(0.070, 0.056, 0.034) * soil;
-        float3 stubble = float3(0.160, 0.130, 0.058) * grain_of(gm.straw, q, 1.9);
-        float3 sedge = float3(0.072, 0.098, 0.030) * grain_of(gm.weeds, q, 1.6);
-        float high = lies_at(gm.straw_n, q / 1.9).w;
+        float3 stubble = float3(0.160, 0.130, 0.058) * grain_of(gm.straw, q, 1.9, far);
+        float3 sedge = float3(0.072, 0.098, 0.030) * grain_of(gm.weeds, q, 1.6, far);
+        float high = slope_of(gm.straw_n, q / 1.9, far).w;
         float dryness = smoothstep(0.34, 0.62, noise2(q * 0.3) * 0.65 + noise2(q * 1.1) * 0.35 + 0.35 * rag);
         c = mix(mud, stubble, settled(dryness, high));
         c = mix(c, sedge, smoothstep(0.50, 0.66, noise2(q * 0.21 + 11.0) + 0.4 * rag));
         float water = smoothstep(0.745, 0.760, noise2(q * 0.075 + 29.0) + 0.04 * (noise2(r * 0.9) - 0.5));
         c = mix(c, float3(0.018, 0.022, 0.016), water);
         rough = mix(0.93, 0.10, water);
-        lean = lies_at(gm.straw_n, q / 1.9).xy * close * (1.0 - water);
+        lean = slope_of(gm.straw_n, q / 1.9, far).xy * close * (1.0 - water);
     } else if (use == 4 || use == 5 || use == 12) {
         // Mown turf of the town's own photograph of grass, short and green, straw where it's scorched: a public ground's dusty
         // olive, golf's greener and striped softly.
-        float4 turf = lies_at(gm.grass_n, q / 2.4);
-        c = float3(0.078, 0.108, 0.034) * grain_of(gm.grass_a, q, 2.4) * (0.82 + 0.36 * small);
+        float4 turf = slope_of(gm.grass_n, q / 2.4, far);
+        c = float3(0.078, 0.108, 0.034) * mix(grain_of(gm.grass_a, q, 2.4, far), grain_of(gm.grass_a, q.yx + 0.37, 4.15, far), smoothstep(0.35, 0.65, noise2(q * 0.11 + 5.0))) * (0.82 + 0.36 * small);
         float dry = smoothstep(0.50, 0.74, noise2(q * 0.19 + 13.0) * 0.6 + mid * 0.4 + 0.3 * rag);
-        c = mix(c, float3(0.160, 0.140, 0.066) * grain_of(gm.straw, q, 1.9), settled(dry * (use == 12 ? 0.25 : 0.7), turf.w));
+        if (dry > 0.0) c = mix(c, float3(0.160, 0.140, 0.066) * grain_of(gm.straw, q, 1.9, far), settled(dry * (use == 12 ? 0.25 : 0.7), turf.w));
         if (use == 12) c *= float3(0.92, 1.1, 0.9) * (1.0 + 0.07 * sin(q.x * 0.8 + q.y * 0.6) * (1.0 - smoothstep(1.0, 3.0, w)));
         rough = 0.92;
         lean = turf.xy * 0.9 * close;
-        float worn = smoothstep(0.66, 0.80, noise2(q * 0.11 + 41.0) * 0.75 + small * 0.25 + 0.35 * rag);
-        if (use == 12) worn = smoothstep(0.73, 0.76, noise2(q * 0.045 + 61.0) + 0.06 * rag);
         c = mix(c, sand * 0.82, worn);
         lean = mix(lean, sand_lean * close, worn);
     } else if (use == 6) {
         c = (noise2(floor(q / 40.0) * 3.1) < 0.5 ? float3(0.070, 0.128, 0.110) : float3(0.180, 0.084, 0.060))
-          * mix(float3(1.0), grain_of(gm.asphalt, q, 4.5), 0.4) * (0.88 + 0.24 * small) * mix(1.0, 0.9 + 0.2 * noise2(q * 61.0), fine);
+          * mix(float3(1.0), grain_of(gm.asphalt, q, 4.5, far), 0.4) * (0.88 + 0.24 * small) * mix(1.0, 0.9 + 0.2 * noise2(q * 61.0), fine);
         rough = 0.8;
-        lean = lies_at(gm.asphalt_n, q / 4.5).xy * 0.7 * close;
+        lean = slope_of(gm.asphalt_n, q / 4.5, far).xy * 0.7 * close;
     } else if (use == 7 || use == 15) {
         c = float3(0.300, 0.248, 0.162) * mix(float3(1.0), mix(soil, stones, 0.45), 0.85) * speck;
         // Churned by feet: hollows a hand or two across.
@@ -970,22 +984,22 @@ void land_use(int use, float path, float3 p, float2 spot, float far, float w, fl
         lean = sand_lean * 1.4 * close;
     } else if (use == 8) {
         // A yard's slabs: stained in patches, sand and dead leaves trodden in here and there.
-        c = float3(0.165, 0.153, 0.132) * grain_of(gm.slabs, q, 2.0) * (0.85 + 0.3 * small);
+        c = float3(0.165, 0.153, 0.132) * grain_of(gm.slabs, q, 2.0, far) * (0.85 + 0.3 * small);
         c *= 1.0 - 0.18 * smoothstep(0.45, 0.80, noise2(q * 0.9 + 7.0) * 0.6 + noise2(q * 3.3) * 0.4 + 0.3 * rag);
         float grit_ = smoothstep(0.64, 0.80, noise2(q * 0.16 + 19.0) * 0.8 + mid * 0.2 + 0.4 * rag);
         c = mix(c, sand * 0.8, grit_);
         rough = 0.85;
-        lean = mix(lies_at(gm.slabs_n, q / 2.0).xy * close, sand_lean * close, grit_);
+        lean = mix(slope_of(gm.slabs_n, q / 2.0, far).xy * close, sand_lean * close, grit_);
     } else if (use == 9) {
         // Bays in rows: a stripe every 2.5 m for 5 m, then the lane, and oil where the engines stand.
         float across = abs(fract(q.x / 2.5) - 0.5) * 2.5, along = fract(q.y / 16.0) * 16.0;
         float bay = step(along, 5.0) + step(11.0, along);
         float line = (1.0 - smoothstep(0.05, 0.05 + max(w, 0.02), across)) * bay;
-        c = float3(0.056, 0.056, 0.060) * grain_of(gm.asphalt, q, 4.5) * (0.8 + 0.4 * mid);
+        c = float3(0.056, 0.056, 0.060) * grain_of(gm.asphalt, q, 4.5, far) * (0.8 + 0.4 * mid);
         c = mix(c, float3(0.020), bay * smoothstep(0.62, 0.8, noise2(q * 0.8) + 0.2 * rag) * 0.6);
         c = mix(c, float3(0.42) * (0.75 + 0.5 * noise2(q * 11.0)), line * (1.0 - smoothstep(0.3, 1.2, w)) * 0.8);
         rough = 0.8;
-        lean = lies_at(gm.asphalt_n, q / 4.5).xy * close;
+        lean = slope_of(gm.asphalt_n, q / 4.5, far).xy * close;
     } else if (use == 10) {
         // Turned earth full of stones and broken brick, and the ruts the lorries left.
         float3 turned = mix(float3(0.165, 0.098, 0.055), float3(0.250, 0.182, 0.108), smoothstep(0.35, 0.65, noise2(q * 0.2) + 0.25 * rag));
@@ -999,15 +1013,15 @@ void land_use(int use, float path, float3 p, float2 spot, float far, float w, fl
         float row = smoothstep(-0.7, 0.7, sin(q.x * 6.2832 / 1.1 + 2.0 * noise2(q * 0.7)) + 2.2 * rag + 1.4 * (noise2(q * 3.1) - 0.5));
         row = mix(row, 0.45, smoothstep(0.3, 0.9, w));
         float grown = 0.35 + 0.65 * smoothstep(0.32, 0.6, noise2(q * 0.23 + 17.0) + 0.25 * rag);
-        c = mix(float3(0.120, 0.080, 0.046) * mix(soil, stones, 0.3), float3(0.070, 0.100, 0.030) * grain_of(gm.weeds, q, 1.6), row * grown);
-        lean = mix(soil_lean * close, lies_at(gm.weeds_n, q / 1.6).xy * close, row * grown);
+        c = mix(float3(0.120, 0.080, 0.046) * mix(soil, stones, 0.3), float3(0.070, 0.100, 0.030) * grain_of(gm.weeds, q, 1.6, far), row * grown);
+        lean = mix(soil_lean * close, slope_of(gm.weeds_n, q / 1.6, far).xy * close, row * grown);
     } else {
         // Restinga (2) and waste ground (11): sand, straw, weeds, and under the thickets their dead leaves.
-        float high = lies_at(gm.straw_n, q / 1.9).w;
         float straw_ = smoothstep(0.56, 0.74, noise2(q * 0.17 + 5.0) * 0.7 + small * 0.3 + 0.3 * rag);
-        c = mix(sand, float3(0.175, 0.152, 0.076) * grain_of(gm.straw, q, 1.9), settled(straw_, high));
+        c = sand;
+        if (straw_ > 0.0) c = mix(c, float3(0.175, 0.152, 0.076) * grain_of(gm.straw, q, 1.9, far), settled(straw_, slope_of(gm.straw_n, q / 1.9, far).w));
         float green = smoothstep(0.66, 0.80, noise2(q * 0.29 + 23.0) * 0.7 + mid * 0.3 + 0.3 * rag);
-        c = mix(c, float3(0.070, 0.090, 0.034) * grain_of(gm.weeds, q, 1.6), green);
+        if (green > 0.0) c = mix(c, float3(0.070, 0.090, 0.034) * grain_of(gm.weeds, q, 1.6, far), green);
         if (use == 11) {
             float rubble = smoothstep(0.55, 0.68, noise2(q * 0.4 + 31.0) + 0.35 * rag);
             c = mix(c, float3(0.190, 0.165, 0.140) * stones * speck, rubble);
@@ -1019,7 +1033,7 @@ void land_use(int use, float path, float3 p, float2 spot, float far, float w, fl
         float inside = 1.0 - smoothstep(-0.25, 0.15, d);
         float away = smoothstep(32.0, 46.0, far);
         // Only the leaves and twigs of the photograph, against a small size of itself: its own patches repeat in rows.
-        float3 fallen = gm.litter.sample(ground_sampler, q / 1.6, bias(FINER)).rgb / max(gm.litter.sample(ground_sampler, q / 1.6, level(5.0)).rgb, float3(0.02));
+        float3 fallen = far < 45.0 && inside > 0.0 ? gm.litter.sample(ground_sampler, q / 1.6, bias(FINER)).rgb / max(gm.litter.sample(ground_sampler, q / 1.6, level(5.0)).rgb, float3(0.02)) : float3(1.0);
         float3 leaves = float3(0.066, 0.054, 0.036) * clamp(mix(float3(dot(fallen, float3(0.3, 0.55, 0.15))), fallen, 0.6), 0.3, 2.4);
         float heads = noise2(q * 0.9) * 0.6 + noise2(q * 2.7) * 0.4;
         float3 bush = mix(float3(0.022, 0.034, 0.014), float3(0.062, 0.088, 0.032), heads);
