@@ -2,6 +2,7 @@
 """Tests of lint.py and leaks.py."""
 import unittest
 
+import commands
 import leaks
 import lint
 import models
@@ -138,6 +139,19 @@ class Structure(unittest.TestCase):
         self.assertEqual(structure.judge(was, was), [])
         self.assertEqual(structure.grown(was, {("function", "b/g.blood f"): 110}), [])
         self.assertEqual(len(structure.grown(was, {("function", "a/f.blood f"): 130, ("function", "a/f.blood g"): 101})), 2)
+
+
+class Commands(unittest.TestCase):
+    def test_the_page_s_table_is_made_from_the_list(self):
+        source = 'fn a() { [\n    Command { name: "go", args: "X | Y Z", does: .Here(Script.go), help: "Goes, \\"far\\"." }\n] }\n'
+        made = commands.table(source)
+        self.assertEqual(made.split("\n")[2], '| `go X`, `go Y Z` | Goes, "far". |')
+        page = "before\n" + commands.HEADING + "| `old` | Gone. |\n\nafter\n"
+        self.assertEqual(commands.with_table(page, made), "before\n" + made + "\nafter\n")
+
+    def test_a_command_it_cannot_read_is_not_left_out(self):
+        with self.assertRaises(ValueError):
+            commands.table('    Command { name: "go", args: "",\n does: .Here(Script.go), help: "x" }\n')
 
 
 if __name__ == "__main__":
