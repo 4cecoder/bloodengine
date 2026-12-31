@@ -47,6 +47,9 @@ to 8 m is put there from 140 m.
 A tree of the far wood is wholly there or not: one of its sides and heights, cut at a coverage that falls with distance. Drawn as a
 share of each pixel, with the picture picked per pixel, a sparse crown's small mips stood against the sky as dust.
 
+A tree of it that would stand in front of the hospital, seen from where the eye is, is left out (`hides`): the showpiece stays in
+sight, over a gap in the wood.
+
 The painted ground under and beyond it (`wild` in `surface.blood`) is a canopy's light and dark with no round crowns outlined.
 
 ## Memory
