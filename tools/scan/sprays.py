@@ -2,8 +2,9 @@
 
 sprays.py ISLAND_SCANS BARK_DIR OUT
 
-wild_spray{,_n,_r}.pic: four twigs of 7 to 13 leaves, each leaf cut by its alpha out of Island Tree 02's leaf photograph (Poly Haven,
-CC0), its normals turned with it. wild_bark{,_n,_r}.pic: Poly Haven "Bark Brown 02" (CC0; diff, nor_gl and rough, 1k) blotched
+wild_spray{,_n,_r}.pic: four twigs, two of Island Tree 02's leaves (cut by the photograph's alpha), one of Pachira Aquatica 01's
+rosettes and one of Shrub 02's long leaves (cut by the outlines of the scan's own leaf meshes; all Poly Haven, CC0), normals turned
+with them. Prints how wide each twig is at its foot, middle and tip, for the cards in engine/plants/wild.blood. wild_bark{,_n,_r}.pic: Poly Haven "Bark Brown 02" (CC0; diff, nor_gl and rough, 1k) blotched
 with pale lichen. Moss is laid on by the shader, by height and side."""
 import math,random,sys,tempfile,os,struct
 import numpy as np
@@ -35,23 +36,66 @@ def turned(n,deg):
     v[...,0],v[...,1]=c*x-s*y+127.5,s*x+c*y+127.5
     return Image.fromarray(v.clip(0,255).astype('u1'),'RGBA')
 
+def meshed(scans,plant,name):
+    """The leaves of a scan whose leaves are meshes: its pictures, their alpha drawn from where the meshes lie in them."""
+    col=read(f'{scans}/{name}.pic');w,h=col.size
+    b=open(f'{scans}/{plant}.plant','rb').read();at=8
+    n,m=struct.unpack('<II',b[at:at+8]);at+=8
+    v=np.frombuffer(b,'<f4',n*12,at).reshape(n,12);at+=n*48
+    ix=np.frombuffer(b,'<u4',m,at).reshape(-1,3)
+    mask=Image.new('L',(w,h),0);d=ImageDraw.Draw(mask)
+    for t in ix: d.polygon([(float(v[i,8]%1*w),float(v[i,9]%1*h)) for i in t],fill=255,outline=255)
+    col.putalpha(mask)
+    return col
+
+def cut(col,nor,rough):
+    nor=nor.resize(col.size);rough=rough.resize(col.size)
+    # Scraps and bare stalks are no leaves: a box must be a fair share of the largest.
+    bs=boxes(col.getchannel('A'));most=max((b[2]-b[0])*(b[3]-b[1]) for b in bs)
+    return [(col.crop(b),nor.crop(b).convert('RGBA'),rough.crop(b)) for b in bs if (b[2]-b[0])*(b[3]-b[1])>most*0.3]
+
+def trim(alpha):
+    """The half-widths at the foot, the middle and the tip of the narrowest card, as shares of the tile, that holds every leaf."""
+    a=np.asarray(alpha)>100;side=a.shape[0]
+    need=np.zeros(side)
+    for y in range(side):
+        xs=np.nonzero(a[y])[0]
+        if len(xs): need[y]=max(side/2-xs[0],xs[-1]+1-side/2)/side
+    f=1-(np.arange(side)+0.5)/side
+    steps=[i/32 for i in range(1,17)];best=None
+    for w1 in steps:
+        for w0 in steps:
+            low=f<0.5
+            if (np.interp(f[low],[0,0.5],[w0,w1])<need[low]).any(): continue
+            for w2 in steps:
+                if (np.interp(f[~low],[0.5,1],[w1,w2])<need[~low]).any(): continue
+                area=w0+2*w1+w2
+                if best is None or area<best[0]: best=(area,w0,w1,w2)
+                break
+    return best[1:]
+
 def sprays(scans,side=512):
     rng=random.Random(7)
-    col=read(f'{scans}/island_tree_02_leaf.pic');nor=read(f'{scans}/island_tree_02_leaf_n.pic').resize(col.size);rough=read(f'{scans}/island_tree_02_leaf_r.pic').resize(col.size)
-    leaves=[(col.crop(b),nor.crop(b).convert('RGBA'),rough.crop(b)) for b in boxes(col.getchannel('A'))]
+    def pics(name): return read(f'{scans}/{name}_n.pic'),read(f'{scans}/{name}_r.pic')
+    island=cut(read(f'{scans}/island_tree_02_leaf.pic'),*pics('island_tree_02_leaf'))
+    pachira=cut(meshed(scans,'pachira_aquatica_01_c','pachira_aquatica_01_leaf'),*pics('pachira_aquatica_01_leaf'))
+    shrub=cut(meshed(scans,'shrub_02_a','shrub_02_leaf'),*pics('shrub_02_leaf'))
     size=(side*2,side*2)
     C=Image.new('RGBA',size,(0,0,0,0));N=Image.new('RGBA',size,(128,128,255,255));R=Image.new('RGBA',size,(255,140,0,255))
-    for tile,count in enumerate((7,9,11,13)):
-        ox,oy=tile%2*side,tile//2*side
-        bow=rng.uniform(-0.12,0.12)
-        def stem(t): return (ox+side*(0.5+bow*math.sin(math.pi*t)),oy+side*(0.99-0.72*t))
+    # Leaves a twig, their length as a share of the tile, and how far off the stem they stand, in degrees.
+    for tile,(leaves,count,longs,off) in enumerate(((island,13,(0.31,0.39),(38,78)),(island,19,(0.27,0.34),(35,80)),
+                                                    (pachira,7,(0.46,0.54),(35,75)),(shrub,21,(0.38,0.48),(28,70)))):
+        # Each twig on its own square, so that none of it lies over another's.
+        atlas=(C,N,R);C,N,R=(im.crop((0,0,side,side)) for im in (Image.new('RGBA',size,(0,0,0,0)),Image.new('RGBA',size,(128,128,255,255)),Image.new('RGBA',size,(255,140,0,255))))
+        bow=rng.uniform(-0.12,0.12);high=0.99-longs[1]
+        def stem(t): return (side*(0.5+bow*math.sin(math.pi*t)),side*(0.99-high*t))
         ImageDraw.Draw(C).line([stem(i/12) for i in range(13)],fill=(72,56,36,255),width=side//56)
         for i in range(count):
             end=i==count-1
-            t=1.0 if end else 0.08+0.9*i/(count-1)+rng.uniform(-0.03,0.03)
-            deg=rng.uniform(-14,14) if end else (1 if i%2 else -1)*rng.uniform(38,78)
+            t=0.96 if end else 0.08+0.9*i/(count-1)+rng.uniform(-0.03,0.03)
+            deg=rng.uniform(-14,14) if end else (1 if i%2 else -1)*rng.uniform(*off)
             leaf,ln,lr=leaves[rng.randrange(len(leaves))]
-            long=side*rng.uniform(0.31,0.38);k=long/leaf.height
+            long=side*rng.uniform(*longs);k=long/leaf.height
             box=(max(1,round(leaf.width*k)),round(long))
             # Padded below so that it turns about its stalk.
             def pad(im,fill):
@@ -64,6 +108,11 @@ def sprays(scans,side=512):
             C.alpha_composite(a,(max(0,at[0]),max(0,at[1])),(max(0,-at[0]),max(0,-at[1])))
             N.paste(turned(pad(ln,(128,128,255,255)),deg).resize(a.size),at,mask)
             R.paste(pad(lr,(255,140,0,255)).rotate(deg,expand=True,fillcolor=(255,140,0,255)).resize(a.size),at,mask)
+        for whole,part in zip(atlas,(C,N,R)): whole.paste(part,(tile%2*side,tile//2*side))
+        C,N,R=atlas
+    for tile in range(4):
+        ox,oy=tile%2*side,tile//2*side
+        print('tile',tile,'half-widths',trim(C.crop((ox,oy,ox+side,oy+side)).getchannel('A')))
     return C,N,R
 
 def lichened(path):
