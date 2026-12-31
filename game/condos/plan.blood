@@ -1,0 +1,206 @@
+/// Fenced plots round the towers: the plan is baked offline (`tools/world/condos.py` into `assets/world/condos.bin`, layout in docs/game/CONDOS.md)
+/// and is the same for everyone. Here it is read, laid on the ground (paths, drives, bays, beds), drawn near only like `Parcel.trim`, and
+/// made solid: walls, railings, closed gates, the guardhouse and the bin shelter stop walkers; pedestrian gates stand open.
+namespace rio.condos
+
+priv const CI_GUARD: u64 = 0
+
+priv const CI_PALM: u64 = 2
+
+priv const CI_SHRUB: u64 = 3
+
+pub const CI_CAR: u64 = 4
+
+priv const CI_SHELTER: u64 = 9
+
+/// Edge kinds.
+priv const CE_STREET: u64 = 0
+
+/// A gate in the fence: its middle, the way out (unit, in the place's frame) and its width.
+@derive(Copy)
+struct CGate { kind: u64, at: be.core.Vec3, out: be.core.Vec3, width: f32 }
+
+/// Something standing in the plot: the way it faces (unit) and two sizes.
+@derive(Copy)
+struct CItem { kind: u64, at: be.core.Vec3, face: be.core.Vec3, a: f32, b: f32 }
+
+/// A flat rectangle laid on the ground: `along` unit, half lengths.
+@derive(Copy)
+struct CRect { kind: u64, at: be.core.Vec3, along: be.core.Vec3, hl: f32, hw: f32 }
+
+struct Condo {
+    key: u64
+    style: u64
+    flags: u64
+    /// Which wall of the tower is the lobby's and which the garage's (indices of its ring in city.bin), and where along each.
+    front: u64
+    garage: u64
+    lobby: f32
+    mouth: f32
+    ring: Vec<be.core.Vec3> = []
+    kinds: Vec<u64> = []
+    gates: Vec<CGate> = []
+    items: Vec<CItem> = []
+    rects: Vec<CRect> = []
+    /// The box about the ring, in the place's frame.
+    lo: be.core.Vec3 = be.core.Vec3.ZERO
+    hi: be.core.Vec3 = be.core.Vec3.ZERO
+}
+
+struct Condos {
+    plots: Vec<Condo> = []
+    /// 16 m squares of the place's frame (`bucket`) to the plots whose box touches them.
+    cells: Map<u64,Vec<u64>> = Map.new()
+    /// 32 m tiles of the world (as `Landscape.plants` takes them) to the planted things that stand in them: (plot, item).
+    planted: Map<u64,Vec<(u64,u64)>> = Map.new()
+    /// A tower's key to its plot's place in `plots`, plus one.
+    index: Map<u64,u64> = Map.new()
+}
+
+priv fn signed16(b: [u8], i: u64) -> f32 {
+    let v = be.core.u16_at(b, i).to_i64()
+    (if v >= 32768 { v - 65536 } else { v }).to_f32()
+}
+
+priv fn point(ground: rio.land.Land, ox: f32, oz: f32, b: [u8], i: u64) -> be.core.Vec3 {
+    let x = ox + signed16(b, i) * 0.01
+    let z = oz + signed16(b, i + 2) * 0.01
+    ground.local(be.core.Vec3.new(x, 0.0, z))
+}
+
+/// Reads condos.bin. Every length is checked, so that a short or damaged file is refused and never read past its end.
+pub fn plan(ground: rio.land.Land, b: [u8]) -> Condos fails { be.land.BadMap } {
+    if b.len() < 12 || be.core.u32_at(b, 0) != 0x31444e43 || be.core.u16_at(b, 4) != 1 { fail be.land.BadMap {} }
+    let n = be.core.u32_at(b, 8)
+    let out = Condos {}
+    let i: u64 = 12
+    for _ in 0..n {
+        if b.len() < i + 28 { fail be.land.BadMap {} }
+        let key = be.core.u32_at(b, i)
+        let ox = be.core.metres_at(b, i + 4)
+        let oz = be.core.metres_at(b, i + 8)
+        let c = Condo { key, style: b[i + 12].to_u64(), flags: b[i + 13].to_u64(), front: b[i + 14].to_u64(), garage: b[i + 15].to_u64(),
+            lobby: be.core.u16_at(b, i + 16).to_f32() * 0.01, mouth: if be.core.u16_at(b, i + 18) == 65535 { -1.0 } else { be.core.u16_at(b, i + 18).to_f32() * 0.01 } }
+        let np = be.core.u16_at(b, i + 20)
+        let ng = be.core.u16_at(b, i + 22)
+        let ni = be.core.u16_at(b, i + 24)
+        let nr = be.core.u16_at(b, i + 26)
+        i += 28
+        if np < 3 || b.len() < i + 5 * np + 9 * ng + 11 * ni + 11 * nr { fail be.land.BadMap {} }
+        let lo = be.core.Vec3.new(1.0e6, 0.0, 1.0e6)
+        let hi = be.core.Vec3.new(-1.0e6, 0.0, -1.0e6)
+        for k in 0..np {
+            let q = point(ground,ox, oz, b, i + 4 * k)
+            lo = lo.min(q)
+            hi = hi.max(q)
+            c.ring.push(q)
+        }
+        i += 4 * np
+        for k in 0..np {
+            if b[i + k] > 2 { fail be.land.BadMap {} }
+            c.kinds.push(b[i + k].to_u64())
+        }
+        i += np
+        for _ in 0..ng {
+            let kind = b[i].to_u64()
+            if kind > 2 { fail be.land.BadMap {} }
+            c.gates.push(CGate { kind, at: point(ground,ox, oz, b, i + 1), out: be.shape.axis(be.core.u16_at(b, i + 5).to_f32() * 0.0001 - ground.turn), width: be.core.u16_at(b, i + 7).to_f32() * 0.01 })
+            i += 9
+        }
+        for _ in 0..ni {
+            let kind = b[i].to_u64()
+            if kind > 9 { fail be.land.BadMap {} }
+            c.items.push(CItem { kind, at: point(ground,ox, oz, b, i + 1), face: be.shape.axis(be.core.u16_at(b, i + 5).to_f32() * 0.0001 - ground.turn), a: be.core.u16_at(b, i + 7).to_f32() * 0.01, b: be.core.u16_at(b, i + 9).to_f32() * 0.01 })
+            i += 11
+        }
+        for _ in 0..nr {
+            let kind = b[i].to_u64()
+            if kind > 7 { fail be.land.BadMap {} }
+            c.rects.push(CRect { kind, at: point(ground,ox, oz, b, i + 1), along: be.shape.axis(be.core.u16_at(b, i + 5).to_f32() * 0.0001 - ground.turn), hl: be.core.u16_at(b, i + 7).to_f32() * 0.01, hw: be.core.u16_at(b, i + 9).to_f32() * 0.01 })
+            i += 11
+        }
+        c.lo = lo
+        c.hi = hi
+        let id = out.plots.len()
+        out.index.insert(key, id + 1)
+        for bz in (lo.z / 16.0).floor().to_i32()..=(hi.z / 16.0).floor().to_i32() {
+            for bx in (lo.x / 16.0).floor().to_i32()..=(hi.x / 16.0).floor().to_i32() {
+                let cell = (bx + 4096).to_u64() * 8192 + (bz + 4096).to_u64()
+                let list = out.cells.get(cell) ?? []
+                list.push(id)
+                out.cells.insert(cell, list)
+            }
+        }
+        for k in 0..c.items.len() {
+            if c.items[k].kind != CI_PALM && c.items[k].kind != CI_SHRUB { continue }
+            let w = ground.world(c.items[k].at.x, c.items[k].at.z)
+            let tile = ((w.x / 32.0).floor().to_i32() + 4096).to_u64() * 8192 + ((w.z / 32.0).floor().to_i32() + 4096).to_u64()
+            let list = out.planted.get(tile) ?? []
+            list.push((id, k))
+            out.planted.insert(tile, list)
+        }
+        out.plots.push(c)
+    }
+    if i != b.len() { fail be.land.BadMap {} }
+    out
+}
+
+/// A tower's plot, if it has one.
+priv fn plot_of(ground: rio.land.Land, condos: Condos, key: u64) -> Option<u64> {
+    let k = condos.index.get(key) ?? 0
+    if k == 0 { return .None }
+    .Some(k - 1)
+}
+
+/// Tells each tower that has a plot about it, so that its walls know which way the lobby and garage face.
+pub fn give_plots(ground: rio.land.Land, condos: Condos, mut lots: Vec<rio.facades.Parcel>) {
+    for k in 0..lots.len() {
+        let c = plot_of(ground,condos,lots[k].seed) ?? continue
+        let plot = condos.plots[c]
+        let n = lots[k].ring.len()
+        if plot.front >= n || plot.garage >= n { continue }
+        lots[k].condo = c + 1
+        lots[k].garage = plot.garage + 1
+        lots[k].lobby = plot.lobby
+        lots[k].mouth = plot.mouth
+        lots[k].pilotis = (plot.flags % 2) == 1
+    }
+}
+
+/// How an edge of the plot is fenced: 0 a plastered wall 2.2 m (between neighbours), 1 steel railing on a low wall, 2 aluminium railing,
+/// 3 glass panels, 4 hedge behind a railing, 5 a plain wall with creeper.
+fn Condo.look(c: Condo, edge: u64) -> u64 {
+    if c.kinds[edge] != CE_STREET { return 0 }
+    match c.style { 0 => 1, 1 => 2, 2 => 3, 3 => 4, _ => 5 }
+}
+
+/// The runs of the edge from corner `i` to the next: walls between the gates on it, and the gates (2 pedestrian, 3 vehicle, 4 service).
+fn Condo.edge_runs(c: Condo, i: u64) -> Vec<rio.facades.Run> {
+    let runs: Vec<rio.facades.Run> = []
+    let a = be.core.level_at(c.ring[i], 0.0)
+    let d = be.core.level_at(c.ring[(i + 1) % c.ring.len()].sub(a), 0.0)
+    let length = d.length()
+    if length < 0.05 { return runs }
+    let axis = d.scale(1.0 / length)
+    let marks: Vec<(f32,f32,u64)> = []
+    for g in c.gates {
+        let rel = be.core.level_at(g.at.sub(a), 0.0)
+        let s = rel.dot(axis)
+        let off = be.core.abs(rel.x * axis.z - rel.z * axis.x)
+        if s < 0.0 || s > length || off > 0.4 { continue }
+        let half = g.width * 0.5
+        marks.push((be.core.max(0.0, s - half), be.core.min(length, s + half), match g.kind { 0 => 2u64, 1 => 3, _ => 4 }))
+    }
+    marks.sort_by_key({ k => (k.0 * 100.0).to_i64() })
+    let at: f32 = 0.0
+    for k in marks {
+        // Two gates never overlap: the later one starts where the earlier ended, or is left out.
+        let s0 = be.core.max(k.0, at)
+        if k.1 <= s0 + 0.2 { continue }
+        if s0 > at + 0.05 { runs.push(rio.facades.Run { s0: at, s1: s0, kind: 0 }) }
+        runs.push(rio.facades.Run { s0, s1: k.1, kind: k.2 })
+        at = k.1
+    }
+    if length > at + 0.05 { runs.push(rio.facades.Run { s0: at, s1: length, kind: 0 }) }
+    runs
+}
