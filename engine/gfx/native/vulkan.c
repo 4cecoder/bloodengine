@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include <vulkan/vulkan_core.h>
 #include "msl.h"
+#include "steady.h"
 
 #define FRAMES 3
 #define BLOCK (64u << 20)
@@ -708,6 +709,7 @@ int bg_mipmaps(int ix) {
     return 1;
 }
 
+static void forget_steady(int out);
 void bg_free(int kind, int ix) {
     if (state <= 0) return;
     if (kind == 0) {
@@ -719,6 +721,7 @@ void bg_free(int kind, int ix) {
     } else if (kind == 1) {
         Tex *t = get(&texs, ix);
         if (!t || ix == blank_tex || ix == blank_depth) return;
+        forget_steady(ix);
         Trash *d = trash();
         d->image = t->image; d->view = t->view; d->target = t->target; d->mem = t->mem;
         for (int i = 0; i < MSL_TEXTURES; i++) if (bound_tex[i] == ix) { bound_tex[i] = 0; set_dirty = 1; }
@@ -1229,11 +1232,63 @@ void bg_finish(void) {
     next_frame();
 }
 
-int bg_can_steady(void) { return 0; }
+/* ---- the steady picture (steady.h) ---- */
+/* The last clean picture is kept beside each target made clean, to be read while the next is drawn over it. */
+#define STEADIES 4
+static struct { int out, past, before, w, h, sw, sh; } kept[STEADIES];
+static int steady_pipe;
+static void forget_steady(int out) {
+    for (int k = 0; k < STEADIES; k++)
+        if (kept[k].out == out) { int past = kept[k].past, before = kept[k].before; memset(&kept[k], 0, sizeof kept[k]); bg_free(1, past); bg_free(1, before); }
+}
+/* A copy of a whole colour texture to another of its size, for the next frame. */
+static void keep(VkCommandBuffer cb, Tex *from, Tex *to) {
+    VkImageBlit whole = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffsets = { { 0, 0, 0 }, { from->w, from->h, 1 } },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffsets = { { 0, 0, 0 }, { to->w, to->h, 1 } } };
+    barrier(cb);
+    vkCmdBlitImage(cb, from->image, VK_IMAGE_LAYOUT_GENERAL, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &whole, VK_FILTER_NEAREST);
+    barrier(cb);
+}
+int bg_can_steady(void) { return bg_init(); }
 int bg_steady(int color, int depth, int motion, int out, float jx, float jy, int reset) {
-    (void)color; (void)depth; (void)motion; (void)out; (void)jx; (void)jy; (void)reset;
-    fail("there is no scaler on this system yet");
-    return 0;
+    if (!bg_init()) return 0;
+    Tex *c = get(&texs, color), *d = get(&texs, depth), *m = get(&texs, motion), *o = get(&texs, out);
+    if (!c || !d || !m || !o || !o->target) { fail("steady: a missing texture"); return 0; }
+    if (in_pass) { fail("steady: a pass is open"); return 0; }
+    if (!steady_pipe) {
+        const int desc[9] = { 4, 0, 1, 0, 0, 0, 0, 0, 0 };
+        steady_pipe = bg_pipeline((const unsigned char *)STEADY, (const unsigned char *)"vs_steady", (const unsigned char *)"fs_steady", desc, 9);
+        if (!steady_pipe) return 0;
+    }
+    int k = 0;
+    while (k < STEADIES && kept[k].out != out) k++;
+    if (k == STEADIES) for (k = 0; k < STEADIES - 1 && kept[k].out; k++) {}
+    int w = o->w, h = o->h;
+    int sw = m->w, sh = m->h;
+    if (kept[k].out != out || kept[k].w != w || kept[k].h != h || kept[k].sw != sw || kept[k].sh != sh) {
+        if (kept[k].past) bg_free(1, kept[k].past);
+        if (kept[k].before) bg_free(1, kept[k].before);
+        kept[k].past = bg_texture(w, h, 4, 19, 1);
+        kept[k].before = bg_texture(sw, sh, 7, 19, 1);
+        kept[k].out = out; kept[k].w = w; kept[k].h = h; kept[k].sw = sw; kept[k].sh = sh;
+        if (!kept[k].past || !kept[k].before) { kept[k].out = 0; return 0; }
+        o = get(&texs, out);
+        m = get(&texs, motion);
+        reset = 1;
+    }
+    const float none[5] = { 0, 0, 0, 1, 1 }, with[4] = { jx, jy, reset ? 1.0f : 0.0f, 0 };
+    if (timing) snprintf(label, sizeof label, "steady");
+    if (!bg_pass_begin(out, 0, 0, none, 0)) return 0;
+    bg_set_pipeline(steady_pipe);
+    bg_set_texture(0, color); bg_set_texture(1, depth); bg_set_texture(2, motion); bg_set_texture(3, kept[k].past); bg_set_texture(4, kept[k].before);
+    bg_set_uniforms(1, 0, with, sizeof with);
+    bg_draw(0, 0, 3);
+    bg_pass_end();
+    VkCommandBuffer cb = need_cb();
+    keep(cb, o, get(&texs, kept[k].past));
+    keep(cb, m, get(&texs, kept[k].before));
+    if (timing) time_commit("steady");
+    return 1;
 }
 int bg_heat(void) { return 0; }
 
