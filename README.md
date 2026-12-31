@@ -35,11 +35,11 @@ Every picture is straight from the engine, only cropped. All of them show work i
 - Cars, buses, bicycles and boats
 - Scripts that play the game and take pictures, for testing and for AI coding agents
 
-**What is still to come:** online matches between real players, a packaged download, pictures and sound on Linux, Windows, a visual editor, and a guide to
+**What is still to come:** online matches between real players, a packaged download, Linux proven on real desktops, Windows, a visual editor, and a guide to
 making your own game. The [roadmap](docs/project/ROADMAP.md) has the details.
 
-It needs a Mac with Apple silicon to draw pictures. On Linux it builds, passes its tests and plays from scripts, but doesn't draw or make a
-sound yet: that is what [0.2.0](docs/project/RELEASES.md) is for. It is early, so expect rough edges. If you like where it is going,
+It runs on a Mac with Apple silicon. On Linux it now draws with Vulkan and opens a window through SDL3, but that has only been tried on a
+compositor with no monitor, and its sound has never been heard: see [VULKAN.md](docs/engine/VULKAN.md#a-window-and-sound). It is early, so expect rough edges. If you like where it is going,
 [a star on GitHub](https://github.com/4cecoder/bloodengine) helps others find it.
 
 ## Quick start

@@ -13,8 +13,9 @@ run the demos, and change them. [RELEASES.md](../project/RELEASES.md) lists what
 
 ## What platforms does it run on?
 
-macOS on Apple silicon, in full. On Linux everything builds, the tests pass and the game plays from scripts, checked on every change, but it
-draws nothing and is silent, because drawing is Metal only so far. A Vulkan layer is the work of [0.2.0](../project/RELEASES.md). See [RENDERING.md](../engine/RENDERING.md).
+macOS on Apple silicon, in full. Linux draws with Vulkan and has a window and sound through SDL3, which needs a card with Vulkan 1.3 and an
+SDL3 built with Wayland or X11. The window, mouse and keys have been tried on one machine, on a compositor with no monitor. Not tried: a
+real desktop, X11, a loudspeaker. See [Getting Started](GETTING_STARTED.md#on-linux) and [VULKAN.md](../engine/VULKAN.md).
 
 ## Is it a multiplayer game engine in the usual sense?
 

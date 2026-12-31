@@ -40,21 +40,22 @@ every pixel at once are gone. What doesn't work:
 
 ## A window, and sound
 
-**Nobody has yet seen the game in a window on Linux.** It has not been opened on any compositor or X server.
+**Tried only on a compositor with no monitor** (sway, Wayland, one NVIDIA card), with virtual mouse and keyboard.
 
 - `native/window.h`: SDL3 (zlib), loaded while running, makes the window on Wayland or X11. Window passes draw into a picture of
   our own, and `bg_present` copies it to the swapchain, so a resize or a lost surface never reaches a pass. F11 or Alt+Return fills
   the screen. Keys carry macOS's numbers, by where they are on the keyboard. Vsync off takes immediate, else mailbox.
 - `engine/sound/native/sdl.c`: the Mac's mixer, copied from `shim.c` (it is C, so a change there is wanted here too), into SDL3's
   audio stream. No SDL3 or no device is silence.
+- SDL is never left to fall back on a driver with no screen (offscreen, dummy, evdev) unless `SDL_VIDEO_DRIVER` names it.
 - With no SDL3 there is no window, one sentence says what to install, and drawing offscreen is as before.
 
 The tests feed events to the window's own code, and run its swapchain on a surface nobody sees (`VK_EXT_headless_surface`, on
 llvmpipe where the card can't) with every SDL call answered by a stand-in. The sound tests use SDL's silent device.
 
-Not tried, so not known to work: a real window on either system, a real card presenting, pixel density on a scaled screen, the
-held mouse, what a minimised window does, and sound from a loudspeaker. A headless compositor was to try the window, but the
-Weston here is built without one.
+Seen working there: opening, resizing, full screen, scale 2, turning, walking, running, E, Escape, focus lost and regained, closing.
+Not tried: a real desktop, X11, a minimised window, sound from a loudspeaker. While the town is made the window is heard only between
+its parts, up to 16 s apart, so a desktop may call it not responding.
 
 ## Not the same, or not shown to be
 

@@ -119,6 +119,8 @@ for this page, because we were not allowed to open a window. If a step here fail
 You need a card with Vulkan 1.3, and from your distribution: SDL3, shaderc, and the Vulkan loader and headers, with the `-dev` or
 `-devel` packages where headers are apart (for instance `libsdl3-dev libshaderc-dev libvulkan-dev`, or `sdl3 shaderc
 vulkan-headers vulkan-icd-loader`; names differ, and these were not checked). Without the headers at build time there is no window.
+SDL3 must be built with Wayland or X11: some source builds have neither, and then the game says so and stops (or, for sound without
+PipeWire, PulseAudio or ALSA, stays silent).
 Then, in the engine's folder:
 
 ```sh
@@ -126,9 +128,9 @@ blood run --release town.main
 ```
 
 Click to take the mouse, Escape to let it go, W A S D to walk, F11 for the whole screen; the rest is at the top of
-`apps/town/main.blood`. The first start compiles shaders and is slow. Without `tools/human/build.sh` (step 7) there are no people.
+`apps/town/main.blood`. The window shows a bar while the town is made, about a minute on a busy machine; the first start also compiles shaders. Without `tools/human/build.sh` (step 7) there are no people.
 
-**Not yet seen working:** the window, mouse and loudspeaker code is tested without a screen, and nobody has played it on Linux. See
+**Hardly tried:** the window, mouse and keys work on a compositor with no monitor; nobody has played on a real desktop or heard it. See
 [VULKAN.md](../engine/VULKAN.md#a-window-and-sound), and please report what happens.
 
 ## If it doesn't work
