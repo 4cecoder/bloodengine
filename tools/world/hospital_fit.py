@@ -7,7 +7,7 @@ from collections import deque
 # Conservative bounds of the complete assemblies, including loose items.
 SIZE = dict(waste_bin=(.46,.46), wall_clock=(.09,.48), ward_directory=(.08,1.18),
             belongings=(.71,2.22), welcome=(1.14,3.68), supply_cart=(.57,1.03), plant=(.96,.96), bed=(2.18, 1.0), chair=(.54, .55), desk=(.78, 1.52), shelf=(.43, 1.25),
-            seat=(.7, .72), sink=(.61, .66), toilet=(.8, .43), basins=(.61, 1.21),
+            seat=(.7, .72), sink=(.61, .66), toilet=(.8, .43), basins=(.5, 1.21),
             operating_table=(2.04, 1.6), trolley=(.55, .83), cabinet=(.56, .84),
             scanner=(3.44, 2.14), couch=(1.9, .72), monitor=(.47, .48), drip=(.57, .57),
             dining=(2.34, 1.57), breakfast=(2.34, 1.57), servery=(.94, 2.72),
@@ -105,7 +105,7 @@ class Room:
         b = box(t)
         x,z,u,v = self.bounds
         edge = .105 if self.kind=='bath' else .18
-        if t[0] in ('board','service','wall_clock','ward_directory'): edge = .07
+        if t[0] in ('board','service','wall_clock','ward_directory','compact_sink','basins'): edge = .07
         if min(b[0]-x,b[1]-z,u-b[2],v-b[3]) < edge-1e-5: return False
         if any(touches(b,o) for o in self.keep+self.obstacles): return False
         if self.turn and distance(b,*self.turn)<.763: return False
@@ -135,7 +135,9 @@ class Room:
         sides = (90,270,0,180) if self.seed%2 or k not in ('chair','trolley','cabinet') else (270,90,180,0)
         for h in sides:
             for c in span((x if h%180 else z)+b/2+.24,(u if h%180 else v)-b/2-.24,b+.22):
-                q = {0:x+a/2+.21,180:u-a/2-.21,90:z+a/2+.21,270:v-a/2-.21}[h]
+                # A counter with a mirror over it stands against the wall.
+                gap = .07 if k=='basins' else .21
+                q = {0:x+a/2+gap,180:u-a/2-gap,90:z+a/2+gap,270:v-a/2-gap}[h]
                 px,pz = (c,q) if h%180 else (q,c)
                 if self.put(k,px,pz,h):
                     limit -= 1
@@ -210,7 +212,8 @@ class Room:
             left = 0 not in self.skip
             a = x+.375 if left else u-.375
             assert self.put('toilet',a,z+.525,90),self.name
-            assert self.put('compact_sink',a,v-.355,270),self.name
+            # The mirror's back is 217 mm behind the middle: it sits on the tiles.
+            assert self.put('compact_sink',a,v-.31,270),self.name
         self.reserve_turn()
         if k in BEDS:
             self.edge('chair')
@@ -297,6 +300,11 @@ def fit(level,plan,seed):
             level.things.append(t)
             if t[0]=='operating_table': level.thing('surgical_light',*t[1:])
             if t[0]=='stall': level.thing('toilet',*t[1:])
+        if kind=='bath':
+            # A level-access shower takes no floor: it hangs on the side wall, between the toilet and the basin.
+            x,z,u,v = r.bounds
+            left = 0 not in r.skip
+            level.thing('wet_shower', x+.09 if left else u-.09, v-1.1, 0 if left else 180)
 
 
 def connected(room):
