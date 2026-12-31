@@ -1,0 +1,54 @@
+# Trees seen from far off
+
+`engine/render/impostor.blood`, `apps/town/farwood.blood`, and `Canopy.far` in `apps/town/canopy.blood`. Nothing is authored: a new
+plant's far picture is taken from its own level 0.
+
+## What there is, near to far
+
+| Distance | What is drawn | Cost a tree |
+|---|---|---|
+| 0 to 15 m (forest 0 to 10) | level 0: scanned broad trees 70 to 85 thousand triangles, palms and forest trees from the growers | |
+| to 40 m (forest 22, then level 2 to 45) | level 1 (20 to 24 thousand for a scanned tree), then level 2 | |
+| beyond, to 55 m in the forest, 176 m in streets | a **far picture**, placed each frame | 2 triangles |
+| 55 to 900 m | the **far wood**: the forest's canopy as far pictures, written once | 2 triangles, 32 bytes |
+
+Levels cross over by dither, as before; the far picture is one more level.
+
+## The picture
+
+Eight sides round the tree at two heights (6° and 40°), each 96×128 pixels: one atlas of colour (before any light, as a square root,
+times coverage) and one of normals (with each pixel's share of leaf). 2.1 MB a tree with its smaller sizes, taken on the card when
+first wanted, from the eight-sample pass of one draw: nothing to bake at build time, nothing on disk, nothing added to loading.
+It is lit where it's drawn, with the same sun, sky, fog and see-through leaves as the full tree. The two nearest sides are mixed
+over a quarter of the turn between them (longer shows a second, faint trunk).
+
+## Why pictures and not merged leaf masses
+
+Both were wanted to keep outline, density and colour. Pictures keep them by construction for any model, and cost two triangles.
+Merged masses need a simplifier per kind of geometry (scanned leaf meshes, bent spray cards, fronds), still cost hundreds of
+triangles a tree, and were what levels 2 and 3 already tried: fewer, larger leaves, which read as leaves a metre long and as black
+cones. So the middle distance is level 1 to 40 m and the picture beyond; there is no merged mass.
+
+A hemi-octahedral layout (Cigolle et al. 2014) spends half its cells on views from above. Trees are seen from near the ground, so
+the views are laid on a ring.
+
+## The far wood
+
+Gathered a 32 m tile at a time, nearest first, about 0.6 ms a frame: a walk's first view fills over some seconds (a script's
+`shot` waits for all of it, loading doesn't). Again after 48 m of walking, when only the new tiles are worked out. Nothing is done
+for it each frame, which is why it starts as near as 55 m. From 90 to 260 m its trees are sunk by up to 45% and grown by up to a
+fifth, by the eye's distance in the shader, so that a wood shows its closed crowns and not the forest models' long bare trunks.
+Beyond 450 m every third tree, half as large again. Where the ground is painted as wood but the habitat plants nothing (steep
+faces), one tree to 8 m is put there from 140 m, since the paint read as heaps of green balls. None of this is collided with.
+
+## What doesn't work
+
+- Not tried on Metal. It uses only what `shim.m` already does (a multisampled render target, resolve, `bg_mipmaps`, instancing,
+  `[[sample_mask]]`), but none of it has run there.
+- A far picture is softer than the model at the switch, and a forest tree's thinnest branches are lost.
+- Far pictures don't sway leaf by leaf, only as a whole.
+- Far wood casts no shadows; a building or hill's shadow falls on it only as far as the sun's map reaches.
+- The trees on steep faces aren't there closer than 140 m: walking up to such a face, they go.
+- Far wood hides some of what stands low behind it, and it rises a little over the old skyline.
+- Pachira, the scanned shrubs, clusia and tree ferns have no far picture.
+- Above some 40° (from a helicopter) a crown is seen as from 40°.
