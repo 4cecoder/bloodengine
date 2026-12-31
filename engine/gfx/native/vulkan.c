@@ -99,6 +99,10 @@ static uint32_t family;
 static unsigned long long held_memory, staged;
 static int lost;
 
+/* Hears the window while the game is loading; see window.h. */
+static void pulse(void);
+static void loading_heard(int on);
+
 /* ---- memory: big blocks, cut up first-fit ---- */
 typedef struct Gap { VkDeviceSize at, size; struct Gap *next; } Gap;
 typedef struct Slab { VkDeviceMemory mem; VkDeviceSize size; uint32_t type; int images; char *map; Gap *gaps; struct Slab *next; } Slab;
@@ -129,6 +133,9 @@ static int take(Slab *s, VkDeviceSize size, VkDeviceSize align, Mem *out) {
 }
 /* Images and buffers have blocks of their own, so their granularity never matters. */
 static int reserve(VkMemoryRequirements r, VkMemoryPropertyFlags want, int images, Mem *out) {
+    /* Whole multiples of the least alignment: otherwise every buffer leaves a sliver too small to use in front of the next,
+     * and first-fit walks all of them for each new one (a town is 80,000 buffers). */
+    r.size = (r.size + 255) & ~(VkDeviceSize)255;
     int type = memory_type(r.memoryTypeBits, want);
     if (type < 0) return 0;
     VkDeviceSize align = r.alignment < 256 ? 256 : r.alignment;
@@ -218,7 +225,10 @@ static void destroy(Trash *t) {
 static void settle(Slot *s) {
     if (!s->in_flight) return;
     double t = now_ms();
-    if (vkWaitForFences(dev, 1, &s->fence, VK_TRUE, 20000000000ull) != VK_SUCCESS) { lost = 1; fprintf(stderr, "graphics: the card gave up on a frame\n"); }
+    /* In slices, so that a window being loaded is heard while a first picture takes the card long. */
+    VkResult got = VK_TIMEOUT;
+    for (int i = 0; i < 1000 && got == VK_TIMEOUT; i++) { got = vkWaitForFences(dev, 1, &s->fence, VK_TRUE, 20000000ull); pulse(); }
+    if (got != VK_SUCCESS) { lost = 1; fprintf(stderr, "graphics: the card gave up on a frame\n"); }
     wait_ms_total += now_ms() - t;
     vkResetFences(dev, 1, &s->fence);
     s->in_flight = 0;
@@ -313,7 +323,13 @@ static Pipe *pipes_made;
 
 static void wait_for(Pipe *p) {
     pthread_mutex_lock(&making);
-    while (!p->done) pthread_cond_wait(&made_one, &making);
+    while (!p->done) {
+        /* A first start waits seconds here for the driver. */
+        struct timespec soon; clock_gettime(CLOCK_REALTIME, &soon);
+        soon.tv_nsec += 50000000; if (soon.tv_nsec >= 1000000000) { soon.tv_nsec -= 1000000000; soon.tv_sec++; }
+        pthread_cond_timedwait(&made_one, &making, &soon);
+        pulse();
+    }
     pthread_mutex_unlock(&making);
 }
 
@@ -519,6 +535,7 @@ int bg_init(void) {
 
 /* ---- buffers ---- */
 int bg_buffer(int size, int dynamic) {
+    pulse();
     if (!bg_init()) return 0;
     if (size <= 0) { fail("bad buffer size"); return 0; }
     Buf *b = calloc(1, sizeof *b);
@@ -562,6 +579,7 @@ static int upload(Raw *to, VkDeviceSize offset, const void *data, VkDeviceSize n
 }
 
 int bg_buffer_write(int ix, int offset, const void *data, int n) {
+    pulse();
     Buf *b = get(&bufs, ix);
     if (!b) { fail("write to a missing buffer"); return 0; }
     if (offset < 0 || n < 0 || (long)offset + n > b->size) { fail("write past the end of a buffer"); return 0; }
@@ -588,6 +606,7 @@ static void to_general(VkCommandBuffer c, VkImage image, VkImageAspectFlags a) {
 }
 
 int bg_texture(int w, int h, int fmt, int usage, int samples) {
+    pulse();
     if (!bg_init()) return 0;
     if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || pf(fmt) == VK_FORMAT_UNDEFINED) { fail("bad texture size or format"); return 0; }
     int mips = 1;
@@ -639,6 +658,7 @@ static void make_mips(VkCommandBuffer c, Tex *t) {
 }
 
 int bg_texture_write(int ix, const void *data, int n) {
+    pulse();
     Tex *t = get(&texs, ix);
     if (!t) { fail("write to a missing texture"); return 0; }
     if (t->usage & 2) { fail("render targets can't be written"); return 0; }
@@ -822,6 +842,55 @@ static VkShaderModule module(const char *glsl, int stage) {
     return m;
 }
 
+/* The translation of a stage is kept beside the compiled ones: it is a second and a half of the loading thread's time at every start.
+ * It is filed under the source, its functions and this very program (its size and when it was written), so that a change to the
+ * translator is never served by what an older one made. A translation names samplers by their places in the list of all that have been
+ * met, so the list as it stood is filed with it: the kept one is taken only if its places are free or hold the same samplers here.
+ * NULL, with `why` filled, when it can't be translated. */
+static char *kept_translation(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    MslSampler had[MSL_SAMPLERS];
+    int count = 0;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    rewind(f);
+    int fine = fread(&count, sizeof count, 1, f) == 1 && count >= 0 && count <= MSL_SAMPLERS && fread(had, sizeof *had, (size_t)count, f) == (size_t)count;
+    for (int i = 0; fine && i < count && i < msl_sampler_count; i++) fine = !memcmp(&had[i], &msl_samplers[i], sizeof *had);
+    long n = fine ? size - ftell(f) : 0;
+    char *glsl = n > 0 ? malloc((size_t)n + 1) : NULL;
+    fine = glsl && fread(glsl, 1, (size_t)n, f) == (size_t)n;
+    fclose(f);
+    if (!fine) { free(glsl); return NULL; }
+    glsl[n] = 0;
+    for (; msl_sampler_count < count; msl_sampler_count++) msl_samplers[msl_sampler_count] = had[msl_sampler_count];
+    return glsl;
+}
+static char *translated(const char *source, const char *vs, const char *fs, int stage, char *why, size_t n) {
+    struct stat me;
+    if (stat("/proc/self/exe", &me) != 0) return msl_to_glsl(source, vs, fs, stage, why, n);
+    unsigned long long h = hash(source);
+    h = (h ^ hash(vs)) * 0x100000001b3ull;
+    h = (h ^ hash(fs)) * 0x100000001b3ull;
+    h = (h ^ (unsigned long long)me.st_size) * 0x100000001b3ull;
+    h = (h ^ (unsigned long long)me.st_mtim.tv_sec) * 0x100000001b3ull;
+    h = (h ^ (unsigned long long)me.st_mtim.tv_nsec) * 0x100000001b3ull;
+    char path[600], tmp[640];
+    snprintf(path, sizeof path, "%s/%016llx-%zu-%d.glsl", cache_dir(), h, strlen(source), stage);
+    char *glsl = kept_translation(path);
+    if (glsl || !(glsl = msl_to_glsl(source, vs, fs, stage, why, n))) return glsl;
+    /* The thread too: two tests of one program may be here at once. */
+    snprintf(tmp, sizeof tmp, "%s.%d.%lx", path, (int)getpid(), (unsigned long)pthread_self());
+    FILE *f = fopen(tmp, "wb");
+    if (f) {
+        int count = msl_sampler_count;
+        int whole = fwrite(&count, sizeof count, 1, f) == 1 && fwrite(msl_samplers, sizeof *msl_samplers, (size_t)count, f) == (size_t)count
+            && fwrite(glsl, 1, strlen(glsl), f) == strlen(glsl);
+        if (fclose(f) != 0 || !whole || rename(tmp, path) != 0) remove(tmp);
+    }
+    return glsl;
+}
+
 /* A stage of a source is translated once; most sources are shared by many pipelines. */
 typedef struct Made { char *source, *vs, *fs; int stage; VkShaderModule m; struct Made *next; unsigned long long key; } Made;
 static Made *made_list;
@@ -830,7 +899,7 @@ static VkShaderModule shader(const char *source, const char *vs, const char *fs,
     for (Made *m = made_list; m; m = m->next)
         if (m->stage == stage && !strcmp(m->vs, vs) && !strcmp(m->fs, other) && !strcmp(m->source, source)) return m->m;
     char why[900];
-    char *glsl = msl_to_glsl(source, vs, fs, stage, why, sizeof why);
+    char *glsl = translated(source, vs, fs, stage, why, sizeof why);
     if (!glsl) { char all[1000]; snprintf(all, sizeof all, "shader: %s", why); fail(all); return VK_NULL_HANDLE; }
     VkShaderModule mod = module(glsl, stage);
     unsigned long long key = hash(glsl);
@@ -919,6 +988,7 @@ static unsigned long long made_from(VkShaderModule mod) {
 }
 
 int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigned char *fs, const int *d, int nd) {
+    pulse();
     if (!bg_init()) return 0;
     if (nd < 9 || d[7] < 0 || d[7] > 4 || d[8] < 0 || d[8] > 16 || nd != 9 + d[7] + 3 * d[8]) { fail("bad pipeline description"); return 0; }
     VkShaderModule v = shader((const char *)src, (const char *)vs, (const char *)fs, 0), f = VK_NULL_HANDLE;
@@ -1215,7 +1285,16 @@ static void time_commit(const char *name) {
     lab_cur[i] += gpu_ms_last;
 }
 void bg_timing(int on) { timing = on; nlab = 0; nframes = 0; memset(lab_cur, 0, sizeof lab_cur); memset(lab_sum, 0, sizeof lab_sum); memset(lab_frame, 0, sizeof lab_frame); }
-void bg_label(const unsigned char *name) { snprintf(label, sizeof label, "%s", (const char *)name); }
+void bg_label(const unsigned char *name) {
+    /* "load:begin" and "load:end" bracket the making of the town, "load:pulse" is a moment inside it with no drawing to do. */
+    if (!strncmp((const char *)name, "load:", 5)) {
+        if (!strcmp((const char *)name, "load:begin")) loading_heard(1);
+        else if (!strcmp((const char *)name, "load:end")) loading_heard(0);
+        else pulse();
+        return;
+    }
+    snprintf(label, sizeof label, "%s", (const char *)name);
+}
 static int cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 int bg_report(char *out, int n) {
     char *p = out;

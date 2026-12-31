@@ -13,7 +13,7 @@
 
 #if HAS_SDL
 #define SDL_CALLS(X) X(SDL_Init) X(SDL_QuitSubSystem) X(SDL_GetError) X(SDL_SetHint) X(SDL_CreateWindow) X(SDL_DestroyWindow) X(SDL_RaiseWindow) \
-    X(SDL_PollEvent) X(SDL_GetWindowSize) X(SDL_GetWindowSizeInPixels) X(SDL_GetWindowPixelDensity) X(SDL_SetWindowRelativeMouseMode) \
+    X(SDL_PollEvent) X(SDL_PumpEvents) X(SDL_HasEvent) X(SDL_GetWindowSize) X(SDL_GetWindowSizeInPixels) X(SDL_GetWindowPixelDensity) X(SDL_SetWindowRelativeMouseMode) \
     X(SDL_GetWindowFlags) X(SDL_SetWindowFullscreen) X(SDL_SetWindowSize) X(SDL_GetMouseState) X(SDL_Vulkan_CreateSurface) \
     X(SDL_GetHint) X(SDL_GetNumVideoDrivers) X(SDL_GetVideoDriver)
 #define DECLARE_SDL(f) static __typeof__(f) *p_##f;
@@ -282,11 +282,61 @@ static int open_the_window(int w, int h, const char *title, int flags) {
     return W.screen != 0;
 }
 
+static int loading_on;
+static double heard_at, worst_gap;
+static double seconds(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+static void heard_now(void) {
+    double now = seconds();
+    if (loading_on && now - heard_at > worst_gap) worst_gap = now - heard_at;
+    heard_at = now;
+}
+/* How long the window can go unheard while loading, in work and not in time, so that the same load gives the same answer on a slow or
+ * busy machine: the most instructions the loading thread carried out between two chances to hear it. A thread that waits carries out
+ * none, so whatever waits must go on calling `pulse`. 0 where instructions can't be counted. */
+static int own_work = -1;
+static uint64_t own_last, own_worst;
+static uint64_t worked(void) {
+    uint64_t n = 0;
+    if (own_work < 0 || read(own_work, &n, sizeof n) != sizeof n) return 0;
+    return n;
+}
+static void stretch_ends(void) {
+    uint64_t now = worked();
+    if (now - own_last > own_worst) own_worst = now - own_last;
+    own_last = now;
+}
+double bg_deaf(void) { return (double)own_worst / 1.0e6; }
+/* While loading, the main thread is busy for seconds between the steps that read events: a desktop would take the game for
+ * hung, and a close would wait for the end. So everything that does work for a load calls this, and a close ends the program. */
+static void pulse(void) {
+    if (loading_on) stretch_ends();
+    if (!loading_on || !p_SDL_PumpEvents || seconds() - heard_at < 0.05) return;
+    heard_now();
+    p_SDL_PumpEvents();
+    if (p_SDL_HasEvent(SDL_EVENT_QUIT) || p_SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED)) _exit(0);
+}
+static void loading_heard(int on) {
+    if (on) {
+        heard_at = seconds(); worst_gap = 0;
+        if (own_work < 0) {
+            /* This thread's alone: what the crowd's and the compilers' threads do keeps nobody from being heard. */
+            struct perf_event_attr a = { .type = PERF_TYPE_HARDWARE, .size = sizeof a, .config = PERF_COUNT_HW_INSTRUCTIONS, .exclude_kernel = 1, .exclude_hv = 1 };
+            own_work = (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
+        }
+        own_last = worked(); own_worst = 0;
+    } else if (loading_on) {
+        stretch_ends();
+        if (getenv("BG_DEBUG")) { heard_now(); fprintf(stderr, "gfx: while loading, the window was heard every %.0f ms at the worst, after %.0f M instructions at the most\n", worst_gap * 1000, bg_deaf()); }
+    }
+    loading_on = on;
+}
+
 static void look(float *st, unsigned char *keys) {
     if (!W.win) return;
     Hands *h = &W.hands;
     fresh(h);
     SDL_Event e;
+    heard_now();
     while (p_SDL_PollEvent(&e)) hear(h, &e);
     if (h->fullscreen != W.told_fullscreen) {
         if ((h->fullscreen - W.told_fullscreen) & 1)
@@ -344,6 +394,10 @@ static void show(void) {
     W.shown += r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
     if (after(r) != KEEP) W.stale = after(r);
 }
+#else
+static void pulse(void) {}
+static void loading_heard(int on) { (void)on; }
+double bg_deaf(void) { return 0; }
 #endif
 
 /* ---- a window that isn't there ---- */
