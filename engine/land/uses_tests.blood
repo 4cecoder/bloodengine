@@ -1,0 +1,92 @@
+namespace be.land
+
+priv fn map() -> Uses needs { std.sys.Fs } fails { std.sys.IoError, BadMap } { uses(std.sys.Fs.read("assets/world/landuse.bin")?)? }
+
+test "the map of uses reads back where its things are" {
+    provide { std.sys.Host } {
+        let u = map()?
+        // A car park, the middle of a football pitch, a lagoon's edge, a building site; the block round Windsor Tower is left alone.
+        assert u.at(-1323.0, -1320.0) == USE_PARKING
+        assert u.at(-1323.7, -301.5) == USE_PITCH
+        assert u.at(-2124.0, -3388.0) == USE_WETLAND
+        assert u.at(-531.0, -1228.0) == USE_SITE
+        for z in -10..10i32 { for x in -10..10i32 { assert u.at(x.to_f32() * 8.0, z.to_f32() * 8.0) == USE_NONE } }
+        // Off the map, and with none loaded.
+        assert u.at(6500.0, 0.0) == USE_NONE && Uses {}.at(-1323.0, -1320.0) == USE_NONE
+        assert Uses {}.picture().is_empty()
+    }
+}
+
+test "the picture of the uses holds the cells, the squares with fields, and each field's line" {
+    provide { std.sys.Host } {
+        let u = map()?
+        let out = u.picture()
+        let wide: u64 = 667 * 4
+        assert out.len() == wide * (SIDE + FIELD_SIDE + 2)
+        // Cell by cell along a row through the car park, the picture says what `at` says.
+        let j: u64 = 1040
+        for i in 0..SIDE {
+            let x = (i.to_f32() - 1333.0) * STEP
+            if be.core.abs(x) < 5990.0 { assert out[j * wide + i] == u.at(x, (j.to_f32() - 1333.0) * STEP) }
+        }
+        let n = for i in 0..u.pitches.len() { if be.core.abs(u.pitches[i].x + 1323.7) < 2.0 && be.core.abs(u.pitches[i].z + 301.5) < 2.0 { break i } } else { u.pitches.len() }
+        assert n < u.pitches.len()
+        let q = u.pitches[n]
+        let gi = ((q.x / STEP + 1333.5) / 2.0).to_u64()
+        let gj = ((q.z / STEP + 1333.5) / 2.0).to_u64()
+        let square = (SIDE + gj) * wide + gi * 2
+        assert out[square].to_u64() + 256 * out[square + 1].to_u64() == n + 1
+        // The squares that name it along the row through its middle lie evenly about the middle.
+        let first: u64 = FIELD_SIDE
+        let last: u64 = 0
+        for i in gi - 10..gi + 11 {
+            let at = (SIDE + gj) * wide + i * 2
+            if out[at].to_u64() + 256 * out[at + 1].to_u64() != n + 1 { continue }
+            if i < first { first = i }
+            last = i
+        }
+        // A square's middle, in metres.
+        let middle = ((first + last).to_f32() - 1332.5) * STEP
+        assert be.core.abs(middle - q.x) < 6.0
+        let at = (SIDE + FIELD_SIDE + n / FIELDS_A_ROW) * wide + (n % FIELDS_A_ROW) * 12
+        let fields: Vec<f32> = []
+        for k in 0..3u64 { fields.push((out[at + 2 * k].to_u32() + 256 * out[at + 2 * k + 1].to_u32()).to_f32()) }
+        assert be.core.abs(fields[0] * 0.25 - 8192.0 - q.x) < 0.2 && be.core.abs(fields[1] * 0.25 - 8192.0 - q.z) < 0.2
+        let turn = fields[2] * be.core.TAU / 65536.0
+        assert be.core.abs(be.core.cos(turn) - be.core.cos(q.turn)) < 0.001 && be.core.abs(be.core.sin(turn) - be.core.sin(q.turn)) < 0.001
+        assert be.core.abs(out[at + 6].to_f32() * 0.25 - q.long) < 0.2 && be.core.abs(out[at + 7].to_f32() * 0.25 - q.short) < 0.2 && out[at + 8] == q.sort
+    }
+}
+
+test "open land grows what its use calls for, the same every time, and nothing on a car park or a site" {
+    provide { std.sys.Host } {
+        let t = load(std.sys.Fs.read("assets/world/land.bin")?)?
+        let bare = t.forest(9, -25, [])
+        for p in bare { assert !is_open(p.seed) }
+        let high: u64 = 0
+        for tx in 89..94i32 { for p in t.forest(tx, -125, []) { assert !is_open(p.seed); if p.seed > OPEN_SEEDS { high += 1 } } }
+        assert high > 100
+        t.uses = map()?
+        let shrubs: u64 = 0
+        let reeds: u64 = 0
+        // Scrub by the avenue, and a lagoon's edge.
+        for (tx, tz, kind) in [(9i32, -25i32, USE_SCRUB), (-67, -106, USE_WETLAND)] {
+            for a in [-1i32, 0, 1] { for b in [-1i32, 0, 1] {
+                let first = t.forest(tx + a, tz + b, [])
+                let again = t.forest(tx + a, tz + b, [])
+                assert first.len() == again.len()
+                for i in 0..first.len() {
+                    let p = first[i]
+                    assert p.seed == again[i].seed && p.at.x == again[i].at.x && p.height == again[i].height
+                    if !is_open(p.seed) { continue }
+                    let used = t.uses.at(p.at.x, p.at.z)
+                    assert used != USE_PARKING && used != USE_SITE && used != USE_PITCH && used != USE_PLOT && used != USE_NONE
+                    if used == USE_SCRUB && p.group == .Shrub { assert p.height >= 0.5 && p.height <= 1.7; shrubs += 1 }
+                    if p.group == .Fern { assert used == USE_WETLAND; reeds += 1 }
+                }
+            } }
+            assert t.uses.at((tx.to_f32() + 0.5) * 32.0, (tz.to_f32() + 0.5) * 32.0) == kind
+        }
+        assert shrubs > 50 && reeds > 50
+    }
+}
