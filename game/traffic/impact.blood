@@ -1,11 +1,11 @@
-namespace town
+namespace rio.traffic
 
 // Each block is inserted in every cell reachable by the centre of a bus.
 struct Barriers { cells: Vec<Vec<be.place.Block>> = [] }
 
 priv fn cell(x: f32) -> u64 { be.core.clamp(be.core.floor(x/12.0)+40.0,0.0,79.0).to_u64() }
 
-fn barriers(blocks: [be.place.Block]) -> Barriers {
+pub fn barriers(blocks: [be.place.Block]) -> Barriers {
     let out = Barriers {}
     for _ in 0..6400 { out.cells.push([]) }
     for b in blocks {
@@ -29,7 +29,7 @@ priv fn radius(b: be.place.Block, axis: be.core.Vec3) -> f32 {
 }
 
 // Separating axes in plan, with the contact at the centre of the shared interval.
-fn contact(a: be.place.Block,b: be.place.Block) -> Option<Hit> {
+priv fn contact(a: be.place.Block,b: be.place.Block) -> Option<Hit> {
     let top = b.top(a.at)
     if top<a.at.y+0.055 || top-b.size.y>a.at.y+a.size.y { return .None }
     let d = a.at.sub(b.at)
@@ -95,7 +95,7 @@ priv fn apply(mut v: Ride,h: Hit,r: Response, impulse: f32, shift: f32) {
     v.damage(h.point,be.core.abs(delta))
 }
 
-fn wall(mut v: Ride,b: be.place.Block) {
+pub fn wall(mut v: Ride,b: be.place.Block) {
     let h = contact(v.body(),b) ?? return
     let r = response(v,h)
     // How far it stands out of the road, however deep it's bedded.
@@ -110,35 +110,42 @@ fn wall(mut v: Ride,b: be.place.Block) {
     apply(mut v,h,r,impulse,h.depth+0.001)
 }
 
-fn MotorPool.pair(mut m: MotorPool,i: u64,j: u64) {
-    let a = m.rides[i].body()
-    let b = m.rides[j].body()
+/// A crash worth hearing: whose it was, where they stood at that moment, and how loud.
+@derive(Copy)
+struct Knock { id: u64, at: be.core.Vec3, level: f32, pitch: f32 }
+
+pub fn pair(mut rides: Vec<Ride>,i: u64,j: u64,mut knocks: Vec<Knock>) {
+    let a = rides[i].body()
+    let b = rides[j].body()
     let h = contact(a,b) ?? return
-    let u = response(m.rides[i],h)
-    let v = response(m.rides[j],h)
+    let u = response(rides[i],h)
+    let v = response(rides[j],h)
     let sum = u.inverse+v.inverse
     let impulse = 1.12*be.core.max(0.0,v.speed-u.speed)/(sum+u.arm*u.arm*u.inertia+v.arm*v.arm*v.inertia)
-    apply(mut m.rides[i],h,u,impulse,h.depth*u.inverse/sum)
-    apply(mut m.rides[j],h,v,-impulse,-h.depth*v.inverse/sum)
+    apply(mut rides[i],h,u,impulse,h.depth*u.inverse/sum)
+    apply(mut rides[j],h,v,-impulse,-h.depth*v.inverse/sum)
     if impulse>0.0 {
-        if !m.rides[i].running { m.rides[i].drift = 120 }
-        if !m.rides[j].running { m.rides[j].drift = 120 }
+        if !rides[i].running { rides[i].drift = 120 }
+        if !rides[j].running { rides[j].drift = 120 }
     }
-    if impulse>1000.0 { m.sound(i,.Impact,be.core.saturate(impulse/9000.0),1.0) }
+    if impulse>1000.0 { knocks.push(Knock { id: i,at: rides[i].at(),level: be.core.saturate(impulse/9000.0),pitch: 1.0 }) }
 }
 
-fn MotorPool.collide(mut m: MotorPool, i: u64, more: [be.place.Block]) {
-    let p = m.rides[i].at()
-    let before = m.rides[i].car.speed
-    if be.core.abs(p.x)<470.0 && be.core.abs(p.z)<470.0 && !m.obstacles.cells.is_empty() {
-        for b in m.obstacles.cells[cell(p.z)*80+cell(p.x)] { wall(mut m.rides[i],b) }
+/// Vehicle `i` against the walls, `more` of them, and every vehicle near it.
+pub fn collide(mut rides: Vec<Ride>, obstacles: Barriers, i: u64, more: [be.place.Block]) -> Vec<Knock> {
+    let knocks: Vec<Knock> = []
+    let p = rides[i].at()
+    let before = rides[i].car.speed
+    if be.core.abs(p.x)<470.0 && be.core.abs(p.z)<470.0 && !obstacles.cells.is_empty() {
+        for b in obstacles.cells[cell(p.z)*80+cell(p.x)] { wall(mut rides[i],b) }
     }
-    for b in more { wall(mut m.rides[i],b) }
-    if be.core.abs(before-m.rides[i].car.speed)>1.0 { m.sound(i,.Impact,0.9,0.9) }
-    for j in 0..m.rides.len() {
-        if i==j || m.rides[j].hidden || m.rides[j].at().sub(p).length()>12.5 { continue }
-        m.pair(i,j)
+    for b in more { wall(mut rides[i],b) }
+    if be.core.abs(before-rides[i].car.speed)>1.0 { knocks.push(Knock { id: i,at: rides[i].at(),level: 0.9,pitch: 0.9 }) }
+    for j in 0..rides.len() {
+        if i==j || rides[j].hidden || rides[j].at().sub(p).length()>12.5 { continue }
+        pair(mut rides,i,j,mut knocks)
     }
+    knocks
 }
 
 // Segment against each opaque box in the sight line's grid rectangle.

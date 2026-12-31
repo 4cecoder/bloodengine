@@ -138,6 +138,7 @@ class Structure(unittest.TestCase):
         self.assertEqual(len(structure.judge({}, was)), 2)
         self.assertEqual(structure.judge(was, was), [])
         self.assertEqual(structure.grown(was, {("function", "b/g.blood f"): 110}), [])
+        self.assertEqual(structure.grown(was, {("function", "a/f.blood Town.f"): 120}), [])
         self.assertEqual(len(structure.grown(was, {("function", "a/f.blood f"): 130, ("function", "a/f.blood g"): 101})), 2)
 
 

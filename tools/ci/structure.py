@@ -294,7 +294,11 @@ def judge(over, allowed):
 
 def grown(before, now):
     """What the list has gained since `before`: a new or larger entry, unless an entry of the same size or more left under the same name."""
-    name = lambda entry: (entry[0], entry[1].split(" ")[-1].rsplit("/", 1)[-1])
+    def name(entry):
+        last = entry[1].split(" ")[-1].rsplit("/", 1)[-1]
+        # A method made a plain function is still the same one: `Town.lay` and `lay`.
+        return entry[0], last.rsplit(".", 1)[-1] if entry[0] == "function" else last
+
     gone = {}
     for entry, size in before.items():
         if entry not in now:

@@ -5,18 +5,14 @@ struct Landscape {
     clearance:Vec<u8> = []
     paving: rio.streets.StreetPlan = rio.streets.StreetPlan {}
     city: City = City {}
-    map: be.land.Terrain
-    grade: be.place.Grade
-    high: be.core.Float2
-    turn: f32
-    roads: be.place.Bare
+    ground: rio.land.Land
     lamps: Vec<be.core.Vec3> = []
     /// Lamp posts by the kerbs: their feet, and which way their arms reach.
     posts: Vec<(be.core.Vec3, f32)> = []
     /// Every goal's two posts, their feet: in the way of whoever walks, as the lamp posts are.
     goalposts: Vec<be.core.Vec3> = []
-    /// The building sites' yards (builders.blood).
-    builders: Vec<Builders> = []
+    /// The building sites' yards (`rio.sites`).
+    builders: Vec<rio.sites.Builders> = []
     drains: Vec<be.core.Vec3> = []
     plots: PlotSet = PlotSet {}
     condos: Condos = Condos {}
@@ -36,16 +32,16 @@ struct Landscape {
 const SEA_SIDE: u64 = 3001
 
 /// The depth of the water along one row of the sea's samples.
-priv fn Landscape.sea_row(l: Landscape, j: u64) -> Vec<f32> {
+priv fn sea_row(ground: rio.land.Land, j: u64) -> Vec<f32> {
     let row: Vec<f32> = Vec.with_capacity(SEA_SIDE)
-    for i in 0..SEA_SIDE { row.push(-l.map.height(-6000.0+i.to_f32()*4.0,-6000.0+j.to_f32()*4.0)) }
+    for i in 0..SEA_SIDE { row.push(-ground.map.height(-6000.0+i.to_f32()*4.0,-6000.0+j.to_f32()*4.0)) }
     row
 }
 
-fn Landscape.sea_depth(l: Landscape) -> Vec<f32> {
-    if !l.deep.is_empty() { return l.deep.clone() }
+fn sea_depth(ground: rio.land.Land, deep: Vec<f32>) -> Vec<f32> {
+    if !deep.is_empty() { return deep.clone() }
     let depth: Vec<f32> = Vec.with_capacity(SEA_SIDE*SEA_SIDE)
-    for j in 0..SEA_SIDE { for x in l.sea_row(j) { depth.push(x) } }
+    for j in 0..SEA_SIDE { for x in sea_row(ground,j) { depth.push(x) } }
     depth
 }
 
@@ -58,10 +54,10 @@ priv fn crests_over(move depth: Vec<f32>) -> be.water.Field {
 }
 
 /// The relief map's colours, the lots' grounds drawn on them.
-fn Landscape.far_colours(l: Landscape) -> Vec<u8> {
-    if !l.lies.is_empty() { return l.lies.clone() }
-    let lies = l.map.relief_map()
-    l.plot_grounds(mut lies)
+fn far_colours(ground: rio.land.Land, city: City, lies: Vec<u8>) -> Vec<u8> {
+    if !lies.is_empty() { return lies.clone() }
+    let lies = ground.map.relief_map()
+    plot_grounds(ground,city,mut lies)
     lies
 }
 
@@ -70,10 +66,10 @@ fn Landscape.prepare_spread(mut l: Landscape) needs { std.tasks.Tasks } {
     let rows: Vec<u64> = []
     for j in 0..SEA_SIDE { rows.push(j) }
     let (deep, lies, walls) = scope {
-        let colouring = fork { l.far_colours() }
-        let walling = fork { l.map.walls() }
+        let colouring = fork { far_colours(l.ground,l.city,l.lies) }
+        let walling = fork { l.ground.map.walls() }
         let deep: Vec<f32> = Vec.with_capacity(SEA_SIDE*SEA_SIDE)
-        for row in std.tasks.par_map(rows, |j| l.sea_row(j)) { for x in row { deep.push(x) } }
+        for row in std.tasks.par_map(rows, |j| sea_row(l.ground,j)) { for x in row { deep.push(x) } }
         (deep, std.tasks.Task.join_ok(move colouring), std.tasks.Task.join_ok(move walling))
     }
     l.crests = [crests_over(deep.clone())]
@@ -117,7 +113,8 @@ priv fn grounded(foot: Footing) -> Landscape needs { std.sys.Fs } fails { std.sy
     }
     let site = map.sites[0]
     let east = site.local(1024.0,0.0).sub(site.local(0.0,0.0))
-    let land = Landscape { map,grade: g.clone(),high,turn: be.core.atan2(-east.y,east.x),roads }
+    let ground = rio.land.Land { map,grade: g.clone(),high,turn: be.core.atan2(-east.y,east.x),roads }
+    let land = Landscape { ground }
     for b in foot.blocks {
         if b.stuff==.Metal && b.size.y==4.7 { land.lamps.push(b.at) }
         if b.stuff==.Rubber && b.size.x==0.62 { land.drains.push(b.at) }
@@ -167,80 +164,40 @@ priv fn Landscape.lay_streets(mut land: Landscape) needs { std.sys.Fs } fails { 
     // Before the poles, which stand beside the road and not in it.
     land.paving=rio.streets.street_plan(std.sys.Fs.read("assets/world/streets.bin")?)?
     // Before the poles and pylons, which keep off it.
-    land.lay_front(std.sys.Fs.read_text("assets/world/front.csv") catch { std.Malformed {} => fail be.land.BadMap {}, _ => ? }, std.sys.Fs.read_text("assets/world/stalls.csv") catch { std.Malformed {} => fail be.land.BadMap {}, _ => ? })?
+    land.front=lay_front(land.ground,std.sys.Fs.read_text("assets/world/front.csv") catch { std.Malformed {} => fail be.land.BadMap {}, _ => ? }, std.sys.Fs.read_text("assets/world/stalls.csv") catch { std.Malformed {} => fail be.land.BadMap {}, _ => ? })?
 }
 
 /// Everything built on the land once it is strung with wires.
 priv fn Landscape.build_up(mut land: Landscape, hotel: bool) needs { std.sys.Fs } fails { std.sys.IoError, be.land.BadMap } {
-    land.light_front()
+    for (piece,lamp) in floodlights(land.ground,land.alleys,land.paving,land.front) { land.front.things[piece].push(lamp) }
     land.alleys.mains=supply_lines(std.sys.Fs.read("assets/world/mains.bin")?)?
     land.clearance=std.sys.Fs.read("assets/world/clearance.bin")?
     if land.clearance.len()!=4500000 { fail be.land.BadMap {} }
     land.city.yards=land.furniture(std.sys.Fs.read("assets/world/yards.bin")?)?
-    land.condos=land.condo_plan(std.sys.Fs.read("assets/world/condos.bin")?)?
-    land.give_plots()
-    land.condo_cars()
+    land.condos=condo_plan(land.ground,std.sys.Fs.read("assets/world/condos.bin")?)?
+    give_plots(land.ground,land.condos,mut land.city.lots)
+    for (slot,car) in condo_cars(land.ground,land.condos) { land.city.yards[slot].push(car) }
     land.plots=land.lay_plots()
     if hotel {
-        land.street=land.lay_hotel_street()
+        land.street=lay_hotel_street(land.ground,land.paving)
         land.plots.lay_street(land.street)
-        land.street_cars()
-        land.shell=land.shell_pieces(std.sys.Fs.read_text("assets/world/hospital.shell") ?? "")
+        for (slot,car) in street_cars(land.ground,land.street) { land.city.yards[slot].push(car) }
+        land.shell=shell_pieces(land.ground,std.sys.Fs.read_text("assets/world/hospital.shell") ?? "")
     }
     land.posts=land.lamp_posts()
-    land.goalposts=land.goal_feet()
-    land.builders=land.builder_yards()
+    land.goalposts=goal_feet(land.ground)
+    land.builders=rio.sites.yards(land.ground)
 }
 
 
-fn Landscape.inside(l: Landscape,x: f32,z: f32) -> bool {
-    x>=l.grade.x && x<=l.high.x && z>=l.grade.z && z<=l.high.y
-}
-
-fn Landscape.world(l: Landscape,x: f32,z: f32) -> be.core.Vec3 {
-    let site = l.map.sites[0]
-    site.project(be.core.Float2.new(x,z).sub(site.minimum),0.0)
-}
-
-fn Landscape.local(l: Landscape,p: be.core.Vec3) -> be.core.Vec3 { rio.land.to_scene(l.map,l.altitude(),p) }
-
-fn Landscape.height(l: Landscape,x: f32,z: f32) -> f32 {
-    if l.inside(x,z) { return l.grade.height(x,z) }
-    let p = l.world(x,z)
-    l.map.height(p.x,p.z)-l.altitude()
-}
-
-/// How high the ground is as it is drawn close by: on the triangles `Sheet.divide` leaves there, whose edges are up to 5.7 m long, and not on
-/// the land between their corners. What stands, sits or is set down on bare ground goes here, or it hovers over the ground that is seen.
-fn Landscape.drawn(l: Landscape,x: f32,z: f32) -> f32 {
-    if l.inside(x,z) { return l.grade.height(x,z) }
-    let u = 64.0*be.core.floor(x/64.0)
-    let v = 64.0*be.core.floor(z/64.0)
-    // Close by, every corner of every triangle is on the land itself, so only the last one's three are looked up.
-    let a = be.core.Vec3.new(u,0.0,v)
-    let b = be.core.Vec3.new(u+64.0,0.0,v+64.0)
-    let t = if x-u>z-v { Triangle { a,b,c: be.core.Vec3.new(u+64.0,0.0,v) } } else { Triangle { a: b,b: a,c: be.core.Vec3.new(u,0.0,v+64.0) } }
-    while true {
-        let d = distance(t.a.x-t.b.x,t.a.z-t.b.z)
-        let m = t.a.add(t.b).scale(0.5)
-        if d<1.5 || (d<6.0 && l.rim(m.x,m.z)>=1.32*d) { break }
-        t = if (x-m.x)*(t.a.x-m.x)+(z-m.z)*(t.a.z-m.z)>0.0 { Triangle { a: t.c,b: t.a,c: m } } else { Triangle { a: t.b,b: t.c,c: m } }
-    }
-    t = Triangle { a: l.point(t.a.x,t.a.z),b: l.point(t.b.x,t.b.z),c: l.point(t.c.x,t.c.z) }
-    // The place on the triangle, by its two legs from the square corner.
-    let p = t.a.sub(t.c)
-    let q = t.b.sub(t.c)
-    let i = x-t.c.x
-    let k = z-t.c.z
-    t.c.y+p.y*(i*p.x+k*p.z)/(p.x*p.x+p.z*p.z)+q.y*(i*q.x+k*q.z)/(q.x*q.x+q.z*q.z)
-}
-
-fn Landscape.altitude(l: Landscape) -> f32 { l.grade.datum }
-
-fn Landscape.turned(l: Landscape,world: be.core.Vec3) -> be.core.Vec3 { rio.land.turned(l.turn,world) }
-
-@derive(Copy)
-struct Triangle { a: be.core.Vec3,b: be.core.Vec3,c: be.core.Vec3 }
+// The ground's own queries are `rio.land.Land`'s; these carry them for what has not yet stopped asking the whole landscape.
+fn Landscape.inside(l: Landscape,x: f32,z: f32) -> bool { l.ground.inside(x,z) }
+fn Landscape.world(l: Landscape,x: f32,z: f32) -> be.core.Vec3 { l.ground.world(x,z) }
+fn Landscape.local(l: Landscape,p: be.core.Vec3) -> be.core.Vec3 { l.ground.local(p) }
+fn Landscape.height(l: Landscape,x: f32,z: f32) -> f32 { l.ground.height(x,z) }
+fn Landscape.drawn(l: Landscape,x: f32,z: f32) -> f32 { l.ground.drawn(x,z) }
+fn Landscape.altitude(l: Landscape) -> f32 { l.ground.altitude() }
+fn Landscape.turned(l: Landscape,world: be.core.Vec3) -> be.core.Vec3 { l.ground.turned(world) }
 
 struct Sheet {
     x: f32
@@ -249,7 +206,7 @@ struct Sheet {
     mesh: be.land.Mesh = be.land.Mesh {}
     paved: Vec<be.land.Mesh> = []
     groups: Vec<Vec<u32>> = []
-    pending: Vec<Triangle> = []
+    pending: Vec<rio.land.Triangle> = []
     cell: u64 = 0
     side: u64 = 8
 }
@@ -261,19 +218,7 @@ fn sheet(x: f32,z: f32,eye: be.core.Vec3) -> Sheet {
     s
 }
 
-priv fn Landscape.point(l: Landscape,x: f32,z: f32) -> be.core.Vec3 {
-    be.core.Vec3.new(x,l.height(x,z),z)
-}
-
 priv fn distance(x: f32,z: f32) -> f32 { std.f32.sqrt(x*x+z*z) }
-
-/// Distance to the nearest edge, including on the inside of the excavation
-/// in the regional mesh. Grade knots and their +/-1 m smoothing offsets are integral.
-priv fn Landscape.rim(l: Landscape,x: f32,z: f32) -> f32 {
-    let u = be.core.max(l.grade.x-x,x-l.high.x)
-    let v = be.core.max(l.grade.z-z,z-l.high.y)
-    if u<0.0 && v<0.0 { -be.core.max(u,v) } else { distance(be.core.max(0.0,u),be.core.max(0.0,v)) }
-}
 
 /// An edge is halved from this many times its length away: it's what sets the land's detail at a distance.
 priv const FINE: f32 = 5.0
@@ -281,12 +226,12 @@ priv const FINE: f32 = 5.0
 /// Longest-edge bisection (Duchaineau et al., ROAM). Both incident faces
 /// decide from the same midpoint. Each radius grows by sqrt(2) per parent,
 /// enough to cover the half-edge shift. New vertices start on the old chord.
-priv fn Sheet.divide(mut s: Sheet,l: Landscape,t: Triangle) -> bool {
+priv fn Sheet.divide(mut s: Sheet,ground: rio.land.Land,t: rio.land.Triangle) -> bool {
     let d = distance(t.a.x-t.b.x,t.a.z-t.b.z)
     if d<1.5 { return false }
     let m = t.a.add(t.b).scale(0.5)
-    let w = l.world(m.x,m.z)
-    let edge = l.rim(m.x,m.z)
+    let w = ground.world(m.x,m.z)
+    let edge = ground.rim(m.x,m.z)
     let cliff = d>=16.0 && distance(w.x-3847.0,w.z+1431.0)<240.0+2.0*d
     // Keep the narrow Barra shore visible even from the mountain.
     let beach = d>=48.0 && distance(be.core.max(0.0,be.core.abs(w.x+1800.0)-3400.0),w.z-90.0)<130.0+2.0*d
@@ -295,24 +240,24 @@ priv fn Sheet.divide(mut s: Sheet,l: Landscape,t: Triangle) -> bool {
         1.0-be.core.smoothstep(FINE*d,1.29*FINE*d,distance(m.x-s.eye.x,m.z-s.eye.z))
     }
     if f<=0.0 { return false }
-    let target = l.height(m.x,m.z)
+    let target = ground.height(m.x,m.z)
     m.y=if f==1.0 { target } else { be.core.lerp(m.y,target,f) }
-    s.pending.push(Triangle { a: t.c,b: t.a,c: m })
-    s.pending.push(Triangle { a: t.b,b: t.c,c: m })
+    s.pending.push(rio.land.Triangle { a: t.c,b: t.a,c: m })
+    s.pending.push(rio.land.Triangle { a: t.b,b: t.c,c: m })
     true
 }
 
 /// What a face of the far ground is made of: what lies at its middle. But a road is a few metres wide, and a far face 64 m: one whose
 /// middle fell on a road was a triangle of asphalt that size across the fields, or hung off a hillside. A face that big is road only if
 /// all its corners are too.
-fn Landscape.face_soil(l: Landscape,a: be.core.Vec3,b: be.core.Vec3,c: be.core.Vec3) -> u64 {
+fn face_soil(ground: rio.land.Land,a: be.core.Vec3,b: be.core.Vec3,c: be.core.Vec3) -> u64 {
     let center = a.add(b).add(c).scale(1.0/3.0)
-    let p = l.world(center.x,center.z)
-    let soil = soil_id(l.map.ground(p.x,p.z))
+    let p = ground.world(center.x,center.z)
+    let soil = soil_id(ground.map.ground(p.x,p.z))
     if soil!=4 || distance(a.x-b.x,a.z-b.z)<=12.0 { return soil }
     for q in [a,b,c] {
-        let w = l.world(q.x,q.z)
-        let other = soil_id(l.map.ground(w.x,w.z))
+        let w = ground.world(q.x,q.z)
+        let other = soil_id(ground.map.ground(w.x,w.z))
         if other!=4 { return other }
     }
     soil
@@ -321,21 +266,21 @@ fn Landscape.face_soil(l: Landscape,a: be.core.Vec3,b: be.core.Vec3,c: be.core.V
 /// All smooth faces sharing a corner sample one height gradient, even
 /// across a material or block boundary. Match the grade at the join.
 fn Landscape.normal(l: Landscape,q: be.core.Vec3,eye: be.core.Vec3) -> be.core.Vec3 {
-    if l.inside(q.x,q.z) { return l.grade.normal(q.x,q.z) }
+    if l.inside(q.x,q.z) { return l.ground.grade.normal(q.x,q.z) }
     let w = l.world(q.x,q.z)
     // Over the span that a face has there, so that far crags shade as they're drawn.
-    let n = l.turned(l.map.normal_over(w.x,w.z,be.core.max(2.0,0.5*distance(q.x-eye.x,q.z-eye.z)/FINE)))
-    let gap = l.rim(q.x,q.z)
+    let n = l.turned(l.ground.map.normal_over(w.x,w.z,be.core.max(2.0,0.5*distance(q.x-eye.x,q.z-eye.z)/FINE)))
+    let gap = l.ground.rim(q.x,q.z)
     if gap>=be.land.STEP { return n }
-    let edge = l.grade.normal(be.core.clamp(q.x,l.grade.x,l.high.x),be.core.clamp(q.z,l.grade.z,l.high.y))
+    let edge = l.ground.grade.normal(be.core.clamp(q.x,l.ground.grade.x,l.ground.high.x),be.core.clamp(q.z,l.ground.grade.z,l.ground.high.y))
     edge.lerp(n,be.core.Vec3.splat(gap/be.land.STEP)).normalize()
 }
 
 priv fn Sheet.face(mut s: Sheet,l: Landscape,a: be.core.Vec3,b: be.core.Vec3,c: be.core.Vec3) {
     let center = a.add(b).add(c).scale(1.0/3.0)
     if l.inside(center.x,center.z) || b.sub(a).cross(c.sub(a)).y<=0.0 { return }
-    s.pave(l,Triangle { a,b,c },distance(center.x-s.eye.x,center.z-s.eye.z))
-    let soil = l.face_soil(a,b,c)
+    s.pave(l,rio.land.Triangle { a,b,c },distance(center.x-s.eye.x,center.z-s.eye.z))
+    let soil = face_soil(l.ground,a,b,c)
     let id = if soil==4 && distance(center.x-s.eye.x,center.z-s.eye.z)<430.0 { 3u64 } else { soil }
     for q in [a,b,c] {
         s.groups[id].push(s.mesh.positions.len().to_u32())
@@ -344,7 +289,7 @@ priv fn Sheet.face(mut s: Sheet,l: Landscape,a: be.core.Vec3,b: be.core.Vec3,c: 
     }
 }
 
-priv fn Sheet.emit(mut s: Sheet,l: Landscape,t: Triangle) {
+priv fn Sheet.emit(mut s: Sheet,l: Landscape,t: rio.land.Triangle) {
     let w = l.world(t.a.x,t.a.z)
     let reach = be.core.max(be.core.abs(w.x),be.core.abs(w.z))
     if reach<5907.0 { s.face(l,t.a,t.b,t.c); return }
@@ -382,13 +327,13 @@ fn Sheet.advance(mut s: Sheet,l: Landscape,work: u64) -> bool {
             s.cell+=1
             let p = l.world(x+32.0,z+32.0)
             if be.core.abs(p.x)>6044.0 || be.core.abs(p.z)>6044.0 { continue }
-            let a = l.point(x,z)
-            let b = l.point(x+64.0,z+64.0)
-            s.pending.push(Triangle { a,b,c: l.point(x+64.0,z) })
-            s.pending.push(Triangle { a: b,b: a,c: l.point(x,z+64.0) })
+            let a = l.ground.point(x,z)
+            let b = l.ground.point(x+64.0,z+64.0)
+            s.pending.push(rio.land.Triangle { a,b,c: l.ground.point(x+64.0,z) })
+            s.pending.push(rio.land.Triangle { a: b,b: a,c: l.ground.point(x,z+64.0) })
         }
         let t = s.pending.pop() ?? continue
-        if !s.divide(l,t) { s.emit(l,t) }
+        if !s.divide(l.ground,t) { s.emit(l,t) }
     }
     false
 }
@@ -435,11 +380,11 @@ priv fn Sheet.object(mut s: Sheet) -> be.render.Object needs { be.gfx.Gpu } fail
     terrain_object(s.mesh,parts,false)?
 }
 
-priv fn Landscape.feature(l: Landscape,mut m: be.land.Mesh,id: u64,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+priv fn feature(ground: rio.land.Land,mut m: be.land.Mesh,id: u64,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     if m.indices.is_empty() { return }
     for i in 0..m.positions.len() {
-        m.positions[i]=l.local(m.positions[i])
-        m.normals[i]=l.turned(m.normals[i])
+        m.positions[i]=ground.local(m.positions[i])
+        m.normals[i]=ground.turned(m.normals[i])
     }
     scene.objects.push(terrain_object(m,[be.render.Part { first: 0,count: m.indices.len().to_u32(),material: surface(id) }],false)?)
 }
@@ -449,7 +394,7 @@ priv fn Landscape.feature(l: Landscape,mut m: be.land.Mesh,id: u64,mut scene: be
 fn Landscape.features(l: Landscape,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     // The sea and the lagoons: one sheet at sea level, shaded from a map of the water's depth, so the shore is smooth.
     let side = SEA_SIDE
-    let depth = l.sea_depth()
+    let depth = sea_depth(l.ground,l.deep)
     let sea = be.render.Sea.new(-6000.0,-6000.0,4.0,side.to_u32(),side.to_u32(),depth.view_of())?
     let o = l.local(be.core.Vec3.new(0.0,0.0,0.0))
     let e = l.local(be.core.Vec3.new(1.0,0.0,0.0))
@@ -468,7 +413,7 @@ fn Landscape.features(l: Landscape,mut scene: be.render.Scene) needs { be.gfx.Gp
     scene.sea=.Some(sea)
     be.gfx.Gpu.label("load:pulse")
     // One ribbon of running water from every source to the sea, lying in the bed the land has cut for it.
-    let ribbon = l.map.ribbons()
+    let ribbon = l.ground.map.ribbons()
     if !ribbon.indices.is_empty() {
         let places: Vec<be.core.Vec3> = []
         let flow: Vec<f32> = []
@@ -482,13 +427,13 @@ fn Landscape.features(l: Landscape,mut scene: be.render.Scene) needs { be.gfx.Gp
         }
         scene.rivers.push(be.render.River.new(places,flow,ribbon.extra,ribbon.indices)?)
     }
-    let walls = if l.walls.is_empty() { l.map.walls() } else { l.walls[0].clone() }
+    let walls = if l.walls.is_empty() { l.ground.map.walls() } else { l.walls[0].clone() }
     be.gfx.Gpu.label("load:pulse")
-    l.feature(mut walls,8,mut scene)?
+    feature(l.ground,mut walls,8,mut scene)?
     be.gfx.Gpu.label("load:pulse")
-    rio.bridges.draw(l.map,l.altitude(),l.turn,mut scene)?
+    rio.bridges.draw(l.ground,mut scene)?
     be.gfx.Gpu.label("load:pulse")
-    l.stand_shell(mut scene)?
+    stand_shell(l.ground,l.shell,mut scene)?
 }
 
 @derive(Copy)
@@ -520,15 +465,15 @@ fn Outside.free(mut o: Outside) needs { be.gfx.Gpu } {
 priv fn Landscape.relief(l: Landscape) -> be.render.Relief needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let side = be.land.RELIEF_SIDE
     let map = be.gfx.Gpu.texture(side.to_u32(),side.to_u32(),.Rgba8,true,false,1)?
-    be.gfx.Gpu.write_texture(map,l.far_colours())?
+    be.gfx.Gpu.write_texture(map,far_colours(l.ground,l.city,l.lies))?
     let o = l.world(0.0,0.0)
     // What the land is used for, four cells to a pixel (`be.land.Uses.picture`); a stand-in of one pixel where there's no map of it.
-    let picture = l.map.uses.picture()
+    let picture = l.ground.map.uses.picture()
     let (wide,tall) = if picture.is_empty() { (1u32,1u32) } else { (667u32,(picture.len()/2668).to_u32()) }
     let uses = be.gfx.Gpu.texture(wide,tall,.Rgba8,true,false,1)?
     let blank: Vec<u8> = Vec.filled(4,0)
     be.gfx.Gpu.write_texture(uses,if picture.is_empty() { blank } else { picture })?
-    be.render.Relief { map,uses,turn: l.turn,x: o.x,z: o.z,cell: be.land.STEP,side: side.to_f32() }
+    be.render.Relief { map,uses,turn: l.ground.turn,x: o.x,z: o.z,cell: be.land.STEP,side: side.to_f32() }
 }
 
 /// Load the complete survey before the first picture, including a one-cell
@@ -543,7 +488,7 @@ priv fn Outside.load(mut o: Outside,l: Landscape,p: be.core.Vec3,mut scene: be.r
         if be.core.abs(center.x)>6361.0 || be.core.abs(center.z)>6361.0 { continue }
         // Keep the dense metre seam in smaller buffers. Even a completed
         // tile has to fit the time left for sorting and upload.
-        let n: u64 = if l.rim(x+256.0,z+256.0)<365.0 { 4 } else { 1 }
+        let n: u64 = if l.ground.rim(x+256.0,z+256.0)<365.0 { 4 } else { 1 }
         for k in 0..n*n {
             let u = x+(k%n).to_f32()*512.0/n.to_f32()
             let v = z+(k/n).to_f32()*512.0/n.to_f32()
@@ -568,20 +513,20 @@ fn Outside.follow(mut o: Outside,l: Landscape,p: be.core.Vec3,mut scene: be.rend
         o.load(l,p,mut scene)?
         be.gfx.Gpu.label("load:pulse")
         scene.relief = .Some(l.relief()?)
-        l.goals(mut scene)?
-        l.yards_drawn(mut scene)?
-        o.streets.push(l.runoff())
+        goals(l.ground,mut scene)?
+        rio.sites.draw(l.builders,l.ground,mut scene)?
+        o.streets.push(runoff(l.ground,l.drains))
     }
     let hour = (scene.time/3600.0).to_u64()
     if o.hour<=hour {
-        l.rain(mut o.streets[0],19,o.hour)
+        rain(l.ground,mut o.streets[0],19,o.hour)
         o.hour+=1
     }
     let start = std.perf.now_ns()
     o.rebuild(l,p,mut scene,REBUILD_STEPS,be.crowd.Spare {}.until(0,REBUILD_NS))?
     o.relaid_ns = std.perf.now_ns()-start
     be.gfx.Gpu.label("load:pulse")
-    blades_near(mut o.lawns,l,p,if first { 0 } else { start })
+    blades_near(mut o.lawns,l.ground,p,if first { 0 } else { start })
     be.gfx.Gpu.label("load:pulse")
     grow_near(mut o.grove,l,p,std.perf.now_ns())
     be.gfx.Gpu.label("load:pulse")
@@ -635,7 +580,7 @@ fn Outside.rebuild(mut o: Outside,l: Landscape,p: be.core.Vec3,mut scene: be.ren
 /// What a walker or a car cannot go through on a bridge near `p` (local metres): its parapets and barriers, and its piers.
 fn Landscape.guards(l: Landscape,p: be.core.Vec3,reach: f32,mut more: Vec<be.place.Block>) {
     let w = l.world(p.x,p.z)
-    for g in l.map.guards(w.x,w.z,reach) {
+    for g in l.ground.map.guards(w.x,w.z,reach) {
         let a = l.local(be.core.Vec3.new(g.x - g.dx * g.along * 0.5,0.0,g.z - g.dz * g.along * 0.5))
         let c = l.local(be.core.Vec3.new(g.x + g.dx * g.along * 0.5,0.0,g.z + g.dz * g.along * 0.5))
         let mx = 0.5 * (a.x + c.x)
@@ -671,11 +616,11 @@ priv fn goal_bar(mut m: be.land.Mesh, a: be.core.Vec3, b: be.core.Vec3, r: f32) 
 }
 
 /// The scene's point on the ground at `along` and `across` a pitch from its middle.
-priv fn Landscape.on_pitch(l: Landscape,q: be.land.Pitch,along: f32,across: f32) -> be.core.Vec3 {
+priv fn on_pitch(ground: rio.land.Land,q: be.land.Pitch,along: f32,across: f32) -> be.core.Vec3 {
     let dx = be.core.cos(q.turn)
     let dz = be.core.sin(q.turn)
-    let w = l.local(be.core.Vec3.new(q.x+dx*along-dz*across,0.0,q.z+dz*along+dx*across))
-    be.core.Vec3.new(w.x,l.height(w.x,w.z),w.z)
+    let w = ground.local(be.core.Vec3.new(q.x+dx*along-dz*across,0.0,q.z+dz*along+dx*across))
+    be.core.Vec3.new(w.x,ground.height(w.x,w.z),w.z)
 }
 
 /// A football goal by its pitch's size: half its width, its height and how thick its posts are. A pitch 60 m or longer has the
@@ -686,30 +631,30 @@ priv fn goal_size(q: be.land.Pitch) -> (f32,f32,f32) {
 }
 
 /// The feet of every goal's posts, two to a goal and a goal at each end of each football pitch the map has.
-fn Landscape.goal_feet(l: Landscape) -> Vec<be.core.Vec3> {
+fn goal_feet(ground: rio.land.Land) -> Vec<be.core.Vec3> {
     let out: Vec<be.core.Vec3> = []
-    for q in l.map.uses.pitches {
+    for q in ground.map.uses.pitches {
         if q.sort!=0 { continue }
         let (half,_,_) = goal_size(q)
         for end in [-1.0f32,1.0] {
-            for s in [-1.0f32,1.0] { out.push(l.on_pitch(q,end*(q.long-0.6),s*half)) }
+            for s in [-1.0f32,1.0] { out.push(on_pitch(ground,q,end*(q.long-0.6),s*half)) }
         }
     }
     out
 }
 
 /// The goal posts within `reach` of `here`, as things to walk into.
-fn Landscape.goal_blocks(l: Landscape,here: be.core.Vec3,reach: f32,mut more: Vec<be.place.Block>) {
-    for p in l.goalposts {
+fn goal_blocks(ground: rio.land.Land, goalposts: Vec<be.core.Vec3>,here: be.core.Vec3,reach: f32,mut more: Vec<be.place.Block>) {
+    for p in goalposts {
         if be.core.abs(p.x-here.x)<reach && be.core.abs(p.z-here.z)<reach { more.push(be.place.block(p.x,p.y,p.z,0.14,2.0,0.14,0.0,.Metal)) }
     }
 }
 
 /// The goals of the football pitches, as one mesh to each square kilometre that has any.
-fn Landscape.goal_meshes(l: Landscape) -> Vec<be.land.Mesh> {
+fn goal_meshes(ground: rio.land.Land) -> Vec<be.land.Mesh> {
     let squares: Vec<u64> = []
     let out: Vec<be.land.Mesh> = []
-    for q in l.map.uses.pitches {
+    for q in ground.map.uses.pitches {
         if q.sort!=0 { continue }
         let square = ((q.x+6000.0)/1000.0).to_u64()*16+((q.z+6000.0)/1000.0).to_u64()
         let at = for i in 0..squares.len() { if squares[i]==square { break i } } else { squares.len() }
@@ -718,22 +663,22 @@ fn Landscape.goal_meshes(l: Landscape) -> Vec<be.land.Mesh> {
         for end in [-1.0f32,1.0] {
             let line = end*(q.long-0.6)
             for s in [-1.0f32,1.0] {
-                let post = l.on_pitch(q,line,s*half)
+                let post = on_pitch(ground,q,line,s*half)
                 let top = post.add(be.core.Vec3.new(0.0,high,0.0))
                 goal_bar(mut out[at],post,top,thick)
                 // The stays the net hangs from.
-                goal_bar(mut out[at],top,l.on_pitch(q,line+end*1.2,s*half),thick*0.4)
+                goal_bar(mut out[at],top,on_pitch(ground,q,line+end*1.2,s*half),thick*0.4)
             }
             let up = be.core.Vec3.new(0.0,high,0.0)
-            goal_bar(mut out[at],l.on_pitch(q,line,-half).add(up),l.on_pitch(q,line,half).add(up),thick)
+            goal_bar(mut out[at],on_pitch(ground,q,line,-half).add(up),on_pitch(ground,q,line,half).add(up),thick)
         }
     }
     out
 }
 
-priv fn Landscape.goals(l: Landscape,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+priv fn goals(ground: rio.land.Land,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let white = be.render.Material.srgb(0.82,0.82,0.80,0.45,0.0).with(.Solid)
-    for m in l.goal_meshes() {
+    for m in goal_meshes(ground) {
         let count = m.indices.len().to_u32()
         scene.objects.push(terrain_object(m,[be.render.Part { first: 0,count,material: white }],false)?)
     }

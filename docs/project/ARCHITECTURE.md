@@ -43,6 +43,7 @@ that no list names.
 ## Where it stands
 
 - The engine's packages keep to the layers. Some functions in them are still far too long: tools/ci/structure_list.txt says which.
-- The game is mostly still one package, `apps/town`: 80 files, most of which use each other in a ring. It is being taken apart into `game/`, a
-  package at a time, from the edges in: `streets`, `land`, `bridges`, `furniture` and `facades` are out. The ring breaks only when the
-  ground's queries leave `Landscape`, which holds every subject's data.
+- The game is mostly still one package, `apps/town`: 63 files besides the scripts' commands, of which 54 use each other in a ring (counted
+  from the compiler's lists of callers, tests apart). It is being taken apart into `game/`: `streets`, `land`, `bridges`, `furniture`,
+  `facades`, `sites` and `traffic` are out. The ground is `rio.land.Land` now, and many of the town's functions take it and their own data.
+  The ring stays while subjects' files name `Landscape`, which holds every subject's data, or `Town`, which holds it.
