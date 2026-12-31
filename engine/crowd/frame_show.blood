@@ -1,0 +1,176 @@
+/// What of one person goes into the scene.
+namespace be.crowd
+
+/// The body and what is worn on it, into the scene. Returns where they are.
+fn Crowd.show_body(mut c: Crowd, i: u64, stood: Standing, level: u64, mut scene: be.render.Scene) -> be.core.Float4x4 needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let q = c.quality
+    let s = c.shared
+    let at = stood.at
+    let centre = stood.centre
+    let in_view = stood.in_view
+    let in_range = stood.in_range
+    let mine = stood.mine
+    let mesh = c.people[i].meshes[level].clone()
+    mesh.set_slot(i.to_u32())
+    // Shadows are cast by the simplest body, which is plenty for a soft edge.
+    let shadow: Option<be.render.Mesh> = .None
+    if level < 2 && in_range {
+        if !c.people[i].have[2] {
+            c.people[i].meshes[2] = make_mesh(s, q, mut c.people[i], 2)?
+            c.people[i].clothes[2] = dress(s, c.people[i], 2)?
+            c.people[i].have[2] = true
+        }
+        let simple = c.people[i].meshes[2].clone()
+        simple.set_slot(i.to_u32())
+        shadow = .Some(simple)
+    }
+    let h = c.people[i].intent.heading
+    let model = be.core.Float4x4.translate(at).mul(be.render.rotate_y(h))
+    if c.people[i].intent.prone {
+        model = model.mul(be.core.Float4x4.trs_quat(xyz(0.0, 0.15, 0.85), be.core.Quat.axis_angle(xyz(1.0, 0.0, 0.0), -be.core.PI*0.5), be.core.Vec3.splat(1.0)))
+    }
+    let damp = c.people[i].damp
+    for k in 0..mesh.parts.len() {
+        if mesh.parts[k].skin is .Some(as_made) {
+            let l = as_made
+            l.sweat = damp.sweat
+            l.wet = damp.wet
+            l.time = c.people[i].clock
+            // Whoever is hot from running is red from it.
+            l.blood += 0.25 * be.core.smoothstep(0.45, 0.9, damp.sweat)
+            mesh.parts[k].skin = .Some(l)
+        }
+    }
+    // From inside a head there's none to see: no eyes, teeth, tongue or face.
+    if mine {
+        let seen: Vec<be.render.Part> = [mesh.parts[0].clone()]
+        for k in 6..mesh.parts.len() { seen.push(mesh.parts[k].clone()) }
+        mesh.parts = seen
+    }
+    scene.objects.push(be.render.Object { mesh, model, casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view, shadow })
+    let worn = c.people[i].clothes[level].clone()
+    worn.set_slot(i.to_u32())
+    // Wet cloth is drawn darker and a little glossier (`Wet.shade`).
+    if c.people[i].wet_top.water > 0.0 {
+        let f = fabric_of(fabric_worn(false, false))
+        for k in 0..worn.parts.len() {
+            let m = worn.parts[k].material
+            if m.base == c.people[i].wears[SHIRT].base { let (b, r) = c.people[i].wet_top.shade(f, m.base, m.roughness); worn.parts[k].material.base = b; worn.parts[k].material.roughness = r }
+        }
+    }
+    let worn_shadow: Option<be.render.Mesh> = .None
+    if level < 2 && in_range { let far = c.people[i].clothes[2].clone(); far.set_slot(i.to_u32()); worn_shadow = .Some(far) }
+    scene.objects.push(be.render.Object { mesh: worn, model, casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view, shadow: worn_shadow })
+    model
+}
+
+/// A skirt is cloth of its own, moved for the nearest few.
+fn Crowd.show_skirt(mut c: Crowd, i: u64, stood: Standing, dt: f32, moving: bool, cam: be.core.Vec3, mut turn: Turn, mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let s = c.shared
+    let centre = stood.centre
+    let in_view = stood.in_view
+    let in_range = stood.in_range
+    if c.people[i].look.skirt {
+    let active = moving
+        let began_skirt = std.perf.now_ns()
+        let (skirt, hip) = drape(s, mut c.people[i], c.wind, dt, active)?
+        if !c.people[i].drapes.is_empty() {
+            let at_ = c.people[i].intent.at
+            let src = Source.here(c.climate.rain, c.sea, at_.y, 1.0)
+            let n = c.people[i].drapes[0].cloth.points.len()
+            let hem: Vec<be.core.Vec3> = []
+            for k in [n - 1, n - 1 - n / 6, n - 1 - n / 3] { hem.push(c.people[i].drapes[0].cloth.points[k].add(at_)) }
+            c.people[i].wet_skirt.wear(fabric_worn(true, false), src, 1.0, mut c.people[i].drapes[0].cloth, hem, cam, c.frame_no + i, dt, mut c.drips)
+            if c.people[i].wet_skirt.water > 0.0 {
+                let m = if c.people[i].look.dress { c.people[i].wears[SHIRT] } else { c.people[i].wears[TROUSERS] }
+                let (b, r) = c.people[i].wet_skirt.shade(fabric_of(fabric_worn(true, false)), m.base, m.roughness)
+                skirt.parts[0].material.base = b
+                skirt.parts[0].material.roughness = r
+            }
+        }
+        turn.longest.took("skirt", began_skirt)
+        scene.objects.push(be.render.Object { mesh: skirt, model: hip, casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view })
+    }
+}
+
+/// The drink in the hand of somebody near, at the lips when they sip.
+fn Crowd.show_drink(mut c: Crowd, i: u64, in_view: bool, level: u64, cam: be.core.Vec3, mut scene: be.render.Scene) {
+    let s = c.shared
+    let at = c.people[i].intent.at
+    let h = c.people[i].intent.heading
+    if level == 0 && in_view && c.people[i].intent.sip >= 0.0 && c.people[i].grips.len() == 2 {
+        let k: u64 = if c.people[i].intent.held.left { 1 } else { 0 }
+        let g = c.people[i].grips[k]
+        let local = through(c.people[i].shown, c.people[i].grip_skin[k], c.people[i].neutral.joints[g.hand].add(g.off), true)
+        let held = c.people[i].intent.held
+        let place = rotate_about_y(h, local.add(through(c.people[i].shown, c.people[i].grip_skin[k], held.hold(g), false))).add(at)
+        let up = rotate_about_y(h, held.axis(c.people[i].intent.sip))
+        let turn = be.core.Vec3.new(0.0, 1.0, 0.0).cross(up)
+        let tipped = if turn.length() > 1.0e-4 { be.core.Quat.axis_angle(turn.scale(1.0 / turn.length()), be.core.acos(be.core.clamp(up.y, -1.0, 1.0))) } else { be.core.Quat.IDENTITY }
+        let vessel_model = be.core.Float4x4.trs_quat(place, tipped, be.core.Vec3.splat(1.0))
+        let seen_from = cam.sub(place).length()
+        if seen_from > 6.0 && (held.vessel == .Beer || held.vessel == .Soda || held.vessel == .Can || held.vessel == .Bottle) {
+            // Beyond six metres a plain, coarse drink and glass in one; beyond 25 the coarser still. No fizz or sweat is drawn.
+            let ml_far = if held.ml < 0.0 { full_ml(held.vessel) } else { held.ml }
+            scene.objects.push(be.render.Object { mesh: s.far[far_index(held.vessel, seen_from > 25.0, ml_far)].clone(), model: vessel_model, casts_shadow: false, floor: false, about: .Some((place, 0.3)), visible: true })
+        } else {
+        let glass = s.vessels[held.vessel.index()].clone()
+        let drink_ml = if held.ml < 0.0 { full_ml(held.vessel) } else { held.ml }
+        let (fz, wt, lv) = vessel_state(held.vessel, drink_ml, held.age, 4.0, c.climate.warmth, c.climate.damp, held.seed)
+        let tick = c.drink_clock
+        glass.fizz = fz; glass.wet = wt; glass.seed = lv; glass.clock = tick
+        scene.objects.push(be.render.Object { mesh: glass, model: vessel_model, casts_shadow: false, floor: false, about: .Some((place, 0.3)), visible: true })
+        if held.vessel == .Beer || held.vessel == .Soda {
+            // The liquid keeps its own level: the mesh for the nearest tilt, turned about the vessel's axis so that its slope faces the world's up.
+            let (tilt, spun) = liquid_turn(tipped)
+            let ml = if held.ml < 0.0 { full_ml(held.vessel) } else { held.ml }
+            if held.straw && held.vessel == .Soda { scene.objects.push(be.render.Object { mesh: s.liquids[STRAW_AT].clone(), model: vessel_model, casts_shadow: false, floor: false, about: .Some((place, 0.3)), visible: true }) }
+            if ml > 1.0 {
+                let body = s.liquids[liquid_index(held.vessel, ml, tilt, foam_step(held.vessel, held.foam, ml), false)].clone()
+                body.fizz = fz; body.wet = wt; body.seed = lv; body.clock = tick
+                let upward = spun.inverse().rotate(be.core.Vec3.new(0.0, 1.0, 0.0))
+                body.up_x = upward.x; body.up_y = upward.y; body.up_z = upward.z
+                scene.objects.push(be.render.Object { mesh: body, model: be.core.Float4x4.trs_quat(place, spun, be.core.Vec3.splat(1.0)), casts_shadow: false, floor: false, about: .Some((place, 0.3)), visible: true })
+            }
+        }
+        }
+    }
+}
+
+/// Hair, a beard, and a cap or hat, on the head as it is posed.
+fn Crowd.show_head(mut c: Crowd, i: u64, stood: Standing, level: u64, all: bool, dt: f32, model: be.core.Float4x4, mut turn: Turn, mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let s = c.shared
+    let centre = stood.centre
+    let in_view = stood.in_view
+    let in_range = stood.in_range
+    let mine = stood.mine
+    let h = c.people[i].intent.heading
+    let shade: Option<be.render.Mesh> = .None
+    // Its shadow is a soft one, for which a few wide cards do.
+    let began_hair = std.perf.now_ns()
+    if in_range { shade = .Some(c.hair_at(i, 2)?) }
+    let hair = if !in_view || mine { c.hair_at(i, 2)? } else { c.hair_at(i, if level == 0 && !all { 1 } else { level })? }
+    turn.longest.took("hair", began_hair)
+    let head = model.mul(joint_matrix(c.people[i].shown, s.head_skin))
+    let hangs: Option<Vec<f32>> = .None
+    let hung: Option<Vec<f32>> = .None
+    if !c.people[i].falls.is_empty() {
+        c.people[i].falls[0].swing(head, c.people[i].neutral.joints[s.m.joint("head") ?? 0], c.wind, dt)
+        let now = c.people[i].falls[0].constants(s.sk, c.people[i].neutral.joints, c.people[i].shown, s.head_skin, h)
+        if c.people[i].falls[0].before.len() == now.len() { hung = .Some(c.people[i].falls[0].before.clone()) }
+        c.people[i].falls[0].before = now.clone()
+        hangs = .Some(now)
+    }
+    let beard: Option<Vec<f32>> = .None
+    if level == 0 && in_view && c.people[i].has_now && !c.people[i].follows.is_empty() { beard = .Some(c.people[i].follows[0].constants(c.people[i].now.vertices, s.influence[0].0, s.influence[0].1, c.people[i].shown, s.head_skin)) }
+    scene.objects.push(be.render.Object { fall: hangs, fell: hung, beard, mesh: hair, model: head, casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view && !mine, shadow: shade })
+    if (c.people[i].look.cap || c.people[i].look.hat) && in_view && !mine {
+        let straw = c.people[i].look.hat
+        let worn = s.hats[if straw { 1u64 } else { 0u64 }].clone()
+        if !straw {
+            let k = c.people[i].look.colours[SHIRT]
+            worn.parts[0].material = be.render.Material.srgb((k >> 16).to_f32() / 255.0 * 0.92, (k >> 8 & 255).to_f32() / 255.0 * 0.92, (k & 255).to_f32() / 255.0 * 0.92, 0.88, 0.0)
+        }
+        scene.objects.push(be.render.Object { mesh: worn, model: head.mul(c.people[i].hatted), casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view })
+    }
+}

@@ -1,0 +1,225 @@
+/// One person's share of a frame: how near they are, and their body brought up to date.
+namespace be.crowd
+
+/// Who gets what only the nearest few can have: skirts that are cloth, tops that swing and hair by the strand.
+fn Crowd.pick_nearest(c: Crowd, sight: Sight) -> Chosen {
+    let q = c.quality
+    let n = c.people.len()
+    let distances: Vec<f32> = []
+    for p in c.people {
+        let delta = p.intent.at.sub(sight.cam)
+        distances.push(if p.look.skirt && sees(sight.planes, p.intent.at.add(xyz(0.0,0.9,0.0)), 1.1) { delta.dot(delta) } else { -1.0 })
+    }
+    let moving = nearest(distances)
+    // Whose tops swing: the nearest few in sight.
+    let tops: Vec<f32> = []
+    for p in c.people {
+        let delta = p.intent.at.sub(sight.cam)
+        tops.push(if p.cutting.hanging() is .Some(_) && delta.length() < TOPS_BELOW && sees(sight.planes, p.intent.at.add(xyz(0.0, 0.9, 0.0)), 1.1) { delta.dot(delta) } else { -1.0 })
+    }
+    let swinging = nearest(tops)
+    let strands: Vec<f32> = []
+    for i in 0..n {
+        let centre = c.people[i].intent.at.add(xyz(0.0, 0.9, 0.0))
+        let far = centre.sub(sight.cam).length()
+        strands.push(if c.self_ != .Some(i) && 1.8 * sight.focal >= far * q.full_px * (1.0 - q.margin) && sees(sight.planes, centre, 1.1) { far } else { -1.0 })
+    }
+    Chosen { moving, swinging, combed: combed_ones(strands) }
+}
+
+/// Another frame of somebody's life: the clocks go on, and where they stand to the camera and the sun is worked out.
+fn Crowd.stand(mut c: Crowd, i: u64, dt: f32, sight: Sight, mut scene: be.render.Scene) -> Standing {
+    let at = c.people[i].intent.at
+    let centre = at.add(be.core.Vec3 { x: 0.0, y: 0.9, z: 0.0 })
+    let dist = centre.sub(sight.cam).length()
+    let px = 1.8 * sight.focal / std.f32.max(dist, 0.2)
+    let mine = c.self_ == .Some(i)
+    let in_view = mine || sees(sight.planes, centre, 1.1)
+    // Their shadow lies from their feet away from the sun: a ball over the middle of it.
+    let sun = sight.sun
+    let away = be.core.Vec3 { x: -sun.x, y: 0.0, z: -sun.z }.scale(1.0 / std.f32.max(std.f32.sqrt(sun.x * sun.x + sun.z * sun.z), 1.0e-6))
+    let tip = at.add(away.scale(0.9 * sight.slant))
+    let ground = at.sub(scene.focus)
+    let in_range = ground.x * ground.x + ground.z * ground.z < (scene.shadow_radius + 1.0) * (scene.shadow_radius + 1.0)
+    let shadow_seen = in_range && sees(sight.planes, tip, 0.9 * sight.slant + 0.6)
+    c.people[i].real += (dt / be.life.STEP).to_f64()
+    c.people[i].clock += dt
+    c.people[i].damp.step(c.climate, effort_at(c.people[i].life.ground_speed()), dt)
+    c.people[i].waited += dt
+    if !in_view && !shadow_seen {
+        c.people[i].have_pose = false
+        c.stats.culled += 1
+    }
+    Standing { at, centre, dist, px, mine, in_view, in_range, shadow_seen }
+}
+
+/// The level somebody is drawn at in this frame, which may not be the one they should have: clothes are sewn a part at a time.
+fn Crowd.dress_level(mut c: Crowd, i: u64, stood: Standing, mut turn: Turn) -> u64 {
+    let q = c.quality
+    let s = c.shared
+    let mine = stood.mine
+    let level: u64 = 2
+    if stood.in_view {
+        level = if mine { 0 } else { choose(q, c.people[i].level, stood.px) }
+        c.people[i].level = level
+    } else { c.stats.shadows_only += 1 }
+    // One is dressed in a frame; whoever else needs another level goes on for now with one they have.
+    if turn.built && !mine && !c.people[i].have[level] {
+        for other in [1u64, 0, 2] { if c.people[i].have[other] { level = other; break } }
+    }
+    // Whoever has nothing yet to be seen in is made at the simplest first, which costs little and is needed for their shadow. Then their clothes
+    // are sewn in one frame and put on in the next.
+    if !mine && level < 2 && !c.people[i].have[level] {
+        if !c.people[i].have[0] && !c.people[i].have[1] && !c.people[i].have[2] { level = 2 }
+        else if !c.people[i].have[1 - level] && c.people[i].seams.is_empty() {
+            let began_sewing = std.perf.now_ns()
+            if c.people[i].sewing.is_empty() { c.people[i].sewing.push(s.styles[c.people[i].style].patterns[0].sewing(c.people[i].neutral.vertices, c.people[i].normals)) }
+            let (more, done) = s.styles[c.people[i].style].patterns[0].stitch_some(mut c.people[i].sewing[0], STITCHES, c.spare.until(began_sewing, SEWING_NS))
+            c.spare.spend(began_sewing, std.perf.now_ns())
+            c.stats.stitched += done
+            if !more {
+                c.people[i].seams = s.styles[c.people[i].style].patterns[0].finish(c.people[i].sewing[0], c.people[i].neutral.vertices, c.people[i].normals)
+                c.people[i].sewing = []
+            }
+            turn.longest.took("clothes", began_sewing)
+            turn.built = true
+            level = 2
+        }
+    }
+    level
+}
+
+/// The body and clothes at that level, if they haven't been made yet.
+fn Crowd.make_level(mut c: Crowd, i: u64, level: u64, mut turn: Turn) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let q = c.quality
+    let s = c.shared
+    if !c.people[i].have[level] {
+        let began_body = std.perf.now_ns()
+        c.people[i].meshes[level] = make_mesh(s, q, mut c.people[i], level)?
+        turn.longest.took("body", began_body)
+        let began_clothes = std.perf.now_ns()
+        c.people[i].clothes[level] = dress(s, c.people[i], level)?
+        turn.longest.took("clothes", began_clothes)
+        if level < 2 { c.people[i].seams = [] }
+        c.people[i].have[level] = true
+        turn.built = true
+    }
+}
+
+/// Lets the full body go when somebody has not needed it for a while.
+fn Crowd.forget_near(mut c: Crowd, i: u64, level: u64, dt: f32) needs { be.gfx.Gpu } {
+    let s = c.shared
+    if level == 0 { c.people[i].far_for = 0.0 } else if c.people[i].have[0] {
+        c.people[i].far_for += dt
+        if c.people[i].far_for > 4.0 {
+            c.people[i].meshes[0].free()
+            undress(mut c.people[i], 0, s.nothing)
+            if c.people[i].combed[0] { c.people[i].hair[0].free() }
+            c.people[i].hair[0] = s.nothing.clone()
+            c.people[i].combed[0] = false
+            c.people[i].meshes[0] = s.nothing.clone()
+            c.people[i].has_now = false
+            c.people[i].now = be.human.Shape { vertices: [], joints: [] }
+            c.people[i].now_normals = []
+        }
+    }
+}
+
+/// Poses the body now, or takes it part of the way between where it was and where it will be.
+fn Crowd.move_body(mut c: Crowd, i: u64, in_view: bool, level: u64, dt: f32, cam: be.core.Vec3, terrain: bool, probe: (be.core.Vec3) -> f32) {
+    let q = c.quality
+    let s = c.shared
+    // Moving the body: now, or on the way between where it was and where it will be.
+    let every = if in_view { q.every[level] } else { q.every[2] }
+    c.people[i].interval = every
+    let due = !c.people[i].have_pose || (c.frame_no + i) % every == 0
+    c.people[i].intent.speed = std.f32.max(c.people[i].intent.speed, 0.0)
+    c.people[i].life.speed = c.people[i].intent.speed
+    if due {
+        let lead: u64 = if every > 1 && c.people[i].have_pose { every } else { 0 }
+        let whole = c.people[i].real.to_u64()
+        let target = whole + lead
+        let steps = if target > c.people[i].taken { target - c.people[i].taken } else { 0 }
+        if steps > 120 { steps = 120 }
+        for _ in 0..steps { c.people[i].life.step(s.kit) }
+        c.people[i].taken = target
+        if !c.people[i].have_pose {
+            c.people[i].motion = be.movement.State.new()
+            if sample(s, mut c.people[i], level < 2, dt, cam, terrain, probe, c.fit_left > 0) { c.fit_left -= 1 }
+            c.people[i].from = c.people[i].to.clone()
+            c.people[i].shown = c.people[i].to.clone()
+            c.people[i].have_pose = true
+        } else {
+            // From where they're seen to be, and over the time it really took: frames are never all as long as this one.
+            c.people[i].from = c.people[i].shown.clone()
+            if sample(s, mut c.people[i], level < 2, c.people[i].waited, cam, terrain, probe, c.fit_left > 0) { c.fit_left -= 1 }
+            c.people[i].span = c.people[i].waited
+        }
+        c.people[i].waited = 0.0
+        c.people[i].since = 0
+        c.stats.posed += 1
+    } else { c.people[i].since += 1 }
+    // A frame's share of the way at once, so that it has gone all of it when the next is due.
+    let t = if every > 1 { std.f32.min((c.people[i].waited + dt) / std.f32.max(c.people[i].span, dt), 1.0) } else { 1.0 }
+    if every == 1 {
+        c.people[i].shown = c.people[i].to.clone()
+    } else {
+        let shown: Vec<f32> = Vec.with_capacity(c.people[i].to.len())
+        for k in 0..c.people[i].to.len() { shown.push(c.people[i].from[k] + (c.people[i].to[k] - c.people[i].from[k]) * t) }
+        c.people[i].shown = shown
+    }
+}
+
+/// A face that changed, a few a frame.
+fn Crowd.change_face(mut c: Crowd, i: u64, level: u64, in_view: bool, mut turn: Turn) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let s = c.shared
+    if level == 0 && in_view && turn.faces_left > 0 {
+        if c.people[i].life.take_face(s.kit) is .Some(expression0) {
+            let expression = rested(expression0, c.people[i].life, s.kit)
+            for v in s.face.moved { c.people[i].now.vertices[v.to_u64()] = c.people[i].neutral.vertices[v.to_u64()] }
+            s.m.express(mut c.people[i].now, expression)
+            s.face.normals(c.people[i].now.vertices, s.indices[0], mut c.people[i].now_normals)
+            c.people[i].writing = be.render.FRAMES
+            turn.faces_left -= 1
+            c.stats.faces += 1
+        }
+    }
+    if c.people[i].writing > 0 && c.people[i].have[0] {
+        for (first, count) in s.face.runs {
+            c.people[i].meshes[0].reshape(first, c.people[i].now.vertices.slice(first, first + count), c.people[i].now_normals.slice(first, first + count))?
+        }
+        c.people[i].writing -= 1
+    }
+}
+
+/// What hangs from the body and moves with it: flesh, a loose top, and the places the card is given for them.
+fn Crowd.follow_body(mut c: Crowd, i: u64, level: u64, dt: f32, swinging: bool, cam: be.core.Vec3, mut turn: Turn) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let q = c.quality
+    let s = c.shared
+    let at = c.people[i].intent.at
+    let every = c.people[i].interval
+    // Someone posed on every frame is near enough for their flesh to be seen to move.
+    c.people[i].sway.follow(s.flesh, c.people[i].shown, at, c.people[i].intent.heading, dt, every == 1)
+    let swings = swinging && every == 1
+    let began_top = std.perf.now_ns()
+    if swings && !turn.made_top && !turn.built && c.people[i].tops.is_empty() { make_top(s, mut c.people[i]); turn.made_top = true }
+    turn.longest.took("top", began_top)
+    if !c.people[i].tops.is_empty() {
+        let at_ = c.people[i].intent.at
+        let src = Source.here(c.climate.rain, c.sea, at_.y, 1.4)
+        let n = c.people[i].tops[0].cloth.points.len()
+        let hem: Vec<be.core.Vec3> = []
+        for k in [n - 1, n - 1 - n / 8, n - 1 - n / 4] { hem.push(c.people[i].tops[0].cloth.points[k].add(at_)) }
+        c.people[i].wet_top.wear(fabric_worn(false, false), src, 1.4, mut c.people[i].tops[0].cloth, hem, cam, c.frame_no + i, dt, mut c.drips)
+    }
+    if c.people[i].tops.is_empty() { no_places(mut c.people[i].sway.now) } else { c.people[i].tops[0].follow(c.people[i].shown, at, c.people[i].intent.heading, dt, swings, mut c.people[i].sway.now) }
+    // Where the thighs are for shorts that ride up them, after the places.
+    if s.knees is .Some(kn) && (c.people[i].cutting.bottom == .Short || c.people[i].cutting.bottom == .Knee) { kn.slides(c.people[i].shown, mut c.people[i].sway.now) } else { Knees.unused(mut c.people[i].sway.now) }
+    s.palette.write(i.to_u32(), c.people[i].sway.now)?
+    // Their eyes, where they are now.
+    if level < q.eyes_below {
+        for side in 0..2u64 {
+            if eye_in_world(s, c.people[i], side) is .Some(e) { c.people[i].meshes[level].parts[1 + side].eye = .Some(e) }
+        }
+    }
+}

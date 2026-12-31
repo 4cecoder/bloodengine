@@ -386,6 +386,19 @@ pub fn Crowd.frame(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u32, 
     c.frame_on(dt,camera,width,height,mut scene,false,{ at => at.y })?
 }
 
+/// What a frame's camera and sun see by.
+struct Sight { planes: Vec<f32>, cam: be.core.Vec3, focal: f32, sun: be.core.Vec3, slant: f32 }
+
+/// The people who get what only a few can have in this frame.
+struct Chosen { moving: Vec<u64>, swinging: Vec<u64>, combed: Vec<u64> }
+
+/// What there is only so much of in a frame.
+struct Turn { faces_left: u64, built: bool = false, made_top: bool = false, longest: Longest = Longest {} }
+
+/// Where somebody stands to the camera and the sun.
+@derive(Copy)
+struct Standing { at: be.core.Vec3, centre: be.core.Vec3, dist: f32, px: f32, mine: bool, in_view: bool, in_range: bool, shadow_seen: bool }
+
 pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u32, height: u32, mut scene: be.render.Scene, terrain: bool, probe: (be.core.Vec3) -> f32) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     if c.placed { scene.objects.truncate(c.base) } else { c.base = scene.objects.len() }
     c.placed = true
@@ -394,342 +407,38 @@ pub fn Crowd.frame_on(mut c: Crowd, dt: f32, camera: be.render.Camera, width: u3
     if c.drink_clock >= 600.0 { c.drink_clock = c.drink_clock - 600.0 }
     c.fit_left = FIT_PEOPLE
     c.drips.clear()
-    let q = c.quality
-    let s = c.shared
     let aspect = width.to_f32() / std.num.max(height, 1).to_f32()
-    let planes = frustum(camera.projection(aspect).mul(camera.view()))
     let cam = camera.position()
     let focal = 0.5 * height.to_f32() / be.core.tan(camera.fov_y * 0.5)
     let sun = scene.sun.toward
     let slant = std.f32.sqrt(sun.x * sun.x + sun.z * sun.z) / std.f32.max(sun.y, 0.05)
-    let longest = Longest {}
+    let sight = Sight { planes: frustum(camera.projection(aspect).mul(camera.view())), cam, focal, sun, slant }
     c.stats = Stats { people: c.people.len(), drawn: [0, 0, 0], shadows_only: 0, culled: 0, posed: 0, faces: 0, triangles: 0, longest: Longest {} }
-    let n = c.people.len()
-    let distances: Vec<f32> = []
-    for p in c.people {
-        let delta = p.intent.at.sub(cam)
-        distances.push(if p.look.skirt && sees(planes, p.intent.at.add(xyz(0.0,0.9,0.0)), 1.1) { delta.dot(delta) } else { -1.0 })
-    }
-    let moving = nearest(distances)
-    // Whose tops swing: the nearest few in sight.
-    let tops: Vec<f32> = []
-    for p in c.people {
-        let delta = p.intent.at.sub(cam)
-        tops.push(if p.cutting.hanging() is .Some(_) && delta.length() < TOPS_BELOW && sees(planes, p.intent.at.add(xyz(0.0, 0.9, 0.0)), 1.1) { delta.dot(delta) } else { -1.0 })
-    }
-    let swinging = nearest(tops)
-    let made_top = false
-    // Whether somebody was given a body and clothes in this picture: a shirt that hangs waits for the next one then.
-    let built = false
-    let strands: Vec<f32> = []
-    for i in 0..n {
-        let centre = c.people[i].intent.at.add(xyz(0.0, 0.9, 0.0))
-        let far = centre.sub(cam).length()
-        strands.push(if c.self_ != .Some(i) && 1.8 * focal >= far * q.full_px * (1.0 - q.margin) && sees(planes, centre, 1.1) { far } else { -1.0 })
-    }
-    let combed = combed_ones(strands)
+    let chosen = c.pick_nearest(sight)
     c.hair_left = HAIR_STEPS
-    let faces_left = q.faces
-    for i in 0..n {
-        let at = c.people[i].intent.at
-        let centre = at.add(be.core.Vec3 { x: 0.0, y: 0.9, z: 0.0 })
-        let dist = centre.sub(cam).length()
-        let px = 1.8 * focal / std.f32.max(dist, 0.2)
-        let mine = c.self_ == .Some(i)
-        let in_view = mine || sees(planes, centre, 1.1)
-        // Their shadow lies from their feet away from the sun: a ball over the middle of it.
-        let away = be.core.Vec3 { x: -sun.x, y: 0.0, z: -sun.z }.scale(1.0 / std.f32.max(std.f32.sqrt(sun.x * sun.x + sun.z * sun.z), 1.0e-6))
-        let tip = at.add(away.scale(0.9 * slant))
-        let ground = at.sub(scene.focus)
-        let in_range = ground.x * ground.x + ground.z * ground.z < (scene.shadow_radius + 1.0) * (scene.shadow_radius + 1.0)
-        let shadow_seen = in_range && sees(planes, tip, 0.9 * slant + 0.6)
-        c.people[i].real += (dt / be.life.STEP).to_f64()
-        c.people[i].clock += dt
-        c.people[i].damp.step(c.climate, effort_at(c.people[i].life.ground_speed()), dt)
-        c.people[i].waited += dt
-        if !in_view && !shadow_seen {
-            c.people[i].have_pose = false
-            c.stats.culled += 1
-            continue
-        }
-        let level: u64 = 2
-        if in_view {
-            level = if mine { 0 } else { choose(q, c.people[i].level, px) }
-            c.people[i].level = level
-        } else { c.stats.shadows_only += 1 }
-        // One is dressed in a frame; whoever else needs another level goes on for now with one they have.
-        if built && !mine && !c.people[i].have[level] {
-            for other in [1u64, 0, 2] { if c.people[i].have[other] { level = other; break } }
-        }
-        // Whoever has nothing yet to be seen in is made at the simplest first, which costs little and is needed for their shadow. Then their clothes
-        // are sewn in one frame and put on in the next.
-        if !mine && level < 2 && !c.people[i].have[level] {
-            if !c.people[i].have[0] && !c.people[i].have[1] && !c.people[i].have[2] { level = 2 }
-            else if !c.people[i].have[1 - level] && c.people[i].seams.is_empty() {
-                let began_sewing = std.perf.now_ns()
-                if c.people[i].sewing.is_empty() { c.people[i].sewing.push(s.styles[c.people[i].style].patterns[0].sewing(c.people[i].neutral.vertices, c.people[i].normals)) }
-                let (more, done) = s.styles[c.people[i].style].patterns[0].stitch_some(mut c.people[i].sewing[0], STITCHES, c.spare.until(began_sewing, SEWING_NS))
-                c.spare.spend(began_sewing, std.perf.now_ns())
-                c.stats.stitched += done
-                if !more {
-                    c.people[i].seams = s.styles[c.people[i].style].patterns[0].finish(c.people[i].sewing[0], c.people[i].neutral.vertices, c.people[i].normals)
-                    c.people[i].sewing = []
-                }
-                longest.took("clothes", began_sewing)
-                built = true
-                level = 2
-            }
-        }
-        if !c.people[i].have[level] {
-            let began_body = std.perf.now_ns()
-            c.people[i].meshes[level] = make_mesh(s, q, mut c.people[i], level)?
-            longest.took("body", began_body)
-            let began_clothes = std.perf.now_ns()
-            c.people[i].clothes[level] = dress(s, c.people[i], level)?
-            longest.took("clothes", began_clothes)
-            if level < 2 { c.people[i].seams = [] }
-            c.people[i].have[level] = true
-            built = true
-        }
-        if level == 0 { c.people[i].far_for = 0.0 } else if c.people[i].have[0] {
-            c.people[i].far_for += dt
-            if c.people[i].far_for > 4.0 {
-                c.people[i].meshes[0].free()
-                undress(mut c.people[i], 0, s.nothing)
-                if c.people[i].combed[0] { c.people[i].hair[0].free() }
-                c.people[i].hair[0] = s.nothing.clone()
-                c.people[i].combed[0] = false
-                c.people[i].meshes[0] = s.nothing.clone()
-                c.people[i].has_now = false
-                c.people[i].now = be.human.Shape { vertices: [], joints: [] }
-                c.people[i].now_normals = []
-            }
-        }
-        // Moving the body: now, or on the way between where it was and where it will be.
-        let every = if in_view { q.every[level] } else { q.every[2] }
-        c.people[i].interval = every
-        let due = !c.people[i].have_pose || (c.frame_no + i) % every == 0
-        c.people[i].intent.speed = std.f32.max(c.people[i].intent.speed, 0.0)
-        c.people[i].life.speed = c.people[i].intent.speed
-        if due {
-            let lead: u64 = if every > 1 && c.people[i].have_pose { every } else { 0 }
-            let whole = c.people[i].real.to_u64()
-            let target = whole + lead
-            let steps = if target > c.people[i].taken { target - c.people[i].taken } else { 0 }
-            if steps > 120 { steps = 120 }
-            for _ in 0..steps { c.people[i].life.step(s.kit) }
-            c.people[i].taken = target
-            if !c.people[i].have_pose {
-                c.people[i].motion = be.movement.State.new()
-                if sample(s, mut c.people[i], level < 2, dt, cam, terrain, probe, c.fit_left > 0) { c.fit_left -= 1 }
-                c.people[i].from = c.people[i].to.clone()
-                c.people[i].shown = c.people[i].to.clone()
-                c.people[i].have_pose = true
-            } else {
-                // From where they're seen to be, and over the time it really took: frames are never all as long as this one.
-                c.people[i].from = c.people[i].shown.clone()
-                if sample(s, mut c.people[i], level < 2, c.people[i].waited, cam, terrain, probe, c.fit_left > 0) { c.fit_left -= 1 }
-                c.people[i].span = c.people[i].waited
-            }
-            c.people[i].waited = 0.0
-            c.people[i].since = 0
-            c.stats.posed += 1
-        } else { c.people[i].since += 1 }
-        // A frame's share of the way at once, so that it has gone all of it when the next is due.
-        let t = if every > 1 { std.f32.min((c.people[i].waited + dt) / std.f32.max(c.people[i].span, dt), 1.0) } else { 1.0 }
-        if every == 1 {
-            c.people[i].shown = c.people[i].to.clone()
-        } else {
-            let shown: Vec<f32> = Vec.with_capacity(c.people[i].to.len())
-            for k in 0..c.people[i].to.len() { shown.push(c.people[i].from[k] + (c.people[i].to[k] - c.people[i].from[k]) * t) }
-            c.people[i].shown = shown
-        }
-        // A face that changed, a few a frame.
-        if level == 0 && in_view && faces_left > 0 {
-            if c.people[i].life.take_face(s.kit) is .Some(expression0) {
-                let expression = rested(expression0, c.people[i].life, s.kit)
-                for v in s.face.moved { c.people[i].now.vertices[v.to_u64()] = c.people[i].neutral.vertices[v.to_u64()] }
-                s.m.express(mut c.people[i].now, expression)
-                s.face.normals(c.people[i].now.vertices, s.indices[0], mut c.people[i].now_normals)
-                c.people[i].writing = be.render.FRAMES
-                faces_left -= 1
-                c.stats.faces += 1
-            }
-        }
-        if c.people[i].writing > 0 && c.people[i].have[0] {
-            for (first, count) in s.face.runs {
-                c.people[i].meshes[0].reshape(first, c.people[i].now.vertices.slice(first, first + count), c.people[i].now_normals.slice(first, first + count))?
-            }
-            c.people[i].writing -= 1
-        }
-        // Someone posed on every frame is near enough for their flesh to be seen to move.
-        c.people[i].sway.follow(s.flesh, c.people[i].shown, at, c.people[i].intent.heading, dt, every == 1)
-        let swings = for id in swinging { if id == i { break every == 1 } } else { false }
-        let began_top = std.perf.now_ns()
-        if swings && !made_top && !built && c.people[i].tops.is_empty() { make_top(s, mut c.people[i]); made_top = true }
-        longest.took("top", began_top)
-        if !c.people[i].tops.is_empty() {
-            let at_ = c.people[i].intent.at
-            let src = Source.here(c.climate.rain, c.sea, at_.y, 1.4)
-            let n = c.people[i].tops[0].cloth.points.len()
-            let hem: Vec<be.core.Vec3> = []
-            for k in [n - 1, n - 1 - n / 8, n - 1 - n / 4] { hem.push(c.people[i].tops[0].cloth.points[k].add(at_)) }
-            c.people[i].wet_top.wear(fabric_worn(false, false), src, 1.4, mut c.people[i].tops[0].cloth, hem, cam, c.frame_no + i, dt, mut c.drips)
-        }
-        if c.people[i].tops.is_empty() { no_places(mut c.people[i].sway.now) } else { c.people[i].tops[0].follow(c.people[i].shown, at, c.people[i].intent.heading, dt, swings, mut c.people[i].sway.now) }
-        // Where the thighs are for shorts that ride up them, after the places.
-        if s.knees is .Some(kn) && (c.people[i].cutting.bottom == .Short || c.people[i].cutting.bottom == .Knee) { kn.slides(c.people[i].shown, mut c.people[i].sway.now) } else { Knees.unused(mut c.people[i].sway.now) }
-        s.palette.write(i.to_u32(), c.people[i].sway.now)?
-        // Their eyes, where they are now.
-        if level < q.eyes_below {
-            for side in 0..2u64 {
-                if eye_in_world(s, c.people[i], side) is .Some(e) { c.people[i].meshes[level].parts[1 + side].eye = .Some(e) }
-            }
-        }
-        let mesh = c.people[i].meshes[level].clone()
-        mesh.set_slot(i.to_u32())
-        // Shadows are cast by the simplest body, which is plenty for a soft edge.
-        let shadow: Option<be.render.Mesh> = .None
-        if level < 2 && in_range {
-            if !c.people[i].have[2] {
-                c.people[i].meshes[2] = make_mesh(s, q, mut c.people[i], 2)?
-                c.people[i].clothes[2] = dress(s, c.people[i], 2)?
-                c.people[i].have[2] = true
-            }
-            let simple = c.people[i].meshes[2].clone()
-            simple.set_slot(i.to_u32())
-            shadow = .Some(simple)
-        }
-        let h = c.people[i].intent.heading
-        let model = be.core.Float4x4.translate(at).mul(be.render.rotate_y(h))
-        if c.people[i].intent.prone {
-            model = model.mul(be.core.Float4x4.trs_quat(xyz(0.0, 0.15, 0.85), be.core.Quat.axis_angle(xyz(1.0, 0.0, 0.0), -be.core.PI*0.5), be.core.Vec3.splat(1.0)))
-        }
-        let damp = c.people[i].damp
-        for k in 0..mesh.parts.len() {
-            if mesh.parts[k].skin is .Some(as_made) {
-                let l = as_made
-                l.sweat = damp.sweat
-                l.wet = damp.wet
-                l.time = c.people[i].clock
-                // Whoever is hot from running is red from it.
-                l.blood += 0.25 * be.core.smoothstep(0.45, 0.9, damp.sweat)
-                mesh.parts[k].skin = .Some(l)
-            }
-        }
-        // From inside a head there's none to see: no eyes, teeth, tongue or face.
-        if mine {
-            let seen: Vec<be.render.Part> = [mesh.parts[0].clone()]
-            for k in 6..mesh.parts.len() { seen.push(mesh.parts[k].clone()) }
-            mesh.parts = seen
-        }
-        scene.objects.push(be.render.Object { mesh, model, casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view, shadow })
-        let worn = c.people[i].clothes[level].clone()
-        worn.set_slot(i.to_u32())
-        // Wet cloth is drawn darker and a little glossier (`Wet.shade`).
-        if c.people[i].wet_top.water > 0.0 {
-            let f = fabric_of(fabric_worn(false, false))
-            for k in 0..worn.parts.len() {
-                let m = worn.parts[k].material
-                if m.base == c.people[i].wears[SHIRT].base { let (b, r) = c.people[i].wet_top.shade(f, m.base, m.roughness); worn.parts[k].material.base = b; worn.parts[k].material.roughness = r }
-            }
-        }
-        let worn_shadow: Option<be.render.Mesh> = .None
-        if level < 2 && in_range { let far = c.people[i].clothes[2].clone(); far.set_slot(i.to_u32()); worn_shadow = .Some(far) }
-        scene.objects.push(be.render.Object { mesh: worn, model, casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view, shadow: worn_shadow })
-        if c.people[i].look.skirt {
-            let active = for id in moving { if id == i { break true } } else { false }
-            let began_skirt = std.perf.now_ns()
-            let (skirt, hip) = drape(s, mut c.people[i], c.wind, dt, active)?
-            if !c.people[i].drapes.is_empty() {
-                let at_ = c.people[i].intent.at
-                let src = Source.here(c.climate.rain, c.sea, at_.y, 1.0)
-                let n = c.people[i].drapes[0].cloth.points.len()
-                let hem: Vec<be.core.Vec3> = []
-                for k in [n - 1, n - 1 - n / 6, n - 1 - n / 3] { hem.push(c.people[i].drapes[0].cloth.points[k].add(at_)) }
-                c.people[i].wet_skirt.wear(fabric_worn(true, false), src, 1.0, mut c.people[i].drapes[0].cloth, hem, cam, c.frame_no + i, dt, mut c.drips)
-                if c.people[i].wet_skirt.water > 0.0 {
-                    let m = if c.people[i].look.dress { c.people[i].wears[SHIRT] } else { c.people[i].wears[TROUSERS] }
-                    let (b, r) = c.people[i].wet_skirt.shade(fabric_of(fabric_worn(true, false)), m.base, m.roughness)
-                    skirt.parts[0].material.base = b
-                    skirt.parts[0].material.roughness = r
-                }
-            }
-            longest.took("skirt", began_skirt)
-            scene.objects.push(be.render.Object { mesh: skirt, model: hip, casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view })
-        }
-        if level == 0 && in_view && c.people[i].intent.sip >= 0.0 && c.people[i].grips.len() == 2 {
-            let k: u64 = if c.people[i].intent.held.left { 1 } else { 0 }
-            let g = c.people[i].grips[k]
-            let local = through(c.people[i].shown, c.people[i].grip_skin[k], c.people[i].neutral.joints[g.hand].add(g.off), true)
-            let held = c.people[i].intent.held
-            let place = rotate_about_y(h, local.add(through(c.people[i].shown, c.people[i].grip_skin[k], held.hold(g), false))).add(at)
-            let up = rotate_about_y(h, held.axis(c.people[i].intent.sip))
-            let turn = be.core.Vec3.new(0.0, 1.0, 0.0).cross(up)
-            let tipped = if turn.length() > 1.0e-4 { be.core.Quat.axis_angle(turn.scale(1.0 / turn.length()), be.core.acos(be.core.clamp(up.y, -1.0, 1.0))) } else { be.core.Quat.IDENTITY }
-            let vessel_model = be.core.Float4x4.trs_quat(place, tipped, be.core.Vec3.splat(1.0))
-            let seen_from = camera.position().sub(place).length()
-            if seen_from > 6.0 && (held.vessel == .Beer || held.vessel == .Soda || held.vessel == .Can || held.vessel == .Bottle) {
-                // Beyond six metres a plain, coarse drink and glass in one; beyond 25 the coarser still. No fizz or sweat is drawn.
-                let ml_far = if held.ml < 0.0 { full_ml(held.vessel) } else { held.ml }
-                scene.objects.push(be.render.Object { mesh: s.far[far_index(held.vessel, seen_from > 25.0, ml_far)].clone(), model: vessel_model, casts_shadow: false, floor: false, about: .Some((place, 0.3)), visible: true })
-            } else {
-            let glass = s.vessels[held.vessel.index()].clone()
-            let drink_ml = if held.ml < 0.0 { full_ml(held.vessel) } else { held.ml }
-            let (fz, wt, lv) = vessel_state(held.vessel, drink_ml, held.age, 4.0, c.climate.warmth, c.climate.damp, held.seed)
-            let tick = c.drink_clock
-            glass.fizz = fz; glass.wet = wt; glass.seed = lv; glass.clock = tick
-            scene.objects.push(be.render.Object { mesh: glass, model: vessel_model, casts_shadow: false, floor: false, about: .Some((place, 0.3)), visible: true })
-            if held.vessel == .Beer || held.vessel == .Soda {
-                // The liquid keeps its own level: the mesh for the nearest tilt, turned about the vessel's axis so that its slope faces the world's up.
-                let (tilt, spun) = liquid_turn(tipped)
-                let ml = if held.ml < 0.0 { full_ml(held.vessel) } else { held.ml }
-                if held.straw && held.vessel == .Soda { scene.objects.push(be.render.Object { mesh: s.liquids[STRAW_AT].clone(), model: vessel_model, casts_shadow: false, floor: false, about: .Some((place, 0.3)), visible: true }) }
-                if ml > 1.0 {
-                    let body = s.liquids[liquid_index(held.vessel, ml, tilt, foam_step(held.vessel, held.foam, ml), false)].clone()
-                    body.fizz = fz; body.wet = wt; body.seed = lv; body.clock = tick
-                    let upward = spun.inverse().rotate(be.core.Vec3.new(0.0, 1.0, 0.0))
-                    body.up_x = upward.x; body.up_y = upward.y; body.up_z = upward.z
-                    scene.objects.push(be.render.Object { mesh: body, model: be.core.Float4x4.trs_quat(place, spun, be.core.Vec3.splat(1.0)), casts_shadow: false, floor: false, about: .Some((place, 0.3)), visible: true })
-                }
-            }
-            }
-        }
-        let all = for id in combed { if id == i { break true } } else { false }
-        let shade: Option<be.render.Mesh> = .None
-        // Its shadow is a soft one, for which a few wide cards do.
-        let began_hair = std.perf.now_ns()
-        if in_range { shade = .Some(c.hair_at(i, 2)?) }
-        let hair = if !in_view || mine { c.hair_at(i, 2)? } else { c.hair_at(i, if level == 0 && !all { 1 } else { level })? }
-        longest.took("hair", began_hair)
-        let head = model.mul(joint_matrix(c.people[i].shown, s.head_skin))
-        let hangs: Option<Vec<f32>> = .None
-        let hung: Option<Vec<f32>> = .None
-        if !c.people[i].falls.is_empty() {
-            c.people[i].falls[0].swing(head, c.people[i].neutral.joints[s.m.joint("head") ?? 0], c.wind, dt)
-            let now = c.people[i].falls[0].constants(s.sk, c.people[i].neutral.joints, c.people[i].shown, s.head_skin, h)
-            if c.people[i].falls[0].before.len() == now.len() { hung = .Some(c.people[i].falls[0].before.clone()) }
-            c.people[i].falls[0].before = now.clone()
-            hangs = .Some(now)
-        }
-        let beard: Option<Vec<f32>> = .None
-        if level == 0 && in_view && c.people[i].has_now && !c.people[i].follows.is_empty() { beard = .Some(c.people[i].follows[0].constants(c.people[i].now.vertices, s.influence[0].0, s.influence[0].1, c.people[i].shown, s.head_skin)) }
-        scene.objects.push(be.render.Object { fall: hangs, fell: hung, beard, mesh: hair, model: head, casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view && !mine, shadow: shade })
-        if (c.people[i].look.cap || c.people[i].look.hat) && in_view && !mine {
-            let straw = c.people[i].look.hat
-            let worn = s.hats[if straw { 1u64 } else { 0u64 }].clone()
-            if !straw {
-                let k = c.people[i].look.colours[SHIRT]
-                worn.parts[0].material = be.render.Material.srgb((k >> 16).to_f32() / 255.0 * 0.92, (k >> 8 & 255).to_f32() / 255.0 * 0.92, (k & 255).to_f32() / 255.0 * 0.92, 0.88, 0.0)
-            }
-            scene.objects.push(be.render.Object { mesh: worn, model: head.mul(c.people[i].hatted), casts_shadow: in_range, floor: false, about: .Some((centre, 1.25)), visible: in_view })
-        }
-        if in_view {
+    // Whether somebody was given a body and clothes in this picture: a shirt that hangs waits for the next one then.
+    let turn = Turn { faces_left: c.quality.faces }
+    for i in 0..c.people.len() {
+        let standing = c.stand(i, dt, sight, mut scene)
+        if !standing.in_view && !standing.shadow_seen { continue }
+        let level = c.dress_level(i, standing, mut turn)
+        c.make_level(i, level, mut turn)?
+        c.forget_near(i, level, dt)
+        c.move_body(i, standing.in_view, level, dt, sight.cam, terrain, probe)
+        c.change_face(i, level, standing.in_view, mut turn)?
+        let swings = for id in chosen.swinging { if id == i { break true } } else { false }
+        c.follow_body(i, level, dt, swings, sight.cam, mut turn)?
+        let model = c.show_body(i, standing, level, mut scene)?
+        c.show_skirt(i, standing, dt, for id in chosen.moving { if id == i { break true } } else { false }, sight.cam, mut turn, mut scene)?
+        c.show_drink(i, standing.in_view, level, sight.cam, mut scene)
+        let all = for id in chosen.combed { if id == i { break true } } else { false }
+        c.show_head(i, standing, level, all, dt, model, mut turn, mut scene)?
+        if standing.in_view {
             c.stats.drawn[level] += 1
-            c.stats.triangles += s.indices[level].len() / 3
+            c.stats.triangles += c.shared.indices[level].len() / 3
         }
     }
-    c.stats.longest = longest
+    c.stats.longest = turn.longest
     c.spare = Spare {}
 }
 

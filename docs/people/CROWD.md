@@ -31,7 +31,7 @@ Step 1 picture test: out/crowd_posed_cpu.png vs out/crowd_posed_card.png (358 of
 LOD errors (mm, vs full body): 12k largest 1.82, mean 0.20; 3k largest 6.31, mean 0.86 (tool: tools/human/lod.py --measure; asset assets/human/body_lod.belod in the project, gitignored). No code ported from meshoptimizer, method only followed.
 
 ## Clothes, feet and your own body
-- `wear.blood` cuts a shirt and trousers from the body's own surface (straight hems, more ease towards the ankles) and lofts shoes round the feet. One pattern is cut per level from the average body, and sewn for each person's shape. Skin that's covered isn't drawn. The shirt, trousers and shoes follow the joints. A separate skirt moves over them.
+- `cut.blood` and `cut_shoes.blood` cut a shirt and trousers from the body's own surface (straight hems, more ease towards the ankles) and lofts shoes round the feet. One pattern is cut per level from the average body, and sewn for each person's shape. Skin that's covered isn't drawn. The shirt, trousers and shoes follow the joints. A separate skirt moves over them.
 - `stand.blood` puts each person's own soles on the floor and straightens the legs of an idle clip. Both feet share one height, so on stairs and slopes one still hangs or sinks.
 - `Crowd.self_` is whoever the camera looks out of: always full detail, and their head isn't drawn. `apps/town/body.blood` uses it.
 
