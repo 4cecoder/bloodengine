@@ -48,7 +48,7 @@ that no list names.
 - The engine's packages keep to the layers. Some functions in them are still far too long: tools/ci/structure_list.txt says which.
 - The game is mostly still one package, `apps/town`: 58 files besides the scripts' commands, of which 47 use each other in a ring (counted
   from the compiler's lists of callers, tests apart). It is being taken apart into `game/`: `streets`, `land`, `bridges`, `furniture`,
-  `facades`, `sites`, `traffic`, `beachfront` and `homes` are out. The ground is `rio.land.Land` now, and many of the town's functions take it and their own data.
+  `facades`, `sites`, `traffic`, `beachfront`, `homes` and `condos` are out. The ground is `rio.land.Land` now, and many of the town's functions take it and their own data.
   The ring stays while subjects' files name `Landscape`, which holds every subject's data, or `Town`, which holds it.
 - Moving code to a package shifted what a plain build inlines, and so the work a frame took there: run the speed gate on each move. The
   hospital's rooms stayed in the town because as a package of their own they cost up to 6 per cent; that was before limits were taken from
