@@ -75,6 +75,7 @@ everything held and 1 if not.
 | `feel NAME` | The face of that feeling on the next picture, or `none`. |
 | `light` | What the sun and sky give now, and how many times darker open shade is than flat ground in the sun. |
 | `probe X Z [REACH]` | Names the lots whose outline lies within REACH metres of X Z. |
+| `bits` | A number of the exact bits of the player, vehicles, machines, things, people and time, to compare two builds. |
 | `census` | Rooms, blocks and triangles of every storey. |
 | `unseen` | Which groups of furniture are left out here, and their rooms. |
 | `landcheck` | Checks the land and says what it finds. |
