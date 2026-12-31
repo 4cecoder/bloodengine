@@ -81,16 +81,16 @@ priv fn square_at(x:f32,z:f32) -> u64 { ((x+8000.0)/32.0).floor().to_u64()*1000+
 
 /// The nearest place to stand beside the road for what is in it, half a metre in from the kerb; none if it isn't in the road or
 /// there's nowhere within 9 m.
-fn Landscape.off_road(l:Landscape,x:f32,z:f32) -> Option<(f32,f32)> {
-    if l.paving.contact(x,z)!=.Some(0) { return .None }
+fn off_road(ground: rio.land.Land, paving: rio.streets.StreetPlan,x:f32,z:f32) -> Option<(f32,f32)> {
+    if paving.contact(x,z)!=.Some(0) { return .None }
     for ring in 1..19 {
         let r=ring.to_f32()*0.5
         for i in 0..24 {
             let t=be.core.TAU*i.to_f32()/24.0
             let (c,s)=(be.core.cos(t),be.core.sin(t))
-            if l.paving.contact(x+c*r,z+s*r)!=.Some(0) {
+            if paving.contact(x+c*r,z+s*r)!=.Some(0) {
                 let (qx,qz)=(x+c*(r+0.45),z+s*(r+0.45))
-                return .Some(if l.paving.contact(qx,qz)==.Some(0) { (x+c*r,z+s*r) } else { (qx,qz) })
+                return .Some(if paving.contact(qx,qz)==.Some(0) { (x+c*r,z+s*r) } else { (qx,qz) })
             }
         }
     }
@@ -124,12 +124,12 @@ priv fn City.by_square(c:City) -> Map<u64,Vec<u64>> {
 
 /// Why a line can't hang there: 0 it can, 1 a house is in the way, 2 it's too low. Ends in the map's metres, heights above the ground at
 /// each. A house's own line may touch its house, `spare` metres from the far end.
-fn Landscape.fouls(l:Landscape,houses:Map<u64,Vec<u64>>,a:(f32,f32),b:(f32,f32),from_:f32,to:f32,slack:f32,spare:f32) -> u64 {
+fn fouls(ground: rio.land.Land, paving: rio.streets.StreetPlan, city: City,houses:Map<u64,Vec<u64>>,a:(f32,f32),b:(f32,f32),from_:f32,to:f32,slack:f32,spare:f32) -> u64 {
     let none:Vec<u64> = []
-    let p=l.local(be.core.Vec3.new(a.0,0.0,a.1))
-    let q=l.local(be.core.Vec3.new(b.0,0.0,b.1))
-    let start=l.height(p.x,p.z)+from_
-    let rise=l.height(q.x,q.z)+to-start
+    let p=ground.local(be.core.Vec3.new(a.0,0.0,a.1))
+    let q=ground.local(be.core.Vec3.new(b.0,0.0,b.1))
+    let start=ground.height(p.x,p.z)+from_
+    let rise=ground.height(q.x,q.z)+to-start
     let long=q.sub(p).length()
     let n=be.core.max(long.ceil(),2.0).to_u64()
     for i in 1..n {
@@ -138,12 +138,12 @@ fn Landscape.fouls(l:Landscape,houses:Map<u64,Vec<u64>>,a:(f32,f32),b:(f32,f32),
         let (x,z)=(p.x+(q.x-p.x)*t,p.z+(q.z-p.z)*t)
         let y=start+hangs(t,long,rise,slack)
         for k in (houses.get(square_at(x,z)) ?? none) {
-            let lot=l.city.lots[k]
+            let lot=city.lots[k]
             if y<lot.top+0.6 && lot.over(x,z) { return 1 }
         }
-        let clear=y-l.height(x,z)
+        let clear=y-ground.height(x,z)
         let w=(a.0+(b.0-a.0)*t,a.1+(b.1-a.1)*t)
-        if clear<(if l.paving.contact(w.0,w.1)==.Some(0) { WIRE_ROAD } else { WIRE_LOW }) { return 2 }
+        if clear<(if paving.contact(w.0,w.1)==.Some(0) { WIRE_ROAD } else { WIRE_LOW }) { return 2 }
     }
     0
 }
@@ -152,14 +152,14 @@ fn Landscape.fouls(l:Landscape,houses:Map<u64,Vec<u64>>,a:(f32,f32),b:(f32,f32),
 const METER_IN:f32=0.24
 
 /// Where the meter surveyed at (x, z) belongs: on the nearest wall within 4 m, at the end where the downpipe isn't. Map metres and turn.
-fn Landscape.meter_spot(l:Landscape,houses:Map<u64,Vec<u64>>,x:f32,z:f32) -> Option<(f32,f32,f32)> {
-    let p=l.local(be.core.Vec3.new(x,0.0,z))
+fn meter_spot(ground: rio.land.Land, city: City,houses:Map<u64,Vec<u64>>,x:f32,z:f32) -> Option<(f32,f32,f32)> {
+    let p=ground.local(be.core.Vec3.new(x,0.0,z))
     let none:Vec<u64> = []
     let best=16.0f32
     let hit:Option<(f32,f32,f32)>=.None
     for i in 0..9 {
         for k in (houses.get(square_at(p.x+4.0*((i%3).to_f32()-1.0),p.z+4.0*((i/3).to_f32()-1.0))) ?? none) {
-            let lot=l.city.lots[k]
+            let lot=city.lots[k]
             let core=lot.inset(lot.recess())
             // A hillside house's lower storey fills its whole outline.
             if core.is_empty() || lot.style==.Hillside && lot.levels>1 { core=lot.ring.clone() }
@@ -175,8 +175,8 @@ fn Landscape.meter_spot(l:Landscape,houses:Map<u64,Vec<u64>>,x:f32,z:f32) -> Opt
                 best=far
                 let away=be.shape.left(along).scale(-1.0)
                 let q=a.add(along.scale(METER_IN)).add(away.scale(0.005))
-                let w=l.world(q.x,q.z)
-                hit=.Some((w.x,w.z,be.core.atan2(-away.x,away.z)+l.turn))
+                let w=ground.world(q.x,q.z)
+                hit=.Some((w.x,w.z,be.core.atan2(-away.x,away.z)+ground.turn))
             }
         }
     }
@@ -195,9 +195,9 @@ priv fn join(mut part:Vec<u64>,a:u64,b:u64) {
 }
 
 /// The ground's height at a place on the map.
-priv fn Landscape.level_there(l:Landscape,x:f32,z:f32) -> f32 {
-    let p=l.local(be.core.Vec3.new(x,0.0,z))
-    l.height(p.x,p.z)
+priv fn level_there(ground: rio.land.Land,x:f32,z:f32) -> f32 {
+    let p=ground.local(be.core.Vec3.new(x,0.0,z))
+    ground.height(p.x,p.z)
 }
 
 /// The poles beside the road and the spans between them, before any line is tried against the houses.
@@ -206,7 +206,7 @@ struct Stringing { out: Supply, near: Map<u64,Vec<u64>>, was: Vec<(f32,f32)>, sp
 /// A meter's place on its house, and the line to it, if it has a house and a pole can reach it.
 struct Metered { node: u64, at: Strung, line: Option<HouseLine> }
 
-priv fn Landscape.poles_and_spans(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Stringing {
+priv fn poles_and_spans(ground: rio.land.Land, paving: rio.streets.StreetPlan,b:[u8],first:u64,n:u64,w:Wires) -> Stringing {
     let out=Supply {}
     let near:Map<u64,Vec<u64>> = Map.new()
     let none:Vec<u64> = []
@@ -223,7 +223,7 @@ priv fn Landscape.poles_and_spans(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) ->
         near.insert(key,there)
         was.push((x,z))
         let turn=be.core.metres_at(b,r+12)*0.001
-        if l.off_road(x,z) is .Some(q) { x=q.0; z=q.1; out.moved+=1 }
+        if off_road(ground,paving,x,z) is .Some(q) { x=q.0; z=q.1; out.moved+=1 }
         out.poles.push(Support { x,z,turn,node })
     }
     let spans:Vec<(u64,Strung)> = []
@@ -254,9 +254,9 @@ priv fn Landscape.poles_and_spans(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) ->
 }
 
 /// Why the span can't hang where it was surveyed (`fouls`). The slackest line on it is the lowest.
-priv fn Landscape.span_fouls(l:Landscape,houses:Map<u64,Vec<u64>>,poles:[Support],s:Strung) -> u64 {
+priv fn span_fouls(ground: rio.land.Land, paving: rio.streets.StreetPlan, city: City,houses:Map<u64,Vec<u64>>,poles:[Support],s:Strung) -> u64 {
     let (p,q)=(poles[s.from_],poles[s.to])
-    l.fouls(houses,(p.x,p.z),(q.x,q.z),WIRE_LAST,WIRE_LAST,0.36,0.0)
+    fouls(ground,paving,city,houses,(p.x,p.z),(q.x,q.z),WIRE_LAST,WIRE_LAST,0.36,0.0)
 }
 
 /// The nodes of the survey's meters, if houses have lines of their own.
@@ -268,13 +268,13 @@ priv fn meters(b:[u8],first:u64,n:u64,w:Wires) -> Vec<u64> {
 
 /// A meter put on the bare end of its house's wall, clear of every window, and the line to it from the nearest pole that carries
 /// something and can reach it. It turns on the poles alone, not on other meters, so meters may be done in any order.
-priv fn Landscape.metered(l:Landscape,houses:Map<u64,Vec<u64>>,near:Map<u64,Vec<u64>>,poles:[Support],b:[u8],first:u64,node:u64) -> Metered {
+priv fn metered(ground: rio.land.Land, paving: rio.streets.StreetPlan, city: City,houses:Map<u64,Vec<u64>>,near:Map<u64,Vec<u64>>,poles:[Support],b:[u8],first:u64,node:u64) -> Metered {
     let none:Vec<u64> = []
     let r=first+36*(node-1)
     let (x,z)=(be.core.metres_at(b,r+4),be.core.metres_at(b,r+8))
     let turn=0.0f32
     // None without a house.
-    let q=l.meter_spot(houses,x,z)
+    let q=meter_spot(ground,city,houses,x,z)
     if q is .Some(spot) { x=spot.0; z=spot.1; turn=spot.2 } else { return Metered { node, at: Strung { x,z,kept:false }, line: .None } }
     let found:Vec<(u64,u64)> = []
     for i in 0..9 {
@@ -288,17 +288,17 @@ priv fn Landscape.metered(l:Landscape,houses:Map<u64,Vec<u64>>,near:Map<u64,Vec<
     let line:Option<HouseLine> = .None
     for j in 0..std.num.min(found.len(),3) {
         let p=poles[found[j].1]
-        if l.fouls(houses,(p.x,p.z),(x,z),DROP_FROM,DROP_TO,0.4,1.5)!=0 { continue }
-        let (from_,to)=(l.local(be.core.Vec3.new(p.x,0.0,p.z)),l.local(be.core.Vec3.new(x,0.0,z)))
+        if fouls(ground,paving,city,houses,(p.x,p.z),(x,z),DROP_FROM,DROP_TO,0.4,1.5)!=0 { continue }
+        let (from_,to)=(ground.local(be.core.Vec3.new(p.x,0.0,p.z)),ground.local(be.core.Vec3.new(x,0.0,z)))
         line=.Some(HouseLine { x:p.x,z:p.z,turn:be.core.atan2(z-p.z,x-p.x),long:be.core.max(be.core.level_at(to,0.0).sub(be.core.level_at(from_,0.0)).length(),1.02),
-            rise:l.height(to.x,to.z)+DROP_TO-l.height(from_.x,from_.z)-DROP_FROM,node,pole:found[j].1 })
+            rise:ground.height(to.x,to.z)+DROP_TO-ground.height(from_.x,from_.z)-DROP_FROM,node,pole:found[j].1 })
         break
     }
     Metered { node, at: Strung { x,z,turn }, line }
 }
 
 /// Takes down the spans that can't hang, joins what's left, and turns the poles' arms: `why` is each span's `span_fouls`.
-priv fn Landscape.hang_spans(l:Landscape,houses:Map<u64,Vec<u64>>,mut out:Supply,near:Map<u64,Vec<u64>>,was:[(f32,f32)],move spans:Vec<(u64,Strung)>,why:[u64]) {
+priv fn hang_spans(ground: rio.land.Land, paving: rio.streets.StreetPlan, city: City,houses:Map<u64,Vec<u64>>,mut out:Supply,near:Map<u64,Vec<u64>>,was:[(f32,f32)],move spans:Vec<(u64,Strung)>,why:[u64]) {
     let none:Vec<u64> = []
     for k in 0..spans.len() {
         if why[k]!=0 { spans[k].1.kept=false; if why[k]==1 { out.blocked+=1 } else { out.low+=1 }; continue }
@@ -328,7 +328,7 @@ priv fn Landscape.hang_spans(l:Landscape,houses:Map<u64,Vec<u64>>,mut out:Supply
     for (_,k,j) in maybe {
         if root(mut part,j)==root(mut part,k) { continue }
         let (p,q)=(out.poles[k],out.poles[j])
-        if l.fouls(houses,(p.x,p.z),(q.x,q.z),WIRE_LAST,WIRE_LAST,0.36,0.0)!=0 { continue }
+        if fouls(ground,paving,city,houses,(p.x,p.z),(q.x,q.z),WIRE_LAST,WIRE_LAST,0.36,0.0)!=0 { continue }
         join(mut part,k,j)
         let s=Strung { x:p.x,z:p.z,turn:be.core.atan2(q.z-p.z,q.x-p.x),long:be.core.max(std.f32.sqrt((q.x-p.x)*(q.x-p.x)+(q.z-p.z)*(q.z-p.z)),1.02),from_:k,to:j }
         out.joins.push(s)
@@ -363,7 +363,7 @@ priv fn Landscape.hang_spans(l:Landscape,houses:Map<u64,Vec<u64>>,mut out:Supply
         if q.kept {
             let t=0.25+0.05*(node%9).to_f32()
             let at=(q.x+be.core.cos(q.turn)*q.long*t,q.z+be.core.sin(q.turn)*q.long*t)
-            let (a,b,c)=(l.level_there(q.x,q.z),l.level_there(q.x+be.core.cos(q.turn)*q.long,q.z+be.core.sin(q.turn)*q.long),l.level_there(at.0,at.1))
+            let (a,b,c)=(level_there(ground,q.x,q.z),level_there(ground,q.x+be.core.cos(q.turn)*q.long,q.z+be.core.sin(q.turn)*q.long),level_there(ground,at.0,at.1))
             out.perches.insert(out.poles[s.from_].node,(at.0,at.1,a+10.8+hangs(t,q.long,b-a,1.0)-c,q.turn))
         }
         q.near=quarter(out.poles[s.from_].turn-s.turn-1.5707964)
@@ -378,29 +378,29 @@ priv fn Supply.take_meter(mut out:Supply,m:Metered) {
 }
 
 /// Puts up the supply from the bake's `n` records at `first`.
-fn Landscape.string_up(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Supply {
-    let houses=l.city.by_square()
-    let a=l.poles_and_spans(b,first,n,w)
+fn string_up(ground: rio.land.Land, paving: rio.streets.StreetPlan, city: City,b:[u8],first:u64,n:u64,w:Wires) -> Supply {
+    let houses=city.by_square()
+    let a=poles_and_spans(ground,paving,b,first,n,w)
     let why:Vec<u64> = []
-    for (_,s) in a.spans { why.push(l.span_fouls(houses,a.out.poles,s)) }
+    for (_,s) in a.spans { why.push(span_fouls(ground,paving,city,houses,a.out.poles,s)) }
     let Stringing { out, near, was, spans } = move a
-    l.hang_spans(houses,mut out,near,was,spans,why)
+    hang_spans(ground,paving,city,houses,mut out,near,was,spans,why)
     for node in meters(b,first,n,w) {
-        let m=l.metered(houses,near,out.poles,b,first,node)
+        let m=metered(ground,paving,city,houses,near,out.poles,b,first,node)
         out.take_meter(m)
     }
     out
 }
 
 /// As `string_up`, the lines tried against the houses side by side: the same supply.
-fn Landscape.string_up_spread(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Supply needs { std.tasks.Tasks } {
-    let houses=l.city.by_square()
-    let a=l.poles_and_spans(b,first,n,w)
-    let why=std.tasks.par_map(a.spans, |s| l.span_fouls(houses,a.out.poles,s.1))
+fn string_up_spread(ground: rio.land.Land, paving: rio.streets.StreetPlan, city: City,b:[u8],first:u64,n:u64,w:Wires) -> Supply needs { std.tasks.Tasks } {
+    let houses=city.by_square()
+    let a=poles_and_spans(ground,paving,b,first,n,w)
+    let why=std.tasks.par_map(a.spans, |s| span_fouls(ground,paving,city,houses,a.out.poles,s.1))
     let Stringing { out, near, was, spans } = move a
-    l.hang_spans(houses,mut out,near,was,spans,why)
+    hang_spans(ground,paving,city,houses,mut out,near,was,spans,why)
     let nodes=meters(b,first,n,w)
-    for m in std.tasks.par_map(nodes, |node| l.metered(houses,near,out.poles,b,first,node)) { out.take_meter(m) }
+    for m in std.tasks.par_map(nodes, |node| metered(ground,paving,city,houses,near,out.poles,b,first,node)) { out.take_meter(m) }
     out
 }
 
