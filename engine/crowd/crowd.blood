@@ -268,6 +268,11 @@ pub struct Crowd {
     /// Whoever the camera looks out of: their head isn't drawn, though its shadow is.
     pub self_: Option<u64> = .None
     pub stats: Stats
+    /// How many people have been worked out from their seeds since the crowd was made, which is most of what making it costs.
+    pub worked: u64 = 0
+    /// How many of those people, and how many cuts of clothes, were handed out to the cores rather than done in turn.
+    pub handed: u64 = 0
+    pub handed_cuts: u64 = 0
     /// The weave pictures cloth is drawn with, once `load_fabrics` has put them on the card; without them cloth is plain colour.
     pub fabrics: Option<be.gfx.Texture> = .None
     priv shared: Shared
@@ -381,6 +386,24 @@ pub fn vertex_normals(vertices: [be.core.Vec3], indices: [u32]) -> Vec<be.core.V
 /// Gets ready for up to `capacity` people. `body` is body.behuman, `levels` body_lod.belod, and `kit` as `Kit.make` gives
 /// it. Takes a few seconds: how round and thick each part of the average body is, for skin.
 pub fn Crowd.new(body: [u8], levels: [u8], move kit: be.life.Kit, capacity: u32) -> Crowd needs { be.gfx.Gpu } fails { be.gfx.GpuError, be.human.BadModel, CrowdError } {
+    Crowd.made(body, levels, move kit, capacity, [])?
+}
+
+/// As `new`, with how the skin lies already worked out (`skin_shapes` of the same body): the same crowd.
+pub fn Crowd.new_seen(body: [u8], levels: [u8], move kit: be.life.Kit, capacity: u32, seen: [be.render.Shape]) -> Crowd needs { be.gfx.Gpu } fails { be.gfx.GpuError, be.human.BadModel, CrowdError } {
+    Crowd.made(body, levels, move kit, capacity, seen)?
+}
+
+/// How thick the skin of `body` is and how much sky each point sees, worked out on as many cores as there are.
+pub fn skin_shapes(body: [u8]) -> Vec<be.render.Shape> needs { std.tasks.Tasks } fails { be.human.BadModel } {
+    let m = be.human.Model.load(body.to_vec())?
+    let idx: Vec<u32> = []
+    for i in m.indices { idx.push(m.corners[i.to_u64()].vertex) }
+    let average = m.shape([])
+    be.render.shape_of_many(average.vertices, vertex_normals(average.vertices, idx), idx)
+}
+
+priv fn Crowd.made(body: [u8], levels: [u8], move kit: be.life.Kit, capacity: u32, seen: [be.render.Shape]) -> Crowd needs { be.gfx.Gpu } fails { be.gfx.GpuError, be.human.BadModel, CrowdError } {
     let m = be.human.Model.load(body.to_vec())?
     let sk = Skeleton.read(body)?
     let simpler = Level.read(levels, m.vertex_count())?
@@ -397,7 +420,7 @@ pub fn Crowd.new(body: [u8], levels: [u8], move kit: be.life.Kit, capacity: u32)
     }
     let average = m.shape([])
     let rest_normals = vertex_normals(average.vertices, idx)
-    let shapes = be.render.shape_of(average.vertices, rest_normals, idx)
+    let shapes: Vec<be.render.Shape> = if seen.is_empty() { be.render.shape_of(average.vertices, rest_normals, idx) } else { seen.to_vec() }
     let marks = m.marks()
     let points: Vec<be.render.SkinPoint> = []
     for v in 0..shapes.len() {
@@ -467,12 +490,93 @@ pub fn Crowd.load_fabrics(mut c: Crowd, bytes: [u8]) needs { be.gfx.Gpu } fails 
 /// Adds someone made from `seed`: the same shape, face, skin and eyes each time, from any machine. Returns their number.
 pub fn Crowd.add(mut c: Crowd, seed: i64, intent: Intent) -> u64 needs { be.gfx.Gpu } fails { CrowdError } {
     if c.people.len() >= c.shared.palette.people.to_u64() { fail CrowdError { why: "the crowd is full" } }
+    let chosen = c.chosen(seed)?
+    let made = born(c.shared, seed, chosen.0, chosen.1, intent)?
+    c.worked += 1
+    let people = c.people.len()
+    c.people.push(made)
+    people
+}
+
+/// How many are worked on between one hearing of the window and the next.
+priv const MANY: u64 = 12
+
+/// As `add` for each of `seeds`, who stand or go by `intents`, their bodies worked out on as many cores as there are: the same people
+/// with the same numbers, whatever the number of workers.
+pub fn Crowd.add_many(mut c: Crowd, seeds: [i64], intents: [Intent]) needs { be.gfx.Gpu, std.tasks.Tasks } fails { CrowdError } {
+    c.add_alike(seeds, intents, 1)?
+}
+
+/// As `add_many`, with `each` of every person one after another, all from the one working out.
+pub fn Crowd.add_alike(mut c: Crowd, seeds: [i64], intents: [Intent], each: u64) needs { be.gfx.Gpu, std.tasks.Tasks } fails { CrowdError } {
+    if c.people.len() + seeds.len() * each > c.shared.palette.people.to_u64() { fail CrowdError { why: "the crowd is full" } }
+    // Clothes are cut and put on the card here, in the order they would have been one at a time.
+    let looks: Vec<Street> = []
+    let order: Vec<u64> = []
+    let new: Vec<Cutting> = []
+    let keys: Vec<u64> = []
+    for style in c.shared.styles { keys.push(style.key) }
+    for i in 0..seeds.len() {
+        let look = c.look_of(seeds[i])
+        let key = look.cutting.key()
+        if !keys.contains(key) { keys.push(key); new.push(look.cutting) }
+        looks.push(look)
+        order.push(i)
+    }
+    let at: u64 = 0
+    while at < new.len() {
+        let end = if at + MANY < new.len() { at + MANY } else { new.len() }
+        let sewn = stitch_all(c.shared, new.slice(at, end))
+        c.handed_cuts += sewn.len()
+        for i in 0..sewn.len() {
+            let made = sewn[i].clone()
+            let _ = c.put_on_card(new[at + i], made) catch { be.gfx.GpuError { why } => fail CrowdError { why } }
+        }
+        // Between one lot and the next the window is heard.
+        be.gfx.Gpu.label("load:pulse")
+        at = end
+    }
+    let chosen: Vec<(Street, u64)> = []
+    for look in looks { chosen.push((look.clone(), c.style_for(look.cutting) catch { be.gfx.GpuError { why } => fail CrowdError { why } })) }
+    let shared = c.shared
+    let first: u64 = 0
+    while first < order.len() {
+        let end = if first + MANY < order.len() { first + MANY } else { order.len() }
+        let made = std.tasks.par_map(order.slice(first, end), |i| try born(shared, seeds[i], chosen[i].0, chosen[i].1, intents[i]))
+        c.handed += made.len()
+        for one in move made {
+            match move one {
+                .Ok(p) => {
+                    c.worked += 1
+                    for _ in 1..each { c.people.push(p.clone()) }
+                    c.people.push(p)
+                }
+                .Err(e) => fail e,
+            }
+        }
+        be.gfx.Gpu.label("load:pulse")
+        first = end
+    }
+}
+
+/// How `seed` is dressed, and the cut of clothes that goes with it, made if nobody has worn it before.
+priv fn Crowd.chosen(mut c: Crowd, seed: i64) -> (Street, u64) needs { be.gfx.Gpu } fails { CrowdError } {
+    let look = c.look_of(seed)
+    let style = c.style_for(look.cutting) catch { be.gfx.GpuError { why } => fail CrowdError { why } }
+    (look, style)
+}
+
+/// Who `seed` is in the street, as this crowd dresses them.
+priv fn Crowd.look_of(c: Crowd, seed: i64) -> Street {
     let look = street(c.shared.m, seed)
     if c.force_cut >= 0 { look.cut = be.human.CUTS[c.force_cut.to_u64() % be.human.CUTS.len()] }
     if c.force_hair >= 0 { look.hair = c.force_hair.to_u32() }
     if c.force_grey >= 0.0 { look.person.grey = c.force_grey }
-    let style = c.style_for(look.cutting) catch { be.gfx.GpuError { why } => fail CrowdError { why } }
-    let s = c.shared
+    look
+}
+
+/// Everything about someone that needs nothing but what the crowd shares and their seed.
+priv fn born(s: Shared, seed: i64, look: Street, style: u64, intent: Intent) -> Person fails { CrowdError } {
     let random = be.core.Random.seeded(seed)
     let shape = look.person.shape(s.m)
     let wears: Vec<be.render.Material> = []
@@ -502,10 +606,9 @@ pub fn Crowd.add(mut c: Crowd, seed: i64, intent: Intent) -> u64 needs { be.gfx.
     for left in [false, true] {
         if Grip.of(s.m, shape, left, fist) is .Some(g) { if s.sk.skin_of(g.hand) is .Some(j) { grips.push(g); grip_skin.push(j) } }
     }
-    let people = c.people.len()
     let interval: u64 = 1
     let clear = be.ik.Clear.measure(s.m, body, shape, if look.cutting.coat { 0.018 } else { 0.010 })
-    c.people.push(Person {
+Person {
         damp: Damp.born(look.seed, look.person.feminine, look.person.age)
         wrists: wrist_width(s.m, s.sk, shape)
         sway: Swaying.of(s.flesh, shape, look.person.age >= 18, !look.person.feminine)
@@ -514,11 +617,10 @@ pub fn Crowd.add(mut c: Crowd, seed: i64, intent: Intent) -> u64 needs { be.gfx.
         legs, gait, tread, body, life, gaze: be.ik.LookState.new(), soles: under, eye, skin
         plain: be.render.Material.new(colour, 0.5, 0.0)
         meshes: [s.nothing.clone(), s.nothing.clone(), s.nothing.clone()], have: [false, false, false]
-        look, follows: if Follow.of(s.m, shape, look) is .Some(f) { [f] } else { [] }, falls: if Fall.of(s.m, shape, look.cut) is .Some(f) { [f] } else { [] }, hatted: skull_of(s.m, shape).hatted(), wears, hair: [s.nothing.clone(), s.nothing.clone(), s.nothing.clone()], combed: [false, false, false], clothes: [s.nothing.clone(), s.nothing.clone(), s.nothing.clone()]
+        look: look.clone(), follows: if Follow.of(s.m, shape, look) is .Some(f) { [f] } else { [] }, falls: if Fall.of(s.m, shape, look.cut) is .Some(f) { [f] } else { [] }, hatted: skull_of(s.m, shape).hatted(), wears, hair: [s.nothing.clone(), s.nothing.clone(), s.nothing.clone()], combed: [false, false, false], clothes: [s.nothing.clone(), s.nothing.clone(), s.nothing.clone()]
         intent: intent.clone(), clock: random.next_float() * 10.0, level: 1, far_for: 0.0, taken: 0, real: 0.0, have_pose: false, since: 0, interval
         from: [], to: [], shown: [], grips, grip_skin, clear
-    })
-    people
+    }
 }
 
 /// Makes person `i` someone else, where they stand and doing what they do. Only between frames, with the card finished.
@@ -541,33 +643,71 @@ pub fn Crowd.become(mut c: Crowd, i: u64, seed: i64) needs { be.gfx.Gpu } fails 
 pub fn Crowd.style_for(mut c: Crowd, cutting: Cutting) -> u64 needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let key = cutting.key()
     for i in 0..c.shared.styles.len() { if c.shared.styles[i].key == key { return i } }
-    let s = c.shared
+    let made = stitched(c.shared, cutting)
+    c.put_on_card(cutting, made)?
+}
+
+/// A cut of clothes sewn for every level, before the card has it.
+priv struct Stitched { patterns: Vec<Pattern>, fewer: Vec<u32>, lighter: Vec<(u32, u32)> }
+
+/// The sewing of `cutting`: nothing but what the crowd shares.
+priv fn stitched(s: Shared, cutting: Cutting) -> Stitched {
     let patterns: Vec<Pattern> = []
-    let rigs: Vec<be.render.Rig> = []
     let lighter: Vec<(u32, u32)> = []
+    let fewer: Vec<u32> = []
     for level in 0..LEVELS {
         let keep: Vec<u32> = if level == 0 { [] } else { s.levels[level - 1].keep.clone() }
         let pattern = cut(s.m, s.sk, s.average, keep, s.indices[level], cutting)
-        let rest: Vec<be.core.Vec3> = []
-        if keep.is_empty() { rest = s.average.vertices.clone() } else { for k in keep { rest.push(s.average.vertices[k.to_u64()]) } }
-        let fewer: Vec<u32> = []
         if level == 0 {
-            let normals = vertex_normals(rest, s.indices[0])
-            pattern.fit_on(rest, normals)
-            let at = pattern.sew(rest, normals)
-            let give = lighter_give(pattern, at, rest)
+            let normals = vertex_normals(s.average.vertices, s.indices[0])
+            pattern.fit_on(s.average.vertices, normals)
+            let at = pattern.sew(s.average.vertices, normals)
+            let give = lighter_give(pattern, at, s.average.vertices)
             for (first, count) in pattern.parts {
                 let run = be.render.simplify(at, pattern.indices.slice(first.to_u64(), (first + count).to_u64()), give)
                 lighter.push(((pattern.indices.len() + fewer.len()).to_u32(), run.len().to_u32()))
                 for i in run { fewer.push(i) }
             }
         }
-        rigs.push(cloth_rig(pattern, fewer, s.influence[level].0, s.influence[level].1, s.level_points[level], rest, vertex_normals(rest, s.indices[level]), cutting.hanging() is .Some(_), chest_of(s.m, s.average), s.sk.skins, s.sk.skins + s.flesh.pads.len(), s.knees.clone(), cutting)?)
         patterns.push(pattern)
     }
-    c.shared.styles.push(Style { key, patterns, rigs, lighter })
+    Stitched { patterns, fewer, lighter }
+}
+
+priv fn stitch_all(s: Shared, cuttings: [Cutting]) -> Vec<Stitched> needs { std.tasks.Tasks } { std.tasks.par_map(cuttings, |cutting| stitched(s, cutting)) }
+
+priv fn Crowd.put_on_card(mut c: Crowd, cutting: Cutting, move made: Stitched) -> u64 needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let s = c.shared
+    let rigs: Vec<be.render.Rig> = []
+    let none: Vec<u32> = []
+    for level in 0..LEVELS {
+        let keep: Vec<u32> = if level == 0 { [] } else { s.levels[level - 1].keep.clone() }
+        let rest: Vec<be.core.Vec3> = []
+        if keep.is_empty() { rest = s.average.vertices.clone() } else { for k in keep { rest.push(s.average.vertices[k.to_u64()]) } }
+        rigs.push(cloth_rig(made.patterns[level], if level == 0 { made.fewer } else { none }, s.influence[level].0, s.influence[level].1, s.level_points[level], rest, vertex_normals(rest, s.indices[level]), cutting.hanging() is .Some(_), chest_of(s.m, s.average), s.sk.skins, s.sk.skins + s.flesh.pads.len(), s.knees.clone(), cutting)?)
+    }
+    c.shared.styles.push(Style { key: cutting.key(), patterns: made.patterns.clone(), rigs, lighter: made.lighter.clone() })
     c.shared.styles.len() - 1
 }
+
+/// One number for who everybody in the crowd is, to the bit: their bodies, their faces at rest, their clothes' cuts and how they
+/// move, in order. The same people give the same number however many cores they were made on.
+pub fn Crowd.fingerprint(c: Crowd) -> u64 {
+    let h = be.core.HASH_START
+    for style in c.shared.styles { h = be.core.hash_word(h, style.key) }
+    for p in c.people {
+        for word in [p.look.seed.to_u64(), p.style, p.gait, if p.adult { 1 } else { 0 }, bits(p.legs), bits(p.wrists), p.follows.len(), p.falls.len()] { h = be.core.hash_word(h, word) }
+        for v in p.neutral.vertices { h = be.core.hash_word(h, word_of(v)) }
+        for v in p.neutral.joints { h = be.core.hash_word(h, word_of(v)) }
+        for v in p.normals { h = be.core.hash_word(h, word_of(v)) }
+        h = be.core.hash_word(h, word_of(p.intent.at))
+    }
+    be.core.hash_end(h)
+}
+
+priv fn bits(x: f32) -> u64 { (be.core.Vec3.new(x, 0.0, 0.0).hash().to_i64() + 2147483648).to_u64() }
+
+priv fn word_of(v: be.core.Vec3) -> u64 { (v.hash().to_i64() + 2147483648).to_u64() }
 
 /// Says what someone is doing now.
 pub fn Crowd.set(mut c: Crowd, id: u64, intent: Intent) {

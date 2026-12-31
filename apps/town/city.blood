@@ -32,6 +32,29 @@ struct City {
     owner:Vec<u64> = []
     centres:Vec<be.core.Vec3> = []
     blocks:Vec<Vec<u64>> = []
+    /// The far town's meshes, a batch each, when they were made ahead (`skylines_spread`).
+    far: Vec<Skyline> = []
+}
+
+/// One batch of the far town: its mesh, and where in it each square's indices end.
+struct Skyline { mesh: be.land.Mesh, ends: Vec<(u64,u32)> }
+
+fn City.batch_skyline(city:City,k:u64) -> Skyline {
+    let m=be.land.Mesh {}
+    let ends:Vec<(u64,u32)> = []
+    for tile in city.batches[k] {
+        city.skyline(city.blocks[tile],mut m)
+        ends.push((tile,m.indices.len().to_u32()))
+    }
+    Skyline { mesh:m, ends }
+}
+
+/// Makes the far town's meshes side by side, ahead of being shown.
+fn City.skylines_spread(mut city:City) needs { std.tasks.Tasks } {
+    let ids:Vec<u64> = []
+    for k in 0..city.batches.len() { ids.push(k) }
+    let far=std.tasks.par_map(ids, |k| city.batch_skyline(k))
+    city.far=far
 }
 
 fn short_city(b:[u8],i:u64) -> u64 { b[i].to_u64()+256*b[i+1].to_u64() }
@@ -50,11 +73,13 @@ priv fn Landscape.survey(l:Landscape,b:[u8],i:u64) -> be.core.Vec3 fails { be.la
 
 fn level_at(p:be.core.Vec3,y:f32) -> be.core.Vec3 { be.core.Vec3.new(p.x,y,p.z) }
 
-fn Landscape.parcels(l:Landscape,b:[u8]) -> City fails { be.land.BadMap } {
+/// Where one lot of the survey lies in its file.
+@derive(Copy)
+struct LotHead { seed: u64, style: Style, levels: u64, n: u64, count: u64, at: u64 }
+
+priv fn lot_heads(b: [u8]) -> Vec<LotHead> fails { be.land.BadMap } {
     if b.len()<14 || city_word(b,0)!=0x334f4952 { fail be.land.BadMap {} }
-    let city = City {}
-    let batch:Map<u64,u64> = Map.new()
-    let groups:Map<u64,u64> = Map.new()
+    let heads: Vec<LotHead> = []
     let i:u64 = 4
     while i<b.len() {
         if b.len()-i<9 { fail be.land.BadMap {} }
@@ -73,54 +98,99 @@ fn Landscape.parcels(l:Landscape,b:[u8]) -> City fails { be.land.BadMap } {
         let count = short_city(b,i+7)
         i+=9
         if levels==0 || levels>38 || n<3 || count==0 || count%3!=0 || b.len()-i<n*8+count*10 { fail be.land.BadMap {} }
-        let ring:Vec<be.core.Vec3> = []
-        let base:f32 = 1.0e6
-        let high:f32 = -1.0e6
-        let x:f32 = 0.0
-        let z:f32 = 0.0
-        for _ in 0..n {
-            let p = l.survey(b,i)?
-            base=be.core.min(base,p.y)
-            high=be.core.max(high,p.y)
-            x+=metres(b,i)
-            z+=metres(b,i+4)
-            ring.push(p)
-            i+=8
+        heads.push(LotHead { seed, style, levels, n, count, at: i })
+        i+=n*8+count*10
+    }
+    heads
+}
+
+/// The lot at `head` as it stands on the land, with the key of its 64 m square, or none where nothing can be built. It needs nothing
+/// that another lot makes, so lots may be worked out in any order.
+priv fn Landscape.lot(l:Landscape,b:[u8],head:LotHead) -> Option<(u64,Parcel)> fails { be.land.BadMap } {
+    let i = head.at
+    let n = head.n
+    let ring:Vec<be.core.Vec3> = []
+    let base:f32 = 1.0e6
+    let high:f32 = -1.0e6
+    let x:f32 = 0.0
+    let z:f32 = 0.0
+    for _ in 0..n {
+        let p = l.survey(b,i)?
+        base=be.core.min(base,p.y)
+        high=be.core.max(high,p.y)
+        x+=metres(b,i)
+        z+=metres(b,i+4)
+        ring.push(p)
+        i+=8
+    }
+    let storey:f32 = match head.style { .Church => 8.5, .Shed => 7.5, .Shop => 3.85, .Hillside => 2.85, _ => 3.1 }
+    let top=high+storey*head.levels.to_f32()
+    let cap:Vec<be.core.Vec3> = []
+    for _ in 0..head.count {
+        cap.push(level_at(l.survey(b,i)?,top+short_city(b,i+8).to_f32()*0.01))
+        i+=10
+    }
+    // Asked first: the foot below is dear, and of no use where nothing stands.
+    if !l.buildable(ring,head.style,high-base) { return .None }
+    // Far off the land is drawn in cells of 64 m down to 8 m; the wall has to reach the lowest it can be there, or the house floats.
+    let foot=base
+    for e in 0..n {
+        let a=ring[e]
+        let next=ring[(e+1)%n]
+        let steps=be.core.max((next.sub(a).length()/6.0).ceil(),1.0).to_u64()
+        for k in 0..=steps {
+            let q=a.add(next.sub(a).scale(k.to_f32()/steps.to_f32()))
+            for c in [64.0f32,32.0,16.0,8.0] { foot=be.core.min(foot,l.cell_height(q.x,q.z,c)) }
         }
-        // Far off the land is drawn in cells of 64 m down to 8 m; the wall has to reach the lowest it can be there, or the house floats.
-        let foot=base
-        for e in 0..n {
-            let a=ring[e]
-            let b=ring[(e+1)%n]
-            let steps=be.core.max((b.sub(a).length()/6.0).ceil(),1.0).to_u64()
-            for k in 0..=steps {
-                let q=a.add(b.sub(a).scale(k.to_f32()/steps.to_f32()))
-                for c in [64.0f32,32.0,16.0,8.0] { foot=be.core.min(foot,l.cell_height(q.x,q.z,c)) }
+    }
+    // Ownership uses world metres so that both places load the same tiles.
+    let key=((x/n.to_f32()/64.0).floor()+128.0).to_u64()*256+((z/n.to_f32()/64.0).floor()+128.0).to_u64()
+    .Some((key, Parcel { seed: head.seed,style: head.style,levels: head.levels,ring,cap,base:foot-4.0,top }))
+}
+
+/// The lots that stand, sorted into squares and lots of squares in the order of the file.
+priv fn Landscape.city_of(l:Landscape,move lots:Vec<Option<(u64,Parcel)>>) -> City {
+    let city = City {}
+    let batch:Map<u64,u64> = Map.new()
+    let groups:Map<u64,u64> = Map.new()
+    for one in move lots {
+        match move one {
+            .Some((key, parcel)) => {
+                let k=groups.get(key) ?? city.blocks.len()
+                if k==city.blocks.len() { groups.insert(key,k); city.blocks.push([])
+                    let cell=((key/256-32)/16)*12+(key%256-32)/16
+                    let id=batch.get(cell) ?? city.batches.len()
+                    if id==city.batches.len() { batch.insert(cell,id); city.batches.push([]) }
+                    city.batches[id].push(k)
+                    city.owner.push(id)
+                    city.centres.push(l.local(be.core.Vec3.new(((key/256).to_f32()-127.5)*64.0,0.0,((key%256).to_f32()-127.5)*64.0)))
+                }
+                city.blocks[k].push(city.lots.len())
+                city.lots.push(parcel)
             }
+            .None => {}
         }
-        let storey:f32 = match style { .Church => 8.5, .Shed => 7.5, .Shop => 3.85, .Hillside => 2.85, _ => 3.1 }
-        let top=high+storey*levels.to_f32()
-        let cap:Vec<be.core.Vec3> = []
-        for _ in 0..count {
-            cap.push(level_at(l.survey(b,i)?,top+short_city(b,i+8).to_f32()*0.01))
-            i+=10
-        }
-        if !l.buildable(ring,style,high-base) { continue }
-        // Ownership uses world metres so that both places load the same tiles.
-        let key=((x/n.to_f32()/64.0).floor()+128.0).to_u64()*256+((z/n.to_f32()/64.0).floor()+128.0).to_u64()
-        let k=groups.get(key) ?? city.blocks.len()
-        if k==city.blocks.len() { groups.insert(key,k); city.blocks.push([])
-            let cell=((key/256-32)/16)*12+(key%256-32)/16
-            let id=batch.get(cell) ?? city.batches.len()
-            if id==city.batches.len() { batch.insert(cell,id); city.batches.push([]) }
-            city.batches[id].push(k)
-            city.owner.push(id)
-            city.centres.push(l.local(be.core.Vec3.new(((key/256).to_f32()-127.5)*64.0,0.0,((key%256).to_f32()-127.5)*64.0)))
-        }
-        city.blocks[k].push(city.lots.len())
-        city.lots.push(Parcel { seed,style,levels,ring,cap,base:foot-4.0,top })
     }
     city
+}
+
+fn Landscape.parcels(l:Landscape,b:[u8]) -> City fails { be.land.BadMap } {
+    let lots: Vec<Option<(u64,Parcel)>> = []
+    for head in lot_heads(b)? { lots.push(l.lot(b,head)?) }
+    l.city_of(lots)
+}
+
+/// As `parcels`, the lots worked out on as many cores as there are: the same city.
+fn Landscape.parcels_spread(l:Landscape,b:[u8]) -> City needs { std.tasks.Tasks } fails { be.land.BadMap } {
+    let heads = lot_heads(b)?
+    let lots: Vec<Option<(u64,Parcel)>> = []
+    for one in move std.tasks.par_map(heads, |head| try l.lot(b,head)) {
+        match move one {
+            .Ok(lot) => lots.push(lot),
+            .Err(e) => fail e,
+        }
+    }
+    l.city_of(lots)
 }
 
 fn Parcel.tone(p:Parcel) -> f32 {
@@ -196,14 +266,16 @@ fn City.show(city:City,mut scene:be.render.Scene) -> CityView needs { be.gfx.Gpu
     view.ends=Vec.filled(city.blocks.len(),0)
     view.slot=Vec.filled(city.blocks.len(),0)
     view.cuts=Vec.filled(city.blocks.len(),(0,0))
-    for batch in city.batches {
-        let m=be.land.Mesh {}
-        for tile in batch {
-            city.skyline(city.blocks[tile],mut m)
-            view.ends[tile]=m.indices.len().to_u32()
+    let made=city.far.len()==city.batches.len()
+    for k in 0..city.batches.len() {
+        let own:Option<Skyline> = if made { .None } else { .Some(city.batch_skyline(k)) }
+        let mesh = match own {
+            .Some(one) => { for (tile,end) in one.ends { view.ends[tile]=end }; city_mesh(one.mesh)? }
+            .None => { for (tile,end) in city.far[k].ends { view.ends[tile]=end }; city_mesh(city.far[k].mesh)? }
         }
-        scene.objects.push(be.render.Object { mesh:city_mesh(m)?,
+        scene.objects.push(be.render.Object { mesh,
             model:be.core.Float4x4.IDENTITY,casts_shadow:false,floor:false })
+        be.gfx.Gpu.label("load:pulse")
     }
     view
 }
@@ -429,7 +501,7 @@ fn Landscape.buildable(l:Landscape,ring:[be.core.Vec3],style:Style,rise:f32) -> 
             let q=be.shape.mix(a,b,j.to_f32()/n.to_f32())
             let w=l.world(q.x,q.z)
             if l.map.rivers.near(w.x,w.z) is .Some(r) && r.r<r.half+5.5 { return false }
-            if l.map.height(w.x,w.z)<0.9 || l.map.on_site(w.x,w.z) || l.map.ground(w.x,w.z)==.Road { return false }
+            if l.map.height(w.x,w.z)<0.9 || l.map.on_site(w.x,w.z) || l.map.is_road(w.x,w.z) { return false }
         }
     }
     let x=lo.x+2.0

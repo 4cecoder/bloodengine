@@ -1,0 +1,81 @@
+namespace town
+
+test "the land, its lots and its wires are the same worked out on one core or many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files = Files { place: std.sys.Fs.read_text("assets/world/hospital.txt")?, grounds: std.sys.Fs.read_text("assets/world/grounds.txt")?, front: "", materials: "" }
+        let one = Town.read(files, "1")?
+        one.connect()?
+        let many = Town.read(files, "1")?
+        many.settle(lay_land_spread(footing(many.grounds))?)
+        assert !one.land[0].city.lots.is_empty()
+        assert one.fingerprint() == many.fingerprint()
+        // What was worked out ahead is what drawing would have worked out for itself.
+        let (a, b) = (one.land[0].sea_depth(), many.land[0].sea_depth())
+        assert many.land[0].deep.len() == a.len() && one.land[0].deep.is_empty()
+        for i in 0..a.len() { assert a[i] == b[i] }
+        let (c, d) = (one.land[0].far_colours(), many.land[0].far_colours())
+        assert many.land[0].lies.len() == c.len() && c.len() == d.len()
+        for i in 0..c.len() { assert c[i] == d[i] }
+        assert one.land[0].walls.is_empty() && many.land[0].walls.len() == 1 && many.land[0].crests.len() == 1
+        let (walls, own_walls) = (many.land[0].walls[0].clone(), one.land[0].map.walls())
+        assert walls.indices.len() == own_walls.indices.len() && walls.positions.len() == own_walls.positions.len()
+        for i in 0..walls.positions.len() { assert walls.positions[i].hash() == own_walls.positions[i].hash() }
+        assert many.land[0].city.far.len() == one.land[0].city.batches.len()
+        for k in 0..many.land[0].city.far.len() {
+            let own = one.land[0].city.batch_skyline(k)
+            assert own.mesh.indices.len() == many.land[0].city.far[k].mesh.indices.len()
+            for i in 0..own.mesh.positions.len() { assert own.mesh.positions[i].hash() == many.land[0].city.far[k].mesh.positions[i].hash() }
+        }
+    }
+}
+
+/// One number for the town, to the bit: its walls, floors and doors, what stands on the land, the wires, and where the people of the
+/// hospital are.
+priv fn bits(x: f32) -> u64 { (be.core.Vec3.new(x, 0.0, 0.0).hash().to_i64() + 2147483648).to_u64() }
+priv fn put(h: u64, v: be.core.Vec3) -> u64 { be.core.hash_word(h, (v.hash().to_i64() + 2147483648).to_u64()) }
+
+priv fn blocks(h: u64, list: [be.place.Block]) -> u64 {
+    let out = be.core.hash_word(h, list.len())
+    for b in list {
+        out = put(put(out, b.at), b.size)
+        out = be.core.hash_word(be.core.hash_word(out, bits(b.turn)), bits(b.rise))
+    }
+    out
+}
+
+fn Town.fingerprint(t: Town) -> u64 {
+    let h = be.core.HASH_START
+    for b in t.built { h = blocks(blocks(blocks(h, b.blocks), b.floors), b.ceilings) }
+    h = blocks(h, t.grounds.blocks)
+    for d in t.doors { h = blocks(h, d.leaf.blocks) }
+    for day in t.rounds {
+        for p in day.homes { h = put(h, p) }
+        for i in 0..day.count() { h = put(h, day.intent(i, 0, 0).at) }
+    }
+    for l in t.land {
+        for lot in l.city.lots {
+            h = be.core.hash_word(be.core.hash_word(h, lot.seed), lot.levels)
+            h = be.core.hash_word(be.core.hash_word(h, bits(lot.base)), bits(lot.top))
+            for p in lot.ring { h = put(h, p) }
+            for p in lot.cap { h = put(h, p) }
+        }
+        for c in l.city.centres { h = put(h, c) }
+        for one in l.city.yards { h = be.core.hash_word(h, one.len()) }
+        h = be.core.hash_more(h, l.alleys.data)
+        for group in l.alleys.groups {
+            h = be.core.hash_word(h, group.len())
+            for f in group {
+                h = be.core.hash_word(put(put(h, f.at), be.core.Vec3.new(f.c, f.s, f.scale)), bits(f.rise))
+                h = be.core.hash_word(be.core.hash_word(put(h, be.core.Vec3.new(f.near, f.far, 0.0)), f.model), f.node)
+            }
+        }
+        for point in l.alleys.points { h = be.core.hash_word(put(h, point.at), point.node) }
+        for p in l.alleys.grid.parent { h = be.core.hash_word(h, p) }
+        for (at, turn) in l.posts { h = be.core.hash_word(put(h, at), bits(turn)) }
+        for p in l.lamps { h = put(h, p) }
+        for p in l.drains { h = put(h, p) }
+        // The land itself, bridges' fill and all, on a lattice over the middle of the map.
+        for j in 0..200u64 { for i in 0..200u64 { h = be.core.hash_word(h, bits(l.map.height((i.to_f32() - 100.0) * 17.0, (j.to_f32() - 100.0) * 17.0))) } }
+    }
+    be.core.hash_end(h)
+}
