@@ -1,0 +1,98 @@
+/// What the card makes of the map of what the land is used for. The parts that need a card pass over without one.
+namespace town
+
+priv const PROBE: str = """
+vertex float4 probe_vs(uint v [[vertex_id]]) {
+    float2 p = float2((v << 1) & 2, v & 2);
+    return float4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+// A pixel to a place, asked in cells: the field there (its sort and one, where the place is along and across it), or, for `paint`
+// above 0, what a plain green ground looks like there with that field's marks on it.
+struct Ask { float4 spot[512]; float4 paint; };
+fragment float4 probe_fs(float4 pos [[position]], constant Ask& k [[buffer(0)]], texture2d<float> uses [[texture(0)]]) {
+    float4 at = float4(0.0);
+    int sort = field_at(uses, k.spot[int(pos.x)].xy, at);
+    if (k.paint.x < 0.5) return float4(float(sort + 1), at.x + 128.0, at.y + 128.0, 255.0) / 255.0;
+    float3 c = float3(0.1, 0.4, 0.1);
+    float rough = 0.9;
+    if (sort >= 0) pitch_paint(sort, at, 1.0, float3(k.spot[int(pos.x)].x, 0.0, k.spot[int(pos.x)].y) * 4.5, c, rough);
+    return float4(c, 1.0);
+}
+"""
+
+/// Asks the shader about up to 512 places in cells, and gives four bytes back for each.
+priv fn ask(uses: be.gfx.Texture, spots: [be.core.Float2], paint: bool) -> Vec<u8> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let desc = be.gfx.PipelineDesc.new("${be.render.MSL}\n$PROBE", "probe_vs", "probe_fs")
+    desc.color = .Some(.Rgba8)
+    let p = be.gfx.Gpu.pipeline(desc)?
+    let t = be.gfx.Gpu.texture(512, 1, .Rgba8, true, true, 1)?
+    let told: Vec<f32> = Vec.filled(513 * 4, 0.0)
+    for i in 0..spots.len() { told[i * 4] = spots[i].x; told[i * 4 + 1] = spots[i].y }
+    told[512 * 4] = if paint { 1.0 } else { 0.0 }
+    let pass = be.gfx.Pass.new()
+    pass.color = t
+    be.gfx.Gpu.begin_pass(pass)?
+    be.gfx.Gpu.set_pipeline(p)
+    be.gfx.Gpu.set_texture(0, uses)
+    be.gfx.Gpu.fragment_constants(0, told)
+    be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+    be.gfx.Gpu.end_pass()
+    be.gfx.Gpu.finish()
+    let out: Vec<u8> = Vec.filled(512 * 4, 0)
+    be.gfx.Gpu.read_texture(t, mut out)?
+    out
+}
+
+/// The place `along` and `across` a field, in the cells the shader counts.
+priv fn cells(q: be.land.Pitch, along: f32, across: f32) -> be.core.Float2 {
+    let dx = be.core.cos(q.turn)
+    let dz = be.core.sin(q.turn)
+    be.core.Float2.new((q.x + dx * along - dz * across) / be.land.STEP + 1333.5, (q.z + dz * along + dx * across) / be.land.STEP + 1333.5)
+}
+
+test "the shader finds the map's playing fields and marks them out" {
+    provide { be.gfx.Native, be.gfx.Gpu.Metal, std.sys.Host } {
+        let there = try { be.gfx.Gpu.open()?; true } catch { be.gfx.GpuError { .. } => false }
+        if !there { return }
+        assert be.render.MSL.contains("field = field_at(uses, cell, on_field);")
+        assert be.render.MSL.contains("if (field >= 0) pitch_paint(field, on_field, far, in.world, base, rough);")
+        let map = be.land.uses(std.sys.Fs.read("assets/world/landuse.bin")?)?
+        let picture = map.picture()
+        let uses = be.gfx.Gpu.texture(667, (picture.len() / 2668).to_u32(), .Rgba8, true, false, 1)?
+        be.gfx.Gpu.write_texture(uses, picture)?
+        // Every field's middle is in a field, and nearly every one in its own: a few lie on top of one another in the map.
+        assert map.pitches.len() > 400
+        let right: u64 = 0
+        for first in 0..2u64 {
+            let spots: Vec<be.core.Float2> = []
+            for i in first * 512..std.num.min((first + 1) * 512, map.pitches.len()) { spots.push(cells(map.pitches[i], 0.0, 0.0)) }
+            if spots.is_empty() { continue }
+            let got = ask(uses, spots, false)?
+            for i in 0..spots.len() {
+                let q = map.pitches[first * 512 + i]
+                if got[i * 4] == q.sort + 1 && be.core.abs(got[i * 4 + 1].to_f32() - 128.0) < 2.0 && be.core.abs(got[i * 4 + 2].to_f32() - 128.0) < 2.0 { right += 1 }
+            }
+        }
+        assert right * 100 >= map.pitches.len() * 95
+        // A big football pitch: where a place on it is, and that there's none past its end.
+        let q = for p in map.pitches { if p.sort == 0 && be.core.abs(p.x + 1323.7) < 2.0 && be.core.abs(p.z + 301.5) < 2.0 { break p } } else { map.pitches[0] }
+        assert q.long > 25.0
+        let on = ask(uses, [cells(q, 10.0, -5.0), cells(q, q.long + 4.0, 0.0)], false)?
+        assert on[0] == 1 && be.core.abs(on[1].to_f32() - 138.0) < 1.5 && be.core.abs(on[2].to_f32() - 123.0) < 1.5
+        assert on[4] == 0
+        // The halfway line is white and the grass beside it is not; the goalmouth is worn to brown earth.
+        let painted = ask(uses, [cells(q, 0.0, 12.0), cells(q, 5.0, 12.0), cells(q, q.long - 1.8, 0.0)], true)?
+        assert painted[0] > 80 && painted[2] > 80
+        assert painted[4] < 40 && painted[5] > 80
+        assert painted[8] > 45 && painted[8] > painted[10]
+    }
+}
+
+test "a wood's own plants are still the wood's, whatever their seeds" {
+    let trunk = be.core.Vec3.new(0.0, 0.0, 0.0)
+    let wooded = be.land.Plant { group: .Fern, at: trunk, turn: 0.0, height: 0.6, diameter: 0.0, seed: 18304857742453246714 }
+    let grown = be.land.Plant { group: .Fern, at: trunk, turn: 0.0, height: 0.9, diameter: 0.0, seed: be.land.OPEN_SEEDS + 77 }
+    assert wild(wooded) && !wild(grown)
+    assert species(wooded) == 19 && species(grown) == 32
+    assert reaches(grown) == 30.0
+}

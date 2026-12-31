@@ -144,6 +144,44 @@ float4 sky_at(float3 d, texture2d<float> heaven, constant Frame& f) {
     return heaven.sample(sky_s, 0.5 + 0.48 * d.xz / (1.0 + max(d.y, 0.0)));
 }
 
+// The playing field a point is on or just off, from the uses' picture (be.land's `Uses.picture` says how it's laid out): where the
+// point is along and across it and half its size, in metres. -1 if there's none. `cell` is the point in cells.
+int field_at(texture2d<float> uses, float2 cell, thread float4& at) {
+    if (uses.get_width() < 8 || uses.get_height() <= 4001) return -1;
+    float2 half_ = cell * 0.5 - 0.5;
+    int2 base = int2(floor(half_));
+    // The square the point is in first, then its neighbours, for a field that lost its own square to the one beside it.
+    int2 own = int2(floor(cell * 0.5));
+    for (int k = 0; k < 5; k++) {
+        int2 g = k == 0 ? own : base + int2((k - 1) & 1, (k - 1) >> 1);
+        if (g.x < 0 || g.y < 0 || g.x >= 1334 || g.y >= 1334) continue;
+        float4 v = uses.read(uint2(g.x / 2, 2667 + g.y));
+        float2 two = (g.x & 1) == 0 ? v.xy : v.zw;
+        int n = int(two.x * 255.0 + 0.5) + 256 * int(two.y * 255.0 + 0.5) - 1;
+        if (n < 0) continue;
+        uint2 line = uint2(n % 222 * 3, 4001 + n / 222);
+        float4 a = uses.read(line) * 255.0, b = uses.read(line + uint2(1, 0)) * 255.0, c = uses.read(line + uint2(2, 0)) * 255.0;
+        float2 mid = float2(a.x + 256.0 * a.y, a.z + 256.0 * a.w) * 0.25 - 8192.0;
+        float turn = (b.x + 256.0 * b.y) * (6.2831853 / 65536.0);
+        float2 size = b.zw * 0.25;
+        float2 d = (cell - 1333.5) * 4.5 - mid;
+        float2 local = float2(d.x * cos(turn) + d.y * sin(turn), d.y * cos(turn) - d.x * sin(turn));
+        if (abs(local.x) > size.x + 1.0 || abs(local.y) > size.y + 1.0) continue;
+        at = float4(local, size);
+        return int(c.x + 0.5);
+    }
+    return -1;
+}
+
+// The kind of a cell of the uses' picture, which holds four to a pixel.
+int use_at(texture2d<float> uses, float2 cell) {
+    if (uses.get_width() < 8) return 0;
+    int2 c = clamp(int2(cell), int2(0), int2(2666));
+    float4 v = uses.read(uint2(c.x / 4, c.y));
+    int k = c.x & 3;
+    return int((k == 0 ? v.x : (k == 1 ? v.y : (k == 2 ? v.z : v.w))) * 255.0 + 0.5);
+}
+
 struct SkyOut { float4 clip [[position]]; float2 ndc; };
 vertex SkyOut vs_sky(uint vid [[vertex_id]]) {
     float2 p = float2((vid << 1) & 2, vid & 2);
@@ -1052,7 +1090,7 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
                         texture2d<float> g_yard [[texture(33)]], texture2d<float> g_grass_n [[texture(34)]], texture2d<float> g_soil_n [[texture(35)]], texture2d<float> g_path_n [[texture(36)]], texture2d<float> g_yardc [[texture(37)]], texture2d<float> g_yard_n [[texture(38)]], texture2d<float> g_slabs [[texture(39)]], texture2d<float> g_slabs_n [[texture(40)]], texture2d<float> g_pavers [[texture(41)]], texture2d<float> g_pavers_n [[texture(42)]],
                         texture2d<float> g_straw [[texture(43)]], texture2d<float> g_straw_n [[texture(44)]], texture2d<float> g_weeds [[texture(45)]], texture2d<float> g_weeds_n [[texture(46)]],
                         texture2d<float> wl_atlas [[texture(47)]], texture2d<float> wl_atlas_n [[texture(48)]],
-                        texture2d<float> m_rust [[texture(49)]], texture2d<float> m_rust_nr [[texture(50)]], texture2d<float> glow [[texture(51)]]) {
+                        texture2d<float> m_rust [[texture(49)]], texture2d<float> m_rust_nr [[texture(50)]], texture2d<float> glow [[texture(51)]], texture2d<float> uses [[texture(52)]]) {
 #if LIT_FADE
     // Two levels of one thing crossing over: each keeps the pixels the other leaves (the city's dither, below). Only these draws may discard.
     if (in.fade != 0.0) { float t = fract(52.982 * fract(dot(floor(in.clip.xy) + f.still.x, float2(0.06711056, 0.00583715)))); if (in.fade > 0.0 ? t >= in.fade : t < -in.fade) discard_fragment(); }
@@ -1139,7 +1177,9 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
     // Not on cloth: it's for the ground, and has the grain of eight pixels where there's little of it about.
     if (kind != 31) lk.sun = contact_sun(in.clip.xy, shades, f);
     if (kind == 24) {
-        float open = 1.0, lot = 0.0;
+        float open = 1.0, lot = 0.0, path = 0.0;
+        int use = 0, field = -1;
+        float4 on_field = float4(0.0);
         if (f.lie_map.z > 0.0) {
             // The land's own normal there, whatever triangle it's drawn with, and how deep in a hollow it lies.
             float2 at = float2(f.lie.x * in.world.x - f.lie.y * in.world.z, f.lie.y * in.world.x + f.lie.x * in.world.z) + f.lie.zw;
@@ -1151,8 +1191,22 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
             lot = saturate(t.w * 2.0 - 1.0);
             n = mix(normalize(n), g, own);
             open = mix(1.0, 0.45 + 0.55 * smoothstep(0.25, 0.80, t.z), own);
+            // What the land is used for, a cell of the same grid, its edges broken up.
+            if (own > 0.99) {
+                float2 cell = (at * f.lie_map.x + f.lie_map.y) * 2667.0;
+                use = use_at(uses, cell + 1.2 * (float2(noise2(in.world.xz * 0.31), noise2(in.world.xz * 0.31 + 37.0)) - 0.5));
+                // A path is narrower than a cell: its shape is drawn smooth between the four cells about.
+                float2 c = cell - 0.5, k = fract(c);
+                float a0 = use_at(uses, c) == 15 ? 1.0 : 0.0, a1 = use_at(uses, c + float2(1, 0)) == 15 ? 1.0 : 0.0;
+                float a2 = use_at(uses, c + float2(0, 1)) == 15 ? 1.0 : 0.0, a3 = use_at(uses, c + 1.0) == 15 ? 1.0 : 0.0;
+                path = smoothstep(0.50, 0.68, mix(mix(a0, a1, k.x), mix(a2, a3, k.x), k.y) + 0.16 * (noise2(in.world.xz * 1.7) - 0.5));
+                if (use == 15) use = 2;
+                field = field_at(uses, cell, on_field);
+                if (field >= 0) use = field == 0 ? 5 : (field == 1 ? 6 : 7);
+            }
         }
-        wild(in.world, (f.cam.xyz - in.world) / max(far, 0.01), in.world.y + f.screen.w, far, base, rough, n, sm, gm, f.cam.xyz, f.lie, lot);
+        wild(in.world, (f.cam.xyz - in.world) / max(far, 0.01), in.world.y + f.screen.w, far, base, rough, n, sm, gm, f.cam.xyz, f.lie, lot, use, path);
+        if (field >= 0) pitch_paint(field, on_field, far, in.world, base, rough);
         // The soft shade looks a metre or so about, which on a far hill is less than its own depth's grain.
         ao = mix(ao, 1.0, smoothstep(40.0, 160.0, far)) * open;
     }
