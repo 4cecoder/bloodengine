@@ -11,7 +11,7 @@ NOW = OUT + '/now'
 KEEP = OUT + '/keep'
 SOURCES = ['apps/town', 'game', 'engine']
 # What decides how things move and act shows at the next picture. The rest makes what's drawn, which has to be made again to show.
-ACTS_TOWN = {'passersby', 'play', 'game', 'care', 'rounds', 'ride', 'company', 'shift', 'clinical_day', 'pace', 'day', 'balance', 'loose', 'impact', 'flight'}
+ACTS_TOWN = {'passersby', 'play', 'game', 'care', 'rounds', 'ride', 'company', 'shift', 'clinical_day', 'pace', 'day', 'balance', 'loose', 'impact', 'flight', 'vehicle', 'drive'}
 ACTS_ENGINE = {'life', 'mind', 'crowd', 'movement', 'drive', 'fly', 'traffic', 'anim', 'ik', 'physics', 'sound', 'weather', 'state', 'net'}
 CARD = {'render', 'gfx', 'sky', 'light'}
 

@@ -66,10 +66,12 @@ fn tread(treads: [(be.core.Vec3, f32)], eye: be.core.Vec3) -> f32 needs { be.gfx
     count
 }
 
-fn Lawn.draw(l: Lawn, time: f32, treads: [(be.core.Vec3, f32)], eye: be.core.Vec3) needs { be.gfx.Gpu } {
+fn Lawn.draw(l: Lawn, time: f32, treads: [(be.core.Vec3, f32)], eye: be.core.Vec3, rings: u64) needs { be.gfx.Gpu } {
     be.gfx.Gpu.set_vertices(0, l.map, 0)
     let count = tread(treads, eye)
-    for r in (if l.terrain { TOWN_RINGS } else { RINGS }) {
+    let all = if l.terrain { TOWN_RINGS } else { RINGS }
+    for j in 0..rings {
+        let r = all[j]
         let n = (1.48 * r.far / r.gap).to_u32()
         be.gfx.Gpu.vertex_constants(1, [l.x0, l.z0, l.cell, l.y, l.nx.to_f32(), l.nz.to_f32(), l.tall, time, r.gap, r.far, r.near, n.to_f32(), r.bends.to_f32(), count, if l.terrain { 1.0 } else { 0.0 }, 0.0])
         be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, n * n * (r.bends * 6 + 3))
@@ -99,8 +101,18 @@ void plant_cut(float fade, float2 px, float grain) {
     if (fade < 0.0 ? t < 1.0 + fade : t >= fade) discard_fragment();
 }
 
+// The colour of a mown lawn's turf at `xz`, as `lawn` in the surface shader makes it from the same photograph, so that what stands on it
+// is of it.
+float3 turf_of(texture2d<float> photo_, float2 xz) {
+    constexpr sampler s(filter::linear, mip_filter::linear, address::repeat);
+    float lum = dot(photo_.sample(s, xz / 2.4, level(4.0)).rgb, float3(0.3, 0.55, 0.15));
+    lum = max(lum * 0.9 + 0.85 * (lum - 0.12), 0.02);
+    return lum * float3(0.70, 0.95, 0.31) * 1.25 * (0.82 + 0.36 * cloud2(xz * 0.45 + 9.0));
+}
+
 vertex GOut vs_grass(uint vid [[vertex_id]], device const uint* bare [[buffer(0)]], constant Frame& f [[buffer(4)]], constant Lawn& l [[buffer(5)]], constant float4* feet [[buffer(6)]],
-                    texture2d<float> tmask [[texture(31)]], texture2d<float> thigh [[texture(32)]], texture2d<float> tyard [[texture(33)]]) {
+                    texture2d<float> tmask [[texture(31)]], texture2d<float> thigh [[texture(32)]], texture2d<float> tyard [[texture(33)]],
+                    texture2d<float> turf [[texture(21)]]) {
     GOut o;
     o.fade = 1.0;
     o.clip = float4(0, 0, -2, 1);   // out of sight, until it's known to grow
@@ -135,8 +147,8 @@ vertex GOut vs_grass(uint vid [[vertex_id]], device const uint* bare [[buffer(0)
         float thin = clamp(1.0 - 0.6 * (mx.r + mx.g + mx.b) - 0.5 * mx.a, 0.0, 1.0);
         // None in a paved yard but for weeds along its edge, few on bare earth.
         float4 y = tyard.read(cc);
-        if (y.r > 0.52 || hash21(cell + 23.0) < y.g * 0.86) return o;
-        if (hash21(cell + 91.0) > thin) return o;
+        // Blades over the town's ground are the watered lawns' alone: the rest is the scans'.
+        if (y.r > 0.0 || abs(y.a * 255.0 - 64.0) > 0.5) return o;
     } else {
         float2 g = (at - l.map.xy) / l.map.z;
         if (g.x < 0 || g.y < 0 || g.x >= l.size.x || g.y >= l.size.y) return o;
@@ -152,14 +164,9 @@ vertex GOut vs_grass(uint vid [[vertex_id]], device const uint* bare [[buffer(0)
     float patch_ = cloud2(at * 0.45), tuft = noise2(at * 5.0);
     float tall = l.size.z * (0.55 + 0.5 * a + 0.55 * patch_ * tuft + (c > 0.985 ? 0.7 : 0.0));
     // The same sorts as the ground's: straw is thin and pale, weeds low and broad, and what nobody cuts stands to the knee in tussocks.
-    float3 sort = l.more.z > 0.5 ? turf_sort(at) : float3(0);
-    if (l.more.z > 0.5) {
-        if (hash21(cell + 37.0) < sort.x * 0.45) return o;
-        float open_ = tyard.read(uint2(fmod(floor(at) + 16000.0, 160.0))).b < 0.002 ? 1.0 : 0.0;
-        float tussock = smoothstep(0.42, 0.66, noise2(at * 1.1 + 5.0));
-        tall *= mix(1.0, 1.4 + 3.6 * tussock, sort.z * open_) * mix(1.0, 0.7, sort.y * (1.0 - sort.z * open_));
-    }
-    float thick = max(0.0026 + 0.0022 * b, far * 0.0011) * (1.0 + gap * 2.0) * (l.more.z > 0.5 ? 2.4 : 1.0) * (1.0 + 0.5 * sort.y - 0.25 * sort.x);
+    float3 sort = float3(0);
+    if (l.more.z > 0.5) tall = 0.055 + 0.035 * a + 0.025 * patch_;
+    float thick = max(0.0026 + 0.0022 * b, far * 0.0011) * (1.0 + gap * 2.0) * (l.more.z > 0.5 ? 3.6 : 1.0) * (1.0 + 0.5 * sort.y - 0.25 * sort.x);
     float turn = c * 6.2831853;
     float2 side = float2(cos(turn), sin(turn));
     // From afar a blade shows its flat side, or a lawn would thin out.
@@ -210,10 +217,8 @@ vertex GOut vs_grass(uint vid [[vertex_id]], device const uint* bare [[buffer(0)
     float3 green = mix(float3(0.046, 0.074, 0.022), float3(0.074, 0.102, 0.032), a * 0.6 + patch_ * 0.4);
     float3 straw = float3(0.085, 0.092, 0.044);
     if (l.more.z > 0.5) {
-        green = mix(green, float3(0.050, 0.075, 0.030), sort.y * 0.6);
-        straw = float3(0.150, 0.132, 0.070);
-        dry = max(dry, 0.0) * 0.12 * a + sort.x * (0.35 + 0.6 * b) + (tall > 0.18 ? 0.35 * up : 0.0);
-        o.colour = mix(green, straw, b > 0.94 ? 0.8 : saturate(dry));
+        // Dark down among the others, lit at the tips.
+        o.colour = turf_of(turf, at) * (0.82 + 0.36 * b) * mix(0.55, 1.2, up);
     } else o.colour = mix(green, straw, b > 0.96 ? 0.5 : dry * 0.12 * a);
     o.up = up;
     o.clip = on_screen(f, o.world);
