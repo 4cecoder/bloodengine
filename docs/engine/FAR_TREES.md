@@ -1,7 +1,7 @@
 # Trees seen from far off
 
 `engine/render/impostor.blood`, `apps/town/farwood.blood`, and `Canopy.far` in `apps/town/canopy.blood`. A picture is taken from a
-plant's own level 0, with nothing to author; which kinds get one is the list in `card_from`, and a test fails for a new tree kind
+plant's own level 0, with nothing to author; a new scanned tree gets one by itself, a new grown species by its line in `card_from`, and a test fails for a new tree kind
 that has neither a picture nor a reason in `without_picture`.
 
 ## What there is, near to far
