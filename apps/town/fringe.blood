@@ -1,0 +1,152 @@
+/// The lines where a mown lawn ends at a kerb, the foot of a wall or a house, or a trunk (`rio.streets.EdgeLine`, in the place's own
+/// metres): the longer grass no mower reaches grows along them.
+namespace town
+
+/// Half the thickness of a plot's wall.
+priv const WALL_HALF: f32 = 0.13
+
+/// How far to the open side of a line the lawn is looked for.
+priv const INTO: f32 = 0.25
+
+/// The most lines sent to the card.
+priv const MOST: u64 = 6000
+
+/// Whether the lawn is mown to the open side of the line, by the yard's map of the tile it was filled with.
+fn mown_beside(w: Window, e: rio.streets.EdgeLine) -> bool {
+    let way = be.shape.point(e.bx - e.ax, e.bz - e.az).normalize()
+    let x = (e.ax + e.bx) * 0.5 - way.z * INTO
+    let z = (e.az + e.bz) * 0.5 + way.x * INTO
+    let k = (window_slot(z.floor().to_i32()) * WIDE + window_slot(x.floor().to_i32())) * 4
+    w.yard[k] == 0 && w.yard[k + 3] == KEPT_LAWN
+}
+
+/// The sides of the closed ring of corners, the open ground outside it (`out`) or inside.
+fn ring_sides(ring: [be.core.Vec3], kind: rio.streets.EdgeKind, mut into: Vec<rio.streets.EdgeLine>) {
+    let n = ring.len()
+    if n < 3 { return }
+    let twice: f32 = 0.0
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        twice += (a.x - ring[0].x) * (b.z - ring[0].z) - (b.x - ring[0].x) * (a.z - ring[0].z)
+    }
+    // The open side of a to b is (-dz, dx), which is outward when the corners go round with a negative area in x and z.
+    for i in 0..n {
+        let a = if twice < 0.0 { ring[i] } else { ring[(i + 1) % n] }
+        let b = if twice < 0.0 { ring[(i + 1) % n] } else { ring[i] }
+        rio.streets.pieces(a.x, a.z, b.x, b.z, kind, mut into)
+    }
+}
+
+/// Finds the lines whose middles lie in tile (u, v) and have mown lawn beside them.
+fn Landscape.fringe(l: Landscape, w: Window, u: i32, v: i32) -> Vec<rio.streets.EdgeLine> {
+    let x0 = u.to_f32() * 32.0
+    let z0 = v.to_f32() * 32.0
+    let found: Vec<rio.streets.EdgeLine> = []
+
+    // Kerbs: the paving is kept in the world's metres.
+    let lo = be.core.Vec3.splat(1.0e7)
+    let hi = lo.neg()
+    for (x, z) in [(x0, z0), (x0 + 32.0, z0), (x0, z0 + 32.0), (x0 + 32.0, z0 + 32.0)] {
+        let p = l.world(x, z)
+        lo = be.core.Vec3.new(be.core.min(lo.x, p.x), 0.0, be.core.min(lo.z, p.z))
+        hi = be.core.Vec3.new(be.core.max(hi.x, p.x), 0.0, be.core.max(hi.z, p.z))
+    }
+    let kerbs: Vec<rio.streets.EdgeLine> = []
+    l.paving.kerbs(lo.x, lo.z, hi.x, hi.z, mut kerbs)
+    for e in kerbs {
+        let a = l.local(be.core.Vec3.new(e.ax, 0.0, e.az))
+        let b = l.local(be.core.Vec3.new(e.bx, 0.0, e.bz))
+        found.push(rio.streets.EdgeLine { ax: a.x, az: a.z, bx: b.x, bz: b.z, kind: .Kerb })
+    }
+
+    // The plots' walls, both faces.
+    for c in l.condos.plots {
+        if c.hi.x < x0 - 1.0 || c.lo.x > x0 + 33.0 || c.hi.z < z0 - 1.0 || c.lo.z > z0 + 33.0 { continue }
+        for i in 0..c.ring.len() {
+            let a = c.ring[i]
+            let d = c.ring[(i + 1) % c.ring.len()].sub(a)
+            let long = be.shape.point(d.x, d.z).length()
+            if long < 0.3 { continue }
+            let ax = d.x / long
+            let az = d.z / long
+            for r in c.edge_runs(i) {
+                if r.kind != 0 { continue }
+                for side in [1.0f32, -1.0] {
+                    // The face on this side, run so that its open ground is this side.
+                    let (from, to) = if side > 0.0 { (r.s0, r.s1) } else { (r.s1, r.s0) }
+                    rio.streets.pieces(a.x + ax * from - az * WALL_HALF * side, a.z + az * from + ax * WALL_HALF * side,
+                        a.x + ax * to - az * WALL_HALF * side, a.z + az * to + ax * WALL_HALF * side, .Wall, mut found)
+                }
+            }
+        }
+    }
+
+    // What the place itself stands on the ground: walls, planters, kerb stones.
+    for b in l.solids {
+        if be.core.abs(b.at.x - x0 - 16.0) > 16.0 + b.size.x + b.size.z || be.core.abs(b.at.z - z0 - 16.0) > 16.0 + b.size.x + b.size.z { continue }
+        if b.stuff == .Grass || b.stuff == .Leaf || b.size.y < 0.06 || be.core.max(b.size.x, b.size.z) < 0.25 { continue }
+        if be.core.abs(b.at.y - l.drawn(b.at.x, b.at.z)) > 0.35 { continue }
+        let axes = b.axes()
+        let x = axes[0].scale(b.size.x * 0.5)
+        let z = axes[2].scale(b.size.z * 0.5)
+        ring_sides([b.at.sub(x).sub(z), b.at.add(x).sub(z), b.at.add(x).add(z), b.at.sub(x).add(z)], .Wall, mut found)
+    }
+
+    // The houses' own walls.
+    for i in 0..l.city.blocks.len() {
+        let centre = l.local(l.city.centres[i])
+        if be.core.abs(centre.x - x0 - 16.0) > 110.0 || be.core.abs(centre.z - z0 - 16.0) > 110.0 { continue }
+        for k in l.city.blocks[i] {
+            let ring: Vec<be.core.Vec3> = []
+            for p in l.city.lots[k].ring { ring.push(l.local(p)) }
+            ring_sides(ring.view_of(), .Wall, mut found)
+        }
+    }
+
+    let kept: Vec<rio.streets.EdgeLine> = []
+    for e in found {
+        let mx = (e.ax + e.bx) * 0.5
+        let mz = (e.az + e.bz) * 0.5
+        if mx >= x0 && mx < x0 + 32.0 && mz >= z0 && mz < z0 + 32.0 && mown_beside(w, e) { kept.push(e) }
+    }
+    kept
+}
+
+/// Eight numbers a line, as the card reads them: the two ends on the ground, how far the paving stands above it, and the kind.
+fn Landscape.fringe_data(l: Landscape, lines: [rio.streets.EdgeLine], mut data: Vec<f32>) {
+    for e in lines {
+        if data.len() >= MOST * 8 { return }
+        let lift = if e.kind == .Kerb { rio.streets.street_lift(1) } else { 0.0 }
+        for n in [e.ax, l.drawn(e.ax, e.az), e.az, lift, e.bx, l.drawn(e.bx, e.bz), e.bz,
+            match e.kind { .Kerb => 0.0, .Wall => 1.0, .Trunk => 2.0 }] { data.push(n) }
+    }
+}
+
+/// Sends the card the lines of the nine tiles about tile (x, z), and six sides about every trunk among them.
+fn Outside.send_fringe(o: Outside, l: Landscape, x: i32, z: i32, mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if scene.fringe.is_none() { return }
+    let lines: Vec<rio.streets.EdgeLine> = []
+    // (The eye's own tile first, so that if there were ever too many lines the far ones would be left out.)
+    for j in [4u64, 1, 3, 5, 7, 0, 2, 6, 8] {
+        let u = x + (j % 3).to_i32() - 1
+        let v = z + (j / 3).to_i32() - 1
+        let i = ((v + 5000) % 5 * 5 + (u + 5000) % 5).to_u64()
+        if o.window.u[i] != u || o.window.v[i] != v { continue }
+        for e in o.window.edges[i] { lines.push(e) }
+        for g in o.grove { for t in g.plants {
+            if t.diameter < 0.1 || t.height < 2.5 || (t.at.x / 32.0).floor().to_i32() != u || (t.at.z / 32.0).floor().to_i32() != v { continue }
+            let ring: Vec<be.core.Vec3> = []
+            for s in 0..6u64 {
+                let a = s.to_f32() * be.core.TAU / 6.0
+                ring.push(be.core.Vec3.new(t.at.x + be.core.cos(a) * t.diameter * 0.55, t.at.y, t.at.z + be.core.sin(a) * t.diameter * 0.55))
+            }
+            let round: Vec<rio.streets.EdgeLine> = []
+            ring_sides(ring.view_of(), .Trunk, mut round)
+            for e in round { if mown_beside(o.window, e) { lines.push(e) } }
+        } }
+    }
+    let data: Vec<f32> = []
+    l.fringe_data(lines.view_of(), mut data)
+    if scene.fringe is .Some(f) { scene.fringe = .Some(f.write(data.view_of())?) }
+}

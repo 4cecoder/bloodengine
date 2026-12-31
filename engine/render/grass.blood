@@ -82,6 +82,37 @@ fn Lawn.draw(l: Lawn, time: f32, treads: [(be.core.Vec3, f32)], eye: be.core.Vec
     }
 }
 
+/// The longer grass no mower reaches, along the lines where a lawn meets a kerb, a wall or a trunk, and the dark line under it on the
+/// paving. The town sends the lines (`write`); the card draws them all in one call.
+@derive(Copy)
+pub struct Fringe {
+    buffer: be.gfx.Buffer
+    /// How many lines the buffer holds now.
+    pub lines: u64 = 0
+}
+
+/// The most lines, of eight numbers each, and the vertices drawn for one: its blades, then the two triangles of its dark line.
+priv const FRINGE_LINES: u64 = 6000
+priv const FRINGE_BLADES: u64 = 44
+
+pub fn Fringe.new() -> Fringe needs { be.gfx.Gpu } fails { be.gfx.GpuError } { Fringe { buffer: be.gfx.Gpu.buffer(FRINGE_LINES * 32, false)? } }
+
+pub fn Fringe.free(f: Fringe) needs { be.gfx.Gpu } { be.gfx.Gpu.free_buffer(f.buffer) }
+
+/// Takes the lines, eight numbers each: an end (x, y, z), how far the paving stands above the ground, the other end, and the kind
+/// (0 a kerb, 1 a wall, 2 a trunk). The open ground is to the side (-dz, dx) of the way from the first end to the second.
+pub fn Fringe.write(f: Fringe, data: [f32]) -> Fringe needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let lines = std.num.min(data.len() / 8, FRINGE_LINES)
+    if lines > 0 { be.gfx.Gpu.write_f32(f.buffer, 0, data[0..lines * 8])? }
+    Fringe { buffer: f.buffer, lines }
+}
+
+fn Fringe.draw(f: Fringe) needs { be.gfx.Gpu } {
+    if f.lines == 0 { return }
+    be.gfx.Gpu.set_vertices(0, f.buffer, 0)
+    be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, (f.lines * (FRINGE_BLADES * 3 + 6)).to_u32())
+}
+
 const GRASS_MSL: str = """
 struct Lawn { float4 map; float4 size; float4 ring; float4 more; };
 struct GOut { float4 clip [[position]]; float3 world; float3 n; float3 colour; float up; float fade; };
@@ -259,5 +290,69 @@ fragment float4 fs_grass(GOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
     c += sun * pow(saturate(dot(n, h)), 40.0) * 0.045 * in.up;
     c = fog(c, in.world, f);
     return float4(finish(c, in.clip.xy, f), 1.0);
+}
+
+// One line of the fringe: 44 blades leaning out over its edge, then a dark strip on the paving's side.
+vertex GOut vs_fringe(uint vid [[vertex_id]], device const float4* lines [[buffer(0)]], constant Frame& f [[buffer(4)]], texture2d<float> turf [[texture(21)]]) {
+    GOut o;
+    o.fade = 1.0;
+    o.clip = float4(0, 0, -2, 1);
+    o.world = float3(0); o.n = float3(0, 1, 0); o.colour = float3(0); o.up = 0;
+    uint line = vid / 138, k = vid % 138;
+    float4 first = lines[line * 2], second = lines[line * 2 + 1];
+    float3 a = first.xyz, b = second.xyz;
+    float lift = first.w, kind = second.w;
+    float3 mid = (a + b) * 0.5;
+    if (distance(mid, f.cam.xyz) > 22.0) return o;
+    float4 seen = on_screen(f, mid);
+    if (seen.w < -1.0 || abs(seen.x) > seen.w * 1.3 + 1.5) return o;
+    float2 way = normalize(b.xz - a.xz);
+    float3 open = float3(-way.y, 0.0, way.x), along = float3(way.x, 0.0, way.y);
+    if (k >= 132) {
+        // The dark line: on the paving at a kerb, on the ground at a foot.
+        uint m = k - 132;
+        float t = (m == 1 || m == 4 || m == 5) ? 1.0 : 0.0, out_ = (m == 2 || m == 3 || m == 5) ? 1.0 : 0.0;
+        o.world = mix(a, b, t) + open * (kind < 0.5 ? -0.09 * out_ : 0.09 * out_) + float3(0, lift + 0.006, 0);
+        o.up = -1.0 - out_;
+        o.clip = on_screen(f, o.world);
+        return o;
+    }
+    uint blade = k / 3, corner = k % 3;
+    float2 seed = floor(a.xz * 7.0) + float(blade) * 13.7;
+    float r = hash21(seed), s = hash21(seed.yx + 31.0), t = hash21(seed + 77.0);
+    float u = (float(blade) + r) / 44.0;
+    // Uneven: in places the mower comes close and in places it leaves a tuft.
+    float tuft = smoothstep(0.35, 0.75, noise2(mix(a.xz, b.xz, u) * 2.3 + 9.0));
+    float root_in = 0.005 + 0.06 * s * s;
+    float3 root = mix(a, b, u) + open * root_in;
+    // (From ground that lies `lift` below the paving, so as much taller, and seen over its edge.)
+    float over = (0.05 + 0.06 * tuft) * (0.6 + 0.8 * t) * (lift > 0.0 ? 1.0 : 1.35), tall = lift + over;
+    float3 lean = -open * (0.01 + 0.07 * s * t + root_in) + along * (r - 0.5) * 0.07;
+    float wide = max(0.0022 + 0.0018 * r, distance(root, f.cam.xyz) * 0.0011);
+    float3 side = along * cos(t * 6.28) + open * sin(t * 6.28);
+    float up = corner == 2 ? 1.0 : 0.0;
+    o.world = corner == 2 ? root + float3(0, tall, 0) + lean : root + side * (corner == 0 ? -wide : wide);
+    o.n = normalize(float3(0, 1, 0) + cross(side, float3(0, 1, 0)) * 0.4);
+    o.colour = turf_of(turf, root.xz) * (0.7 + 0.6 * t) * mix(0.45, 1.6, up);
+    o.up = up;
+    o.clip = on_screen(f, o.world);
+    return o;
+}
+
+fragment float4 fs_fringe(GOut in [[stage_in]], constant Frame& f [[buffer(0)]], depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]]) {
+    if (in.up < -0.5) {
+        // The contact line: what is under it darkened, most at the edge and gone 9 cm out.
+        float deep = saturate(in.up + 2.0);
+        return float4(0.0, 0.0, 0.0, 0.55 * deep * deep * (0.8 + 0.4 * noise2(in.world.xz * 23.0)));
+    }
+    float3 n = normalize(in.n), v = normalize(f.cam.xyz - in.world), l = f.sun_dir.xyz;
+    float4 lp = f.light_view_proj * float4(in.world + float3(0, 0.03, 0), 1.0);
+    float2 uv = float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    float sh = all(uv > 0.0) && all(uv < 1.0) && lp.z < 1.0 ? sun_map(map, uv, lp.z - 0.03 / f.shadow.x, 0.0) * near_lit(map, uv, lp.z - 0.03 / f.shadow.x, f) : 1.0;
+    float3 sun = f.sun_color.rgb * sh * cloud_shade(in.world, f);
+    float lit = max(saturate(dot(n, l) * 0.8 + 0.2), turf_cos(saturate(l.y)));
+    float3 c = in.colour * (sun * lit * mix(0.6, 1.0, in.up) + ambient_at(in.world, n, f) * mix(0.55, 1.0, in.up) * soft_shade(in.clip.xy, shades, f));
+    c += in.colour * float3(1.25, 1.15, 0.35) * sun * pow(saturate(dot(-v, l)), 3.0) * 0.3 * in.up;
+    return float4(finish(fog(c, in.world, f), in.clip.xy, f), 1.0);
 }
 """
