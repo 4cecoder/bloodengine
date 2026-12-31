@@ -13,6 +13,10 @@ struct Landscape {
     lamps: Vec<be.core.Vec3> = []
     /// Lamp posts by the kerbs: their feet, and which way their arms reach.
     posts: Vec<(be.core.Vec3, f32)> = []
+    /// Every goal's two posts, their feet: in the way of whoever walks, as the lamp posts are.
+    goalposts: Vec<be.core.Vec3> = []
+    /// The building sites' yards (builders.blood).
+    builders: Vec<Builders> = []
     drains: Vec<be.core.Vec3> = []
     plots: PlotSet = PlotSet {}
     condos: Condos = Condos {}
@@ -182,6 +186,8 @@ priv fn Landscape.build_up(mut land: Landscape, hotel: bool) needs { std.sys.Fs 
         land.shell=land.shell_pieces(std.sys.Fs.read_text("assets/world/hospital.shell") ?? "")
     }
     land.posts=land.lamp_posts()
+    land.goalposts=land.goal_feet()
+    land.builders=land.builder_yards()
 }
 
 
@@ -567,6 +573,7 @@ fn Outside.follow(mut o: Outside,l: Landscape,p: be.core.Vec3,mut scene: be.rend
         be.gfx.Gpu.label("load:pulse")
         scene.relief = .Some(l.relief()?)
         l.goals(mut scene)?
+        l.yards_drawn(mut scene)?
         o.streets.push(l.runoff())
     }
     let hour = (scene.time/3600.0).to_u64()
@@ -647,7 +654,8 @@ priv fn goal_bar(mut m: be.land.Mesh, a: be.core.Vec3, b: be.core.Vec3, r: f32) 
     for k in 0..4u64 {
         let p = round[k]
         let q = round[(k+1)%4]
-        let normal = unit_way(p.add(q))
+        // The face between the two corners either side of `p`.
+        let normal = p
         let first = m.positions.len().to_u32()
         for corner in [a.add(p.add(q).scale(r)),a.add(p.sub(q).scale(r)),b.add(p.sub(q).scale(r)),b.add(p.add(q).scale(r))] {
             m.positions.push(corner)
@@ -665,8 +673,34 @@ priv fn Landscape.on_pitch(l: Landscape,q: be.land.Pitch,along: f32,across: f32)
     be.core.Vec3.new(w.x,l.height(w.x,w.z),w.z)
 }
 
-/// The goals of the football pitches the map has, as one mesh to each square kilometre that has any. A pitch 60 m or longer has the
-/// full 7.32 by 2.44 m, a smaller one a futsal goal of 3 by 2 m. They are only drawn: a walker goes through a post.
+/// A football goal by its pitch's size: half its width, its height and how thick its posts are. A pitch 60 m or longer has the
+/// full 7.32 by 2.44 m, a smaller one a futsal goal of 3 by 2 m.
+priv fn goal_size(q: be.land.Pitch) -> (f32,f32,f32) {
+    let full = q.long>=30.0
+    (be.core.min(if full { 3.66f32 } else { 1.5 },q.short*0.6),if full { 2.44 } else { 2.0 },if full { 0.06 } else { 0.045 })
+}
+
+/// The feet of every goal's posts, two to a goal and a goal at each end of each football pitch the map has.
+fn Landscape.goal_feet(l: Landscape) -> Vec<be.core.Vec3> {
+    let out: Vec<be.core.Vec3> = []
+    for q in l.map.uses.pitches {
+        if q.sort!=0 { continue }
+        let (half,_,_) = goal_size(q)
+        for end in [-1.0f32,1.0] {
+            for s in [-1.0f32,1.0] { out.push(l.on_pitch(q,end*(q.long-0.6),s*half)) }
+        }
+    }
+    out
+}
+
+/// The goal posts within `reach` of `here`, as things to walk into.
+fn Landscape.goal_blocks(l: Landscape,here: be.core.Vec3,reach: f32,mut more: Vec<be.place.Block>) {
+    for p in l.goalposts {
+        if be.core.abs(p.x-here.x)<reach && be.core.abs(p.z-here.z)<reach { more.push(be.place.block(p.x,p.y,p.z,0.14,2.0,0.14,0.0,.Metal)) }
+    }
+}
+
+/// The goals of the football pitches, as one mesh to each square kilometre that has any.
 fn Landscape.goal_meshes(l: Landscape) -> Vec<be.land.Mesh> {
     let squares: Vec<u64> = []
     let out: Vec<be.land.Mesh> = []
@@ -675,12 +709,7 @@ fn Landscape.goal_meshes(l: Landscape) -> Vec<be.land.Mesh> {
         let square = ((q.x+6000.0)/1000.0).to_u64()*16+((q.z+6000.0)/1000.0).to_u64()
         let at = for i in 0..squares.len() { if squares[i]==square { break i } } else { squares.len() }
         if at==squares.len() { squares.push(square); out.push(be.land.Mesh {}) }
-        let full = q.long>=30.0
-        let half = be.core.min(if full { 3.66f32 } else { 1.5 },q.short*0.6)
-        let high: f32 = if full { 2.44 } else { 2.0 }
-        let thick: f32 = if full { 0.06 } else { 0.045 }
-        let dx = be.core.cos(q.turn)
-        let dz = be.core.sin(q.turn)
+        let (half,high,thick) = goal_size(q)
         for end in [-1.0f32,1.0] {
             let line = end*(q.long-0.6)
             for s in [-1.0f32,1.0] {
@@ -698,7 +727,7 @@ fn Landscape.goal_meshes(l: Landscape) -> Vec<be.land.Mesh> {
 }
 
 priv fn Landscape.goals(l: Landscape,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    let white = be.render.Material.srgb(0.82,0.82,0.80,0.5,0.0)
+    let white = be.render.Material.srgb(0.82,0.82,0.80,0.45,0.0).with(.Solid)
     for m in l.goal_meshes() {
         let count = m.indices.len().to_u32()
         scene.objects.push(terrain_object(m,[be.render.Part { first: 0,count,material: white }],false)?)

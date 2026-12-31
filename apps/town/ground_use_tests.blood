@@ -10,25 +10,30 @@ vertex float4 probe_vs(uint v [[vertex_id]]) {
 // above 0, what a plain green ground looks like there with that field's marks on it.
 struct Ask { float4 spot[512]; float4 paint; };
 fragment float4 probe_fs(float4 pos [[position]], constant Ask& k [[buffer(0)]], texture2d<float> uses [[texture(0)]]) {
+    if (k.paint.x > 1.5) {
+        // How far outside the nearest thicket, in 40ths of a metre from -2.
+        float d = thicket(k.spot[int(pos.x)].xy, 215u);
+        return float4(clamp((d + 2.0) * 40.0, 0.0, 255.0) / 255.0, 0.0, 0.0, 1.0);
+    }
     float4 at = float4(0.0);
     int sort = field_at(uses, k.spot[int(pos.x)].xy, at);
     if (k.paint.x < 0.5) return float4(float(sort + 1), at.x + 128.0, at.y + 128.0, 255.0) / 255.0;
     float3 c = float3(0.1, 0.4, 0.1);
     float rough = 0.9;
-    if (sort >= 0) pitch_paint(sort, at, 1.0, float3(k.spot[int(pos.x)].x, 0.0, k.spot[int(pos.x)].y) * 4.5, c, rough);
+    if (sort >= 0) pitch_paint(sort, at, 1.0, float3(k.spot[int(pos.x)].x, 0.0, k.spot[int(pos.x)].y) * 4.5, float3(0.215, 0.165, 0.1), c, rough);
     return float4(c, 1.0);
 }
 """
 
 /// Asks the shader about up to 512 places in cells, and gives four bytes back for each.
-priv fn ask(uses: be.gfx.Texture, spots: [be.core.Float2], paint: bool) -> Vec<u8> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+priv fn ask(uses: be.gfx.Texture, spots: [be.core.Float2], paint: f32) -> Vec<u8> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let desc = be.gfx.PipelineDesc.new("${be.render.MSL}\n$PROBE", "probe_vs", "probe_fs")
     desc.color = .Some(.Rgba8)
     let p = be.gfx.Gpu.pipeline(desc)?
     let t = be.gfx.Gpu.texture(512, 1, .Rgba8, true, true, 1)?
     let told: Vec<f32> = Vec.filled(513 * 4, 0.0)
     for i in 0..spots.len() { told[i * 4] = spots[i].x; told[i * 4 + 1] = spots[i].y }
-    told[512 * 4] = if paint { 1.0 } else { 0.0 }
+    told[512 * 4] = paint
     let pass = be.gfx.Pass.new()
     pass.color = t
     be.gfx.Gpu.begin_pass(pass)?
@@ -55,7 +60,7 @@ test "the shader finds the map's playing fields and marks them out" {
         let there = try { be.gfx.Gpu.open()?; true } catch { be.gfx.GpuError { .. } => false }
         if !there { return }
         assert be.render.MSL.contains("field = field_at(uses, cell, on_field);")
-        assert be.render.MSL.contains("if (field >= 0) pitch_paint(field, on_field, far, in.world, base, rough);")
+        assert be.render.MSL.contains("if (field >= 0) pitch_paint(field, on_field, far, in.world, ")
         let map = be.land.uses(std.sys.Fs.read("assets/world/landuse.bin")?)?
         let picture = map.picture()
         let uses = be.gfx.Gpu.texture(667, (picture.len() / 2668).to_u32(), .Rgba8, true, false, 1)?
@@ -67,7 +72,7 @@ test "the shader finds the map's playing fields and marks them out" {
             let spots: Vec<be.core.Float2> = []
             for i in first * 512..std.num.min((first + 1) * 512, map.pitches.len()) { spots.push(cells(map.pitches[i], 0.0, 0.0)) }
             if spots.is_empty() { continue }
-            let got = ask(uses, spots, false)?
+            let got = ask(uses, spots, 0.0)?
             for i in 0..spots.len() {
                 let q = map.pitches[first * 512 + i]
                 if got[i * 4] == q.sort + 1 && be.core.abs(got[i * 4 + 1].to_f32() - 128.0) < 2.0 && be.core.abs(got[i * 4 + 2].to_f32() - 128.0) < 2.0 { right += 1 }
@@ -77,7 +82,7 @@ test "the shader finds the map's playing fields and marks them out" {
         // A big football pitch: where a place on it is, and that there's none past its end.
         let q = for p in map.pitches { if p.sort == 0 && be.core.abs(p.x + 1323.7) < 2.0 && be.core.abs(p.z + 301.5) < 2.0 { break p } } else { map.pitches[0] }
         assert q.long > 25.0
-        let on = ask(uses, [cells(q, 10.0, -5.0), cells(q, q.long + 4.0, 0.0)], false)?
+        let on = ask(uses, [cells(q, 10.0, -5.0), cells(q, q.long + 4.0, 0.0)], 0.0)?
         assert on[0] == 1 && be.core.abs(on[1].to_f32() - 138.0) < 1.5 && be.core.abs(on[2].to_f32() - 123.0) < 1.5
         assert on[4] == 0
         // A court two metres past that pitch's end shares squares of the grid with it: its whole side is still the court's.
@@ -85,10 +90,10 @@ test "the shader finds the map's playing fields and marks them out" {
         assert court.sort == 1
         let side: Vec<be.core.Float2> = []
         for i in -15..16i32 { side.push(cells(court, i.to_f32(), court.short - 0.3)) }
-        let found = ask(uses, side, false)?
+        let found = ask(uses, side, 0.0)?
         for i in 0..side.len() { assert found[i * 4] == 2 }
         // The halfway line is white and the grass beside it is not; the goalmouth is worn to brown earth.
-        let painted = ask(uses, [cells(q, 0.0, 12.0), cells(q, 5.0, 12.0), cells(q, q.long - 1.8, 0.0)], true)?
+        let painted = ask(uses, [cells(q, 0.0, 12.0), cells(q, 5.0, 12.0), cells(q, q.long - 1.8, 0.0)], 1.0)?
         assert painted[0] > 80 && painted[2] > 80
         assert painted[4] < 40 && painted[5] > 80
         assert painted[8] > 45 && painted[8] > painted[10]
@@ -102,4 +107,72 @@ test "a wood's own plants are still the wood's, whatever their seeds" {
     assert wild(wooded) && !wild(grown)
     assert species(wooded) == 19 && species(grown) == 32
     assert reaches(grown) == 30.0
+}
+
+test "the card finds the thickets where the town plants them" {
+    provide { be.gfx.Native, be.gfx.Gpu.Metal } {
+        let there = try { be.gfx.Gpu.open()?; true } catch { be.gfx.GpuError { .. } => false }
+        if !there { return }
+        assert be.render.MSL.contains("thicket(spot, use == 2 ? 215u : 60u)")
+        let uses = be.gfx.Gpu.texture(1, 1, .Rgba8, true, false, 1)?
+        let spots: Vec<be.core.Float2> = []
+        for j in 0..16u64 { for i in 0..32u64 { spots.push(be.core.Float2.new(300.0 + i.to_f32() * 1.7, -2900.0 + j.to_f32() * 1.9)) } }
+        let got = ask(uses, spots, 2.0)?
+        let inside: u64 = 0
+        for k in 0..spots.len() {
+            let d = be.land.thicket(spots[k].x, spots[k].y, 215)
+            let said = got[k * 4].to_f32() / 40.0 - 2.0
+            assert be.core.abs(said - be.core.clamp(d, -2.0, 4.375)) < 0.1
+            if d < 0.0 { inside += 1 }
+        }
+        // Restinga is more bush than sand.
+        assert inside * 100 > spots.len() * 45 && inside * 100 < spots.len() * 80
+    }
+}
+
+@timeout(ms: 110000)
+test "a goal's posts are in a walker's way" {
+    provide { std.sys.Host } {
+        let t = Town.read(Files { place: std.sys.Fs.read_text("assets/world/windsor.txt")?, grounds: std.sys.Fs.read_text("assets/world/windsor_graded.txt")?, front: "", materials: "" }, "1")?
+        t.connect()?
+        let land = t.land[0]
+        assert land.goalposts.len() % 4 == 0 && land.goalposts.len() > 100
+        let post = land.goalposts[0]
+        let more: Vec<be.place.Block> = []
+        land.goal_blocks(post.add(be.core.Vec3.new(0.5, 0.0, 0.0)), 2.0, mut more)
+        assert more.len() >= 1
+        // Walking straight at it over flat ground ends short of it.
+        let ground = be.place.Ground.new([be.place.block(post.x, post.y - 1.0, post.z, 8.0, 1.0, 8.0, 0.0, .Concrete)])
+        let body = be.place.Body { at: post.add(be.core.Vec3.new(-1.0, 0.0, 0.0)), falling: 0.0 }
+        for _ in 0..120 { body = ground.walk_on(body, be.core.Vec3.new(0.02, 0.0, 0.0), more, 1.0 / 60.0, .None) }
+        assert body.at.x < post.x
+    }
+}
+
+@timeout(ms: 110000)
+test "a building site's yard stands by a road on the site, and is in a walker's way" {
+    provide { std.sys.Host } {
+        let t = Town.read(Files { place: std.sys.Fs.read_text("assets/world/windsor.txt")?, grounds: std.sys.Fs.read_text("assets/world/windsor_graded.txt")?, front: "", materials: "" }, "1")?
+        t.connect()?
+        let land = t.land[0]
+        assert land.builders.len() > 3
+        for y in land.builders {
+            assert land.map.uses.at(y.x, y.z) == be.land.USE_SITE
+            let (dx, dz) = land.road_from(y.x, y.z)
+            assert dx == y.dx && dz == y.dz && dx * dx + dz * dz == 1.0
+        }
+        // The container, the biggest thing: walking at its side ends short of it.
+        let y = land.builders[0]
+        let mid = land.in_yard(y, LOADS[0].along, LOADS[0].off)
+        let side = land.in_yard(y, LOADS[0].along, LOADS[0].off - 3.0)
+        let more: Vec<be.place.Block> = []
+        land.yard_blocks(side, 4.0, mut more)
+        assert more.len() == LOADS.len()
+        let ground = be.place.Ground.new([be.place.block(mid.x, side.y - 1.0, mid.z, 20.0, 1.0, 20.0, 0.0, .Concrete)])
+        let body = be.place.Body { at: side, falling: 0.0 }
+        let step = mid.sub(side).scale(1.0 / 100.0)
+        for _ in 0..100 { body = ground.walk_on(body, be.core.Vec3.new(step.x, 0.0, step.z), more, 1.0 / 60.0, .None) }
+        let gone = body.at.sub(side)
+        assert std.f32.sqrt(gone.x * gone.x + gone.z * gone.z) < 2.0
+    }
 }
