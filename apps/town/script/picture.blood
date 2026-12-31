@@ -1,0 +1,143 @@
+/// `shot` and `film`, and how a picture is set up: what `time` uses too.
+namespace town
+
+/// The renderer and what it shows are made for the first picture: a script without any needs no graphics card.
+fn Script.picture(mut s: Script) needs { be.gfx.Gpu, std.sys.Stdio, std.sys.Fs } fails { be.gfx.GpuError, std.sys.IoError } {
+    if s.stage.eyes.len() == 0 {
+        s.stage.eyes.push(renderer(s.width, s.height, true)?)
+        s.stage.shown.push(show(s.town, s.kit, false)?)
+        if embody(s.player, s.town.pool.people, s.town.rounds)? is .Some(me) { s.stage.shown[0].self_.push(me) }
+    }
+}
+
+/// Everything as this picture needs it: its size, what is near brought in, the light, and the camera over the player.
+fn Script.compose(mut s: Script) -> be.render.Camera needs { be.gfx.Gpu, std.sys.Stdio, std.sys.Fs } fails { be.gfx.GpuError, std.sys.IoError } {
+    s.picture()?
+    s.stage.eyes[0].scale(if s.stage.eyes[0].still { s.inner * DRAWN } else { s.inner })?
+    s.stage.shown[0].sighted = s.stage.sighted
+    s.stage.shown[0].lamps_on = s.stage.lamps_on
+    restore_objects(mut s.stage.shown[0].scene, s.stage.kept)
+    s.stage.kept.clear()
+    s.stage.shown[0].follow(mut s.town, s.stage.lod ?? s.player.body.at, s.player.fly)?
+    s.stage.shown[0].scene.lod_eye = s.stage.lod
+    // Without the last one's air the whole sky is drawn at once, as a picture on its own needs.
+    if !s.stage.lasting { s.stage.shown[0].scene.air = .None }
+    s.stage.shown[0].scene.reflections = s.mirrors
+    s.stage.shown[0].scene.probe = s.probe
+    s.stage.shown[0].lit(s.town, s.day)
+    // "without ..." leaves things out of pictures as it does of timings.
+    s.stage.kept = kept_objects(s.stage.shown[0].scene)
+    if !s.stage.spared.is_empty() { leave_out(mut s.stage.shown[0].scene, s.stage.spared) }
+    s.stage.shown[0].see(s.player, 0.0)
+}
+
+fn Script.shot(mut s: Script, ws: [str]) -> Result<str, str> needs { be.gfx.Gpu, std.sys.Stdio, std.sys.Fs } fails { be.gfx.GpuError, std.sys.IoError } {
+    let camera = s.compose()?
+    let outside = s.frame_up(ws, mut camera)?
+    if !s.warm_up(ws, mut camera, outside)? { return .Err("unknown feeling") }
+    // A steady picture settles over some frames; one of a run follows on from the last.
+    // People's joints are written afresh for every frame, as they are in the game: there is a copy for each one in flight.
+    for k in 0..(if s.stage.eyes[0].still && !s.stage.lasting { 24u64 } else { 1 }) {
+        if k > 0 { s.stage.shown[0].embodied(mut s.town, s.player, camera, s.width, s.height, outside, 0.0)? }
+        // The same goes for where plants and things stand.
+        if k > 0 && k < 3 && !s.town.land.is_empty() { s.stage.shown[0].replant(s.town.land[0], s.stage.lod ?? camera.position())? }
+        s.stage.eyes[0].frame(s.stage.shown[0].scene, camera)?
+    }
+    s.stage.eyes[0].save_png(ws[1])?
+    .Ok("${s.stage.text}: ${s.state()}")
+}
+
+/// "film FILE 12 3 walk 3 90": 12 pictures, one every 3 sixtieths of a second, of the player going, from 3 m at 90 degrees as "body" has it.
+fn Script.film(mut s: Script, ws: [str]) -> Result<str, str> needs { be.gfx.Gpu, std.sys.Stdio, std.sys.Fs } fails { be.gfx.GpuError, std.sys.IoError } {
+    let camera = s.compose()?
+    let way: str = if ws.len() > 4 { ws[4].clone() } else { "walk" }
+    let every = be.core.max(number(ws, 3, 3.0), 1.0).to_u64()
+    let count = number(ws, 2, 12.0).to_u64()
+    // Half a second to get into step.
+    for k in 0..30 + count * every {
+        let _ = s.act([way.clone(), "0.0167"])
+        s.stage.shown[0].follow(mut s.town, s.player.body.at, s.player.fly)?
+        camera = s.stage.shown[0].see(s.player, 0.0)
+        camera.yaw = s.player.yaw + number(ws, 6, 90.0) * be.core.PI / 180.0
+        camera.pitch = 0.0
+        camera.fov_y = 0.7
+        camera.distance = be.core.max(number(ws, 5, 3.0), 0.2)
+        camera.target = s.player.body.at.add(be.core.Vec3.new(0.0, number(ws, 7, 0.9), 0.0))
+        if k == 30 && s.stage.feeling is .Some(m) && !s.stage.shown[0].self_.is_empty() { if (try s.stage.shown[0].self_[0].crowd.show(0, m)) is .Err(_) { return .Err("unknown feeling") }; s.stage.feeling = .None }
+        s.stage.shown[0].embodied(mut s.town, s.player, camera, s.width, s.height, true, DT)?
+        if k == 0 && !s.town.land.is_empty() { s.stage.shown[0].settle(s.town.land[0], camera.position())? }
+        s.stage.eyes[0].frame(s.stage.shown[0].scene, camera)?
+        if k >= 30 && (k - 30) % every == 0 { s.stage.eyes[0].save_png("${ws[1]}-${100 + (k - 30) / every}.png")? }
+    }
+    s.say("${s.stage.line}: ${s.stage.text}: ${s.state()}")
+    .Ok("")
+}
+
+/// Where the camera of `shot` and `time` stands: over the shoulder, facing the player, or about their body.
+fn Script.frame_up(mut s: Script, ws: [str], mut camera: be.render.Camera) -> bool needs { be.gfx.Gpu, std.sys.Stdio, std.sys.Fs } fails { be.gfx.GpuError, std.sys.IoError } {
+    // "time against N face D" is timed from there too, so that the head is in the picture.
+    let fi: u64 = if ws[0] == "time" && ws[1] == "against" { 3 } else { 2 }
+    let faced = ws.len() == fi + 2 && ws[fi] == "face"
+    if faced {
+        let d = be.core.max(number(ws, fi + 1, 1.0), 0.25)
+        let eye = s.player.eye().sub(be.core.Vec3.new(0.0, 0.03 + 0.12 * (d - 0.4), 0.0))
+        let ahead = be.core.Vec3.new(-be.core.sin(s.player.yaw), 0.0, -be.core.cos(s.player.yaw))
+        let side = be.core.Vec3.new(-ahead.z, 0.0, ahead.x)
+        camera.yaw = s.player.yaw + be.core.PI - 0.35
+        camera.pitch = 0.0
+        camera.target = be.core.Vec3.ZERO
+        let to = eye.add(ahead.scale(d * be.core.cos(0.35))).add(side.scale(d * be.core.sin(0.35)))
+        camera.target = to.sub(camera.position())
+    }
+    // "body" then a distance, a turn in degrees (0 behind, 90 their right, 180 in front) the height looked at, and a pitch in degrees (positive from above): a view of the player.
+    let framed = ws[0] == "shot" && ws.len() >= 5 && ws[2] == "body"
+    if framed {
+        camera.yaw = s.player.yaw + number(ws, 4, 0.0) * be.core.PI / 180.0
+        camera.pitch = number(ws, 6, 0.0) * be.core.PI / 180.0
+        camera.distance = be.core.max(number(ws, 3, 1.5), 0.2)
+        camera.target = s.player.body.at.add(be.core.Vec3.new(0.0, number(ws, 5, 0.9), 0.0))
+    }
+    if ws[0]=="shot" && s.stage.settling && !s.town.land.is_empty() {
+        s.stage.shown[0].settle(s.town.land[0],s.stage.lod ?? camera.position())?
+    }
+    let gripping = !s.stage.shown[0].self_.is_empty() && s.stage.shown[0].self_[0].gathering[0].grip is .Some(_)
+    let outside = gripping || faced || framed || ws[0] == "shot" && ws.len() > 2 && over_shoulder(s.town, mut camera, s.player, number(ws, 2, 2.6))
+    outside
+}
+
+/// Time for the body to come to where the player has got to, and into step.
+fn Script.warm_up(mut s: Script, ws: [str], mut camera: be.render.Camera, outside: bool) -> bool needs { be.gfx.Gpu, std.sys.Stdio, std.sys.Fs } fails { be.gfx.GpuError, std.sys.IoError } {
+    for n in 0..45u64 {
+        if n == 36 && !s.stage.shown[0].self_.is_empty() { s.stage.shown[0].self_[0].crowd.stale() }
+        if n == 36 && ws[0] != "film" && s.stage.feeling is .Some(m) && !s.stage.shown[0].self_.is_empty() {
+            if (try s.stage.shown[0].self_[0].crowd.show(0, be.life.Mood { mix: m.mix.clone(), into: 60.0, out: 60.0, rest: m.rest })) is .Err(_) { return false }
+            s.stage.feeling = .None
+        }
+        if !s.stage.shown[0].self_.is_empty() && s.stage.shown[0].self_[0].gathering[0].grip_cam is .Some(hand) {
+            // Looking at the hand picked by `throng grip`, 0.35 m away at the hand's height: from its palm side, its back, or its thumb side.
+            let view = s.stage.shown[0].self_[0].gathering[0].grip_view
+            // The palm faces the body (a hand at the lips), so the open sides are the fingers' side (palm view, a little from the back), the back and the thumb's side.
+            let front = hand.1.cross(hand.2)
+            let off = if view == 1 { front.sub(hand.1.scale(0.4)) } else if view == 2 { hand.1.scale(-1.0) } else { hand.2 }
+            let flat = be.core.Vec3.new(off.x, 0.0, off.z)
+            let dir = flat.scale(-1.0 / std.f32.max(flat.length(), 1.0e-4))
+            camera.target = hand.0
+            camera.distance = 0.35
+            camera.yaw = be.core.atan2(-dir.x, -dir.z)
+            camera.pitch = 0.0
+            // `wide`: the whole upper body from ahead and a little to the side of the hand, to judge the arm.
+            if view == 4 { camera.distance = 1.15; camera.yaw = s.stage.shown[0].self_[0].gathering[0].grip_heading - 0.6 }
+        }
+        s.stage.shown[0].embodied(mut s.town, s.player, camera, s.width, s.height, outside, DT)?
+        // The game's loose things are looked after every frame (chairs taken and pulled in); here every ninth, as often as is seen.
+        if n % 9 == 8 { s.town.bar_time = 3.0; s.town.loose(s.player, Controls {}, DT) }
+        if n >= 36 && ws[0] == "shot" { s.stage.eyes[0].frame(s.stage.shown[0].scene, camera)? }
+    }
+    true
+}
+
+/// Sets up the picture if there is none yet; false where the models for the small people are missing.
+fn Script.crowd_ready(mut s: Script) -> bool needs { be.gfx.Gpu, std.sys.Stdio, std.sys.Fs } fails { be.gfx.GpuError, std.sys.IoError } {
+    s.picture()?
+    !s.stage.shown[0].self_.is_empty() && !s.stage.shown[0].self_[0].gathering.is_empty()
+}

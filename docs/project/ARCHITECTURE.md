@@ -27,8 +27,10 @@ The engine holds nothing about Rio, the hotel or the hospital. A game package th
 
 ## Adding something
 
-Adding a thing of a kind that exists should mean one new file and one line in a list: a script command, a piece of furniture, a plant, an
-outfit, a surface, a package (`tools/new`). Where it takes more, that's a fault in the design: open an issue.
+Adding a thing of a kind that exists should mean one function and one line in a list: a script command (`apps/town/script/table.blood`), a
+piece of furniture (`furniture_at`, `hotel_furniture_at`), a plant, an outfit, a surface. A package is one command (`tools/new package`).
+Where it takes more, that's a fault in the design: open an issue. A command that needs the graphics card or files takes two more lines, as
+a function kept in a list can't ask for them.
 
 ## Checked, not hoped for
 
@@ -37,7 +39,6 @@ What was over a limit when the check came in is on a list that may only get shor
 
 ## Where it stands
 
-- The engine's packages keep to the layers. Some functions in them are far too long.
+- The engine's packages keep to the layers. Some functions in them are still far too long: tools/ci/structure_list.txt says which.
 - The game is still one package, `apps/town`: 85 files, of which 65 use each other in a ring. It is being taken apart into `game/`, a
   package at a time, from the edges in. Until then `game/` doesn't exist.
-- The scripts' commands are one function of 800 lines.
