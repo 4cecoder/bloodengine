@@ -36,8 +36,9 @@ How what differs is carried over:
 - Precision and fused sums are the driver's; pictures can differ by a level or two.
 - Cold start: the lit shaders take NVIDIA's compiler up to 14 s each, so pipelines are made on threads of their own, one cache
   file and lock each (`*.pipeline`), and one program compiles what many want. A cold picture from the viewer takes 15 s, a warm
-  one 7. The 13 viewer tests passed from an empty cache in 26 s at a load of 22; **at a load of 67, 8 of 13 ran past their 30 s**.
-  Smaller or split lit shaders would mend that; asking the driver not to inline halved the wait and made every frame five times dearer.
+  one 7. Tests that draw are given 120 s for this; from an empty cache the 13 viewer tests passed three times running, in 27 to
+  61 s with the build, at loads of 37 to 51. Smaller or split lit shaders would shorten it; asking the driver not to inline halved
+  the wait and made every frame five times dearer.
 - Relief can tip a normal past the eye, and `shade` then took the face for a thin thing's back and turned it over: black dots
   along paving joints. Such a normal is now held just short of edge-on where the face itself is turned to the eye.
 - The planters' concrete shows its holes (`surface.blood`, material 6) and `wear`'s splash dots as sharp black specks, where the
