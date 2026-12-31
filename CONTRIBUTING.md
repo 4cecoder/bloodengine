@@ -19,6 +19,7 @@ The full list is in [AGENTS.md](AGENTS.md). The ones you will meet first:
 - Put `~/.blood/bin` on your PATH. Before a commit: `tools/ci/static.sh` and `blood test --release` in full. A second
   `blood test` in the same folder cancels the first. What the first of those looks at is under [Checks](#checks).
 - Tests come with the code.
+- A new engine package starts with `tools/new package NAME "One sentence."`, which passes every check as it stands.
 - Anything that players share must give the same bits on every machine: use `be.core` for maths, hashes and random numbers, and no clocks.
 - Port only from code under MIT, Apache 2.0, BSD, CC0 or CC BY. Put the licence in `licenses/` and a row in the README table.
 - Never open a game window to test: see [docs/start/HARNESS.md](docs/start/HARNESS.md).
