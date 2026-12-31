@@ -5,6 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cc=${CC:-clang}
+# Which compiler, for when GitHub's finds what yours does not: the analyzer differs from one version to the next.
+"$cc" --version | head -1
 flags=(-std=gnu11 -Wall -Wextra -Wshadow -Wformat=2 -Wundef -Wvla -Wstrict-prototypes -Werror)
 extra=()
 IFS=: read -ra more <<< "${EXTRA_INCLUDE:-}"
