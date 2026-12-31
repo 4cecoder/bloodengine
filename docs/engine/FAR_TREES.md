@@ -38,7 +38,7 @@ Gathered a 32 m tile at a time, nearest first, about 0.6 ms a frame: a walk's fi
 `shot` waits for all of it, loading doesn't). Again after 48 m of walking, when only the new tiles are worked out. Nothing is done
 for it each frame, which is why it starts as near as 55 m. From 90 to 260 m its trees are sunk by up to 45% and grown by up to a
 fifth, by the eye's distance in the shader, so that a wood shows its closed crowns and not the forest models' long bare trunks.
-Beyond 450 m every third tree, half as large again. Where the ground is painted as wood but the habitat plants nothing (steep
+Beyond 230 m every third tree, half as large again. Where the ground is painted as wood but the habitat plants nothing (steep
 faces), one tree to 8 m is put there from 140 m, since the paint read as heaps of green balls. None of this is collided with.
 
 ## What doesn't work
@@ -47,7 +47,7 @@ faces), one tree to 8 m is put there from 140 m, since the paint read as heaps o
   `[[sample_mask]]`), but none of it has run there.
 - A far picture is softer than the model at the switch, and a forest tree's thinnest branches are lost.
 - Far pictures don't sway leaf by leaf, only as a whole.
-- Far wood casts no shadows; a building or hill's shadow falls on it only as far as the sun's map reaches.
+- The far wood casts no shadows and takes none but the clouds'; its sides change by a dither, not a blend.
 - The trees on steep faces aren't there closer than 140 m: walking up to such a face, they go.
 - Far wood hides some of what stands low behind it, and it rises a little over the old skyline.
 - Pachira, the scanned shrubs, clusia and tree ferns have no far picture.
