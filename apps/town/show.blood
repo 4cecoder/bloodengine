@@ -41,6 +41,10 @@ struct Shown {
     sight: be.place.Sight
     groups: Vec<Group>
     lamps: Vec<be.render.Lamp>
+    /// The hotel's daylight at its windows, how many of the indoor boxes are the hotel's, and how bright its daylight is now.
+    daylights: Vec<be.render.Lamp> = []
+    hotel_boxes: u64 = 0
+    daylight: f32 = 0.6
     /// How far the eye has closed for the lamps of the street, 0 to 1.
     lamplit: f32 = 0.0
     /// What the sky alone opens the eye to.
@@ -295,9 +299,13 @@ fn show(t: Town, kit: [be.render.Material], open: bool) -> Shown needs { be.gfx.
             let low = be.core.Vec3.new(b.x0 + 0.1, t.all[i].floor - 0.1, b.y0 + 0.1)
             let high = be.core.Vec3.new(b.x1 - 0.1, t.all[i].floor + t.all[i].height - 0.1, b.y1 - 0.1)
             let n = scene.indoors.len()
-            if n > 0 && scene.indoors[n - 1].low.sub(low).length() < t.all[i].floor + 1.0 && be.core.abs(scene.indoors[n - 1].low.x - low.x) + be.core.abs(scene.indoors[n - 1].high.x - high.x) + be.core.abs(scene.indoors[n - 1].low.z - low.z) + be.core.abs(scene.indoors[n - 1].high.z - high.z) < 1.0 { scene.indoors[n - 1].high.y = high.y } else { scene.indoors.push(be.render.Indoors { low, high, light: if (for r in t.all[i].place.rooms { if r.group == "windsor" { break true } } else { false }) { 0.8 } else { 1.0 } }) }
+            if n > 0 && scene.indoors[n - 1].low.sub(low).length() < t.all[i].floor + 1.0 && be.core.abs(scene.indoors[n - 1].low.x - low.x) + be.core.abs(scene.indoors[n - 1].high.x - high.x) + be.core.abs(scene.indoors[n - 1].low.z - low.z) + be.core.abs(scene.indoors[n - 1].high.z - high.z) < 1.0 { scene.indoors[n - 1].high.y = high.y } else { scene.indoors.push(be.render.Indoors { low, high, light: 1.0 }) }
         }
     }
+    // In the hotel's town the boxes so far are all the hotel's.
+    let guests = false
+    for s in t.all { for r in s.place.rooms { if r.group == "windsor" { guests = true } } }
+    let hotel_boxes = if guests { scene.indoors.len() } else { 0 }
     for c in g.covers { scene.indoors.push(be.render.Indoors { low: c.at.add(be.core.Vec3.new(c.size.x * -0.5, 0.0, c.size.z * -0.5)), high: c.at.add(be.core.Vec3.new(c.size.x * 0.5, c.size.y, c.size.z * 0.5)), turn: c.turn, soft: 7.0, light: 0.62 }) }
 
     let neighbourhood_from = scene.objects.len()
@@ -322,7 +330,7 @@ fn show(t: Town, kit: [be.render.Material], open: bool) -> Shown needs { be.gfx.
     for k in scene.objects { casts.push(k.casts_shadow) }
     let outside = Outside {}
     if !t.land.is_empty() { outside.bare=.Some(bare); outside.canopy.prepare(mut scene)?; outside.fittings.things.prepare(mut scene)? }
-    Shown { city, air, outside,scene, from, casts, neighbourhood, first_door, first_car, contents_from, grounds_from, sight, groups, street: if t.land.is_empty() { [] } else { t.land[0].street_lamps() }, lamps: if open { [] } else { building_lamps(t.all, t.built) }, neighbourhood_from, air_from, people_from, looks, kit: kit.to_vec() }
+    Shown { city, air, outside,scene, from, casts, neighbourhood, first_door, first_car, contents_from, grounds_from, sight, groups, street: if t.land.is_empty() { [] } else { t.land[0].street_lamps() }, lamps: if open { [] } else { building_lamps(t.all, t.built) }, daylights: if open { [] } else { window_lamps(t.all, t.built) }, hotel_boxes, neighbourhood_from, air_from, people_from, looks, kit: kit.to_vec() }
 }
 
 fn Shown.free(mut s: Shown) needs { be.gfx.Gpu } {
@@ -432,6 +440,13 @@ fn Shown.lit(mut s: Shown, t: Town, d: Day) {
     d.light(mut s.scene, be.core.radians(if hotel { 12.7 } else { -75.0 }), if g.nx > 0 { g.datum } else { 5.0 })
     s.open_eye = s.scene.exposure
     d.sea(mut s.scene)
+    if s.hotel_boxes > 0 {
+        // The hotel's rooms have the daylight that comes in, not the eye's opening for the street: the dimming sky stays dim
+        // indoors, and its lamps then carry the rooms.
+        s.daylight = indoor_daylight(s.scene)
+        let shown = s.scene.exposure * s.scene.room_light.y / be.render.ROOM_LIGHT.y
+        for i in 0..s.hotel_boxes { s.scene.indoors[i].light = s.daylight * 0.74 / be.core.max(shown, 0.001) }
+    }
     if !s.self_.is_empty() {
         s.self_[0].crowd.climate = d.climate()
         if s.forced_rain >= 0.0 { s.self_[0].crowd.climate.rain = s.forced_rain }
@@ -443,7 +458,13 @@ fn Shown.lit(mut s: Shown, t: Town, d: Day) {
 /// Draws the rooms that can be seen from `eye`, and the shadows of those, and no others.
 fn Shown.rooms(mut s: Shown, eye: be.core.Vec3) {
     let out = s.from_storey < 0
-    s.scene.lamps = if !s.lamps_on || out && s.scene.street <= 0.0 { [] } else if out { lamps_near(s.street.view_of(), eye, STREET_REACH, be.render.LAMPS) } else { lamps_near(s.lamps.view_of(), eye) }
+    s.scene.lamps = if !s.lamps_on || out && s.scene.street <= 0.0 { [] } else if out { lamps_near(s.street.view_of(), eye, STREET_REACH, be.render.LAMPS) } else if s.hotel_boxes == 0 { lamps_near(s.lamps.view_of(), eye) } else {
+        // The lamps' own light doesn't fall with the day's, and the windows' does: both are told in terms of the room's.
+        let all: Vec<be.render.Lamp> = []
+        for i in 0..s.lamps.len() { let l = s.lamps[i]; l.strength = l.strength * 0.9 / s.daylight; all.push(l) }
+        for i in 0..s.daylights.len() { let l = s.daylights[i]; l.strength = l.strength * (s.daylight - 0.05) / 0.55 * 0.9 / s.daylight; all.push(l) }
+        lamps_near(all.view_of(), eye)
+    }
     if !out { s.scene.street = 0.0 }
     // Among burning lamps the eye goes by them, and what they don't reach stays dark. It takes half a second to change.
     s.lamplit += 0.1 * (s.scene.street * lamplit(s.scene.lamps.view_of(), eye) - s.lamplit)
