@@ -19,7 +19,7 @@ if [ "$what" = quick ] || [ "$what" = all ]; then
 else
     of=$2 name="part $1 of $2"
     # A line a package: its weight (tests, times how slow they are), its number of tests, its name. The apps are one package each.
-    mine=$(grep -a ' (depth ' "$list" | sed -E 's/^ *//' | grep -oE '^(be\.)?[a-z_0-9]+\.' | sort | uniq -c \
+    mine=$(grep -a ' (depth ' "$list" | sed -E 's/^ *//' | grep -oE '^((be|rio)\.)?[a-z_0-9]+\.' | sort | uniq -c \
         | awk '{ w = $1; if ($2 == "town." || $2 == "be.crowd.") w *= 8; else if ($2 == "be.core.") w /= 4; print w, $1, $2 }' | sort -k1,1rn -k3,3 \
         | awk -v part="$what" -v of="$of" '{ best = 1; for (i = 2; i <= of; i++) if (load[i] + 0 < load[best] + 0) best = i; load[best] += $1; if (best == part) print $2, $3 }')
     [ -n "$mine" ] || { echo "nothing in $name"; exit 0; }

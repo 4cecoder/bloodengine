@@ -1,0 +1,213 @@
+/// What makes a block of flats in Barra more than a box with holes: deep balconies stacked up its long sides, each house with one shape of
+/// them (rounded, bowed or cut at the corners) and one kind of front (white parapet, glass over a low wall, all glass), sliding glass doors
+/// behind them, blank fins between the stacks, and a coloured band round the top. Drawn as geometry as far as a tile has detail.
+namespace rio.facades
+
+/// Blocks of more storeys than this have them.
+priv const TIERED: u64 = 4
+
+fn Parcel.tiered(p:Parcel) -> bool { p.style==.Tower && p.levels>TIERED }
+
+/// `finish_tone` for what is seen from as far as the walls are: other trims go at 150 m.
+priv fn tier_tone(id:u64) -> f32 { 1.0+(48.0+id.to_f32()+0.002+0.996*1024.5/2048.0)/128.0 }
+
+priv fn tier_face(mut m:be.land.Mesh,c:be.core.Vec3,u:be.core.Vec3,v:be.core.Vec3,want:be.core.Vec3,id:u64) {
+    panel(mut m,c,if u.cross(v).dot(want)<0.0 { u.scale(-1.0) } else { u },v,tier_tone(id))
+}
+
+/// One balcony from above, left to right: how far along the wall from its middle, and how far out.
+priv fn balcony_path(shape:u64,wide:f32,deep:f32) -> Vec<(f32,f32)> {
+    let h=wide*0.5
+    let out:Vec<(f32,f32)> = [(-h,0.0)]
+    if shape==0 {
+        let r=be.core.min(0.7,be.core.min(h,deep)*0.6)
+        for k in 0..=3u64 {
+            let t=k.to_f32()*be.core.PI/6.0
+            out.push((-h+r-r*be.core.cos(t),deep-r+r*be.core.sin(t)))
+        }
+        for k in 0..=3u64 {
+            let t=k.to_f32()*be.core.PI/6.0
+            out.push((h-r+r*be.core.sin(t),deep-r+r*be.core.cos(t)))
+        }
+    } else if shape==1 {
+        // A bow: straight cheeks, and a front that swells.
+        let cheek=deep*0.5
+        for k in 0..=6u64 {
+            let u=k.to_f32()/3.0-1.0
+            out.push((u*h,cheek+(deep-cheek)*(1.0-u*u)))
+        }
+    } else {
+        let c=be.core.min(0.8,be.core.min(h,deep)*0.5)
+        out.push((-h,deep-c))
+        out.push((-h+c,deep))
+        out.push((h-c,deep))
+        out.push((h,deep-c))
+    }
+    out.push((h,0.0))
+    out
+}
+
+/// An upright band along a path on a wall, facing out of it, or in with `inside`. Each piece is flat: the length of a
+/// normal says what the wall is made of, and between two that point different ways it would be another.
+priv fn band_on(mut m:be.land.Mesh,a:be.core.Vec3,axis:be.core.Vec3,out:be.core.Vec3,s:f32,path:[(f32,f32)],y0:f32,y1:f32,inside:bool,id:u64) {
+    let n=path.len()
+    let flat:Vec<be.core.Vec3> = []
+    for k in 0..n-1 {
+        let dx=path[k+1].0-path[k].0
+        let dz=path[k+1].1-path[k].1
+        // Out of a path that goes left to right in front of the wall.
+        flat.push(axis.scale(-dz).add(out.scale(dx)).normalize())
+    }
+    let side:f32=if inside { -1.0 } else { 1.0 }
+    for k in 0..n-1 {
+        let i=m.positions.len().to_u32()
+        let (p,q)=(path[k],path[k+1])
+        for (c,y) in [(p,y0),(q,y0),(q,y1),(p,y1)] {
+            m.positions.push(be.core.level_at(a.add(axis.scale(s+c.0)).add(out.scale(c.1)),y))
+            m.normals.push(flat[k].scale(side*tier_tone(id)))
+        }
+        // Whichever way round the axis and the wall's outside go.
+        let up=axis.cross(be.shape.up(1.0)).dot(out)>0.0
+        if up!=inside { m.triangle(i,i+1,i+2); m.triangle(i,i+2,i+3) } else { m.triangle(i,i+2,i+1); m.triangle(i,i+3,i+2) }
+    }
+}
+
+/// What's inside a path, level: a balcony's floor, or its underside.
+priv fn floor_on(mut m:be.land.Mesh,a:be.core.Vec3,axis:be.core.Vec3,out:be.core.Vec3,s:f32,path:[(f32,f32)],y:f32,above:bool,id:u64) {
+    let i=m.positions.len().to_u32()
+    for c in path {
+        m.positions.push(be.core.level_at(a.add(axis.scale(s+c.0)).add(out.scale(c.1)),y))
+        m.normals.push(be.shape.up(if above { tier_tone(id) } else { -tier_tone(id) }))
+    }
+    let left=axis.cross(out).y>0.0
+    for k in 1..path.len().to_u32()-1 {
+        if left!=above { m.triangle(i,i+k,i+k+1) } else { m.triangle(i,i+k+1,i+k) }
+    }
+}
+
+/// How a wall of this length is shared out: the middles of its stacks, how wide each is, and where the fins stand.
+struct Stacks { middles:Vec<f32>, wide:f32, fins:Vec<f32> }
+
+fn Parcel.stacks(p:Parcel,len:f32,long:bool) -> Stacks {
+    let none=Stacks { middles:[], wide:0.0, fins:[] }
+    if len<7.5 { return none }
+    if !long {
+        // An end wall: one stack in the middle of some, blank otherwise.
+        if len<11.0 || p.seed%5<2 { return none }
+        return Stacks { middles:[len*0.5], wide:be.core.min(len*0.36,5.2), fins:[] }
+    }
+    let each:f32=7.4+1.1*(p.seed%4).to_f32()
+    let n=be.core.max(((len-1.0)/each).floor(),1.0)
+    let unit=len/n
+    let out=Stacks { middles:[], wide:be.core.clamp(unit*(0.62+0.06*(p.seed/7%4).to_f32()),3.4,unit-1.3), fins:[] }
+    let k:f32=0.0
+    while k<n { out.middles.push((k+0.5)*unit); if k>0.0 { out.fins.push(k*unit) }; k=k+1.0 }
+    out
+}
+
+/// A side of a block for balconies to stand on: from `a` along `axis`, `out` away from it.
+struct Side { a:be.core.Vec3, axis:be.core.Vec3, out:be.core.Vec3, len:f32, long:bool }
+
+/// The sides of an outline. Corners that hardly turn are none, and by an inner corner the wall is left free, or the balconies of one side
+/// would stand in those of the other.
+priv fn sides_of(ring:[be.core.Vec3],deep:f32) -> Vec<Side> {
+    let n=ring.len()
+    let kept:Vec<be.core.Vec3> = []
+    let turns:Vec<f32> = []
+    for i in 0..n {
+        let v=be.core.level_at(ring[i],0.0)
+        let u=v.sub(be.core.level_at(ring[(i+n-1)%n],0.0)).normalize()
+        let w=be.core.level_at(ring[(i+1)%n],0.0).sub(v).normalize()
+        let turn=u.cross(w).y
+        if be.core.abs(turn)<0.17 && u.dot(w)>0.0 { continue }
+        kept.push(v)
+        turns.push(turn)
+    }
+    let out:Vec<Side> = []
+    if kept.len()<3 { return out }
+    let longest:f32=0.0
+    for i in 0..kept.len() { longest=be.core.max(longest,kept[(i+1)%kept.len()].sub(kept[i]).length()) }
+    for i in 0..kept.len() {
+        let j=(i+1)%kept.len()
+        let len=kept[j].sub(kept[i]).length()
+        if len<0.5 { continue }
+        let axis=kept[j].sub(kept[i]).scale(1.0/len)
+        // Outlines turn one way, but at inner corners the other.
+        let from=if turns[i]>0.0 { deep+0.3 } else { 0.0 }
+        let to=if turns[j]>0.0 { deep+0.3 } else { 0.0 }
+        if len-from-to<1.0 { continue }
+        out.push(Side { a:kept[i].add(axis.scale(from)), axis, out:be.shape.left(kept[i].sub(kept[j])).normalize(), len:len-from-to, long:len>0.6*longest })
+    }
+    out
+}
+
+fn Parcel.balcony_deep(p:Parcel) -> f32 { 1.55+0.2*(p.seed/5%4).to_f32() }
+
+/// The stacks from afar: a box each, on which the shader draws the storeys (47 in facade.blood).
+fn Parcel.tiers_far(p:Parcel,mut m:be.land.Mesh) {
+    if !p.tiered() { return }
+    let y0=p.top-p.levels.to_f32()*p.storey()+2.0*p.storey()-0.2
+    let y1=p.top-0.6
+    let deep=be.core.max(p.balcony_deep()-p.recess(),0.4)
+    let tone=1.0+(95.0+0.002+0.996*((p.floor_phase()*8+p.seed/11%3).to_f32()+0.5)/2048.0)/128.0
+    for w in sides_of(p.ring,p.balcony_deep()) {
+        let plan=p.stacks(w.len,w.long)
+        for s in plan.middles {
+            let c=w.a.add(w.axis.scale(s))
+            let l=c.sub(w.axis.scale(plan.wide*0.5))
+            let r=c.add(w.axis.scale(plan.wide*0.5))
+            let o=w.out.scale(deep)
+            wall_quad(mut m,l,l.add(o),y0,y1,tone)
+            wall_quad(mut m,l.add(o),r.add(o),y0,y1,tone)
+            wall_quad(mut m,r.add(o),r,y0,y1,tone)
+        }
+    }
+}
+
+/// The balconies of a whole block between two heights, on the walls of `ring`.
+fn Parcel.tiers(p:Parcel,mut m:be.land.Mesh,ring:[be.core.Vec3],y0:f32,y1:f32) {
+    let shape=p.seed/3%3
+    let front=p.seed/11%3
+    let deep=p.balcony_deep()
+    let h=p.storey()
+    let sill=p.top-p.levels.to_f32()*h
+    for w in sides_of(ring,deep) {
+        let (a,axis,out)=(w.a,w.axis,w.out)
+        let plan=p.stacks(w.len,w.long)
+        let path=balcony_path(shape,plan.wide,deep)
+        let lip=balcony_path(shape,plan.wide-0.24,deep-0.12)
+        for s in plan.middles {
+            for k in 1..p.levels {
+                let y=sill+k.to_f32()*h
+                if y<y0-0.05 || y+2.5>y1 { continue }
+                band_on(mut m,a,axis,out,s,path,y-0.2,y,false,35)
+                floor_on(mut m,a,axis,out,s,path,y,true,44)
+                floor_on(mut m,a,axis,out,s,path,y-0.2,false,26)
+                // The front: a low white wall as high as it goes, glass over it, and a rail on that.
+                let wall:f32=if front==0 { 1.05 } else if front==1 { 0.4 } else { 0.0 }
+                if wall>0.0 {
+                    band_on(mut m,a,axis,out,s,path,y,y+wall,false,35)
+                    band_on(mut m,a,axis,out,s,lip,y,y+wall,true,35)
+                }
+                if wall<1.0 {
+                    band_on(mut m,a,axis,out,s,lip,y+wall,y+1.05,false,27)
+                    band_on(mut m,a,axis,out,s,path,y+1.05,y+1.1,false,7)
+                }
+                // Sliding doors nearly as wide as it, of three or four leaves.
+                let glass=plan.wide-0.5
+                tier_face(mut m,ptat(a,axis,out,s,y+1.18,0.03),axis.scale(glass*0.5),be.shape.up(1.17),out,6)
+                let leaves=be.core.max((glass/1.3).round(),2.0)
+                let j:f32=0.0
+                while j<=leaves { tier_face(mut m,ptat(a,axis,out,s+glass*(j/leaves-0.5),y+1.18,0.05),axis.scale(0.035),be.shape.up(1.2),out,35); j=j+1.0 }
+                tier_face(mut m,ptat(a,axis,out,s,y+2.39,0.05),axis.scale(glass*0.5+0.035),be.shape.up(0.035),out,35)
+            }
+        }
+        // Fins from the first balcony to the roof, between one home and the next.
+        for s in plan.fins {
+            let mid=(y0+y1)*0.5
+            let half=(y1-y0)*0.5
+            for side in [-1.0f32,1.0] { tier_face(mut m,ptat(a,axis,out,s+side*0.11,mid,deep*0.36),out.scale(deep*0.36),be.shape.up(half),axis.scale(side),26) }
+            tier_face(mut m,ptat(a,axis,out,s,mid,deep*0.72),axis.scale(0.11),be.shape.up(half),out,26)
+        }
+    }
+}
