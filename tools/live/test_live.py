@@ -8,7 +8,8 @@ class Words(unittest.TestCase):
 
     def test_shapes_need_the_world(self):
         self.assertEqual(words(['engine/place/lifts.blood']), ['world'])
-        self.assertEqual(words(['apps/town/seafront.blood', 'apps/town/play.blood']), ['world'])
+        self.assertEqual(words(['game/furniture/seafront.blood', 'apps/town/play.blood']), ['world'])
+        self.assertEqual(words(['game/streets/plan.blood']), ['world'])
 
     def test_shaders_need_both(self):
         self.assertEqual(words(['engine/render/shaders.blood']), ['world', 'shaders'])
