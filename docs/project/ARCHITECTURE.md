@@ -17,6 +17,9 @@ Each layer may use those above it in this table, never those below. Within a lay
 
 The engine holds nothing about Rio, the hotel or the hospital. A game package that would serve another game belongs in the engine.
 
+A call from one package or file into another costs nothing in what we ship: `tools/build` optimises the whole game again at link time, where
+such a call can be inlined like any other, so split code by subject and leave speed to it.
+
 ## What each package owes the rest
 
 - **One subject**, said in one sentence at the top of `package.blood`. If the sentence needs "and", it's two packages.

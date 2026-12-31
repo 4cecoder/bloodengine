@@ -1,18 +1,21 @@
 #!/bin/sh
 # Builds "Blood Engine.app" and a zip of it: tools/release/macos.sh VERSION OUT [BINARY]
-# Needs assets/human (tools/human/build.sh). Give BINARY to pack one that is already built.
+# Needs assets/human (tools/human/build.sh). Give BINARY to pack one that tools/build has already made.
 set -eu
 cd "$(dirname "$0")/../.."
 version=$1; out=$2; binary=${3:-}
 app="$out/Blood Engine.app"
 [ -f assets/human/body.behuman ] || { echo "Run tools/human/build.sh first" >&2; exit 1; }
 [ ! -e "$app" ] || { echo "$app is there already" >&2; exit 1; }
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 if [ -z "$binary" ]; then
-    blood build --release town.main -o "$app/Contents/MacOS/town"
+    built=$(mktemp -d); trap 'rm -rf "$built"' EXIT
+    tools/build "$built/town"
+    binary=$built/town
 else
-    cp "$binary" "$app/Contents/MacOS/town"
+    python3 tools/lto.py "$binary"
 fi
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$binary" "$app/Contents/MacOS/town"
 # What the town reads, without the sources that the human files were made from.
 rsync -a --exclude '*.npz' --exclude '*.obj' --exclude '.DS_Store' assets "$app/Contents/Resources/"
 cp -R licenses LICENSE docs/project/RELEASES.md "$app/Contents/Resources/"

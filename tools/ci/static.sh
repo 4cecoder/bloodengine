@@ -24,6 +24,7 @@ base=${1:-}
 # Quick ones.
 step "check scripts' own tests" python3 tools/ci/test_checks.py
 step "FFI check's own tests" python3 tools/test_check_ffi.py
+step "speed gate's own rules" python3 tools/perf/gate.py --test
 step "extern declarations against C" python3 tools/check_ffi.py
 step "tests that need the human models" python3 tools/ci/models.py
 step "layers, sizes and packages" python3 tools/ci/structure.py '"$base"'

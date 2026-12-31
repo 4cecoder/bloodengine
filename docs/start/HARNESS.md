@@ -125,6 +125,12 @@ Never open a window to test something: whoever is at the screen may be playing i
 
 ## The performance gate
 
+What is measured is the game as players get it, made by `tools/build [OUT]`: a release build optimised across its units at link time,
+which takes a clang with an `ld.lld` of the same major version (on a Mac, Apple's clang and linker). The compiler builds the game in
+many units; a plain `blood build` can't inline from one into another, takes a few per cent more work, and by how much moves whenever
+any function does. `tools/build` says which compiler it took and checks that the linker did it; the gate judges nothing else. For
+everyday work `blood build` is enough.
+
 `python3 tools/perf/gate.py BINARY` walks through the scenes in `tools/perf/scenes.txt` twice and fails if anything is over
 `tools/perf/budgets.json`. It takes under a minute, needs a Mac and opens no window. Making something faster, or adding something that costs:
 
