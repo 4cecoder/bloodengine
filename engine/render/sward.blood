@@ -45,13 +45,14 @@ pub fn Sward.free(s: Sward) needs { be.gfx.Gpu } {
     be.gfx.Gpu.free_texture(s.lean)
 }
 
-fn Sward.draw(s: Sward, time: f32, treads: [(be.core.Vec3, f32)], eye: be.core.Vec3) needs { be.gfx.Gpu } {
+fn Sward.draw(s: Sward, time: f32, treads: [(be.core.Vec3, f32)], eye: be.core.Vec3, nearest: f32) needs { be.gfx.Gpu } {
     be.gfx.Gpu.set_vertices(0, s.clumps, 0)
     be.gfx.Gpu.set_vertices(1, s.cards, 0)
     be.gfx.Gpu.set_texture(14, s.colour)
     be.gfx.Gpu.set_texture(15, s.lean)
     let count = tread(treads, eye)
     for r in SWATHS {
+        if nearest > r.far { continue }
         let n = (1.48 * r.far / r.gap).to_u32()
         let each = if r.near > 5.0 { 6u32 } else if r.card { 12u32 } else { s.corners }
         be.gfx.Gpu.vertex_constants(1, [r.gap, r.far, r.near, n.to_f32(), r.size, count, if r.card { 1.0 } else { 0.0 }, time, s.corners.to_f32(), s.kinds.to_f32(), 0.0, 0.0])
@@ -113,11 +114,11 @@ vertex SwardOut vs_sward(uint vid [[vertex_id]], device const Blade* blades [[bu
     // Nor on the rest of the open land: thrown over sand and wet ground the same scans lie there as little crosses.
     if (used > 0 && used != 3 && used != 14) return o;
     // Thin by an edge and under trees, only weeds here and there on bare earth.
-    // A watered lawn about a condominium or a tower (`KEPT_LAWN`): short, even and green, with no straw and no tussocks.
-    bool kept = y.r <= 0.0 && abs(y.a * 255.0 - 64.0) < 0.5;
-    float3 sort = turf_sort(at) * (kept ? float3(0.0, 0.2, 0.0) : float3(1.0));
+    // A mown lawn has its own blades (`Lawn`), and nothing of this.
+    if (kept_turf_at(tyard, tmask, at)) return o;
+    float3 sort = turf_sort(at);
     float open_ = y.b < 0.002 ? 1.0 : 0.0, rough_ = sort.z * open_;
-    float earth = max(y.g * 0.90, kept ? 0.0 : 0.75 * smoothstep(0.63, 0.72, cloud2(at * 0.055 + 140.0)));
+    float earth = max(y.g * 0.90, 0.75 * smoothstep(0.63, 0.72, cloud2(at * 0.055 + 140.0)));
     float grows = clamp(1.0 - 0.28 * (mx.r + mx.g + mx.b) - 0.45 * mx.a, 0.08, 1.0) * (1.0 - earth) * (1.0 - 0.35 * sort.x);
     if (hash21(cell + 91.0) > grows) return o;
     // Which clump: tall ones in tussocks where nobody cuts, straw where it's scorched, weeds among the grass.
@@ -136,7 +137,7 @@ vertex SwardOut vs_sward(uint vid [[vertex_id]], device const Blade* blades [[bu
         // Past arm's reach they are little upright tufts instead: the tall grass's picture, small, green or dry.
         bool tuft_ = kind < 3;
         Card k = cards[tuft_ ? 3 * uint(s.file.y) + uint(c * 3.999) : which];
-        if (tuft_) size *= (kept ? 0.23 + 0.07 * b : 0.24 + 0.50 * b * d + (kind == 2 ? 0.10 : 0.0)) / max(grown, 0.5);
+        if (tuft_) size *= (0.24 + 0.50 * b * d + (kind == 2 ? 0.10 : 0.0)) / max(grown, 0.5);
         uint quad = corner / 6, v = corner % 6;
         float x = (v == 0 || v == 2 || v == 4) ? -1.0 : 1.0, h = (v == 2 || v == 4 || v == 5) ? 1.0 : 0.0;
         if (v == 3) { x = 1.0; h = 0.0; }
@@ -146,10 +147,10 @@ vertex SwardOut vs_sward(uint vid [[vertex_id]], device const Blade* blades [[bu
         float2 side = quad == 0 ? normalize(mix(float2(cs, sn), face_, 0.6 * smoothstep(0.6, 1.0, grown))) : float2(-sn, cs);
         // A short clump is a small whole one, not the foot of a tall one; and its top leans out, so that from above it is a clump
         // and not two lines.
-        // Mown turf's tufts spread wider than they stand, and close over the ground.
-        float half_ = k.half_ * size * mix(0.5, 1.0, saturate(grown)) * (kept && tuft_ ? 2.0 : 1.0), tall = k.tall * size * grown;
+        float half_ = k.half_ * size * mix(0.5, 1.0, saturate(grown)), tall = k.tall * size * grown;
         q = float3(side.x * x * half_, h * tall, side.y * x * half_);
         q.xz += float2(-side.y, side.x) * (h * tall * 0.3 * (quad == 0 ? 1.0 : -1.0));
+        if (tuft_ && quad == 1) return o;
         uv = float2(k.u + (x * 0.5 + 0.5) * k.w, k.v + (1.0 - h) * k.h);
         nn = float3(side.y, 0.0, -side.x); up = h;
     } else {
@@ -178,8 +179,7 @@ vertex SwardOut vs_sward(uint vid [[vertex_id]], device const Blade* blades [[bu
     o.straw = kind == 2 ? 1.0 : (kind == 3 ? 0.35 * c : 0.0) + 0.3 * sort.x;
     float tone = 0.80 + 0.45 * noise2(at * 0.8 + 3.0);
     o.tint = float3(tone) * mix(float3(1.0), float3(0.90, 0.88, 0.95), sort.y * 0.5) * (0.88 + 0.24 * d);
-    if (card && kind < 2 && kept) o.tint *= float3(0.48, 0.62, 0.30);
-    else if (card && kind < 2) o.tint *= mix(float3(0.34, 0.47, 0.22), float3(0.60, 0.55, 0.34), saturate(b * sort.x + 0.35 * d * d));
+    if (card && kind < 2) o.tint *= mix(float3(0.34, 0.47, 0.22), float3(0.60, 0.55, 0.34), saturate(b * sort.x + 0.35 * d * d));
     o.clip = on_screen(f, o.world);
     return o;
 }
