@@ -5,6 +5,17 @@
 spending a shadow sample. People need contact shadows now. Their effect on average room
 colour can wait. Keep the CPU path tracer for measurements.
 
+## The town's hotel: light left on the walls
+
+The town doesn't run the probe grids above. `light_storey` works out once, when the hotel loads, what each room's lamps give
+back off its surfaces, on a 25 cm grid of each storey's plan, a space (a room, or rooms with an open way between) at a time.
+It is the integrating enclosure gathered about each lamp, kept at 0.55 to agree with the tracer. The shaders read it
+25 cm out from a surface; its alpha is how bright daylight is there, highest by windows. `apps/town/glow_tests.blood` traces
+four spaces (lift lobby, a hall, a bedroom, the ballroom): floor, walls and ceiling were each within 21% when fitted.
+
+What doesn't work: shut and open doors are alike, furniture shades nothing, a ceiling and a floor read the same, the daylight
+is a fitted falloff and was not traced, and people's skin and hair don't read it.
+
 ## Reproduce it
 
 Run `blood run --release light_demo.main` at the repo root. Append `-- bench`, `-- floor`,
