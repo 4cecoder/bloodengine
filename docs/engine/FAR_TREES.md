@@ -1,7 +1,8 @@
 # Trees seen from far off
 
-`engine/render/impostor.blood`, `apps/town/farwood.blood`, and `Canopy.far` in `apps/town/canopy.blood`. Nothing is authored: a new
-plant's far picture is taken from its own level 0.
+`engine/render/impostor.blood`, `apps/town/farwood.blood`, and `Canopy.far` in `apps/town/canopy.blood`. A picture is taken from a
+plant's own level 0, with nothing to author; which kinds get one is the list in `card_from`, and a test fails for a new tree kind
+that has neither a picture nor a reason in `without_picture`.
 
 ## What there is, near to far
 
@@ -18,7 +19,7 @@ Levels cross over by dither, as before; the far picture is one more level.
 
 Eight sides round the tree at two heights (6° and 40°), each 96×128 pixels: one atlas of colour (before any light, as a square root,
 times coverage) and one of normals (with each pixel's share of leaf). 2.1 MB a tree with its smaller sizes, taken on the card when
-first wanted, from the eight-sample pass of one draw: nothing to bake at build time, nothing on disk, nothing added to loading.
+first wanted (one pair a species, shared by street and wood), from the eight-sample pass of one draw: nothing to bake at build time, nothing on disk, nothing added to loading.
 It is lit where it's drawn, with the same sun, sky, fog and see-through leaves as the full tree. The two nearest sides are mixed
 over a quarter of the turn between them (longer shows a second, faint trunk).
 
@@ -36,22 +37,33 @@ the views are laid on a ring.
 
 Gathered a 32 m tile at a time, nearest first, about 0.6 ms a frame: a walk's first view fills over some seconds (a script's
 `shot` waits for all of it, loading doesn't). Again after 48 m of walking, when only the new tiles are worked out. Nothing is done
-for it each frame, which is why it starts as near as 55 m. From 90 to 260 m its trees are sunk by up to 45% and grown by up to a
-fifth, by the eye's distance in the shader, so that a wood shows its closed crowns and not the forest models' long bare trunks.
-Beyond 230 m every third tree, half as large again. Where the ground is painted as wood but the habitat plants nothing (steep
-faces), one tree to 8 m is put there from 140 m, since the paint read as heaps of green balls. None of this is collided with.
+for it each frame, which is why it starts as near as 55 m. None of it is collided with.
+
+A wood seen from outside is closed, so by the eye's distance (in the shader, so that nothing jumps) its trees are sunk by up to
+45%, grown by up to a fifth and widened by up to 45%, and beyond 130 m each has a second, lower crown beside it. Beyond 230 m every
+third tree stands, half as large again. Where the ground is painted as wood but the habitat plants nothing (steep faces), one tree
+to 8 m is put there from 140 m.
+
+A tree of the far wood is wholly there or not: one of its sides and heights, cut at a coverage that falls with distance. Drawn as a
+share of each pixel, with the picture picked per pixel, a sparse crown's small mips stood against the sky as dust.
+
+The painted ground under and beyond it (`wild` in `surface.blood`) is a canopy's light and dark with no round crowns outlined.
+
+## Memory
+
+About 2.1 MB a species' pictures, of which a walk through the town's views made ten (21 MB), and some 10 MB of placements. The
+graphics layer's `held` counts buffers only; the pictures are added to `held_mb` in the script's `MEASURE` line.
 
 ## What doesn't work
 
-- Nothing stands beyond 450 m, where the hills keep their painted cover; 900 m looked the same from the shore and cost 0.45 ms
-  more card. Nearer than that the painted round crowns still show between the trees wherever the habitat plants thinly.
-
+- Nothing stands beyond 450 m, where the hills are paint; 900 m looked the same from the shore and cost 0.45 ms more card. Where
+  the habitat plants thinly the paint shows between the trees.
 - Not tried on Metal. It uses only what `shim.m` already does (a multisampled render target, resolve, `bg_mipmaps`, instancing,
   `[[sample_mask]]`), but none of it has run there.
 - A far picture is softer than the model at the switch, and a forest tree's thinnest branches are lost.
 - Far pictures don't sway leaf by leaf, only as a whole.
-- The far wood casts no shadows and takes none but the clouds'; its sides change by a dither, not a blend.
+- The far wood casts no shadows and takes none but the clouds'; its sides change at once, without a blend, as one walks round.
 - The trees on steep faces aren't there closer than 140 m: walking up to such a face, they go.
 - Far wood hides some of what stands low behind it, and it rises a little over the old skyline.
-- Pachira, the scanned shrubs, clusia and tree ferns have no far picture.
+- Pachira, the scanned shrubs, clusia, tree ferns, climbers and bamboo have no far picture (`without_picture` says why).
 - Above some 40° (from a helicopter) a crown is seen as from 40°.
