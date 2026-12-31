@@ -1,6 +1,7 @@
 """The performance gate: is this build within its budgets, and no slower than the last one accepted?
 
   gate.py BINARY [--against ACCEPTED_BINARY]   exits 1 and says why if not
+                                              (without --against, a slow card brings in the last build that passed)
   gate.py BINARY --accept "why"                writes what it measured as the new limits
   gate.py --test                               its own rules, on made-up numbers
 
@@ -24,6 +25,8 @@ COUNTS = ["draws", "triangles", "held_mb", "sent_kb"]
 WORK = ["work", "work_slow", "work_worst"]
 TIMES = ["cpu_ms", "card_ms"]
 SLACK = {"counts": 1.03, "sent_kb": 1.08, "work": 1.05, "work_slow": 1.1, "work_worst": 1.6, "times": 1.15}
+# How far over the accepted card time a build may be before the kept one is run beside it.
+CARD_LOOK = 1.05
 GOALS = {"card_ms": 12.0, "cpu_ms": 8.0, "cpu_worst_ms": 16.7}
 
 
@@ -100,13 +103,27 @@ def drift(then, again):
     return {n: {k: min(max(again[n][k] / then[n][k], 1.0), 1.4) if then[n][k] else 1.0 for k in WORK} for n in again if n in then}
 
 
+def card_over(now, limits, then):
+    """The scenes whose card time is over what was accepted (the file's, or the kept build's if that was quicker). Alone a time says
+    little, as the card may be warm: this only says that the kept build has to be measured beside."""
+    bad = []
+    for name, limit in limits["scenes"].items():
+        if name not in now or "card_ms" not in limit:
+            continue
+        accepted = min(limit["card_ms"], then.get(name, {}).get("card_ms", limit["card_ms"]))
+        if now[name]["card_ms"] > accepted * CARD_LOOK + 0.3:
+            bad.append(name)
+    return bad
+
+
 def in_turns(now, then, mine, kept):
-    """Both builds again, twice each and in turns: this one with its work as it is now, and how much more the kept one takes than it did."""
+    """Both builds again, twice each and in turns: this one with its work and times as they are now, how much more work the kept one
+    takes than it did, and what the kept one measured beside."""
     ours, theirs = [], []
     for go, into in [(kept, theirs), (mine, ours), (mine, ours), (kept, theirs)]:
         into.append(go())
-    fresh = best(ours)
-    return {n: {**got, **{k: fresh[n][k] for k in WORK}} for n, got in now.items()}, drift(then, best(theirs))
+    fresh, beside = best(ours), best(theirs)
+    return {n: {**got, **{k: fresh[n][k] for k in WORK + TIMES}} for n, got in now.items()}, drift(then, beside), beside
 
 
 def moved(limits, by):
@@ -155,9 +172,21 @@ def test():
         return lambda: {"street": {**one, **{k: one[k] * next_ * own for next_ in [next(turn)] for k in WORK}}}
     first = {"street": {**one, "work": 57}}
     for own, wrong in [(1.0, 0), (1.10, 1)]:
-        again, by = in_turns(first, {"street": one}, on([1.16, 1.18], own), on([1.17, 1.19], 1.0))
+        again, by, _ = in_turns(first, {"street": one}, on([1.16, 1.18], own), on([1.17, 1.19], 1.0))
         assert len([b for b in judge(again, moved(limits, by)) if ": work " in b]) == wrong, (own, again, by)
 
+    # A card a quarter slower than accepted is looked into: the kept build beside it says whether it is the build or the machine.
+    def card(ms):
+        return lambda: {"street": {**one, "card_ms": ms}}
+    assert card_over(card(12.5)(), limits, {}) == ["street"] and card_over(card(10.6)(), limits, {}) == []
+    assert card_over(card(11)(), limits, {"street": {**one, "card_ms": 9}}) == ["street"], "the kept build was quicker than the file says"
+    for theirs, wrong in [(10.0, 1), (12.4, 0)]:
+        again, by, beside = in_turns(card(12.5)(), {"street": one}, card(12.5), card(theirs))
+        assert len([b for b in judge(again, moved(limits, by), beside) if ": card_ms " in b]) == wrong, (theirs, again, beside)
+    # Slow only at the first look: in turns it is as quick as ever, and passes.
+    again, by, beside = in_turns(card(12.5)(), {"street": one}, card(10.0), card(10.0))
+    assert judge(again, moved(limits, by), beside) == [], (again, beside)
+    print("ok: a slower card is judged beside the kept build")
 
 
 def main(args):
@@ -192,10 +221,16 @@ def main(args):
                 print(f"goal not met yet: {name} {k} {got[k]:.1f}, goal {goal}")
     bad = judge(now, limits, before)
     slower = {}
-    if any(f": {k} " in b for b in bad for k in WORK) and (KEPT / "accepted.json").exists():
-        now, slower = in_turns(now, json.loads((KEPT / "accepted.json").read_text()), lambda: run(args[0]), lambda: run(KEPT / "accepted"))
+    then = json.loads((KEPT / "accepted.json").read_text()) if (KEPT / "accepted.json").exists() else {}
+    warm = card_over(now, limits, then) if not before else []
+    if warm:
+        print("card over what was accepted, so the last build that passed is run beside: " + ", ".join(warm))
+    if then and (warm or any(f": {k} " in b for b in bad for k in WORK)):
+        now, slower, beside = in_turns(now, then, lambda: run(args[0]), lambda: run(KEPT / "accepted"))
+        before = before or beside
         print("work, both builds in turns:", ", ".join(f"{n} {got['work']:.1f}" for n, got in now.items()))
         print("the machine, by the last build that passed:", ", ".join(f"{n} x{v['work']:.2f}" for n, v in slower.items()))
+        print("card, both builds in turns:", ", ".join(f"{n} {got['card_ms']:.1f} and {before[n]['card_ms']:.1f}" for n, got in now.items() if n in before))
         bad = judge(now, moved(limits, slower), before)
     if bad:
         sys.exit("PERFORMANCE GATE FAILED\n  " + "\n  ".join(bad))
