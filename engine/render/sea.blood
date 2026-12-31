@@ -303,12 +303,21 @@ vertex SOut vs_sea(uint vid [[vertex_id]], constant Frame& f [[buffer(4)]], cons
 }
 
 // What the sky and the sun send back from the water: the one place a shared mirror function goes in.
-float3 water_mirror(float3 world, float3 n, float3 v, float rough, float2 frag, constant Frame& f, Maps mp, constant Waves& b) {
+float3 water_mirror(float3 world, float3 n, float3 v, float rough, float spread, float2 frag, constant Frame& f, Maps mp, constant Waves& b) {
     float3 r = reflect(-v, n);
-    float3 up_r = normalize(float3(r.x, max(r.y, 0.01), r.z));
+    // The facets a low eye sees are those tipped towards it, and they mirror the sky higher up than a flat sea would.
+    float3 up_r = normalize(float3(r.x, max(r.y, max(0.01, 1.6 * spread)), r.z));
     // Near, the shared `mirror` (screen, cube, sky); far, where the pictures give nothing the sky doesn't, the sky alone.
     float away = distance(world, f.cam.xyz);
     float3 sky = f.screen.w > 0.0 ? sky_at(up_r, mp.sky, f).rgb : sky_glow(up_r, f);
+    // And each pixel holds many facets, which mirror a wide patch of it: one look would stripe the far water with every cloud's edge.
+    if (f.screen.w > 0.0 && spread > 0.0) {
+        float2 side = float2(-up_r.z, up_r.x) * (1.4 * spread);
+        // Looks spread up and down as well as to the sides, or a thin cloud stands in the water as a column.
+        float4 to = float4(-1.0, -0.45, 0.3, 0.85), high = float4(1.5, 0.5, 2.4, 0.8);
+        for (int k = 0; k < 4; k++) sky += sky_at(normalize(float3(up_r.x + side.x * to[k], up_r.y * high[k], up_r.z + side.y * to[k])), mp.sky, f).rgb;
+        sky *= 0.2;
+    }
     if (away < 45.0 && (int(b.i3.y) & 1) == 0) {
         // A wave's slope can send the reflected ray below the water, into the bed: that's no reflection. Bend the normal up until it isn't.
         float3 nm = n;
@@ -382,15 +391,21 @@ fragment float4 fs_sea(SOut in [[stage_in]], constant Frame& f [[buffer(0)]], co
     float3 n = normalize(float3(s.c.x * nw.x + s.c.y * nw.z, nw.y, s.c.z * nw.x + s.c.w * nw.z));
     float3 v = normalize(f.cam.xyz - in.world);
     float ndv = max(dot(n, v), 1e-3);
-    float fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+    // How much a rough sea mirrors, in the mean of its facets (Bruneton, Neyret and Holzschuch 2010, "Real-time realistic ocean
+    // lighting"): seen along the water it is under half, not all, so the far sea keeps its own colour under a paler sky. The
+    // slopes' spread is Cox and Munk's for a light breeze, less near by, where the waves themselves are drawn, and in a lagoon.
+    float spread = mix(0.08, 0.17, smoothstep(10.0, 200.0, away)) * (1.0 - 0.6 * lagoon_at(tauf, b, in.wxz));
+    // The wind lies on it in long patches, rougher and darker than between them: without them the far sea is one mirror.
+    spread *= 0.7 + 0.6 * noise2(in.wxz * float2(0.006, 0.021));
+    float fres = 0.02 + 0.98 * pow(1.0 - ndv, 5.0 * exp(-2.69 * spread)) / (1.0 + 22.7 * pow(spread, 1.5));
     float rough = sqrt(0.012 + lost * 2.0 + 0.0) * 0.8 + 0.08;
     Maps mp = { past, hdepth, cube, heaven, glow };
-    float3 mirrored = water_mirror(in.world, n, v, rough, in.clip.xy, f, mp, b);
+    float3 mirrored = water_mirror(in.world, n, v, rough, spread, in.clip.xy, f, mp, b);
 
     // The open sea is green over sand and blue beyond, and where waves break it's thick with the sand they lift. A lagoon, which no swell
     // comes to, is still, olive brown and so thick that its bed is gone within half a metre.
     float still_ = lagoon_at(tauf, b, in.wxz);
-    float3 shallow = float3(0.030, 0.290, 0.265), deep = float3(0.007, 0.080, 0.165);
+    float3 shallow = float3(0.022, 0.300, 0.255), deep = float3(0.003, 0.055, 0.170);
     float3 body = mix(shallow, deep, smoothstep(0.5, 16.0, depth));
     body = mix(body, float3(0.26, 0.225, 0.150), 0.55 * saturate(sq.breaking + sq.foam) * smoothstep(3.0, 0.6, depth));
     body = mix(body, float3(0.066, 0.068, 0.036) * (0.85 + 0.3 * noise2(in.wxz * 0.013)), still_);
@@ -413,7 +428,7 @@ fragment float4 fs_sea(SOut in [[stage_in]], constant Frame& f [[buffer(0)]], co
     float3 p1 = F * mirrored + (1.0 - F) * a_body * body * lit;
     if (film <= 0.0) {
         // Wet sand: a dark gloss over it.
-        float3 g = water_mirror(in.world, float3(0, 1, 0), v, 0.2, in.clip.xy, f, mp, b);
+        float3 g = water_mirror(in.world, float3(0, 1, 0), v, 0.2, 0.0, in.clip.xy, f, mp, b);
         float fw = 0.02 + 0.98 * pow(1.0 - max(v.y, 0.0), 5.0);
         a1 = 0.42 * wet + fw * wet * 0.5;
         p1 = (0.42 * wet * float3(0.010, 0.009, 0.007) * lit + fw * wet * 0.5 * g);
@@ -421,7 +436,11 @@ fragment float4 fs_sea(SOut in [[stage_in]], constant Frame& f [[buffer(0)]], co
     }
     float3 p2 = foam_c * foam + p1 * (1.0 - foam);
     float a2 = foam + a1 * (1.0 - foam);
-    float3 c = fog(p2 / max(a2, 1e-3), in.world, f, heaven);
+    // The haze takes its colour from the sky's foot in the direction looked, column by column: on the darker sea the clouds standing
+    // there showed as bright bars from above, so it is looked at a little to either side as well.
+    float3 away_ = in.world - f.cam.xyz, side = float3(-away_.z, 0.0, away_.x) * 0.035;
+    float3 lying = p2 / max(a2, 1e-3);
+    float3 c = 0.4 * fog(lying, in.world, f, heaven) + 0.3 * (fog(lying, in.world + side, f, heaven) + fog(lying, in.world - side, f, heaven));
     return float4(finish(c, in.clip.xy, f), a2);
 }
 """
