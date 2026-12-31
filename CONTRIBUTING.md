@@ -16,8 +16,8 @@ pull request and GitHub checks, builds and tests it on both systems. A maintaine
 
 The full list is in [AGENTS.md](AGENTS.md). The ones you will meet first:
 
-- Put `~/.blood/bin` on your PATH. Before a commit: `blood check`, `blood lint` on the packages you changed with no findings, and
-  `blood test --release` in full. A second `blood test` in the same folder cancels the first.
+- Put `~/.blood/bin` on your PATH. Before a commit: `tools/ci/static.sh` and `blood test --release` in full. A second
+  `blood test` in the same folder cancels the first. What the first of those looks at is under [Checks](#checks).
 - Tests come with the code.
 - Anything that players share must give the same bits on every machine: use `be.core` for maths, hashes and random numbers, and no clocks.
 - Port only from code under MIT, Apache 2.0, BSD, CC0 or CC BY. Put the licence in `licenses/` and a row in the README table.
@@ -48,7 +48,8 @@ The one map of the repository. Inside `engine/`, the folder table in the [README
 | `anim` | Fits recorded clips to the body |
 | `art` | Draws the fixed views the look is judged by |
 | `car` | Zebra-stripe check of a car body's surface |
-| `ci` | Deals the tests out over the machines that check a pull request |
+| `ci` | What GitHub runs on a pull request and weekly, each also run by hand |
+| `check_ffi.py` | Every `extern service` declaration against its C |
 | `cloth` | Reference and export code for the cloth solver |
 | `docs` | `check.py`: checks the docs |
 | `golden` | Runs the original C and C++ code to make the tests the ports must pass |
@@ -62,6 +63,23 @@ The one map of the repository. Inside `engine/`, the folder table in the [README
 | `sound` | Makes the footstep sounds |
 | `trees` | Makes the tree species data from the C++ TreeGen |
 | `world` | Makes the hospital, Windsor Tower, the mall, land, streets and roads |
+
+## Checks
+
+`tools/ci/static.sh` is what GitHub runs on a pull request besides building and testing. It needs `blood`, Python and clang.
+
+- **Lint.** Any warning fails. Advice is counted and printed. A definition nothing calls fails in `apps/`, or when it is `priv`;
+  a public one in the engine is only counted. There is no `blood-lint.json`: nothing is switched off. `tools/ci/lint_pending.txt`
+  holds the few warnings in files another branch is changing, and goes empty when it lands.
+- **C.** `check_ffi.py` holds each `extern service` declaration to every backend's C. A slice passed as `@ptr` goes with its length
+  next, or a comment over it says why not: `// @ptr name: why`. `native.sh` compiles the C that isn't Objective-C with warnings as
+  errors and runs clang's analyzer. Without the Vulkan, shaderc and SDL3 headers it says so and reads less; GitHub fetches them.
+- **Leaks.** Home folders, keys, tokens and private e-mail addresses in the lines a change adds.
+- **Docs**, below.
+
+Weekly, not on each change: the tests of the graphics and file readers under AddressSanitizer and UBSan (memory leaks are off: the
+system's own libraries leak), the `fuzz:` tests for two minutes each (`blood test --fuzz 120s -k 'fuzz:'`), and
+`tools/ci/opinions.sh scanner`, `bindgen` or `coverage`, other people's tools pinned by commit, which never fail anything.
 
 ## Checking the docs
 
