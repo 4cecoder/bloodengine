@@ -1250,7 +1250,8 @@ static void keep(VkCommandBuffer cb, Tex *from, Tex *to) {
     vkCmdBlitImage(cb, from->image, VK_IMAGE_LAYOUT_GENERAL, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &whole, VK_FILTER_NEAREST);
     barrier(cb);
 }
-int bg_can_steady(void) { return bg_init(); }
+/* 2, where MetalFX answers 1: the scaler is the engine's own, and steady_tests.blood judges only that one. */
+int bg_can_steady(void) { return bg_init() ? 2 : 0; }
 int bg_steady(int color, int depth, int motion, int out, float jx, float jy, int reset) {
     if (!bg_init()) return 0;
     Tex *c = get(&texs, color), *d = get(&texs, depth), *m = get(&texs, motion), *o = get(&texs, out);
