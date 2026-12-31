@@ -152,3 +152,56 @@ test "the light left on the walls is near the path tracer's in three kinds of ro
         }
     }
 }
+
+/// Daylight from a plain sky on the floor of `p`, off the path tracer. Only its shape over the room means anything.
+priv fn daylit(scene: be.light.Scene, p: be.core.Vec3, mut rng: be.core.Random) -> f32 {
+    let day = be.light.Day { sun: be.core.Vec3.new(0.0, 1.0, 0.0), beam: be.core.Vec3.ZERO, sky: be.core.Vec3.splat(be.core.PI),
+        moon: be.core.Vec3.new(0.0, -1.0, 0.0), lunar: 0.0, stars: 0.0 }
+    let sum: f32 = 0.0
+    for _ in 0..3000u64 { sum += be.light.trace(scene, day, p, be.light.scatter(be.core.Vec3.new(0.0, 1.0, 0.0), mut rng), 8, mut rng).y }
+    sum / 3000.0
+}
+
+@timeout(ms: 600000)
+test "daylight is brighter by the window than across the room, as the path tracer has it" {
+    provide { std.sys.Host } {
+        let t = hotel()?
+        let kit = match kit_of(std.sys.Fs.read_text("assets/materials.txt")?) { .Ok(k) => k, .Err(_) => [] }
+        assert !kit.is_empty()
+        let sheets = glow_sheets(t.all, t.built, kit.view_of()) ?? GlowSheets { sheet: be.light.Sheet { x: 0.0, z: 0.0, cell: 1.0, wide: 0, deep: 0 }, cols: 1, rows: 0, floors: [], top: 0.0, texels: [] }
+        let windows = window_lamps(t.all, t.built)
+        for name in ["9.r908", "9.r922"] {
+            let storey: u64 = 0
+            let room: u64 = 0
+            for i in 0..t.built.len() { for r in 0..t.all[i].place.rooms.len() { if t.all[i].place.rooms[r].name == name { storey = i; room = r } } }
+            let s = t.all[storey]
+            let q = be.place.bounds(s.place.rooms[room])
+            let glass: [be.place.Stuff; 6] = [.Glass, .Pane, .Frosted, .Sheer, .Drape, .Curtain]
+            let built = t.built[storey]
+            let bare = built.clone()
+            let kept: Vec<be.place.Block> = []
+            for b in bare.blocks { if !(for g in glass { if b.stuff == g { break true } } else { false }) { kept.push(b) } }
+            bare.blocks = kept
+            let scene = traced_room(s, bare, room, kit.view_of())
+            let mine: Vec<be.render.Lamp> = []
+            for l in windows { if l.at.y >= s.floor && l.at.y < s.floor + s.height && s.place.rooms[room].contains(l.at.x, l.at.z) { let w = l; w.strength = l.strength * 0.9; mine.push(w) } }
+            assert !mine.is_empty()
+            // From a metre in front of the window to a metre short of the far wall.
+            let at = mine[0].at
+            let way = be.core.Vec3.new((q.x0 + q.x1) * 0.5 - at.x, 0.0, (q.y0 + q.y1) * 0.5 - at.z)
+            let inward = if be.core.abs(way.x) > be.core.abs(way.z) { be.core.Vec3.new(way.x / be.core.abs(way.x), 0.0, 0.0) } else { be.core.Vec3.new(0.0, 0.0, way.z / be.core.abs(way.z)) }
+            let across = if inward.x != 0.0 { q.x1 - q.x0 } else { q.y1 - q.y0 }
+            let near = be.core.Vec3.new(at.x + inward.x * 0.5, s.floor + 0.08, at.z + inward.z * 0.5)
+            let far = be.core.Vec3.new(at.x + inward.x * (across - 1.8), s.floor + 0.08, at.z + inward.z * (across - 1.8))
+            let rng = be.core.Random.seeded(5)
+            let up = be.core.Vec3.new(0.0, 1.0, 0.0)
+            let traced = daylit(scene, near, mut rng) / daylit(scene, far, mut rng)
+            let fill = (sheets.at(near, up).1, sheets.at(far, up).1)
+            // At noon the even fill is 0.6, and the lamps at the windows come on top.
+            let shown = (0.6 * fill.0 + direct(scene, mine.view_of(), near, up)) / (0.6 * fill.1 + direct(scene, mine.view_of(), far, up))
+            let before = (0.6 + direct(scene, mine.view_of(), near, up)) / (0.6 + direct(scene, mine.view_of(), far, up))
+            std.sys.Stdio.eprintln("DAY $name near/far traced $traced now $shown before $before fill ${fill.0} ${fill.1}")
+            assert fill.0 > fill.1 && shown > before
+        }
+    }
+}
