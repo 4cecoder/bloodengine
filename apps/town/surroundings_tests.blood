@@ -82,8 +82,78 @@ test "a condominium's ground is marked as a mown lawn, and ground with no house 
 /// How many squares of the tile holding (x, z) are marked as mown lawn.
 priv fn marked(l: Landscape, x: f32, z: f32) -> u64 {
     let w = Window.start()
-    courts(l.ground,l.city,mut w.yard, (x / 32.0).floor().to_i32(), (z / 32.0).floor().to_i32(), 0, 0, WIDE)
+    courts(l.ground, l.city, mut w.yard, (x / 32.0).floor().to_i32(), (z / 32.0).floor().to_i32(), 0, 0, WIDE)
     let n: u64 = 0
     for j in 0..32u64 { for i in 0..32u64 { if w.yard[(j * WIDE + i) * 4 + 3] == KEPT_LAWN { n += 1 } } }
     n
+}
+
+test "a plot's own lawn and a tower's grounds are mown, and no paving, bare earth or open ground is" {
+    let lawn = Court { reach: 8.0 }
+    let paved = Court { reach: 8.0, paved: true }
+    let earth = Court { reach: 8.0, earth: 0.95 }
+    let tower = Court { reach: 15.0, paved: true, lawn: 35.0 }
+    for (c, first, inside, mown) in [
+        (lawn, 4.0f32, 4.0f32, true), (lawn, 12.0, -4.0, false), (paved, 4.0, 4.0, false), (earth, 4.0, 4.0, false),
+        (tower, 5.0, 10.0, false), (tower, 24.0, -9.0, true), (tower, 40.0, -25.0, false), (Court { reach: 0.0 }, 36.0, -36.0, false),
+    ] {
+        assert Court.kept(c, first, inside) == mown
+    }
+}
+
+test "the nearest ground that may hold grass is found by squares of 4 m, and is at hand while a tile is still to come" {
+    let w = Window.start()
+    let p = be.core.Vec3.new(16.0, 0.0, 16.0)
+    assert w.grass_near(p) == 0.0
+    for n in 0..25 {
+        let (u, v) = (n.to_i32() % 5 - 2, n.to_i32() / 5 - 2)
+        let i = ((v + 5000) % 5 * 5 + (u + 5000) % 5).to_u64()
+        w.u[i] = u
+        w.v[i] = v
+    }
+    assert w.grass_near(p) > 100.0
+    // The square from 24 to 28 m along x and 16 to 20 along z, of the eye's own tile.
+    w.grass[0] = 1u64 << (4 * 8 + 6)
+    assert be.core.abs(w.grass_near(p) - 8.0) < 0.001
+}
+
+@tag("slow")
+test "a lawn is marked by the nearest house whichever tile it falls in" {
+    provide { std.sys.Host } {
+        let t = load_town("assets/world/windsor.txt", "assets/world/windsor_graded.txt")?
+        t.connect()?
+        let l = t.land[0]
+        let w = Window.start()
+        let marked_squares: u64 = 0
+        // The tiles about the hotel's front, where towers' lawns reach over their edges.
+        for tu in -1..2i32 { for tv in 0..3i32 {
+            courts(l.ground, l.city, mut w.yard, tu, tv, 0, 0, WIDE)
+            for j in 0..8u64 { for i in 0..8u64 {
+                let (x, z) = (tu.to_f32() * 32.0 + (i * 4).to_f32() + 0.5, tv.to_f32() * 32.0 + (j * 4).to_f32() + 0.5)
+                let (first, second) = (36.0f32, 36.0f32)
+                let hit = Court { reach: 0.0 }
+                for lot in l.city.lots {
+                    let (ax, az, bx, bz) = Parcel.span(lot)
+                    if ax - 36.0 > x || bx + 36.0 < x || az - 36.0 > z || bz + 36.0 < z { continue }
+                    let d = off_ring(lot.ring.view_of(), x, z)
+                    if d < first { second = first; first = d; hit = Parcel.court_of(lot) } else if d < second { second = d }
+                }
+                let mown = Court.kept(hit, first, be.core.min(hit.reach - first, (second - first) * 0.5))
+                assert (w.yard[(j * 4 * WIDE + i * 4) * 4 + 3] == KEPT_LAWN) == mown
+                if mown { marked_squares += 1 }
+            } }
+        } }
+        assert marked_squares > 0
+    }
+}
+
+test "the city mows its avenues' verges and the sea front, and no side street's" {
+    let traffic = be.traffic.Network { points: [be.traffic.Point { x: 0.0, z: 0.0 }, be.traffic.Point { x: 100.0, z: 0.0 }, be.traffic.Point { x: 0.0, z: 500.0 }, be.traffic.Point { x: 100.0, z: 500.0 }],
+        edges: [be.traffic.Edge { a: 0, b: 1, lanes: 3, limit: 16.0, length: 100.0, dx: 1.0, dz: 0.0, one: true, avenue: false, junction: false },
+            be.traffic.Edge { a: 2, b: 3, lanes: 1, limit: 8.0, length: 100.0, dx: 1.0, dz: 0.0, one: false, avenue: false, junction: false }],
+        paths: [], trips: [] }
+    let verges = kept_verges(traffic, "0,1000\n100,1000\n")
+    assert verges.len() == 2
+    assert off_line(verges[0], 50.0, 15.0) < verges[0].reach && off_line(verges[0], 50.0, 25.0) > verges[0].reach
+    assert off_line(verges[1], 50.0, 950.0) < verges[1].reach && off_line(verges[1], 50.0, 900.0) > verges[1].reach
 }

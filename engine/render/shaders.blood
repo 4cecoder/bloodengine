@@ -731,6 +731,10 @@ float3 mirror(float3 world, float3 n, float3 v, float rough, float sky_vis, floa
     return mirror(world, n, v, rough, sky_vis, frag, f, mp, indoors(world, f));
 }
 
+// How much of the sun a lawn takes, seen whole, for a level floor's `ndl`: its blades stand, and catch a low sun on their sides, so
+// that it dims far less than a floor does as the sun goes down.
+float turf_cos(float ndl) { return max(ndl, 0.5 * ndl + 0.32 * smoothstep(0.0, 0.2, ndl)); }
+
 // Pale things pass light on into their own corners, so those are less dark and more coloured (Jimenez et al. 2016).
 float3 shade_colour(float open, float3 base) {
     float3 a = 2.0404 * base - 0.3324, b = -4.7951 * base + 0.6417, c = 2.7552 * base + 0.6903;
@@ -752,13 +756,14 @@ struct Look {
     float sun;          // how much of the sun gets past what touches the ground close by, 0 to 1 (`contact_shade`)
     float4 room;        // `indoors` at this place, where it is already known: w below 0 where it isn't
     float gloss;        // 1 for a surface with a mirror of its own, however dull, to 0 for none: a wood seen whole has no one face
+    float blades;       // how much of it is grass seen whole (`turf_cos`), 0 to 1
 };
 
 Look no_look() {
     Look l;
     l.coat = 0.0; l.coat_rough = 0.05; l.coat_n = float3(0, 1, 0);
     l.aniso = 0.0; l.tangent = float3(0.0);
-    l.flake = 0.0; l.flake_n = float3(0, 1, 0); l.pearl = 0.0; l.sheen = 0.0; l.sun = 1.0; l.room = float4(0.0, 0.0, 0.0, -1.0); l.gloss = 1.0;
+    l.flake = 0.0; l.flake_n = float3(0, 1, 0); l.pearl = 0.0; l.sheen = 0.0; l.sun = 1.0; l.room = float4(0.0, 0.0, 0.0, -1.0); l.gloss = 1.0; l.blades = 0.0;
     return l;
 }
 
@@ -832,7 +837,7 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     // Rough metals lose light that another bounce in the microfacets gives back (Fdez-Aguera 2019; Turquin 2019).
     float3 comp = 1.0 + f0 * (1.0 / max(ab.x + ab.y, 1e-3) - 1.0);
     // Cloth lets light round the corner a little: the line between light and dark is soft.
-    float ndw = lk.sheen > 0.0 ? saturate((dot(n, l) + 0.25) / 1.25) : ndl;
+    float ndw = lk.sheen > 0.0 ? saturate((dot(n, l) + 0.25) / 1.25) : mix(ndl, turf_cos(ndl), lk.blades);
     float sh = ndw > 0.0 ? shadow_term(world, n, lk.sheen > 0.0 ? max(ndl, 0.1) : ndl, map, f, frag) * lk.sun : 0.0;
 
     // The coat: a second, sharper mirror over all of that, which takes its share of the light.
@@ -853,6 +858,11 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     float dull = 1.0 - 0.6 * saturate((rough - 0.6) * 2.5) * (1.0 - metal);
     float3 direct = (diffuse * ndw + dsp * vsp * fr * comp * keep * dull * ndl * lk.gloss) * sh * f.sun_color.rgb * PI;
     direct += coat_direct * sh * f.sun_color.rgb * PI;
+    // Toward a low sun, light comes through a lawn's blades, yellowed, and glances off them.
+    if (lk.blades > 0.0) {
+        float toward = saturate(dot(-v, l));
+        direct += (base * float3(1.0, 1.15, 0.35) * 0.55 * pow(toward, 4.0) + 0.012 * pow(toward, 12.0)) * lk.blades * sh * smoothstep(0.0, 0.15, l.y) * f.sun_color.rgb;
+    }
     // Flakes: each a small mirror at its own angle, so a few catch the sun while the rest hold the sky.
     float3 flake_light = float3(0.0);
     if (lk.flake > 0.0) {
@@ -1236,7 +1246,7 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
             }
         }
         float canopy;
-        wild(in.world, (f.cam.xyz - in.world) / max(far, 0.01), in.world.y + f.screen.w, far, base, rough, n, sm, gm, f.cam.xyz, f.lie, lot, use, path, deep, canopy);
+        wild(in.world, (f.cam.xyz - in.world) / max(far, 0.01), in.world.y + f.screen.w, far, base, rough, n, sm, gm, f.cam.xyz, f.lie, lot, use, path, deep, canopy, lk.blades);
         // Painted crowns are matte, as the far pictures of the trees that stand among them are: a sheen of sky made them grey beside those.
         lk.gloss = 1.0 - canopy;
         if (field >= 0) pitch_paint(field, on_field, far, in.world, float3(0.215, 0.165, 0.100) * grain_of(gm.soil, in.world.xz, 2.2, far), base, rough);

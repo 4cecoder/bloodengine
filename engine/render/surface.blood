@@ -132,6 +132,17 @@ float3 turf_sort(float2 xz) {
     return float3(smoothstep(0.50, 0.64, cloud2(xz * 0.021 + 3.0)), smoothstep(0.48, 0.60, cloud2(xz * 0.043 + 57.0)), smoothstep(0.50, 0.60, cloud2(xz * 0.016 + 91.0)));
 }
 
+// Whether the ground at `xz` is a mown lawn's (`KEPT_LAWN` in the yard's map). The map has a square to the metre: the place asked
+// is shifted by noise, so that what's kept and what's left meet raggedly and not in steps. A shift that lands on paving or a road says
+// nothing: the lawn comes whole to its kerb.
+bool kept_turf_at(texture2d<float> plots, texture2d<float> mask, float2 xz) {
+    float2 q = xz + (float2(noise2(xz * 0.6), noise2(xz * 0.6 + 17.0)) - 0.5) * 2.6 + (float2(noise2(xz * 2.7 + 5.0), noise2(xz * 2.7 + 31.0)) - 0.5) * 0.9;
+    uint2 at = uint2(fmod(floor(q) + 16000.0, 160.0));
+    float4 y = plots.read(at), m = mask.read(at);
+    if (y.r > 0.0 || m.r + m.g + m.b > 0.5) y = plots.read(uint2(fmod(floor(xz) + 16000.0, 160.0)));
+    return y.r <= 0.0 && abs(y.a * 255.0 - 64.0) < 0.5;
+}
+
 // colour, height in metres, roughness
 struct Surf { float3 c; float h; float r; };
 
@@ -627,6 +638,11 @@ constant float FINER = -0.6;
 constexpr sampler ground_sampler(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(8));
 constexpr sampler mask_sampler(filter::linear, address::repeat);
 
+// Two layings of a picture everywhere, turned off each other: where one lay alone, its own bands stood in rows on a mown lawn.
+float3 crossed(texture2d<float> t, float2 p, float metres) {
+    float2 q1 = float2(p.x * 0.96 + p.y * 0.28, p.y * 0.96 - p.x * 0.28) / metres, q2 = float2(p.x * 0.5 - p.y * 0.866, p.x * 0.866 + p.y * 0.5) / (metres * 1.73) + 0.37;
+    return mix(t.sample(ground_sampler, q1, bias(FINER)).rgb, t.sample(ground_sampler, q2, bias(FINER)).rgb, 0.35 + 0.3 * noise2(p * 0.7 + 5.0));
+}
 // A picture laid at its true size (`metres` across), twice: the second copy turned and bigger, the two blended by a slow noise, so that
 // no repeat is seen.
 float3 photo(texture2d<float> t, float2 p, float metres) {
@@ -685,13 +701,18 @@ float3 lawn(float3 p, float far, float w, float big, float mid, float small, flo
     if (far < 48.0) {
         float lush = smoothstep(0.30, 0.70, mid);
         // Nothing stands thick enough on a mown lawn to hide the photograph's repeats: it is laid twice over, turned.
-        colour = kept_turf ? photo(gm.grass_a, xz, 2.4) * 1.08 : gm.grass_a.sample(ground_sampler, xz / 2.4, bias(FINER)).rgb;
-        if (lush > 0.25) colour = mix(colour, gm.grass_b.sample(ground_sampler, xz / 1.3 + 0.37, bias(FINER)).rgb * 1.15, 0.25 + 0.45 * lush);
+        colour = kept_turf ? crossed(gm.grass_a, xz, 2.4) * 1.08 : gm.grass_a.sample(ground_sampler, xz / 2.4, bias(FINER)).rgb;
+        // Eased in from nothing: begun at a quarter, the second turf met the first along a hard line on every verge.
+        if (lush > 0.05) colour = mix(colour, (kept_turf ? crossed(gm.grass_b, xz, 1.3) : gm.grass_b.sample(ground_sampler, xz / 1.3 + 0.37, bias(FINER)).rgb) * 1.15, (0.25 + 0.45 * lush) * smoothstep(0.05, 0.55, lush));
         // The photographs are of dry turf, flat: more contrast and pushed towards the greens of a wet summer, more or less by the hectare.
         float lum = dot(colour, float3(0.3, 0.55, 0.15));
-        lum = max(lum * 0.9 + 0.85 * (lum - 0.12), 0.01);
-        colour = mix(colour, lum * green * 1.2, mix(0.85, 1.0, smoothstep(0.25, 0.75, big + 0.4 * (mid - 0.5)))) * (0.82 + 0.36 * small);
+        // (Not crushed so for a mown lawn, which came out a third as bright in its lush parts as mown grass measures, about
+        // 0.05, 0.10, 0.03: and greener there than a rough verge's olive.)
+        lum = max(kept_turf ? lum * 1.65 - 0.072 : lum * 0.9 + 0.85 * (lum - 0.12), 0.012);
+        colour = mix(colour, lum * (kept_turf ? float3(0.60, 0.98, 0.32) : green) * 1.2, mix(0.85, 1.0, smoothstep(0.25, 0.75, big + 0.4 * (mid - 0.5)))) * (0.82 + 0.36 * small);
         float4 turf = lies_at(gm.grass_n, xz / 2.4);
+        // Laid once, its hollows stood in rows across a mown lawn: there they are crossed with a second laying, turned and bigger.
+        if (kept_turf) turf = mix(turf, lies_at(gm.grass_n, float2(xz.x * 0.8 - xz.y * 0.6, xz.x * 0.6 + xz.y * 0.8) / 4.15 + 0.37), 0.5);
         // The sorts lie over each other by height, not as a fade: straw fills the hollows between the green, weeds stand over it.
         float ts = settled(sort.x * 0.92, turf.w), tw = 0.0;
         if (ts > 0.01) {
@@ -710,18 +731,20 @@ float3 lawn(float3 p, float far, float w, float big, float mid, float small, flo
         float rag = noise2(xz * 2.7) * 0.6 + noise2(xz * 9.0) * 0.4;
         // Along an edge the grass thins out: gravel and soil in a ragged strip.
         float edge = saturate((near_.r + near_.g + near_.b) * 2.2);
-        float verge = smoothstep(0.35, 0.9, edge + 0.55 * (rag - 0.5));
+        float verge = kept_turf ? 0.0 : smoothstep(0.35, 0.9, edge + 0.55 * (rag - 0.5));
         // Round a trunk: litter and bare earth.
         float trunk = saturate(near_.a * 2.0 + 0.3 * (rag - 0.5));
         // Worn paths: a thin winding ridge of a slow noise, across lawns, where the soil shows.
         float line = abs(noise2(xz * 0.021 + 7.0) - 0.5) + 0.01 * (noise2(xz * 0.7) - 0.5);
-        float worn = (1.0 - smoothstep(0.004, 0.017, line)) * smoothstep(0.35, 0.55, mid);
+        // (Not on a mown lawn: a quarter of bare settles there into grey specks, which read as litter.)
+        float worn = kept_turf ? 0.0 : (1.0 - smoothstep(0.004, 0.017, line)) * smoothstep(0.35, 0.55, mid);
         float dry = kept_turf ? 0.0 : smoothstep(0.72, 0.9, cloud2(xz * 0.13 + 21.0)) * 0.12;
         float close = 1.0 - smoothstep(14.0, 40.0, far);
         lean = turf.xy * 0.9 * close;
         rough = mix(0.96, 0.80 + 0.16 * turf.z, close);
         // Between the tufts it's dark and damp.
-        colour *= mix(1.0, 0.62 + 0.62 * turf.w, close * 0.8);
+        // (Less so on mown turf, whose photograph has its own shade in it already.)
+        colour *= mix(1.0, (kept_turf ? 0.72 : 0.62) + 0.62 * turf.w, close * 0.8);
         if (!kept_turf) colour = underfoot(colour, xz, far, w, gm);
         // A plot of bare earth keeps some weeds along its edges and in patches.
         float weeds = smoothstep(0.46, 0.62, noise2(xz * 0.55 + 31.0) * 0.6 + rag * 0.4);
@@ -1079,7 +1102,7 @@ bool named_land(int use, float steep, float hard, float beachy) {
     return use > 0 && use != 3 && use != 14 && steep < 0.2 && hard < 0.999 && !(use == 2 && beachy > 0.5);
 }
 
-void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread float& rough, thread float3& n, SandMaps sm, GroundMaps gm, float3 eye, float4 lie, float lot, int use, float path, float deep, thread float& canopy) {
+void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread float& rough, thread float3& n, SandMaps sm, GroundMaps gm, float3 eye, float4 lie, float lot, int use, float path, float deep, thread float& canopy, thread float& blades) {
     float w = max(length(dfdx(p)), length(dfdy(p)));
     n = normalize(n);
     float steep = 1.0 - n.y;
@@ -1165,14 +1188,22 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
     }
     float2 on_map = float2(lie.x * p.x - lie.y * p.z, lie.y * p.x + lie.x * p.z) + lie.zw;
     float kept = 1.0 - smoothstep(-2.0, 2.0, campus_view(on_map, sea));
+    bool mown_here = pictured && kept == 0.0 && plot.r <= 0.0 && distance(p.xz, eye.xz) < 44.0 + 16.0 * noise2(p.xz * 0.3 + 61.0) && kept_turf_at(gm.plots, gm.mask, p.xz);
+    // A park's ground the city keeps (an avenue's verge) is a lawn like any other, with none of the park's scorched straw.
+    blades = 0.0;
     bool used = named_land(use, steep, hard, beachy);
+    used = used && !(use == 4 && mown_here);
     if (used) {
         float2 spot = float2(lie.x * p.x - lie.y * p.z, lie.y * p.x + lie.x * p.z) + lie.zw;
         land_use(use, path, deep, p, spot, far, w, big, mid, small, gm, eye, grass, lean, turfy);
         woods = 0.0;
+        if (use == 4 || use == 5 || use == 12) blades = 1.0;
     }
     else if (pictured && (steep < 0.2 || kept > 0.0) && hard < 0.999)
-        grass = lawn(p, far, w, big, mid, small, max(earthy, 0.12 * kept), kept == 0.0 && plot.r <= 0.0 && abs(plot_own.a * 255.0 - 64.0) < 0.5, gm, eye, turfy, lean);
+        grass = lawn(p, far, w, big, mid, small, max(earthy, 0.12 * kept), mown_here, gm, eye, turfy, lean), blades = 1.0;
+    // A mown verge is lawn however it slopes: the wood's dark litter, taken by the slope, lay on it in the shapes of the ground's
+    // triangles.
+    if (mown_here) woods = 0.0;
     // On the low land what the map calls wood is left as rough grass and scrub.
     if (use == 3 && p.y >= 25.0) woods = max(woods, smoothstep(3.0, 9.0, sea));
     float bare = smoothstep(0.31, 0.40, steep + 0.18 * (mid - 0.5) + 0.12 * (slab - 0.5));
@@ -1230,6 +1261,7 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
             yard(p.xz, far, far > 60.0 ? 2.0 : inside, plot_own.b, plot_own.a, gm, yc, yl, yr);
             float k = hard * (1.0 - bare);
             c = mix(c, yc, k); rough = mix(rough, yr, k); lean = mix(lean, yl, k);
+            blades *= 1.0 - k;
             woods *= 1.0 - k;
         }
         n = normalize(n + float3(lean.x, 0.0, lean.y));
@@ -1256,6 +1288,7 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
     }
     float tree = woods * (1.0 - bare) * (1.0 - 0.6 * dirt) * (1.0 - near) * (1.0 - sand);
     canopy = tree;
+    blades *= (1.0 - woods) * (1.0 - bare) * (1.0 - dirt) * (1.0 - saturate(sand));
     n = normalize(mix(n, normalize(crown + 0.5 * n), 0.85 * seen * tree));
     // Slabs and ledges: the grain's own slope, along the face and up it.
     float e = max(w, 0.3), k = bare * (1.0 - smoothstep(3.0, 16.0, w));
