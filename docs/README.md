@@ -5,7 +5,7 @@ Blood Engine is early. Every page says what works and what does not. Back to the
 ## Where to start
 
 - **I want to play.** There is no release yet. Read [Releases](project/RELEASES.md), then try the demos in [Your first 10 minutes](start/GETTING_STARTED.md).
-- **I want to make a game.** Start with [Your first 10 minutes](start/GETTING_STARTED.md) and the [FAQ](start/FAQ.md). Then read the pages in "Engine parts" and "People" for the parts you need.
+- **I want to make a game.** [Copy and change a two-player game](start/MAKE_A_GAME.md). For setup see [Your first 10 minutes](start/GETTING_STARTED.md) and the [FAQ](start/FAQ.md). Then read the pages in "Engine parts" and "People" for the parts you need.
 - **I want to work on the engine.** Read [Roadmap](project/ROADMAP.md), [Contributing](../CONTRIBUTING.md) and [AGENTS.md](../AGENTS.md). The [folder map](../CONTRIBUTING.md#where-things-are) says where code lives.
 
 ## Start here

@@ -33,6 +33,8 @@ git clone https://github.com/4cecoder/bloodengine
 cd bloodengine
 ```
 
+Ready to build your own game? [Make a game](MAKE_A_GAME.md) starts with a playable two-player example.
+
 ## 3. First run: two machines that agree
 
 ```sh

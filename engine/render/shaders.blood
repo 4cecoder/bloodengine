@@ -40,6 +40,11 @@ struct Frame {
     float4 cloud_up;    // how high the clouds are
     float4 cloud[36];   // how full of cloud the sky is at 12 by 12 places
     float4 near_map;    // the fine square of the sun's map: its middle in the wide one, how many times finer it is, and whether there's one
+    float4 glow_at;     // `Scene.glow`: its first corner (x, z), squares to the metre, how many storeys
+    float4 glow_tile;   // a storey's squares across and deep, how many side by side, the top ceiling
+    float4 glow_size;   // the whole picture's squares across and deep
+    float4 glow_gain;   // what a unit of lamp light in it shows as
+    float4 glow_floors[8];
 };
 
 // Where a place shows. It is taken from the eye before anything else: kilometres from the middle of the map the matrix's own large
@@ -47,7 +52,7 @@ struct Frame {
 float4 on_screen(constant Frame& f, float3 world) { return f.view_proj * float4(world - f.cam.xyz, 1.0); }
 
 // What `mirror` looks at: the last picture, the picture's depth (half size), the environment cube, and the sky map.
-struct Maps { texture2d<float> past; depth2d<float> depth; texture2d<float> cube; texture2d<float> sky; };
+struct Maps { texture2d<float> past; depth2d<float> depth; texture2d<float> cube; texture2d<float> sky; texture2d<float> glow; };
 
 struct Material { float4 base; float4 pbr; float4 state; float4 aim; };   // pbr: roughness, metalness, surface; state: what a copy of the mesh carries (a drink's fizz, wet, seed with level, clock)
 
@@ -447,15 +452,40 @@ float3 street_light(float3 world, float3 n, constant Frame& f) {
     return lamp_light(world, n, f).rgb * float3(1.0, 0.78, 0.52) * f.lamp_n.y;
 }
 
-// The light all around: the sky and ground outside, and the walls, floor and lamps inside.
-float3 ambient_at(float3 world, float3 n, constant Frame& f, float4 room) {
-    float3 inside = room.rgb * (0.9 - 0.1 * n.y + 0.06 * n.x);
+// What the lamps have left on the walls about `world` (`be.light.light_storey`), and in w how bright the daylight is there over the even
+// fill. It is read a little way out along the normal, so that a wall shows its own room's and nothing of the room behind it.
+float4 glow_at(float3 world, float3 n, constant Frame& f, texture2d<float> glow) {
+    float4 none = float4(0.0, 0.0, 0.0, 1.0);
+    int floors = int(f.glow_at.w);
+    float3 p = world + n * 0.25;
+    if (floors <= 0 || p.y > f.glow_tile.w) return none;
+    int k = -1;
+    for (int i = 0; i < floors; i++) { float y = f.glow_floors[i / 4][i % 4]; if (p.y >= y - 0.05) k = i; }
+    if (k < 0) return none;
+    float2 t = (p.xz - f.glow_at.xy) * f.glow_at.z;
+    if (any(t < float2(0.0)) || any(t > f.glow_tile.xy)) return none;
+    int cols = int(f.glow_tile.z);
+    float2 corner = float2(float(k % cols), float(k / cols)) * f.glow_tile.xy;
+    float4 c = glow.sample(smooth_s, (corner + clamp(t, float2(0.5), f.glow_tile.xy - 0.5)) / f.glow_size.xy, level(0.0));
+    // Where no storey has a room the picture is empty, and nothing is changed.
+    if (c.a <= 0.0) return none;
+    return float4(c.rgb * c.rgb * 8.0 * f.glow_gain.rgb, c.a * 2.0);
+}
+
+// The light all around: the sky and ground outside, and the walls, floor and lamps inside. `lit` is `glow_at` there.
+float3 ambient_at(float3 world, float3 n, constant Frame& f, float4 room, float4 lit) {
+    float3 inside = room.rgb * lit.w * (0.9 - 0.1 * n.y + 0.06 * n.x);
+    float near_lamp = 0.0;
     if (room.w > 0.0 && f.lamp_n.x > 0.0) {
         float4 l = lamp_light(world, n, f);
         inside = inside * (1.0 - 0.42 * l.w) + room.rgb * l.rgb;
+        near_lamp = l.w;
     }
+    // Where none of the listed lamps reaches, the far end of a hall, their own light is made up for too.
+    inside += lit.rgb * (1.0 + (1.0 - near_lamp)) * (1.0 + 0.06 * n.x);
     return mix(ambient_light(n, f) + street_light(world, n, f), inside, room.w);
 }
+float3 ambient_at(float3 world, float3 n, constant Frame& f, float4 room) { return ambient_at(world, n, f, room, float4(0.0, 0.0, 0.0, 1.0)); }
 float3 ambient_at(float3 world, float3 n, constant Frame& f) { return ambient_at(world, n, f, indoors(world, f)); }
 
 constexpr sampler smooth_s(filter::linear, address::clamp_to_edge);
@@ -773,19 +803,22 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     }
     // Sky light: diffuse from the hemisphere, specular from what's mirrored.
     float4 room = lk.room.w < 0.0 ? indoors(world, f) : lk.room;
-    float3 amb = ambient_at(world, n, f, room) * base * (1.0 - metal) * shade_colour(ao, base) * keep;
+    float4 lit = room.w > 0.0 ? glow_at(world, n, f, mp.glow) : float4(0.0, 0.0, 0.0, 1.0);
+    float3 amb = ambient_at(world, n, f, room, lit) * base * (1.0 - metal) * shade_colour(ao, base) * keep;
     float occl = mix(1.0, saturate(0.4 + 0.6 * sh), 0.5) * ao;
     // Under a coat the paint's own gloss is dull, and the coat's is what's sharp.
-    float3 env = mirror(world, bent, v, cs > 0.0 ? max(rough, 0.72) : rough, occl, frag, f, mp, room);
+    // What a room's gloss mirrors has the lamps' light on it too.
+    float4 seen_room = float4(room.rgb * lit.w + lit.rgb, room.w);
+    float3 env = mirror(world, bent, v, cs > 0.0 ? max(rough, 0.72) : rough, occl, frag, f, mp, seen_room);
     // Rough dielectrics seen very aslant (a road under a low sun) mirror less than the fit says: their own relief hides the rest.
     float aslant = mix(1.0, saturate(0.3 + 2.0 * ndv), saturate((rough - 0.55) * 2.5) * (1.0 - metal));
     float3 amb_spec = env * (f0 * ab.x + ab.y) * comp * keep * aslant;
-    if (cs > 0.0) amb_spec += mirror(world, nc, v, lk.coat_rough, occl, frag, f, mp, room) * (0.04 * abc.x + abc.y) * cs;
+    if (cs > 0.0) amb_spec += mirror(world, nc, v, lk.coat_rough, occl, frag, f, mp, seen_room) * (0.04 * abc.x + abc.y) * cs;
     // Fuzz: loose fibres at the edge of a form catch light from every side.
     float3 fuzz = float3(0.0);
     if (lk.sheen > 0.0) {
         float rim = pow(1.0 - ndv, 3.0);
-        fuzz = mix(float3(1.0), base, 0.5) * lk.sheen * rim * (sh * saturate(dot(n, l) * 0.5 + 0.5) * f.sun_color.rgb * PI * 0.22 + ambient_at(world, n, f, room) * 0.7 * ao);
+        fuzz = mix(float3(1.0), base, 0.5) * lk.sheen * rim * (sh * saturate(dot(n, l) * 0.5 + 0.5) * f.sun_color.rgb * PI * 0.22 + ambient_at(world, n, f, room, lit) * 0.7 * ao);
     }
     return direct + amb + amb_spec + flake_light + fuzz;
 }
@@ -1002,7 +1035,7 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
                         texture2d<float> g_yard [[texture(33)]], texture2d<float> g_grass_n [[texture(34)]], texture2d<float> g_soil_n [[texture(35)]], texture2d<float> g_path_n [[texture(36)]], texture2d<float> g_yardc [[texture(37)]], texture2d<float> g_yard_n [[texture(38)]], texture2d<float> g_slabs [[texture(39)]], texture2d<float> g_slabs_n [[texture(40)]], texture2d<float> g_pavers [[texture(41)]], texture2d<float> g_pavers_n [[texture(42)]],
                         texture2d<float> g_straw [[texture(43)]], texture2d<float> g_straw_n [[texture(44)]], texture2d<float> g_weeds [[texture(45)]], texture2d<float> g_weeds_n [[texture(46)]],
                         texture2d<float> wl_atlas [[texture(47)]], texture2d<float> wl_atlas_n [[texture(48)]],
-                        texture2d<float> m_rust [[texture(49)]], texture2d<float> m_rust_nr [[texture(50)]]) {
+                        texture2d<float> m_rust [[texture(49)]], texture2d<float> m_rust_nr [[texture(50)]], texture2d<float> glow [[texture(51)]]) {
 #if LIT_FADE
     // Two levels of one thing crossing over: each keeps the pixels the other leaves (the city's dither, below). Only these draws may discard.
     if (in.fade != 0.0) { float t = fract(52.982 * fract(dot(floor(in.clip.xy) + f.still.x, float2(0.06711056, 0.00583715)))); if (in.fade > 0.0 ? t >= in.fade : t < -in.fade) discard_fragment(); }
@@ -1168,7 +1201,7 @@ fragment float4 LIT_NAME(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
         return float4(finish(col, in.clip.xy, f), 1.0);
     }
     n = held_to_eye(n, in.n, normalize(f.cam.xyz - in.world));
-    Maps mp = { past, hdepth, cube, heaven };
+    Maps mp = { past, hdepth, cube, heaven, glow };
     float3 c = shade(in.world, n, base, rough, metal, ao, f, map, in.clip.xy, mp, lk);
     c += emit;
     c = fog(c, in.world, f, heaven);
@@ -1191,12 +1224,12 @@ float glass_fresnel(float c) {
 
 fragment GlassOut fs_glass(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant Material& m [[buffer(1)]],
                          depth2d<float> map [[texture(0)]], texture2d<float> heaven [[texture(3)]],
-                         texture2d<float> past [[texture(4)]], depth2d<float> hdepth [[texture(5)]], texture2d<float> cube [[texture(6)]]) {
+                         texture2d<float> past [[texture(4)]], depth2d<float> hdepth [[texture(5)]], texture2d<float> cube [[texture(6)]], texture2d<float> glow [[texture(51)]]) {
     float3 v = normalize(f.cam.xyz - in.world), n = normalize(in.n);
     float c = max(abs(dot(n, v)), 1e-3);
     int kind = int(m.pbr.z);
     float3 l = f.sun_dir.xyz;
-    Maps mp = { past, hdepth, cube, heaven };
+    Maps mp = { past, hdepth, cube, heaven, glow };
     GlassOut o;
     if (kind == 32) {
         // Exhaust: the length of the normal is how thick this puff is. It's thickest where seen straight through and thins to nothing
@@ -1278,7 +1311,7 @@ fragment float4 fs_env_glass(VOut in [[stage_in]], constant Frame& f [[buffer(0)
 }
 fragment float4 fs_ground(VOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant Material& m [[buffer(1)]],
                           depth2d<float> map [[texture(0)]], texture2d<float> shades [[texture(2)]], texture2d<float> heaven [[texture(3)]],
-                          texture2d<float> past [[texture(4)]], depth2d<float> hdepth [[texture(5)]], texture2d<float> cube [[texture(6)]]) {
+                          texture2d<float> past [[texture(4)]], depth2d<float> hdepth [[texture(5)]], texture2d<float> cube [[texture(6)]], texture2d<float> glow [[texture(51)]]) {
     float3 base = m.base.rgb, n = in.n;
     float rough = m.pbr.x;
     dress(int(m.pbr.z), in.local, in.ln, in.world, base, rough, n);
@@ -1291,7 +1324,7 @@ fragment float4 fs_ground(VOut in [[stage_in]], constant Frame& f [[buffer(0)]],
     float ao = soft_shade(in.clip.xy, shades, f);
     float2 dxz = in.world.xz - f.contact.xy;
     ao -= f.contact.w * exp(-dot(dxz, dxz) / (f.contact.z * f.contact.z));
-    Maps mp = { past, hdepth, cube, heaven };
+    Maps mp = { past, hdepth, cube, heaven, glow };
     Look lk = no_look();
     lk.sun = contact_sun(in.clip.xy, shades, f);
     float3 c = shade(in.world, n, base, rough, m.pbr.y, ao, f, map, in.clip.xy, mp, lk);

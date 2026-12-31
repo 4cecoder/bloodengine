@@ -23,6 +23,7 @@ The full list is in [AGENTS.md](AGENTS.md). The ones you will meet first:
 - Port only from code under MIT, Apache 2.0, BSD, CC0 or CC BY. Put the licence in `licenses/` and a row in the README table.
 - Never open a game window to test: see [docs/start/HARNESS.md](docs/start/HARNESS.md).
 - No names, emails, home folders or keys in anything committed.
+- Found a security fault? Don't open an issue: see [SECURITY.md](SECURITY.md).
 - One package per commit where possible; stage files by name.
 
 ## Where things are
