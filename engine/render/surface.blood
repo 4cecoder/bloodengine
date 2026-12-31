@@ -132,6 +132,17 @@ float3 turf_sort(float2 xz) {
     return float3(smoothstep(0.50, 0.64, cloud2(xz * 0.021 + 3.0)), smoothstep(0.48, 0.60, cloud2(xz * 0.043 + 57.0)), smoothstep(0.50, 0.60, cloud2(xz * 0.016 + 91.0)));
 }
 
+// Whether the ground at `xz` is a mown lawn's (`KEPT_LAWN` in the yard's map). The map has a square to the metre: the place asked
+// is shifted by noise, so that what's kept and what's left meet raggedly and not in steps. A shift that lands on paving or a road says
+// nothing: the lawn comes whole to its kerb.
+bool kept_turf_at(texture2d<float> plots, texture2d<float> mask, float2 xz) {
+    float2 q = xz + (float2(noise2(xz * 0.6), noise2(xz * 0.6 + 17.0)) - 0.5) * 2.6 + (float2(noise2(xz * 2.7 + 5.0), noise2(xz * 2.7 + 31.0)) - 0.5) * 0.9;
+    uint2 at = uint2(fmod(floor(q) + 16000.0, 160.0));
+    float4 y = plots.read(at), m = mask.read(at);
+    if (y.r > 0.0 || m.r + m.g + m.b > 0.5) y = plots.read(uint2(fmod(floor(xz) + 16000.0, 160.0)));
+    return y.r <= 0.0 && abs(y.a * 255.0 - 64.0) < 0.5;
+}
+
 // colour, height in metres, roughness
 struct Surf { float3 c; float h; float r; };
 
@@ -715,7 +726,8 @@ float3 lawn(float3 p, float far, float w, float big, float mid, float small, flo
         float trunk = saturate(near_.a * 2.0 + 0.3 * (rag - 0.5));
         // Worn paths: a thin winding ridge of a slow noise, across lawns, where the soil shows.
         float line = abs(noise2(xz * 0.021 + 7.0) - 0.5) + 0.01 * (noise2(xz * 0.7) - 0.5);
-        float worn = (1.0 - smoothstep(0.004, 0.017, line)) * smoothstep(0.35, 0.55, mid);
+        // (Not on a mown lawn: a quarter of bare settles there into grey specks, which read as litter.)
+        float worn = kept_turf ? 0.0 : (1.0 - smoothstep(0.004, 0.017, line)) * smoothstep(0.35, 0.55, mid);
         float dry = kept_turf ? 0.0 : smoothstep(0.72, 0.9, cloud2(xz * 0.13 + 21.0)) * 0.12;
         float close = 1.0 - smoothstep(14.0, 40.0, far);
         lean = turf.xy * 0.9 * close;
@@ -1165,14 +1177,16 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
     }
     float2 on_map = float2(lie.x * p.x - lie.y * p.z, lie.y * p.x + lie.x * p.z) + lie.zw;
     float kept = 1.0 - smoothstep(-2.0, 2.0, campus_view(on_map, sea));
-    bool used = named_land(use, steep, hard, beachy);
+    bool mown_here = pictured && kept == 0.0 && plot.r <= 0.0 && distance(p.xz, eye.xz) < 55.0 && kept_turf_at(gm.plots, gm.mask, p.xz);
+    // A park's ground the city keeps (an avenue's verge) is a lawn like any other, with none of the park's scorched straw.
+    bool used = named_land(use, steep, hard, beachy) && !(use == 4 && mown_here);
     if (used) {
         float2 spot = float2(lie.x * p.x - lie.y * p.z, lie.y * p.x + lie.x * p.z) + lie.zw;
         land_use(use, path, deep, p, spot, far, w, big, mid, small, gm, eye, grass, lean, turfy);
         woods = 0.0;
     }
     else if (pictured && (steep < 0.2 || kept > 0.0) && hard < 0.999)
-        grass = lawn(p, far, w, big, mid, small, max(earthy, 0.12 * kept), kept == 0.0 && plot.r <= 0.0 && abs(plot_own.a * 255.0 - 64.0) < 0.5, gm, eye, turfy, lean);
+        grass = lawn(p, far, w, big, mid, small, max(earthy, 0.12 * kept), mown_here, gm, eye, turfy, lean);
     // On the low land what the map calls wood is left as rough grass and scrub.
     if (use == 3 && p.y >= 25.0) woods = max(woods, smoothstep(3.0, 9.0, sea));
     float bare = smoothstep(0.31, 0.40, steep + 0.18 * (mid - 0.5) + 0.12 * (slab - 0.5));
