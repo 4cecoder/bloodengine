@@ -27,6 +27,7 @@ static void *alloc(size_t n) {
     return b + 1;
 }
 static void release(void) { while (blocks) { Block *n = blocks->next; free(blocks); blocks = n; } }
+static char *format(const char *f, ...) __attribute__((format(printf, 1, 2)));
 static char *format(const char *f, ...) {
     va_list a; va_start(a, f); int n = vsnprintf(NULL, 0, f, a); va_end(a);
     char *s = alloc((size_t)n + 1);
@@ -34,6 +35,7 @@ static char *format(const char *f, ...) {
     return s;
 }
 typedef struct { char *p; size_t len, cap; } Text;
+static void put(Text *t, const char *f, ...) __attribute__((format(printf, 2, 3)));
 static void put(Text *t, const char *f, ...) {
     va_list a; va_start(a, f); int n = vsnprintf(NULL, 0, f, a); va_end(a);
     if (t->len + (size_t)n + 1 > t->cap) {
@@ -51,6 +53,7 @@ static const char *text(Text *t) { return t->p ? t->p : ""; }
 static jmp_buf failed;
 static char *fail_to; static size_t fail_len;
 static const char *whole_source;
+static _Noreturn void die(int line, const char *f, ...) __attribute__((format(printf, 2, 3)));
 static _Noreturn void die(int line, const char *f, ...) {
     char why[512];
     va_list a; va_start(a, f); vsnprintf(why, sizeof why, f, a); va_end(a);
@@ -224,7 +227,7 @@ static Toks preprocess(const char *p) {
             if (depth == 16) die(at, "#if nested too deep");
             int yes = 0, i = 1;
             if (on) {
-                if (!strcmp(word, "if")) { Toks e = { 0 }; expand(d.t + 1, d.n - 1, 0, &e); int j = 0; yes = cond_or(e.t, e.n, &j) != 0; }
+                if (!strcmp(word, "if")) { Toks e = { 0 }; expand(d.t + 1, d.n - 1, 0, &e); int j = 0; yes = e.t && cond_or(e.t, e.n, &j) != 0; }
                 else yes = (d.n > i && macro(d.t[i].s) != NULL) == !strcmp(word, "ifdef");
             }
             ifs[depth].outer = on; ifs[depth].taken = yes; depth++;
@@ -234,7 +237,7 @@ static Toks preprocess(const char *p) {
             int yes = 0;
             if (ifs[depth - 1].outer && !ifs[depth - 1].taken) {
                 if (!strcmp(word, "else")) yes = 1;
-                else { Toks e = { 0 }; expand(d.t + 1, d.n - 1, 0, &e); int j = 0; yes = cond_or(e.t, e.n, &j) != 0; }
+                else { Toks e = { 0 }; expand(d.t + 1, d.n - 1, 0, &e); int j = 0; yes = e.t && cond_or(e.t, e.n, &j) != 0; }
             }
             ifs[depth - 1].taken |= yes;
             on = ifs[depth - 1].outer && yes;
@@ -721,7 +724,7 @@ static Val call(const char *name, int line) {
         }
         if (total < 0) continue;
         if (total < best_cost) { best = f; best_cost = total; ties = 0; }
-        else if (total == best_cost && f->body != best->body) ties = 1;
+        else if (best && total == best_cost && f->body != best->body) ties = 1;
     }
     if (best) {
         if (ties) die(line, "two of '%s' fit equally well", name);

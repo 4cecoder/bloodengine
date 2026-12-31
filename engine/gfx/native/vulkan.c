@@ -188,6 +188,8 @@ static int raw_new(Raw *r, VkDeviceSize size, VkMemoryPropertyFlags want) {
     r->addr = vkGetBufferDeviceAddress(dev, &a);
     r->map = r->mem.slab->map ? r->mem.slab->map + r->mem.at : NULL;
     r->size = size;
+    /* Memory we were to write into but couldn't map is no use. */
+    if ((want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !r->map) { vkDestroyBuffer(dev, r->b, NULL); r->b = VK_NULL_HANDLE; return 0; }
     return 1;
 }
 
@@ -973,7 +975,7 @@ static void build_shared(Pipe *p) {
     size_t now = 0;
     if (cache && p->p && vkGetPipelineCacheData(dev, cache, &now, NULL) == VK_SUCCESS) {
         void *data = malloc(now);
-        if (data && vkGetPipelineCacheData(dev, cache, &now, data) == VK_SUCCESS && (now != size || memcmp(data, had, now))) {
+        if (data && vkGetPipelineCacheData(dev, cache, &now, data) == VK_SUCCESS && (now != size || !had || memcmp(data, had, now))) {
             /* The thread too: with no lock to be had, two alike in one program may be here at once. */
             snprintf(tmp, sizeof tmp, "%s.%d.%lx", path, (int)getpid(), (unsigned long)pthread_self());
             if ((f = fopen(tmp, "wb"))) {
