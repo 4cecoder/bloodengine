@@ -1,6 +1,9 @@
-/// The trees of the Atlantic forest as one walks among them. A forest has a tree every couple of metres, so each must be cheap, and its
-/// leaves must be the size of leaves: a few thousand folded diamonds in clumps round the ends of limbs, two triangles each, set in two rows
-/// along twigs, in mixed dark greens. Farther levels have fewer and larger ones in the same clumps. Sizes are estimates, not read from a botanical source.
+/// The trees of the Atlantic forest as one walks among them. A forest has a tree every couple of metres, so each must be cheap: a few
+/// score of sprays, each a bent card that wears a photograph of a leafy twig and is cut out by its alpha (assets/scans, `wild_spray`),
+/// and wood that wears photographed bark (`wild_bark`). Sizes are estimates, not read from a botanical source.
+///
+/// For the scan pipeline the leaf span's `uvs` are places in the spray picture (four twigs, two by two), and the wood's run once round
+/// and once every 1.2 m along; `under.x` is how deep in the crown a spray hangs (1 at its skin) and, on wood, how mossy it is.
 namespace be.plants
 
 pub struct WildSpec {
@@ -34,25 +37,6 @@ pub fn wild_spec(kind: u64) -> WildSpec {
     WildSpec { height: 10.0, trunk_r: 0.14, crown_base: 0.4, crown_r: 0.3, dark: leaf_srgb(62.0, 84.0, 36.0), light: leaf_srgb(96.0, 112.0, 48.0), flower_cover: 0.6, flower: srgb(214.0, 172.0, 28.0), leaves: 1200, leaf: 0.28 }
 }
 
-/// A leaf as two triangles: a diamond folded along its midrib, its normals leaning out of the crown so that a crown shades as one mass.
-priv fn diamond(mut b: Builder, base: V3, dir: V3, face: V3, len: f64, wid: f64, colour: V3, out: V3, sk: Skin) {
-    let d = dir.unit()
-    let s = face.cross(d)
-    if s.length() < 1.0e-6 { s = d.any_perp() }
-    s = s.unit()
-    let n = d.cross(s).unit()
-    let mid = base.add(d.mul(len * 0.45))
-    let lift = n.mul(wid * 0.18)
-    let nv = n.mul(0.4).add(out.mul(0.6)).unit()
-    let skin = Skin { colour, under: colour.mul(1.15), bend: sk.bend, phase: sk.phase, stem: sk.stem }
-    let a = b.leaf.vertex(base, nv, skin, 0.5, 0.0)
-    let l = b.leaf.vertex(mid.add(s.mul(wid * 0.5)).add(lift), nv, skin, 0.0, 0.45)
-    let t = b.leaf.vertex(base.add(d.mul(len)), nv, skin, 0.5, 1.0)
-    let r = b.leaf.vertex(mid.sub(s.mul(wid * 0.5)).add(lift), nv, skin, 1.0, 0.45)
-    b.leaf.tri(a, l, t)
-    b.leaf.tri(a, t, r)
-}
-
 /// Where the middle of a trunk of height `top` is at height `y`: it leans and wanders as it grows.
 priv fn axis(seed: u64, h: f64, top: f64, y: f64) -> V3 {
     let s = clamp01(y / top)
@@ -62,6 +46,70 @@ priv fn axis(seed: u64, h: f64, top: f64, y: f64) -> V3 {
 
 /// The radius of the bole at height `y`, without its buttresses.
 priv fn girth(tr: f64, top: f64, y: f64) -> f64 { tr * mix(1.2, 0.26, pow(clamp01(y / top), 0.9)) }
+
+/// A limb of bark along `pts`: a column of corners is doubled at the seam, so that the picture goes round once without a smear.
+/// `mossy` is the moss at the first point, gone 2.5 m above the ground.
+priv fn limb(mut b: Builder, pts: [V3], radii: [f64], sides: u64, bend0: f64, bend1: f64, colour: V3) {
+    let n = pts.len()
+    let ring: Vec<u32> = []
+    let u = V3.any_perp(pts[1].sub(pts[0]).unit())
+    let along = 0.0
+    for i in 0..n {
+        let tan = if i == 0 { pts[1].sub(pts[0]) } else if i == n - 1 { pts[n - 1].sub(pts[n - 2]) } else { pts[i + 1].sub(pts[i - 1]) }
+        tan = tan.unit()
+        u = u.sub(tan.mul(u.dot(tan))).unit()
+        let w = tan.cross(u)
+        if i > 0 { along += pts[i].sub(pts[i - 1]).length() }
+        let s = i.to_f64() / (n - 1).to_f64()
+        let moss = clamp01(1.0 - (pts[i].y - 0.2) / 2.5)
+        let skin = Skin { colour, under: v3(moss, 0.0, 0.0), bend: bend0 + (bend1 - bend0) * s, phase: 0.0, stem: pts[i] }
+        for j in 0..=sides {
+            let a = TAU * (j % sides).to_f64() / sides.to_f64()
+            let dir = u.mul(cos(a)).add(w.mul(sin(a)))
+            ring.push(b.wood.vertex(pts[i].add(dir.mul(radii[i])), dir, skin, j.to_f64() / sides.to_f64(), along / 1.2))
+        }
+    }
+    let row = sides + 1
+    for i in 0..n - 1 {
+        for j in 0..sides {
+            let a = ring[i * row + j]
+            let c = ring[i * row + j + 1]
+            let d = ring[(i + 1) * row + j + 1]
+            let e = ring[(i + 1) * row + j]
+            b.wood.tri(a, c, d)
+            b.wood.tri(a, d, e)
+        }
+    }
+}
+
+/// A spray of leaves: the twig's picture number `tile` on a card from `base` towards `dir`, `len` long and as wide, lifted a little in
+/// its middle and hanging at its end. Its normals lean out of the crown.
+priv fn spray(mut b: Builder, base: V3, dir: V3, len: f64, tile: u64, roll: f64, colour: V3, out: V3, inside: f64, rows: u64, sk: Skin) {
+    let d = dir.unit()
+    let side = d.cross(v3(0.0, 1.0, 0.0))
+    if side.length() < 1.0e-6 { side = d.any_perp() }
+    side = side.unit()
+    let face = side.cross(d).unit()
+    side = side.mul(cos(roll)).add(face.mul(sin(roll))).unit()
+    face = side.cross(d).unit()
+    if face.y < 0.0 { face = face.mul(-1.0) }
+    let nv = face.mul(0.45).add(out.mul(0.55)).unit()
+    let u0 = 0.5 * (tile % 2).to_f64()
+    let v0 = 0.5 * (tile / 2 % 2).to_f64()
+    let corners: Vec<u32> = []
+    for i in 0..=rows {
+        let f = i.to_f64() / rows.to_f64()
+        let lift = if rows == 2 && i == 1 { len * 0.09 } else { 0.0 }
+        let at = base.add(d.mul(len * f)).add(face.mul(lift)).add(v3(0.0, -len * 0.16 * f * f, 0.0))
+        let skin = Skin { colour, under: v3(inside, 0.0, 0.0), bend: sk.bend, phase: sk.phase, stem: sk.stem }
+        corners.push(b.leaf.vertex(at.sub(side.mul(len * 0.5)), nv, skin, u0, v0 + 0.5 * (1.0 - f)))
+        corners.push(b.leaf.vertex(at.add(side.mul(len * 0.5)), nv, skin, u0 + 0.5, v0 + 0.5 * (1.0 - f)))
+    }
+    for i in 0..rows {
+        b.leaf.tri(corners[i * 2], corners[i * 2 + 1], corners[i * 2 + 3])
+        b.leaf.tri(corners[i * 2], corners[i * 2 + 3], corners[i * 2 + 2])
+    }
+}
 
 /// The bole: tapered, flared into three buttresses at the foot, its bark furrowed, mossy low down and blotched with pale lichen.
 priv fn bole(mut b: Builder, seed: u64, lv: u64, h: f64, top: f64, tr: f64) {
@@ -81,8 +129,8 @@ priv fn bole(mut b: Builder, seed: u64, lv: u64, h: f64, top: f64, tr: f64) {
         let y = at[i]
         let c = axis(seed, h, top, fmax(y, 0.0)).add(v3(0.0, fmin(y, 0.0), 0.0))
         let up = fmax(y, 0.0)
-        for j in 0..sides {
-            let a = TAU * j.to_f64() / sides.to_f64()
+        for j in 0..=sides {
+            let a = TAU * (j % sides).to_f64() / sides.to_f64()
             let dir = v3(cos(a), 0.0, sin(a))
             let ridge = fmax(0.0, cos(3.0 * a + lobe))
             let flare = 1.0 + fin * ridge * ridge * pow(0.5, up / 0.3) + 0.3 * pow(0.5, up / 0.4)
@@ -90,16 +138,16 @@ priv fn bole(mut b: Builder, seed: u64, lv: u64, h: f64, top: f64, tr: f64) {
             let col = moss.lerp(bark, clamp01(up / 3.5))
             col = col.mul((if j % 2 == 0 { 1.15 } else { 0.78 }) * (0.75 + 0.5 * rnd(seed, 51, i, j)))
             if rnd(seed, 52, i, j) < 0.2 && up > 0.3 { col = col.lerp(lichen, 0.75) }
-            let skin = Skin { colour: col, under: col, bend: 0.3 * clamp01(up / top), phase: 0.0, stem: c }
-            ring.push(b.wood.vertex(c.add(dir.mul(girth(tr, top, up) * flare * rough)), dir, skin, j.to_f64() / sides.to_f64(), clamp01(up / top)))
+            let skin = Skin { colour: col, under: v3(clamp01(1.0 - up / 2.8), 0.0, 0.0), bend: 0.3 * clamp01(up / top), phase: 0.0, stem: c }
+            ring.push(b.wood.vertex(c.add(dir.mul(girth(tr, top, up) * flare * rough)), dir, skin, j.to_f64() / sides.to_f64(), up / 1.2))
         }
     }
     for i in 0..at.len() - 1 {
         for j in 0..sides {
-            let a = ring[i * sides + j]
-            let c = ring[i * sides + (j + 1) % sides]
-            let d = ring[(i + 1) * sides + (j + 1) % sides]
-            let e = ring[(i + 1) * sides + j]
+            let a = ring[i * (sides + 1) + j]
+            let c = ring[i * (sides + 1) + j + 1]
+            let d = ring[(i + 1) * (sides + 1) + j + 1]
+            let e = ring[(i + 1) * (sides + 1) + j]
             b.wood.tri(a, d, c)
             b.wood.tri(a, e, d)
         }
@@ -110,7 +158,7 @@ priv fn bole(mut b: Builder, seed: u64, lv: u64, h: f64, top: f64, tr: f64) {
             let a = (TAU * k.to_f64() - lobe) / 3.0
             let far = tr * 2.6 + 0.5 + 0.7 * rnd(seed, 53, k, 0)
             let turn = a + 0.35 * srnd(seed, 54, k, 0)
-            b.stick(v3(cos(a) * tr * 1.8, 0.2, sin(a) * tr * 1.8), v3(cos(turn) * far, -0.05, sin(turn) * far), tr * 0.42, tr * 0.12, 3, moss.mul(0.9), 0.0, 0.0, true)
+            limb(mut b, [v3(cos(a) * tr * 1.8, 0.2, sin(a) * tr * 1.8), v3(cos(turn) * far, -0.05, sin(turn) * far)], [tr * 0.42, tr * 0.08], 3, 0.0, 0.0, moss)
         }
     }
 }
@@ -145,98 +193,102 @@ pub fn grow_wild(t: WildSpec, seed: u64, lv: u64) -> Lod {
             if c % (lv + 2) != 0 { continue }
             let p = centres[c]
             let from = axis(seed, h, top, fmin(top * 0.95, fmax(crown_lo * 0.85, p.y - crown_rad * 0.7)))
-            // A limb climbs and then bends out: straight ones read as the spokes of a wheel.
+            // A limb climbs and then bends out, and thins to a twig among its sprays.
             let knee = from.lerp(p, 0.55).add(v3(srnd(seed, 13, c, 0) * 0.5, 0.45 + 0.3 * rnd(seed, 14, c, 0), srnd(seed, 15, c, 0) * 0.5))
-            b.tube(Tube { pts: [from, knee, p], radii: [tr * 0.28, tr * 0.18, tr * 0.08], sides: 3, colour0: bark.mul(0.85), colour1: bark.mul(0.75), bend0: 0.2, bend1: 0.6, point: true })
+            limb(mut b, [from, knee, p], [tr * 0.38, tr * 0.2, 0.012], 3, 0.2, 0.6, bark)
         }
-        // Lianas hang from the clumps nearly to the ground.
-        for q in 0..t.lianas {
-            let p = centres[(q * 7 + 1) % t.clumps]
-            let foot = v3(p.x * 1.1 + srnd(seed, 20, q, 0) * 0.4, 0.2, p.z * 1.1 + srnd(seed, 21, q, 0) * 0.4)
-            // Slack: it swings out to one side and back on its way down.
-            let swing = v3(srnd(seed, 22, q, 0) * 1.3, 0.0, srnd(seed, 23, q, 0) * 1.3)
-            let coil = v3(srnd(seed, 24, q, 0) * 0.35, 0.0, srnd(seed, 25, q, 0) * 0.35)
-            let pts: Vec<V3> = []
-            let radii: Vec<f64> = []
-            let n: u64 = if lv == 0 { 7 } else { 4 }
-            for i in 0..=n {
-                let f = i.to_f64() / n.to_f64()
-                pts.push(p.lerp(foot, f).add(swing.mul(sin(PI * f))).add(coil.mul(sin(3.0 * PI * f))))
-                radii.push(mix(0.012, 0.032, f))
-            }
-            b.tube(Tube { pts, radii, sides: 3, colour0: bark.mul(0.7), colour1: bark.mul(0.5), bend0: 0.5, bend1: 0.0 })
+    }
+    // On some trees a liana as thick as an arm hangs slack from the crown to the ground.
+    if lv <= 1 && t.lianas > 0 && rnd(seed, 19, 0, 0) < 0.45 {
+        let p = centres[(seed % 7 + 1) % t.clumps]
+        let foot = v3(p.x * 1.1 + srnd(seed, 20, 0, 0) * 0.4, -0.1, p.z * 1.1 + srnd(seed, 21, 0, 0) * 0.4)
+        let swing = v3(srnd(seed, 22, 0, 0) * 1.5, 0.0, srnd(seed, 23, 0, 0) * 1.5)
+        let pts: Vec<V3> = []
+        let radii: Vec<f64> = []
+        let n: u64 = if lv == 0 { 7 } else { 3 }
+        for i in 0..=n {
+            let f = i.to_f64() / n.to_f64()
+            // It sags below the line between its ends.
+            pts.push(p.lerp(foot, f).add(swing.mul(sin(PI * f))).add(v3(0.0, -fmin(1.2, p.y * 0.12) * sin(PI * f), 0.0)))
+            radii.push(mix(0.028, 0.055, f))
         }
+        limb(mut b, pts, radii, 4, 0.4, 0.0, bark.mul(0.6))
     }
     // The trunk forks: a second leader leaves it under the crown and climbs to one side.
     if lv <= 2 && tr > 0.09 {
         let from = axis(seed, h, top, fmax(2.2, crown_lo * 0.8))
         let to = centres[(t.clumps * 3 / 4 + seed % 5) % t.clumps]
         let knee = from.lerp(to, 0.4).add(v3(to.x * 0.2, 0.0, to.z * 0.2))
-        b.tube(Tube { pts: [from, knee, to], radii: [girth(tr, top, from.y) * 0.75, tr * 0.42, tr * 0.14], sides: if lv == 0 { 6 } else { 3 }, colour0: bark.mul(0.8), colour1: bark, bend0: 0.1, bend1: 0.5 })
+        limb(mut b, [from, knee, to], [girth(tr, top, from.y) * 0.75, tr * 0.42, tr * 0.08], if lv == 0 { 6 } else { 3 }, 0.1, 0.5, bark)
     }
-    // On some a climber with large leaves goes up the bole.
+    // On some a climber goes up the bole, its sprays flat against the bark.
+    let green = t.dark.lerp(t.light, 0.5)
     if lv <= 1 && tr > 0.09 && rnd(seed, 60, 0, 0) < 0.45 {
-        let n: u64 = if lv == 0 { 70 } else { 16 }
-        let size = if lv == 0 { 0.17 } else { 0.36 }
-        let green = leaf_srgb(52.0, 100.0, 38.0)
+        let n: u64 = if lv == 0 { 12 } else { 5 }
+        let size = if lv == 0 { 0.5 } else { 0.8 }
         for k in 0..n {
             let f = (k.to_f64() + rnd(seed, 61, k, 0)) / n.to_f64()
             let y = 0.2 + f * fmin(h * 0.45, 6.0)
             let a = rnd(seed, 62, 0, 0) * TAU + f * 7.0 + 0.9 * srnd(seed, 63, k, 0)
             let out = v3(cos(a), 0.0, sin(a))
-            let p = axis(seed, h, top, y).add(out.mul(girth(tr, top, y) * 1.3 + 0.03))
-            let dir = v3(-out.z * 0.6 * srnd(seed, 64, k, 0), -0.8, out.x * 0.6 * srnd(seed, 64, k, 0)).add(out.mul(0.25))
-            let col = green.mul(0.7 + 0.6 * rnd(seed, 65, k, 0))
-            diamond(mut b, p, dir, out, size * (0.7 + 0.6 * rnd(seed, 66, k, 0)), size * 0.75, col, out, Skin { colour: col, under: col, bend: 0.15, phase: rnd(seed, 67, k, 0), stem: p })
+            let p = axis(seed, h, top, y).add(out.mul(girth(tr, top, y) * 1.25 + 0.02))
+            let dir = v3(-out.z * 0.5 * srnd(seed, 64, k, 0), 1.0, out.x * 0.5 * srnd(seed, 64, k, 0)).add(out.mul(0.12))
+            // Turned to lie along the trunk rather than stick out of it.
+            spray(mut b, p, dir, size, k, PI * 0.5, green, out, 0.7, 1, Skin { colour: green, under: green, bend: 0.1, phase: rnd(seed, 67, k, 0), stem: p })
         }
     }
 
-    // Leaves, in two rows along twigs that leave each clump's middle and hang at their ends. Fewer and larger with distance.
-    let total: u64 = if lv == 0 { t.leaves } else if lv == 1 { t.leaves / 5 } else if lv == 2 { t.leaves / 18 } else { t.clumps }
-    let len = fmin(crown_rad * 1.3, t.leaf * (if lv == 0 { 1.0 } else if lv == 1 { 2.2 } else if lv == 2 { 4.2 } else { 8.0 }))
-    let wid = len * (if lv == 0 { 0.5 } else if lv == 1 { 0.62 } else { 0.8 })
-    let reach = fmax(rc * 0.3, rc - len * 0.4)
-    let each = if total / t.clumps < 1 { 1 } else { total / t.clumps }
-    let most: u64 = if lv <= 1 { 6 } else { 3 }
-    let twigs = if each < most { each } else { most }
-    let rows = (each + twigs - 1) / twigs
-    let wood = bark.mul(0.55)
-    for i in 0..total {
-        let c = i % t.clumps
+    // Sprays about the end of each limb, fewer and larger with distance, in the same clumps.
+    let each: u64 = if lv == 0 { 3 } else if lv == 1 { 2 } else { 1 }
+    let every: u64 = if lv == 3 { 3 } else { 1 }
+    let len = fmin(crown_rad * 1.1, t.leaf * 2.4 * (if lv == 0 { 1.0 } else if lv == 1 { 1.3 } else if lv == 2 { 1.6 } else { 2.5 }))
+    for c in 0..t.clumps {
+        if c % every != 0 { continue }
         let p = centres[c]
-        let k = i / t.clumps
-        let w = k % twigs
-        let j = k / twigs
-        let a = TAU * w.to_f64() / twigs.to_f64() + rnd(seed, 30, c, w) * 1.1 + c.to_f64()
-        let el = 0.12 + 0.5 * srnd(seed, 31, c, w)
-        let along = v3(cos(a) * cos(el), sin(el), sin(a) * cos(el))
-        let side = v3(-sin(a), 0.0, cos(a))
-        let sgn = if j % 2 == 0 { 1.0 } else { -1.0 }
-        if j == 0 && lv == 0 {
-            let q = p.add(along.mul(reach)).add(v3(0.0, -reach * 0.35, 0.0))
-            let sk = Skin { colour: wood, under: wood, bend: 0.5, phase: 0.0, stem: p }
-            let u = b.leaf.vertex(p.add(side.mul(0.022)), v3(0.0, 1.0, 0.0), sk, 0.5, 0.0)
-            let v = b.leaf.vertex(p.sub(side.mul(0.022)), v3(0.0, 1.0, 0.0), sk, 0.5, 0.0)
-            let e = b.leaf.vertex(q, v3(0.0, 1.0, 0.0), sk, 0.5, 1.0)
-            b.leaf.tri(u, v, e)
+        for w in 0..each {
+            let a = TAU * w.to_f64() / each.to_f64() + rnd(seed, 30, c, w) * 1.3 + c.to_f64()
+            let el = 0.1 + 0.55 * srnd(seed, 31, c, w)
+            let dir = v3(cos(a) * cos(el), sin(el), sin(a) * cos(el))
+            let at = p.add(dir.mul(rc * 0.55 - len * (if lv <= 1 { 0.35 } else { 0.55 }))).add(v3(0.0, srnd(seed, 32, c, w) * rc * 0.3, 0.0))
+            // Dark in the heart of the crown, lighter at its skin and top. A clump keeps to its green.
+            let rise = (p.y - mid_y) / fmax(half, 0.1)
+            let mid = at.add(dir.mul(len * 0.5))
+            let outer = clamp01((sqrt((mid.x * mid.x + mid.z * mid.z) / (crown_rad * crown_rad) + rise * rise) - 0.3) / 0.7)
+            let tone = clamp01(rnd(seed, 37, c, 0) * 0.75 + 0.35 * rnd(seed, 38, c, w))
+            let colour = t.dark.lerp(t.light, tone)
+            let outward = p.sub(v3(0.0, mid_y - half * 0.4, 0.0)).unit()
+            let sk = Skin { colour, under: colour, bend: 0.55 + 0.45 * outer, phase: rnd(seed, 40, c, w), stem: at }
+            spray(mut b, at, dir, len * (0.85 + 0.3 * rnd(seed, 33, c, w)), c + w, 0.7 * srnd(seed, 34, c, w), colour, outward, clamp01(0.2 + 0.8 * outer + 0.2 * rise), if lv <= 1 { 2 } else { 1 }, sk)
         }
-        let f = fmin(1.0, (j.to_f64() + 0.4 + 0.4 * rnd(seed, 32, c, k)) / rows.to_f64())
-        let at = p.add(along.mul(reach * f)).add(v3(0.0, -reach * 0.35 * f * f, 0.0)).add(side.mul(if lv <= 1 { sgn * len * 0.3 } else { 0.0 }))
-        let dir = along.mul(0.6).add(side.mul(sgn * 0.8)).add(v3(0.0, -0.3 + 0.4 * srnd(seed, 34, c, k), 0.0))
-        let face = v3(0.35 * srnd(seed, 35, c, k), 1.0, 0.35 * srnd(seed, 36, c, k)).unit()
-        // Dark in the heart of the crown, lighter at its skin and top, where the light also comes through. A clump keeps to its green.
-        let rise = (at.y - mid_y) / fmax(half, 0.1)
-        let outer = clamp01((sqrt((at.x * at.x + at.z * at.z) / (crown_rad * crown_rad) + rise * rise) - 0.3) / 0.7)
-        let shade = 0.48 + 0.66 * outer + 0.14 * rise
-        let tone = clamp01(rnd(seed, 37, c, 0) * 0.75 + 0.35 * rnd(seed, 38, c, k))
-        // By turns rather than by chance, so that a level of thirty leaves has as much blossom as one of thousands.
-        let turn = i.to_f64() * 0.618034
-        let flower = turn - turn.floor() < t.flower_cover * (0.7 + 0.6 * clamp01((at.y - crown_lo) / fmax(h - crown_lo, 0.1)))
-        let colour = if flower { t.flower.mul(0.7 + 0.45 * tone) } else { t.dark.lerp(t.light, tone).mul(shade) }
-        let outward = at.sub(v3(0.0, mid_y - half * 0.4, 0.0)).unit()
-        let start = at.sub(dir.unit().mul(len * (if lv == 0 { 0.3 } else { 0.5 })))
-        let sk = Skin { colour, under: colour.mul(1.1 + 0.9 * outer), bend: 0.55 + 0.45 * outer, phase: rnd(seed, 40, c, k), stem: at }
-        diamond(mut b, start, dir, face, len, wid, colour, outward, sk)
+    }
+    b.finish()
+}
+
+/// What stands between knee and head under a gap in the crowns: a sapling or shrub of a few thin stems, leafy from near the ground.
+pub fn grow_bush(seed: u64, lv: u64) -> Lod {
+    let b = Builder.new()
+    let h = 1.7 + 0.6 * rnd(seed, 1, 0, 0)
+    let bark = srgb(84.0, 76.0, 60.0)
+    let dark = leaf_srgb(50.0, 80.0, 34.0)
+    let light = leaf_srgb(104.0, 132.0, 52.0)
+    let tips: Vec<V3> = []
+    for k in 0..4u64 {
+        let a = TAU * k.to_f64() / 4.0 + rnd(seed, 2, k, 0) * 1.2
+        let far = if k == 0 { 0.08 } else { 0.25 + 0.35 * rnd(seed, 3, k, 0) }
+        let tip = v3(cos(a) * far, if k == 0 { h * 0.78 } else { h * (0.3 + 0.35 * rnd(seed, 4, k, 0)) }, sin(a) * far)
+        tips.push(tip)
+        if lv <= 1 || k == 0 { limb(mut b, [v3(cos(a) * 0.03, -0.1, sin(a) * 0.03), v3(tip.x * 0.4, tip.y * 0.6, tip.z * 0.4), tip], [0.022, 0.014, 0.006], 3, 0.0, 0.7, bark) }
+    }
+    let n: u64 = if lv == 0 { 24 } else if lv == 1 { 10 } else if lv == 2 { 4 } else { 2 }
+    let len = if lv == 0 { 0.74 } else if lv == 1 { 0.92 } else if lv == 2 { 0.95 } else { 1.05 }
+    for i in 0..n {
+        let tip = tips[i % 4]
+        let a = TAU * i.to_f64() * 0.618034 + rnd(seed, 5, 0, 0) * TAU
+        let dir = v3(cos(a), 0.15 + 0.5 * srnd(seed, 6, i, 0), sin(a))
+        let at = tip.mul(1.0 - 0.3 * ((i / 4) % 3).to_f64()).sub(dir.unit().mul(len * 0.25))
+        let colour = dark.lerp(light, rnd(seed, 7, i, 0))
+        let sk = Skin { colour, under: colour, bend: if i == 0 { 1.0 } else { 0.6 }, phase: rnd(seed, 8, i, 0), stem: at }
+        spray(mut b, at, dir, len, i, 0.6 * srnd(seed, 9, i, 0), colour, v3(at.x, 0.6, at.z).unit(), 0.75, if lv == 0 { 2 } else { 1 }, sk)
     }
     b.finish()
 }
@@ -244,7 +296,7 @@ pub fn grow_wild(t: WildSpec, seed: u64, lv: u64) -> Lod {
 /// A patch of the forest floor, about a metre across: dead leaves, fallen twigs and, in one patch of four, a fallen branch.
 pub fn grow_litter(seed: u64, lv: u64) -> Lod {
     let b = Builder.new()
-    let n: u64 = if lv == 0 { 62 } else if lv == 1 { 22 } else if lv == 2 { 10 } else { 5 }
+    let n: u64 = if lv == 0 { 16 } else if lv == 1 { 9 } else if lv == 2 { 6 } else { 4 }
     let len = 0.15 * (if lv == 0 { 1.0 } else if lv == 1 { 1.6 } else if lv == 2 { 2.5 } else { 3.6 })
     let tones = [srgb(118.0, 88.0, 56.0), srgb(70.0, 52.0, 36.0), srgb(134.0, 112.0, 64.0), srgb(94.0, 64.0, 40.0), srgb(72.0, 74.0, 40.0)]
     let up = v3(0.0, 1.0, 0.0)

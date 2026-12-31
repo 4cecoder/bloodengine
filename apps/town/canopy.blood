@@ -14,6 +14,9 @@ struct Canopy {
     slots:Map<u64,u64> = Map.new()
     /// The palm bark's pictures (colour, normals, roughness), once loaded.
     bark:Vec<be.gfx.Texture> = []
+    /// The forest's sprays of leaves and its bark (assets/scans, `wild_*`), once loaded.
+    spray:Vec<be.gfx.Texture> = []
+    wood_bark:Vec<be.gfx.Texture> = []
 }
 
 /// What a palm is cut into: its trunk and crown shaft for the scan pipeline (the bark picture wrapped `wraps` times round, in
@@ -64,6 +67,45 @@ fn palm_parts(lod:be.plants.Lod,wraps:f32) -> PalmParts {
 
 /// How many times the bark picture goes round each palm's trunk, by species.
 fn palm_wraps(id:u64) -> f32 { match id { 0 => 3.0, 1 => 1.0, 2 => 4.0, _ => 3.0 } }
+
+/// One sort of surface of a forest plant, laid out for the scan pipeline: place and flutter, normal and phase, the place in the
+/// picture, then how deep in the crown (leaves) or, below nothing, how mossy (wood), and how much it sways.
+struct ScanPart { points:Vec<f32>=[], index:Vec<u32>=[] }
+
+fn scan_part(lod:be.plants.Lod,kind:u64) -> ScanPart {
+    let out=ScanPart {}
+    let moved:Map<u32,u32> = Map.new()
+    let leaf=kind==be.plants.LEAF
+    for s in lod.spans {
+        if s.kind!=kind { continue }
+        for k in s.first..s.first+s.count {
+            let was=lod.index[k]
+            if !moved.contains(was) {
+                let i=was.to_u64()
+                moved.insert(was,(out.points.len()/12).to_u32())
+                for j in 0..3 { out.points.push(lod.positions[3*i+j]) }
+                out.points.push(if leaf { 0.25*lod.bend[i] } else { 0.0 })
+                for j in 0..3 { out.points.push(lod.normals[3*i+j]) }
+                out.points.push(lod.phase[i])
+                out.points.push(lod.uvs[2*i])
+                out.points.push(lod.uvs[2*i+1])
+                out.points.push(if leaf { lod.under[3*i] } else { -lod.under[3*i] })
+                out.points.push(lod.bend[i])
+            }
+            out.index.push(moved.get(was) ?? 0)
+        }
+    }
+    out
+}
+
+/// The forest's trees, saplings and shrubs, which wear photographs; its litter doesn't.
+fn pictured(id:u64) -> bool { id>=24 && id<=29 }
+
+/// The model that stands for a species of the wood, with its size and look. The pale tree and the two in flower are the dark tree
+/// again, tinted by the card and shorter, so that the wood draws no more batches than it has to.
+fn wild_model(id:u64) -> (u64,f32,f32) {
+    match id { 25 => (24,13.0/14.0,0.0), 27 => (24,10.0/14.0,8.0), 28 => (24,10.0/14.0,4.0), _ => (id,1.0,0.0) }
+}
 
 fn leaves(lod:be.plants.Lod) -> Vec<f32> {
     let points=Vec.with_capacity<f32>(lod.corners()*12)
@@ -145,6 +187,11 @@ fn shoots(tiles:[Grove],eye:be.core.Vec3) -> Vec<Shoot> {
             let q=scanned(id,b.size[i]*GROWN[id],h)
             if q.key<SCAN_KINDS {
                 list.push(Shoot { at,angle:b.turn[i],size:q.size,key:SCAN_KEY+q.key*SCAN_STEP,distance:d,near:true,look:q.look })
+                continue
+            }
+            if b.wild[i] {
+                let (model,smaller,look)=wild_model(id)
+                list.push(Shoot { at,angle:b.turn[i],size:b.size[i]*smaller,key:model*be.plants.LEVELS+level_for(d),distance:d,look,wild:true })
                 continue
             }
             list.push(Shoot { at:b.position[i],angle:b.turn[i],size:b.size[i],key:b.plant[i]*be.plants.LEVELS+(if b.far[i]==1.0 { level_for(d) } else { b.level[i] }),distance:d,look:if b.plant[i]==3 { 12.0 } else { 0.0 },plain:b.far[i]!=1.0 })
@@ -279,7 +326,23 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
             if key>=YARD_KEY { scene.foliage.push(yard_batch(key-YARD_KEY)?) } else {
                 let id=key/be.plants.LEVELS
                 let model=be.plants.grow(id,7,key%be.plants.LEVELS)
-                if id<4 && !v.bark.is_empty() {
+                if pictured(id) && !v.spray.is_empty() && !v.wood_bark.is_empty() {
+                    let cards=scan_part(model,be.plants.LEAF)
+                    let wood=scan_part(model,be.plants.WOOD)
+                    // The wood first: the card then skips the leaves that a trunk hides.
+                    let trunk=be.render.Foliage.new(wood.points,wood.index)?
+                    trunk.scan=true
+                    trunk.colour=v.wood_bark[0]; trunk.normal=v.wood_bark[1]; trunk.rough=v.wood_bark[2]
+                    scene.foliage.push(trunk)
+                    let front=be.render.Foliage.new(cards.points,cards.index)?
+                    front.scan=true
+                    front.leaf=true
+                    front.twin=true
+                    front.shadeless=key%be.plants.LEVELS>0
+                    front.colour=v.spray[0]; front.normal=v.spray[1]; front.rough=v.spray[2]
+                    scene.foliage.push(front)
+                    poses.push([])
+                } else if id<4 && !v.bark.is_empty() {
                     // A palm: fronds as before, and its trunk with photographed bark, placed where the fronds are.
                     let parts=palm_parts(model,palm_wraps(id))
                     if parts.rest.is_empty() { parts.rest=[0,1,2] }
@@ -300,6 +363,8 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
             added=true
         }
         let tris=scene.foliage[k].count.to_u64()/3
+        // A forest tree's wood is a batch of its own beside its sprays, and costs as much.
+        if p.wild { let j=k+1; while j<scene.foliage.len() && scene.foliage[j].twin { tris+=scene.foliage[j].count.to_u64()/3; j+=1 } }
         if poses[k].len()>=be.render.MAX_STEMS*8 { continue }
         if p.wild {
             if tris>wood { continue }
