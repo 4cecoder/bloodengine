@@ -1,0 +1,72 @@
+/// Drawing the shadow map.
+namespace be.render
+
+/// The sun's shadow map: everything in sight of the sun above, and the people close by again, larger, below.
+fn Renderer.shadow_maps(mut r: Renderer, scene: Scene, consts: Vec<f32>, from_: Viewer, shut: bool) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let sp = be.gfx.Pass.new()
+    sp.depth = r.shadow_map
+    sp.clear_depth = .Some(1.0)
+    sp.keep_depth = true
+    be.gfx.Gpu.label("shadow map")
+    be.gfx.Gpu.begin_pass(sp)?
+    be.gfx.Gpu.set_viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE)
+    be.gfx.Gpu.set_pipeline(r.shadow)
+    be.gfx.Gpu.set_bias(2.0, 2.0)
+    be.gfx.Gpu.vertex_constants(0, consts)
+    // Which shadow pipeline is set: 0 for plain meshes, 1 for posed ones, 2 for neither yet.
+    let shadow_set: u8 = 2
+    let close: Vec<u64> = []
+    let sunlit = sides(consts, 32, true)
+    for i in 0..scene.objects.len() {
+        let o = scene.objects[i]
+        if !shut && o.casts_shadow && in_near(o, consts) { close.push(i); continue }
+        if !shut && o.casts_shadow && in_view(o, sunlit) {
+            let posed = if o.shadow is .Some(sm) { sm.is_posed() } else { o.mesh.is_posed() }
+            let hair = if o.shadow is .Some(sm) { sm.is_hair() } else { o.mesh.is_hair() }
+            let want: u8 = if posed { 1 } else if hair { 3 } else { 0 }
+            if shadow_set != want {
+                be.gfx.Gpu.set_pipeline(if posed { r.shadow_posed } else if hair { r.shadow_hair } else { r.shadow })
+                shadow_set = want
+            }
+            be.gfx.Gpu.vertex_constants(1, model_constants(o))
+            if o.shadow is .Some(sm) { sm.draw(.Shadow) } else { o.draw(from_, .Shadow) }
+        }
+    }
+    if scene.throng is .Some(t) { t.draw_shadows(r.throng, consts) }
+    // Scanned trees throw shadows too, leaves cut out by their pictures.
+    let scans = false
+    for batch in scene.foliage { if !shut && batch.scan && batch.live > 0 && batch.shows(sunlit) { scans = true } }
+    if scans {
+        be.gfx.Gpu.set_pipeline(r.scan_shadow)
+        be.gfx.Gpu.vertex_constants(0, consts)
+        for batch in scene.foliage { if batch.scan && !batch.shadeless && batch.shows(sunlit) { batch.draw(scene.time, from_.eye) } }
+    }
+    if !close.is_empty() { r.close_shadows(scene, consts, from_, close) }
+    be.gfx.Gpu.end_pass()
+}
+
+/// The people close by, in the lower square: the light's view, moved and drawn larger.
+fn Renderer.close_shadows(r: Renderer, scene: Scene, consts: Vec<f32>, from_: Viewer, close: Vec<u64>) needs { be.gfx.Gpu } {
+    let fine = consts.clone()
+    let e = consts.len() - 4
+    let k = consts[e + 2]
+    for c in 0..4u64 {
+        fine[32 + c * 4] = k * (consts[32 + c * 4] - consts[35 + c * 4] * (2.0 * consts[e] - 1.0))
+        fine[33 + c * 4] = k * (consts[33 + c * 4] - consts[35 + c * 4] * (1.0 - 2.0 * consts[e + 1]))
+    }
+    be.gfx.Gpu.set_viewport(0, SHADOW_SIZE, SHADOW_SIZE, SHADOW_SIZE)
+    let shadow_set: u8 = 2
+    for i in close {
+        let o = scene.objects[i]
+        let posed = if o.shadow is .Some(sm) { sm.is_posed() } else { o.mesh.is_posed() }
+        let hair = if o.shadow is .Some(sm) { sm.is_hair() } else { o.mesh.is_hair() }
+        let want: u8 = if posed { 1 } else if hair { 3 } else { 0 }
+        if shadow_set != want {
+            be.gfx.Gpu.set_pipeline(if posed { r.shadow_posed } else if hair { r.shadow_hair } else { r.shadow })
+            be.gfx.Gpu.vertex_constants(0, fine)
+            shadow_set = want
+        }
+        be.gfx.Gpu.vertex_constants(1, model_constants(o))
+        if o.shadow is .Some(sm) { sm.draw(.Shadow) } else { o.draw(from_, .Shadow) }
+    }
+}

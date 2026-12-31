@@ -1,0 +1,103 @@
+/// The numbers every shader is given each frame.
+namespace be.render
+
+/// What a frame's constants say of reflections: `on` for them at all, `past` when the last picture can be read, `cube` when the cube
+/// has been drawn.
+@derive(Copy)
+struct Mirrors { on: bool, past: bool, cube: bool }
+
+/// How this frame of a steady picture is shifted, in clip space, and how far its grain has moved on.
+@derive(Copy)
+struct Still { on: bool = false, x: f32 = 0.0, y: f32 = 0.0, grain: f32 = 0.0 }
+
+/// The `i`th number of Halton's sequence in a base, 0 to 1: places that fill a pixel evenly however many are taken.
+fn halton(index: u64, base: u64) -> f32 {
+    let i = index
+    let f: f32 = 1.0
+    let out: f32 = 0.0
+    while i > 0 {
+        f /= base.to_f32()
+        out += f * (i % base).to_f32()
+        i /= base
+    }
+    out
+}
+
+fn frame_constants(scene: Scene, camera: Camera, aspect: f32, width: u32, height: u32, prev_vp: be.core.Float4x4, clouds: Overhead, mirrors: Mirrors, still: Still, shade: [f32]) -> Vec<f32> {
+    let lens = camera.projection(aspect)
+    // Clip x and y move by so much of w, which is minus z.
+    lens.c2.x -= still.x
+    lens.c2.y -= still.y
+    // Both from the camera, not from the middle of the map, whose size would drown the last few digits.
+    let vp = lens.mul(camera.turned())
+    let out: Vec<f32> = []
+    push_matrix(mut out, vp)
+    push_matrix(mut out, vp.inverse())
+    push_matrix(mut out, light_matrix(scene))
+    push_vec4(mut out, camera.position(), 1.0)
+    push_vec4(mut out, scene.sun.toward, 0.0)
+    // No sun shines into a shut lift, and nothing there would throw its shadow.
+    push_vec4(mut out, if scene.within is .Some(_) { be.core.Vec3.ZERO } else { scene.sun.color }, 0.0)
+    push_vec4(mut out, scene.sky.zenith, 0.0)
+    push_vec4(mut out, scene.sky.horizon, 0.0)
+    push_vec4(mut out, scene.sky.ground, if scene.edges { 1.0 } else { 0.0 })
+    let range = light_range(scene)
+    out.push(scene.exposure)
+    out.push(2.0 * scene.shadow_radius / SHADOW_SIZE.to_f32())
+    out.push(scene.haze)
+    out.push(scene.sun.radius)
+    out.push(range)
+    out.push(SHADOW_SIZE.to_f32())
+    out.push(scene.floor_scroll.0)
+    out.push(scene.floor_scroll.1)
+    out.push(scene.contact.0)
+    out.push(scene.contact.1)
+    out.push(scene.contact.2)
+    out.push(scene.contact.3)
+    out.push(scene.checker)
+    out.push(clouds.now.x)
+    out.push(clouds.now.y)
+    out.push(clouds.shows)
+    let n = be.core.min(scene.indoors.len().to_f32(), ROOMS.to_f32())
+    push_vec4(mut out, scene.room_light, n)
+    for i in 0..ROOMS {
+        let r = if i < scene.indoors.len() { scene.indoors[i] } else { Indoors { low: be.core.Vec3.ZERO, high: be.core.Vec3.ZERO } }
+        push_vec4(mut out, r.low.add(r.high).scale(0.5), r.soft)
+        push_vec4(mut out, r.high.sub(r.low).scale(0.5), r.light)
+        push_vec4(mut out, be.core.Vec3.new(be.core.cos(r.turn), be.core.sin(r.turn), 0.0), 0.0)
+    }
+    push_vec4(mut out, be.core.Vec3.new(1.0 / width.to_f32(), 1.0 / height.to_f32(), if scene.soft_shade { 1.0 } else { 0.0 }), if scene.air is .Some(_) { be.core.max(scene.altitude, 1.0) } else { 0.0 })
+    push_matrix(mut out, prev_vp)
+    for m in cube_faces(camera.position()) { push_matrix(mut out, m) }
+    push_vec4(mut out, be.core.Vec3.new(if mirrors.on { 1.0 } else { 0.0 }, 0.0, if mirrors.past { 1.0 } else { 0.0 }), CUBE_RADIUS)
+    push_vec4(mut out, camera.position(), if mirrors.cube { 1.0 } else { 0.0 })
+    push_vec4(mut out, be.core.Vec3.new(camera.near, camera.far, clouds.before.x), clouds.before.y)
+    if scene.relief is .Some(l) {
+        push_vec4(mut out, be.core.Vec3.new(be.core.cos(l.turn), be.core.sin(l.turn), l.x), l.z)
+        push_vec4(mut out, be.core.Vec3.new(1.0 / (l.cell * l.side), 0.5, 1.0), 0.0)
+    } else { for _ in 0..8u64 { out.push(0.0) } }
+    out.push(still.grain)
+    out.push(if still.on { 1.0 } else { 0.0 })
+    out.push(still.x)
+    out.push(still.y)
+    let lit = std.num.min(scene.lamps.len(), LAMPS)
+    push_vec4(mut out, be.core.Vec3.new(lit.to_f32(), scene.street, if scene.worn { 1.0 } else { 0.0 }), 0.0)
+    for i in 0..LAMPS {
+        if i >= lit { for _ in 0..12u64 { out.push(0.0) }; continue }
+        let l = scene.lamps[i]
+        push_vec4(mut out, l.at, l.strength * l.share)
+        push_vec4(mut out, l.low, l.share)
+        push_vec4(mut out, l.high, if l.open { -1.0 } else if l.down { 1.0 } else { 0.0 })
+    }
+    if shade.is_empty() { for _ in 0..8 + SHADE_SIDE * SHADE_SIDE { out.push(0.0) } }
+    for v in shade { out.push(v) }
+    let near = near_box(scene, camera)
+    for v in [near.0, near.1, near.2, if scene.within is .Some(_) { 0.0 } else { 1.0 }] { out.push(v) }
+    if scene.glow is .Some(g) {
+        for v in [g.x, g.z, 1.0 / g.cell, g.floors.len().to_f32(), g.wide.to_f32(), g.deep.to_f32(), g.cols.to_f32(), g.top,
+            (g.cols * g.wide).to_f32(), (2 * g.rows * g.deep).to_f32(), (g.rows * g.deep).to_f32(), 0.0] { out.push(v) }
+        push_vec4(mut out, scene.glow_gain, 0.0)
+        for i in 0..GLOW_FLOORS { out.push(if i < g.floors.len() { g.floors[i] } else { 0.0 }) }
+    } else { for _ in 0..16 + GLOW_FLOORS { out.push(0.0) } }
+    out
+}
