@@ -129,6 +129,9 @@ static int take(Slab *s, VkDeviceSize size, VkDeviceSize align, Mem *out) {
 }
 /* Images and buffers have blocks of their own, so their granularity never matters. */
 static int reserve(VkMemoryRequirements r, VkMemoryPropertyFlags want, int images, Mem *out) {
+    /* Whole multiples of the least alignment: otherwise every buffer leaves a sliver too small to use in front of the next,
+     * and first-fit walks all of them for each new one (a town is 80,000 buffers). */
+    r.size = (r.size + 255) & ~(VkDeviceSize)255;
     int type = memory_type(r.memoryTypeBits, want);
     if (type < 0) return 0;
     VkDeviceSize align = r.alignment < 256 ? 256 : r.alignment;
