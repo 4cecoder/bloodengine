@@ -68,6 +68,38 @@ pub fn Foliage.card(parts:[Foliage]) -> Foliage needs { be.gfx.Gpu } fails { be.
     Foliage { points,indices:elements,copies,count:6,reach,low,high,wide,card:true,colour,normal,plain_lit:!parts[0].scan }
 }
 
+/// Another batch with `card`'s pictures and its own places, for a model that is placed two ways.
+pub fn Foliage.again(card:Foliage) -> Foliage needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if !card.card || card.fixed { fail be.gfx.GpuError { why:"not a far tree" } }
+    let indices:[u32]=[0,1,2,2,1,3]
+    let elements=be.gfx.Gpu.buffer(indices.len()*4,false)?
+    be.gfx.Gpu.write_u32(elements,0,indices)?
+    let b=card
+    b.points=be.gfx.Gpu.buffer(16,false)?
+    b.indices=elements
+    b.copies=be.gfx.Gpu.buffer(CARD_STEMS*32,true)?
+    b.borrowed=true
+    b.lent=false
+    b.live=0
+    b
+}
+
+/// The card's memory a far tree's two pictures take, smaller sizes and all: 0 for a batch that has none of its own. The graphics
+/// layer counts buffers only.
+pub fn Foliage.picture_bytes(b:Foliage) -> f64 {
+    if !b.card || b.borrowed || b.fixed { return 0.0 }
+    let w:u64=(CARD_W*CARD_SIDES).to_u64()
+    let h:u64=(CARD_H*CARD_HEIGHTS).to_u64()
+    let texels:u64=0
+    loop {
+        texels+=w*h
+        if w==1 && h==1 { break }
+        w=std.num.max(w/2,1)
+        h=std.num.max(h/2,1)
+    }
+    (texels*8).to_f64()
+}
+
 /// Where the cells are and how each looks: shared by the taking and the drawing, so that they can't disagree.
 const VIEW_MSL:str = """
 // The height a view looks down from: the first from a walker's eye, the second from a hill or a window.
@@ -175,7 +207,7 @@ CardOut card_vertex(uint vid, PlantPose p, float3 from, float3 watch, float4 clo
     float wide = box.y, half_ = max(card_half(0.0, box.y, box.z), card_half(1.0, box.y, box.z));
     CardOut o;
     o.place = c * float2(wide, half_);
-    o.world = middle + (right * o.place.x + up * o.place.y) * p.root.w;
+    o.world = middle + (right * o.place.x * (1.0 + 0.45 * standing) + up * o.place.y) * p.root.w;
     // The crown sways as the full tree does (`scan_vertex`): the foot stays.
     float a = clock_p.x * 1.257, ph = p.turn.z;
     float gust = 1.0 + 0.4 * (0.65 * sin(1.4 * a + ph) + 0.35 * sin(2.94 * a + ph + 1.73));
@@ -191,6 +223,8 @@ CardOut card_vertex(uint vid, PlantPose p, float3 from, float3 watch, float4 clo
     o.box = float3(box.y, box.z, box.w >= 1.5 ? 1.0 : 0.0);
     o.plain = fmod(box.w, 2.0);
     o.fade = plant_fade(p.root.xyz, watch, clock_p.z, clock_p.w);
+    // A tree with no model to hand over to (box.w from 4) is wholly there or not: nothing else fills the other half.
+    if (box.w >= 3.5 && o.fade < 0.0) o.fade = o.fade < -0.5 ? 1.0 : 0.0;
     o.clip = float4(2.0, 2.0, 2.0, 1.0);
     return o;
 }
@@ -215,14 +249,16 @@ vertex CardOut vs_card_shadow(uint vid [[vertex_id]], uint iid [[instance_id]], 
 
 // The two nearest sides blended, at one of the two heights by the pixel's own number. Both are times their coverage.
 float4 card_sample(texture2d<float> atlas, CardOut in, float pick) {
+    // A standing wood takes one picture a tree, the same in every pixel and every frame: mixed by the pixel, a far tree never settled
+    // and stood against the sky as half of each.
+    if (in.box.z > 0.5) pick = 0.5;
     float row = in.tilt > pick ? 1.0 : 0.0;
     float2 q = in.place / float2(max(in.box.x, 0.01), max(card_half(row, in.box.x, in.box.y), 0.01));
     float2 uv = float2(q.x, -q.y) * 0.5 + 0.5;
     if (any(uv < 0.0) || any(uv > 1.0)) return float4(0.0);
     // Never into the next cell, at any of the smaller sizes that are looked at.
     uv = clamp(uv, float2(0.02), float2(0.98));
-    // A standing wood is drawn by the ten thousand, one over another: one side of the two, by the pixel's number.
-    float view = in.box.z > 0.5 ? floor(in.view + fract(pick * 5.31 + 0.17)) : in.view;
+    float view = in.box.z > 0.5 ? floor(in.view + 0.5) : in.view;
     float side = floor(view), part = view - side;
     float2 base = float2(uv.x, (uv.y + row) * 0.5);
     float4 one = atlas.sample(card_s, float2((fmod(side, 8.0) + base.x) * 0.125, base.y), bias(-0.5));
@@ -250,6 +286,14 @@ fragment ScanFrag fs_card(CardOut in [[stage_in]], constant Frame& f [[buffer(0)
     cover = saturate(cover * (1.0 + 2.0 * smoothstep(130.0, 300.0, distance(f.cam.xz, in.world.xz))));
     uint count = uint(clamp(cover * 4.0 + dither - 0.02, 0.0, 4.0));
     if (f.still.y > 0.5) count = cover > dither ? 4u : 0u;
+    if (in.box.z > 0.5) {
+        // A far wood's tree is there or it isn't. A small picture's coverage is its leaves averaged with the sky between them, which
+        // drawn as a share left dust: cut at a level instead, and lower the further off, so that crowns close as a wood's do from
+        // outside.
+        float level = mix(0.40, 0.16, smoothstep(60.0, 180.0, distance(f.cam.xz, in.world.xz)));
+        cover = saturate((c.a - level) / max(fwidth(c.a), 0.04) + 0.5);
+        count = f.still.y > 0.5 ? (cover > 0.5 ? 4u : 0u) : uint(cover * 4.0 + 0.5);
+    }
     if (count == 0u) discard_fragment();
     float4 nc = card_sample(nor, in, pick);
     float3 albedo = c.rgb / max(c.a, 0.01);
@@ -266,6 +310,8 @@ fragment ScanFrag fs_card(CardOut in [[stage_in]], constant Frame& f [[buffer(0)
         albedo *= 0.72 + 0.20 * fract(in.tint * 61.0);
         if (look > 0.5) {
             float petal = step(0.3, fract(sin(dot(floor(in.place * 6.0), float2(12.9898, 78.233))) * 43758.5453));
+            // Sprays of 17 cm are under two pixels farther off, and showed as blocks: their share of the crown instead.
+            petal = mix(petal, 0.7, smoothstep(15.0, 45.0, distance(f.cam.xz, in.world.xz)));
             float3 flower = look < 1.5 ? float3(0.70, 0.46, 0.03) : float3(0.40, 0.06, 0.20);
             albedo = mix(albedo, flower * (0.55 + 2.0 * albedo.g) * tint, petal * 0.9);
         }
