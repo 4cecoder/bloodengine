@@ -27,6 +27,7 @@ static void fail(NSString *s) { strlcpy(err, s.UTF8String, sizeof err); if (gete
 @property NSArray<id<MTLBuffer>> *slots;
 @property int dynamic; @property long *wrote; @property long blocks;
 @property long born;
+@property int narrow;
 @end
 @implementation BgBuf
 - (void)dealloc { free(_wrote); }
@@ -210,6 +211,7 @@ int bg_buffer(int size, int dynamic) {
 
 static id<MTLBuffer> slot(int ix) { BgBuf *b = bufs[ix]; return b.slots[frame_no % b.slots.count]; }
 static BgBuf *getbuf(int ix) { return ix > 0 && ix < (int)bufs.count && [bufs[ix] isKindOfClass:BgBuf.class] ? bufs[ix] : nil; }
+static MTLIndexType index_type(int ix) { return getbuf(ix).narrow ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32; }
 static BgTex *gettex(int ix) { return ix > 0 && ix < (int)texs.count && [texs[ix] isKindOfClass:BgTex.class] ? texs[ix] : nil; }
 static BgPipe *getpipe(int ix) { return ix > 0 && ix < (int)pipes.count && [pipes[ix] isKindOfClass:BgPipe.class] ? pipes[ix] : nil; }
 
@@ -223,6 +225,21 @@ int bg_buffer_write(int ix, int offset, const void *data, int n) {
     if (b.wrote && offset % 256 == 0) b.wrote[(frame_no % b.slots.count) * b.blocks + offset / 256] = (long)frame_no + 1;
     memcpy((char *)slot(ix).contents + offset, data, n);
     return 1;
+}
+
+// A buffer of indices of 16 bits each, for triangles among no more than 65,535 vertices.
+int bg_indices16(const unsigned *data, int n) {
+    if (n <= 0) { fail(@"bad buffer size"); return 0; }
+    uint16_t *narrow = malloc((size_t)n * 2);
+    if (!narrow) { fail(@"out of memory for buffer"); return 0; }
+    for (int i = 0; i < n; i++) {
+        if (data[i] > 65534) { free(narrow); fail(@"an index too large for 16 bits"); return 0; }
+        narrow[i] = (uint16_t)data[i];
+    }
+    int ix = bg_buffer(n * 2, 0);
+    if (ix) { bg_buffer_write(ix, 0, narrow, n * 2); getbuf(ix).narrow = 1; }
+    free(narrow);
+    return ix;
 }
 
 // formats: 1 rgba8, 2 rgba8 sRGB, 3 bgra8 sRGB, 4 rgba16f, 5 depth32f, 6 r32f
@@ -545,14 +562,15 @@ void bg_instances(int index, int count, int copies) {
     if (!enc || !getbuf(index) || copies <= 0 || count <= 0) return;
     tally_draws++; tally_triangles += (double)count / 3 * copies;
     tally_pass(label, (double)count / 3 * copies);
-    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32
+    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:index_type(index)
                    indexBuffer:slot(index) indexBufferOffset:0 instanceCount:copies];
 }
 void bg_draw(int index, int first, int count) {
     if (!enc) return;
     tally_draws++; tally_triangles += (double)count / 3;
     tally_pass(label, (double)count / 3);
-    if (index) [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32 indexBuffer:slot(index) indexBufferOffset:first * 4];
+    // The offset is in bytes, a whole number of indices.
+    if (index) [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:index_type(index) indexBuffer:slot(index) indexBufferOffset:first * (getbuf(index).narrow ? 2 : 4)];
     else [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count];
 }
 void bg_pass_end(void) {
