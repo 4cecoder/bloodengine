@@ -30,4 +30,12 @@ for f in "${files[@]}"; do
     report=$("$cc" -std=gnu11 "${extra[@]+"${extra[@]}"}" --analyze -Xanalyzer -analyzer-werror \
         -Xanalyzer -analyzer-disable-checker=unix.Errno -Xanalyzer -analyzer-output=text "$f" -o /dev/null 2>&1) || { echo "$report"; exit 1; }
 done
+# What a card can't be made to do on demand is tried with stand-ins for its calls. Without the headers there is nothing to try.
+if [ "$(uname)" != Darwin ] && echo '#include <vulkan/vulkan_core.h>
+#include <shaderc/shaderc.h>' | "$cc" "${flags[@]}" -E -x c - > /dev/null 2>&1; then
+    bin=$(mktemp)
+    trap 'rm -f "$bin"' EXIT
+    "$cc" -std=gnu11 "${extra[@]+"${extra[@]}"}" engine/gfx/native/map_test.c engine/gfx/native/msl.c -o "$bin" -lm -ldl -lpthread
+    "$bin"
+fi
 echo "native: ${#files[@]} files, no warnings"
