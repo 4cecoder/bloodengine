@@ -166,11 +166,14 @@ the potted lobby palm is blocks. Sea almond, fig, flamboyant and ipê are untouc
 
 What `Terrain.forest` scatters is drawn as these, not as the garden species. A tree is a buttressed, forked bole with roots, limbs
 that thin to twigs, on some a liana or climber, and a few score of sprays: bent cards that wear a twig of photographed leaves
-(`assets/scans/wild_spray`) and wood that wears photographed bark (`wild_bark`), both drawn by the scan pipeline, with moss low on
-the side away from the sun. The pale tree and the two in flower are the dark tree again, tinted. Under gaps in the crowns (nearly
-half the wood, in 7 m patches) saplings, shrubs (29) and ferns come up together. Under a tall tree the ground wears photographed
-leaf litter on any slope and the grass thins. Up to 380,000 triangles of the wood are drawn a frame, to 62 m.
+(`assets/scans/wild_spray`), cut to the twig's width, and wood that wears photographed bark (`wild_bark`), both drawn by the scan
+pipeline, with moss low on the side away from the sun. The kinds differ in leaf: the dark tree wears Island Tree 02's, the pale one
+pachira rosettes, the small one under them a shrub's long leaves, and a sapling under a gap both of the last two. The two trees in
+flower are the dark tree again, tinted. An embauba wears the palms' ringed bark, and its roots and foot go on under the ground, so
+that neither ends in the air on a slope. Under gaps in the crowns (nearly half the wood, in 7 m patches) saplings and clumps of
+fern come up together. Under a tall tree the ground wears photographed leaf litter on any slope, only the leaves and twigs of the
+picture kept so that it doesn't repeat in rows, and the grass thins. Up to 380,000 triangles of the wood are drawn a frame, to 62 m.
 
-Still wrong: the understorey is far thinner than the Atlantic forest's wall of green; all leaves are one species' leaves; the forest
-view costs about 1 ms more card time than before; palms have pale untextured-looking trunks; grass tufts and red earth still
-repeat on open slopes; the first frame after a jump has no litter.
+Still wrong: the understorey is far thinner than the Atlantic forest's wall of green and the sky shows through the crowns; ferns
+and palm fronds are flat colour; past the forest's edge there are still fields of red earth; the first frame after a jump has no
+litter.
