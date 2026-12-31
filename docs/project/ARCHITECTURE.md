@@ -41,8 +41,8 @@ What was over a limit when the check came in is on a list that may only get shor
 
 - The checks for layers, loops and sizes above are being written; `static.sh` doesn't make them yet.
 - The engine's packages keep to the layers. Some functions in them are far too long.
-- The game is mostly still one package, `apps/town`: 63 files, of which 54 use each other in a ring (counted from the compiler's lists of
-  callers, tests apart). It is being taken apart into `game/`: `streets`, `land`, `bridges`, `furniture`, `facades`, `sites` and `traffic` are
-  out. The ground is `rio.land.Land` now, and many of the town's functions take it and their own data. The ring stays while subjects' files
+- The game is mostly still one package, `apps/town`: 57 files, of which 47 use each other in a ring (counted from the compiler's lists of
+  callers, tests apart). It is being taken apart into `game/`: `streets`, `land`, `bridges`, `furniture`, `facades`, `sites`, `traffic`,
+  `beachfront`, `homes` and `hospital` are out. The ground is `rio.land.Land` now, and many of the town's functions take it and their own data. The ring stays while subjects' files
   name `Landscape`, which holds every subject's data, or `Town`, which holds it.
 - The scripts' commands are one function of 800 lines.
