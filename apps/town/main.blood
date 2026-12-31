@@ -86,9 +86,17 @@ fn materials(o: Options, f: Files) -> Option<Vec<be.render.Material>> needs { st
     }
 }
 
-priv fn read_and_listen(o: Options, f: Files) -> Option<Town> needs { std.tasks.Tasks, be.gfx.Gpu, std.sys.Fs, std.sys.Stdio } {
+/// Reads the town off to one side while the renderer is made here, and hears the window until the reading is done.
+priv fn read_and_listen(o: Options, f: Files, mut renderers: Vec<be.render.Renderer>) -> Option<Town> needs { std.tasks.Tasks, be.gfx.Gpu, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError } {
     scope {
         let reading = fork { read(o, f) }
+        let input = be.gfx.Input.new()
+        be.gfx.Gpu.poll(mut input)
+        // Were it refused, `window` asks again and tells why.
+        match move try renderer(input.width, input.height, false) {
+            .Ok(made) => renderers.push(made),
+            .Err(_) => {}
+        }
         while !std.tasks.Task.is_finished(reading) {
             be.gfx.Gpu.label("load:pulse")
             // Nothing cancels it.
@@ -109,7 +117,8 @@ priv fn run(o: Options) -> u8 needs { std.tasks.Tasks, Live, be.gfx.Gpu, be.soun
     }
     let f = files(o)?
     // Seen, the reading is done off to one side so that the window is heard while it goes on.
-    let town = if seen { read_and_listen(o, f) ?? return 1 } else { read(o, f) ?? return 1 }
+    let renderers: Vec<be.render.Renderer> = []
+    let town = if seen { read_and_listen(o, f, mut renderers)? ?? return 1 } else { read(o, f) ?? return 1 }
     town.pool.load_city()?
     if seen { loading(0.12)? }
     let kit = materials(o, f) ?? return 1
@@ -136,7 +145,7 @@ priv fn run(o: Options) -> u8 needs { std.tasks.Tasks, Live, be.gfx.Gpu, be.soun
         r.save_png(o.shot)?
         return 0
     }
-    window(o, f, town, kit)?
+    window(o, f, town, kit, renderers)?
 }
 
 const KEY_A: u64 = 0
@@ -180,7 +189,17 @@ fn preflight(mut shown: Shown, town: Town, day: Day, camera: be.render.Camera, w
     best
 }
 
-priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.render.Material>) -> u8 needs { std.tasks.Tasks, Live, be.gfx.Gpu, be.sound.Speaker, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError, std.sys.IoError, std.Malformed } {
+/// The renderer, made now if it wasn't while the town was read, and the town as it draws it.
+priv fn shown_town(o: Options, town: Town, kit: [be.render.Material], width: u32, height: u32, unseen: bool, mut ready: Vec<be.render.Renderer>) -> (be.render.Renderer, Shown) needs { be.gfx.Gpu, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError } {
+    let r = match (try ready.pop()).ok() { .Some(made) => made, .None => renderer(width, height, unseen)? }
+    // Three quarters of the size, enlarged: hard to tell from full size, and about a third less work for the card.
+    r.scale(0.75)?
+    let shown = show(town, kit, o.open)?
+    if !unseen { loading(0.32)? }
+    (r, shown)
+}
+
+priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.render.Material>, move renderers: Vec<be.render.Renderer>) -> u8 needs { std.tasks.Tasks, Live, be.gfx.Gpu, be.sound.Speaker, std.sys.Fs, std.sys.Stdio } fails { be.gfx.GpuError, std.sys.IoError, std.Malformed } {
     be.gfx.Gpu.sharpness(o.sharp)
     // Played with no window, for trials of `lively`.
     let unseen = !o.shot.is_empty()
@@ -188,16 +207,29 @@ priv fn window(o: Options, move f: Files, move town: Town, move kit: Vec<be.rend
     let input = be.gfx.Input.new()
     be.gfx.Gpu.poll(mut input)
     if unseen { input.width = o.width; input.height = o.height }
-    let r = renderer(input.width, input.height, unseen)?
-    // Three quarters of the size, enlarged: hard to tell from full size, and about a third less work for the card.
-    r.scale(0.75)?
-    let shown = show(town, kit, o.open)?
-    if !unseen { loading(0.32)? }
+    // What of the crowd needs no card is worked out while the town is shown.
+    let files = ahead_files()?
+    let ready: Vec<be.render.Renderer> = renderers
+    let (r, shown, prepared) = scope {
+        let preparing = fork { ahead(files) }
+        // A failure here waits for the other work to end before it goes on.
+        let drawn = try shown_town(o, town, kit, input.width, input.height, unseen, mut ready)
+        while !std.tasks.Task.is_finished(preparing) {
+            be.gfx.Gpu.label("load:pulse")
+            // Nothing cancels it.
+            if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) { break }
+        }
+        let prepared = std.tasks.Task.join_ok(move preparing)
+        match move drawn {
+            .Ok((r, shown)) => (r, shown, prepared),
+            .Err(e) => fail e,
+        }
+    }
     let p = Player.at(be.core.Vec3.new(o.x, o.y, o.z), o.yaw, o.pitch)
     // How much more or less than usual the mouse turns, as set with - and =.
     let quick: f32 = 1.0
     if !o.keep.is_empty() { if kept(o.keep) is .Some((was, q)) { p = was; quick = q } }
-    if embody_together(p, town.pool.people, town.rounds)? is .Some(me) { me.crowd.hair_ms = HAIR_MS; shown.self_.push(me) }
+    if embody_together(p, town.pool.people, town.rounds, prepared)? is .Some(me) { me.crowd.hair_ms = HAIR_MS; shown.self_.push(me) }
     if !unseen { loading(0.9)? }
     be.gfx.Gpu.hold_mouse(true)
     let live = o.live.clone()
