@@ -859,12 +859,9 @@ void street(bool walk, float3 p, float far, float3 eye, thread float3& base, thr
     n = normalize(n + float3(slope.x, 0.0, slope.y) * 0.8);
 }
 
-// The ground of open land by what the map says it is used for (be.land's uses.blood): sandy pale soil with low waxy scrub where it's
-// restinga, mud and reeds in wet ground, mown grass, paving, turned earth. Past where a plant is drawn this carries the whole look,
-// so each has its own patches, large and small, and no field ends in one flat colour.
 // A playing field's own marks over its ground, at (x along, y across) of half size (z, w): touch and goal lines, the halfway line and
 // circle, the penalty boxes, and the earth bare where the keeper stands and the middle is fought over. `sort` 0 football, 1 court, 2 sand.
-void pitch_paint(int sort, float4 at, float far, float3 p, thread float3& c, thread float& rough) {
+void pitch_paint(int sort, float4 at, float far, float3 p, float3 earth, thread float3& c, thread float& rough) {
     float2 a = abs(at.xy), size = at.zw;
     float thin = sort == 0 ? 0.06 : 0.035;
     // As wide as a pixel once thinner than one, and as much fainter.
@@ -888,89 +885,153 @@ void pitch_paint(int sort, float4 at, float far, float3 p, thread float3& c, thr
         float mouth = length((float2(in_.x - a.x, a.y)) * float2(1.0, 0.75)) + 1.6 * rag;
         float middle = length(at.xy) + 2.5 * rag;
         float bare = max(1.0 - smoothstep(2.0, 4.5, mouth), 0.7 * (1.0 - smoothstep(1.0, 4.0, middle)));
-        c = mix(c, float3(0.215, 0.165, 0.100) * (0.85 + 0.3 * noise2(p.xz * 6.0)), bare);
+        c = mix(c, earth, bare);
         rough = mix(rough, 0.97, bare);
     }
     c = mix(c, float3(0.55, 0.55, 0.52), line * strength * (0.75 + 0.25 * noise2(p.xz * 3.0)));
 }
 
-void land_use(int use, float path, float3 p, float w, float big, float mid, float small, thread float3& c, thread float& rough) {
+// A photograph's own light and dark at its true size, about its mean: what gives a colour of ours the grain of the real thing.
+float3 grain_of(texture2d<float> t, float2 q, float metres) { return clamp(photo(t, q, metres) / max(photo_mean(t), float3(0.02)), 0.35, 2.4); }
+
+// Thickets of restinga: bushes grown into one another, about five metres apart, at places both the card and the town work out
+// alike (`be.land`'s `thicket`, in whole numbers). How far outside the nearest one a place is, in metres; `m` is on the map.
+float thicket(float2 m, uint many) {
+    float2 g = (m + 6000.0) / 5.0;
+    int2 base = int2(floor(g - 0.5));
+    float out_ = 9.0;
+    for (int k = 0; k < 4; k++) {
+        int2 c = base + int2(k & 1, k >> 1);
+        uint h = uint(c.x) * 374761393u + uint(c.y) * 668265263u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        h ^= h >> 16;
+        if ((h & 255u) >= many) continue;
+        float2 mid = (float2(c) + 0.5 + (float2(float((h >> 8) & 255u), float((h >> 16) & 255u)) / 255.0 - 0.5) * 0.5) * 5.0 - 6000.0;
+        out_ = min(out_, distance(m, mid) - (1.6 + 1.6 * float(h >> 24) / 255.0));
+    }
+    return out_;
+}
+
+// The ground of open land by what the map says it is used for (be.land's uses.blood). The map only chooses and blends: the detail
+// is the same photographs the town's lawns and soil are made of, at the same sharpness, with their slopes.
+void land_use(int use, float path, float3 p, float2 spot, float far, float w, float big, float mid, float small, GroundMaps gm, float3 eye,
+              thread float3& c, thread float2& lean, thread float& rough) {
     float2 q = p.xz;
-    float fine = 1.0 - smoothstep(0.08, 0.5, w), some = 1.0 - smoothstep(0.6, 2.5, w);
-    float grit = mix(0.5, noise2(q * 7.0), fine), patch_ = noise2(q * 0.055 + 3.0);
-    // Restinga's soil is sand, greyed by its own dead leaves in places, never red clay.
-    float3 sand = mix(float3(0.205, 0.170, 0.118), float3(0.120, 0.103, 0.074), smoothstep(0.35, 0.7, mid * 0.6 + small * 0.4)) * (0.82 + 0.36 * grit);
-    float3 straw = float3(0.150, 0.140, 0.062), mown = float3(0.062, 0.105, 0.024), leaf = float3(0.040, 0.052, 0.024);
-    rough = 0.95;
-    // Clumps: round heads of leaves, each lit on top and dark at its foot, and their mean where a pixel holds many.
-    float clump = noise2(q * 0.55) * 0.65 + noise2(q * 1.6 + 7.0) * 0.35 + 0.34 * (patch_ - 0.5) + 0.16 * fine * (noise2(q * 5.0) - 0.5);
-    float cover = mix(smoothstep(0.38, 0.78, patch_) * 0.8, smoothstep(0.56, 0.66, clump), some);
-    // Leaf by leaf close by: light ones and the dark between them.
-    float shade = mix(0.85, 0.55 + 0.75 * noise2(q * 2.3 + 19.0), fine) * mix(1.0, 0.35 + 1.3 * noise2(q * 17.0), 1.0 - smoothstep(0.01, 0.06, w));
+    float fine = 1.0 - smoothstep(0.04, 0.3, w), close = 1.0 - smoothstep(14.0, 40.0, far);
+    // Ragged at 5 to 50 cm, for every edge between one stuff and another.
+    // Turned off the axes, or the noise's own squares show.
+    float2 r = float2(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8);
+    float rag = (noise2(r * 2.3) - 0.5) * 0.6 + (noise2(r.yx * 9.0 + 4.0) - 0.5) * 0.4 * fine;
+    float3 soil = grain_of(gm.soil, q, 2.2), stones = grain_of(gm.path, q, 1.2);
+    float2 soil_lean = lies_at(gm.soil_n, q / 2.2).xy, stone_lean = lies_at(gm.path_n, q / 1.2).xy;
+    float speck = mix(1.0, 0.78 + 0.44 * (noise2(q * 61.0) * 0.6 + noise2(q * 23.0 + 3.0) * 0.4), fine);
+    // Pale sand with its small stones, greyed by dead leaves in places, never red clay.
+    float3 sand = mix(float3(0.250, 0.208, 0.146), float3(0.165, 0.145, 0.108), smoothstep(0.40, 0.66, mid * 0.6 + small * 0.4 + 0.3 * rag))
+                * mix(soil, stones, 0.55) * speck;
+    float2 sand_lean = mix(soil_lean, stone_lean, 0.55) * 0.9;
+    rough = 0.93;
+    lean = sand_lean * close;
     if (use == 1) {
-        float3 mud = float3(0.060, 0.050, 0.030) * (0.8 + 0.4 * grit);
-        float3 reed = mix(float3(0.070, 0.092, 0.030), float3(0.170, 0.135, 0.060), smoothstep(0.4, 0.65, noise2(q * 0.09 + 11.0))) * (0.6 + 0.8 * mix(0.5, noise2(q * 9.0) * 0.6 + noise2(q * 31.0) * 0.4, fine));
-        float reeds = mix(0.7, smoothstep(0.34, 0.46, noise2(q * 0.3) * 0.7 + noise2(q * 1.1) * 0.3), some);
-        float water = smoothstep(0.62, 0.72, noise2(q * 0.075 + 29.0)) * (1.0 - reeds);
-        c = mix(mix(mud, reed, reeds), float3(0.018, 0.022, 0.016), water);
-        rough = mix(0.95, 0.12, water);
+        float3 mud = float3(0.070, 0.056, 0.034) * soil;
+        float3 stubble = float3(0.160, 0.130, 0.058) * grain_of(gm.straw, q, 1.9);
+        float3 sedge = float3(0.072, 0.098, 0.030) * grain_of(gm.weeds, q, 1.6);
+        float high = lies_at(gm.straw_n, q / 1.9).w;
+        float dryness = smoothstep(0.34, 0.62, noise2(q * 0.3) * 0.65 + noise2(q * 1.1) * 0.35 + 0.35 * rag);
+        c = mix(mud, stubble, settled(dryness, high));
+        c = mix(c, sedge, smoothstep(0.50, 0.66, noise2(q * 0.21 + 11.0) + 0.4 * rag));
+        float water = smoothstep(0.745, 0.760, noise2(q * 0.075 + 29.0) + 0.04 * (noise2(r * 0.9) - 0.5));
+        c = mix(c, float3(0.018, 0.022, 0.016), water);
+        rough = mix(0.93, 0.10, water);
+        lean = lies_at(gm.straw_n, q / 1.9).xy * close * (1.0 - water);
     } else if (use == 4 || use == 5 || use == 12) {
-        // Mown in stripes; where feet go often it's worn to the sand.
-        float stripe = step(0.5, fract((q.x * 0.8 + q.y * 0.6) / (use == 4 ? 9.0 : 6.0)));
-        c = mown * (0.9 + 0.2 * stripe * some) * (0.8 + 0.4 * mix(0.5, small, some)) * (0.85 + 0.3 * patch_);
-        if (use == 4) c = mix(c, straw * 0.8, smoothstep(0.5, 0.72, mid));
-        c = mix(c, sand * 0.85, smoothstep(0.66, 0.74, noise2(q * 0.11 + 41.0) * 0.8 + small * 0.2) * (use == 4 ? 0.85 : 0.0));
-        if (use == 12) c = mix(c * 1.15, sand * 1.2, smoothstep(0.74, 0.76, noise2(q * 0.045 + 61.0)));
-        c *= 0.92 + 0.16 * grit;
+        // Mown turf of the town's own photograph of grass, short and green, straw where it's scorched: a public ground's dusty
+        // olive, golf's greener and striped softly.
+        float4 turf = lies_at(gm.grass_n, q / 2.4);
+        c = float3(0.078, 0.108, 0.034) * grain_of(gm.grass_a, q, 2.4) * (0.82 + 0.36 * small);
+        float dry = smoothstep(0.50, 0.74, noise2(q * 0.19 + 13.0) * 0.6 + mid * 0.4 + 0.3 * rag);
+        c = mix(c, float3(0.160, 0.140, 0.066) * grain_of(gm.straw, q, 1.9), settled(dry * (use == 12 ? 0.25 : 0.7), turf.w));
+        if (use == 12) c *= float3(0.92, 1.1, 0.9) * (1.0 + 0.07 * sin(q.x * 0.8 + q.y * 0.6) * (1.0 - smoothstep(1.0, 3.0, w)));
+        rough = 0.92;
+        lean = turf.xy * 0.9 * close;
+        float worn = smoothstep(0.66, 0.80, noise2(q * 0.11 + 41.0) * 0.75 + small * 0.25 + 0.35 * rag);
+        if (use == 12) worn = smoothstep(0.73, 0.76, noise2(q * 0.045 + 61.0) + 0.06 * rag);
+        c = mix(c, sand * 0.82, worn);
+        lean = mix(lean, sand_lean * close, worn);
     } else if (use == 6) {
-        c = (noise2(floor(q / 40.0) * 3.1) < 0.5 ? float3(0.070, 0.140, 0.120) : float3(0.190, 0.085, 0.060)) * (0.85 + 0.3 * small) * (0.94 + 0.12 * grit);
+        c = (noise2(floor(q / 40.0) * 3.1) < 0.5 ? float3(0.070, 0.128, 0.110) : float3(0.180, 0.084, 0.060))
+          * mix(float3(1.0), grain_of(gm.asphalt, q, 4.5), 0.4) * (0.88 + 0.24 * small) * mix(1.0, 0.9 + 0.2 * noise2(q * 61.0), fine);
         rough = 0.8;
-    } else if (use == 7) {
-        c = float3(0.300, 0.250, 0.165) * (0.85 + 0.3 * mix(0.5, noise2(q * 2.5), some)) * (0.92 + 0.16 * grit);
+        lean = lies_at(gm.asphalt_n, q / 4.5).xy * 0.7 * close;
+    } else if (use == 7 || use == 15) {
+        c = float3(0.300, 0.248, 0.162) * mix(float3(1.0), mix(soil, stones, 0.45), 0.85) * speck;
+        // Churned by feet: hollows a hand or two across.
+        float tread_ = noise2(q * 3.4) * 0.7 + noise2(q * 7.9 + 3.0) * 0.3;
+        c *= 1.0 - 0.22 * smoothstep(0.55, 0.75, tread_) * fine + 0.10 * smoothstep(0.55, 0.75, noise2(q * 3.4 + float2(0.0, 0.25))) * fine;
+        lean = sand_lean * 1.4 * close;
     } else if (use == 8) {
-        float2 j = abs(fract(q / 2.4) - 0.5);
-        c = float3(0.165, 0.155, 0.135) * (0.85 + 0.3 * small) * (1.0 - 0.3 * fine * step(0.488, max(j.x, j.y))) * (0.94 + 0.12 * grit);
+        // A yard's slabs: stained in patches, sand and dead leaves trodden in here and there.
+        c = float3(0.165, 0.153, 0.132) * grain_of(gm.slabs, q, 2.0) * (0.85 + 0.3 * small);
+        c *= 1.0 - 0.18 * smoothstep(0.45, 0.80, noise2(q * 0.9 + 7.0) * 0.6 + noise2(q * 3.3) * 0.4 + 0.3 * rag);
+        float grit_ = smoothstep(0.64, 0.80, noise2(q * 0.16 + 19.0) * 0.8 + mid * 0.2 + 0.4 * rag);
+        c = mix(c, sand * 0.8, grit_);
         rough = 0.85;
+        lean = mix(lies_at(gm.slabs_n, q / 2.0).xy * close, sand_lean * close, grit_);
     } else if (use == 9) {
         // Bays in rows: a stripe every 2.5 m for 5 m, then the lane, and oil where the engines stand.
         float across = abs(fract(q.x / 2.5) - 0.5) * 2.5, along = fract(q.y / 16.0) * 16.0;
         float bay = step(along, 5.0) + step(11.0, along);
         float line = (1.0 - smoothstep(0.05, 0.05 + max(w, 0.02), across)) * bay;
-        c = float3(0.052, 0.052, 0.056) * (0.75 + 0.5 * mid) * (0.85 + 0.3 * grit);
-        c = mix(c, float3(0.020), bay * smoothstep(0.62, 0.8, noise2(q * 0.8)) * 0.6);
-        c = mix(c, float3(0.42), line * (1.0 - smoothstep(0.3, 1.2, w)) * 0.8);
+        c = float3(0.056, 0.056, 0.060) * grain_of(gm.asphalt, q, 4.5) * (0.8 + 0.4 * mid);
+        c = mix(c, float3(0.020), bay * smoothstep(0.62, 0.8, noise2(q * 0.8) + 0.2 * rag) * 0.6);
+        c = mix(c, float3(0.42) * (0.75 + 0.5 * noise2(q * 11.0)), line * (1.0 - smoothstep(0.3, 1.2, w)) * 0.8);
         rough = 0.8;
+        lean = lies_at(gm.asphalt_n, q / 4.5).xy * close;
     } else if (use == 10) {
-        // Turned earth, heaps of building sand and the ruts the lorries left.
-        float3 turned = mix(float3(0.160, 0.092, 0.050), float3(0.230, 0.165, 0.095), smoothstep(0.35, 0.65, noise2(q * 0.2)));
+        // Turned earth full of stones and broken brick, and the ruts the lorries left.
+        float3 turned = mix(float3(0.165, 0.098, 0.055), float3(0.250, 0.182, 0.108), smoothstep(0.35, 0.65, noise2(q * 0.2) + 0.25 * rag));
+        c = turned * mix(soil, stones, smoothstep(0.45, 0.65, noise2(q * 0.55 + 2.0) + 0.3 * rag)) * speck;
         float2 bent = q + 14.0 * float2(noise2(q * 0.045), noise2(q * 0.045 + 5.0)) + 0.5 * float2(noise2(q * 0.8), noise2(q * 0.8 + 9.0));
-        float rut = smoothstep(0.8, 0.95, sin(bent.x * 3.3)) * smoothstep(0.55, 0.7, noise2(q * 0.06 + 8.0));
-        c = turned * (0.75 + 0.5 * mix(0.5, noise2(q * 1.4), some)) * (1.0 - 0.35 * rut * some) * (0.9 + 0.2 * grit);
-        // A heap's edge is ragged where it has slumped, its top catches the light, and bits of brick and block lie all over.
-        float heap = noise2(q * 0.09 + 13.0) + 0.16 * (noise2(q * 0.7) - 0.5) * some;
-        c = mix(c, float3(0.260, 0.212, 0.140) * (0.75 + 0.5 * smoothstep(0.68, 0.86, heap)) * (0.88 + 0.24 * grit), smoothstep(0.70, 0.73, heap));
-        c = mix(c, float3(0.150, 0.095, 0.070) * (0.6 + 0.8 * noise2(q * 19.0)), smoothstep(0.80, 0.84, noise2(q * 6.0 + 3.0)) * some);
-    } else if (use == 11) {
-        float rubble = smoothstep(0.66, 0.72, noise2(q * 2.1)) * some;
-        c = mix(sand * 0.8, straw * 0.75, smoothstep(0.42, 0.6, patch_));
-        c = mix(c, float3(0.200, 0.185, 0.170) * (0.6 + 0.8 * noise2(q * 5.0)), rubble);
-        c = mix(c, leaf, cover * 0.45);
+        float rut = smoothstep(0.80, 0.97, sin(bent.x * 3.3) + 0.12 * rag) * smoothstep(0.55, 0.7, noise2(q * 0.06 + 8.0));
+        c *= 1.0 - 0.3 * rut * (1.0 - smoothstep(0.6, 2.5, w));
+        lean = mix(soil_lean, stone_lean, 0.5) * 1.3 * close;
     } else if (use == 13) {
-        float row = mix(0.5, smoothstep(-0.3, 0.3, sin(q.x * 6.2832 / 1.4)), 1.0 - smoothstep(0.3, 0.9, w));
-        c = mix(float3(0.095, 0.062, 0.035), float3(0.060, 0.105, 0.025), row * (0.4 + 0.6 * step(0.45, noise2(floor(q / 35.0) * 1.7)))) * (0.8 + 0.4 * grit);
+        // Furrows, never ruled: the plants stand unevenly in them, here thick, here missing, and weeds come between.
+        float row = smoothstep(-0.7, 0.7, sin(q.x * 6.2832 / 1.1 + 2.0 * noise2(q * 0.7)) + 2.2 * rag + 1.4 * (noise2(q * 3.1) - 0.5));
+        row = mix(row, 0.45, smoothstep(0.3, 0.9, w));
+        float grown = 0.35 + 0.65 * smoothstep(0.32, 0.6, noise2(q * 0.23 + 17.0) + 0.25 * rag);
+        c = mix(float3(0.120, 0.080, 0.046) * mix(soil, stones, 0.3), float3(0.070, 0.100, 0.030) * grain_of(gm.weeds, q, 1.6), row * grown);
+        lean = mix(soil_lean * close, lies_at(gm.weeds_n, q / 1.6).xy * close, row * grown);
     } else {
-        // Restinga: sand, tufts of dry grass, and thickets of dark waxy leaves.
-        float tuft = mix(0.35, smoothstep(0.56, 0.68, noise2(q * 2.7 + 5.0)), fine);
-        c = mix(sand, straw * (0.7 + 0.6 * grit), tuft * (0.35 + 0.5 * smoothstep(0.35, 0.6, mid)));
-        c = mix(c, leaf * shade * (0.8 + 0.6 * patch_), cover);
+        // Restinga (2) and waste ground (11): sand, straw, weeds, and under the thickets their dead leaves.
+        float high = lies_at(gm.straw_n, q / 1.9).w;
+        float straw_ = smoothstep(0.56, 0.74, noise2(q * 0.17 + 5.0) * 0.7 + small * 0.3 + 0.3 * rag);
+        c = mix(sand, float3(0.175, 0.152, 0.076) * grain_of(gm.straw, q, 1.9), settled(straw_, high));
+        float green = smoothstep(0.66, 0.80, noise2(q * 0.29 + 23.0) * 0.7 + mid * 0.3 + 0.3 * rag);
+        c = mix(c, float3(0.070, 0.090, 0.034) * grain_of(gm.weeds, q, 1.6), green);
+        if (use == 11) {
+            float rubble = smoothstep(0.55, 0.68, noise2(q * 0.4 + 31.0) + 0.35 * rag);
+            c = mix(c, float3(0.190, 0.165, 0.140) * stones * speck, rubble);
+            lean = mix(lean, stone_lean * 1.3 * close, rubble);
+        }
+        // Where the town's bushes stand (and, past where they're drawn, where they would): dead leaves close by, then the bushes'
+        // own dark heads, so that a field doesn't go bald.
+        float d = thicket(spot, use == 2 ? 215u : 60u) + 0.9 * (noise2(q * 1.3 + 9.0) - 0.5) + 0.7 * rag * fine;
+        float inside = 1.0 - smoothstep(-0.25, 0.15, d);
+        float away = smoothstep(32.0, 46.0, far);
+        // Only the leaves and twigs of the photograph, against a small size of itself: its own patches repeat in rows.
+        float3 fallen = gm.litter.sample(ground_sampler, q / 1.6, bias(FINER)).rgb / max(gm.litter.sample(ground_sampler, q / 1.6, level(5.0)).rgb, float3(0.02));
+        float3 leaves = float3(0.066, 0.054, 0.036) * clamp(mix(float3(dot(fallen, float3(0.3, 0.55, 0.15))), fallen, 0.6), 0.3, 2.4);
+        float heads = noise2(q * 0.9) * 0.6 + noise2(q * 2.7) * 0.4;
+        float3 bush = mix(float3(0.022, 0.034, 0.014), float3(0.062, 0.088, 0.032), heads);
+        // Too small to see one by one, they're their mean.
+        float spread = use == 2 ? 0.55 : 0.12;
+        float cover = mix(inside, spread, smoothstep(1.5, 4.0, w));
+        c = mix(c, mix(leaves, bush, away), cover);
+        rough = 0.93;
     }
-    // Where people cut across, the ground is trodden pale and hard.
-    c = mix(c, float3(0.225, 0.180, 0.120) * (0.85 + 0.3 * small) * (0.92 + 0.16 * grit), path);
-    c *= 0.86 + 0.28 * big;
+    if (path > 0.0) c = mix(c, float3(0.265, 0.220, 0.150) * mix(soil, stones, 0.4) * speck, path);
 }
 
-// Open country, by how steep it is: bare rock with water stains, earth where rock begins, forest seen as crowns, and grass on the flat.
-// `v` is towards the eye and `far` how far off it is. Heights are over the sea.
 void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread float& rough, thread float3& n, SandMaps sm, GroundMaps gm, float3 eye, float4 lie, float lot, int use, float path) {
     float w = max(length(dfdx(p)), length(dfdy(p)));
     n = normalize(n);
@@ -1045,7 +1106,11 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
     }
     // Open land the map names, flat enough to be what it says.
     bool used = use > 0 && use != 3 && use != 14 && steep < 0.2 && hard < 0.999;
-    if (used) { land_use(use, path, p, w, big, mid, small, grass, turfy); woods = 0.0; }
+    if (used) {
+        float2 spot = float2(lie.x * p.x - lie.y * p.z, lie.y * p.x + lie.x * p.z) + lie.zw;
+        land_use(use, path, p, spot, far, w, big, mid, small, gm, eye, grass, lean, turfy);
+        woods = 0.0;
+    }
     else if (pictured && steep < 0.2 && hard < 0.999) grass = lawn(p, far, w, big, mid, small, earthy, gm, eye, turfy, lean);
     if (use == 3) woods = max(woods, smoothstep(3.0, 9.0, sea));
     float bare = smoothstep(0.31, 0.40, steep + 0.18 * (mid - 0.5) + 0.12 * (slab - 0.5));
