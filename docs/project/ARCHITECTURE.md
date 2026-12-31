@@ -40,6 +40,7 @@ What was over a limit when the check came in is on a list that may only get shor
 ## Where it stands
 
 - The engine's packages keep to the layers. Some functions in them are far too long.
-- The game is still one package, `apps/town`: 85 files, of which 65 use each other in a ring. It is being taken apart into `game/`, a
-  package at a time, from the edges in. Until then `game/` doesn't exist.
+- The game is mostly still one package, `apps/town`: 68 files, of which 61 use each other in a ring. It is being taken apart into `game/`, a
+  package at a time, from the edges in: `streets`, `land`, `bridges`, `furniture` and `facades` are out. The ring breaks only when the
+  ground's queries leave `Landscape`, which holds every subject's data.
 - The scripts' commands are one function of 800 lines.
