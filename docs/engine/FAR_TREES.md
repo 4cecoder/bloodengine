@@ -47,8 +47,11 @@ A wood seen from outside is closed, so by the eye's distance (in the shader, so 
 wood but the habitat plants nothing (steep faces), a tree to 8 m is planted, at hand as far off.
 
 Which trees there are never turns on where the eye is: players share one world, so nothing is thinned or taken out of the way of a
-view. The hospital keeps its view as a campus does, by ground fixed on the map: the slope below its front and the verge of its drive
-are lawn and low bushes (`be.land.campus_view`, matched in `surface.blood`).
+view. The hospital keeps its view as a cleared hill does, by ground fixed on the map: the wedge of the slope between the shoreline
+and its front, and the verge of its drive (`be.land.campus_view`, matched in `surface.blood`). There grow guinea grass in tufts,
+bushes in the wet folds and along the wood's edge, embaúbas and single trees left over, with a path worn up it and a red slide
+(`slope_path`, `slope_slide`). Its tufts and bushes have far pictures too, from 45 m; what stands alone there has no second crown and
+is neither sunk nor widened.
 
 A tree of the far wood is wholly there or not: one of its sides and heights, cut at a coverage that falls with distance. Drawn as a
 share of each pixel, with the picture picked per pixel, a sparse crown's small mips stood against the sky as dust.
