@@ -4,6 +4,7 @@ import unittest
 
 import leaks
 import lint
+import models
 
 
 def finding(rule, severity, path="a.blood", line=1):
@@ -64,6 +65,30 @@ class Leaks(unittest.TestCase):
     def test_only_added_lines_are_read_with_their_numbers(self):
         diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -3 +7,2 @@\n-old\n+new\n+++ not a header\ndiff --git a/g b/g\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
         self.assertEqual(list(leaks.added(diff)), [("f", 7, "new"), ("f", 8, "++ not a header")])
+
+
+class Models(unittest.TestCase):
+    OPEN = 'std.sys.Fs.read("assets/human/body.behuman")?'
+    SKIP = 'if !std.sys.Fs.exists("assets/human/body.behuman")? { std.test.skip("needs assets/human: x") }'
+
+    def found(self, *files):
+        return models.faults({f"a{i}_tests.blood": text for i, text in enumerate(files)})
+
+    def test_reading_without_looking_first_is_found(self):
+        self.assertEqual(len(self.found('test "t" {\n    let m = %s\n}\n' % self.OPEN)), 1)
+        self.assertEqual(len(self.found('@timeout(ms: 1)\ntest "t" {\n    %s\n    %s\n}\n' % (self.OPEN, self.SKIP))), 1)
+
+    def test_looking_first_passes(self):
+        self.assertEqual(self.found('test "t" {\n    %s\n    %s\n}\n' % (self.SKIP, self.OPEN)), [])
+        self.assertEqual(self.found('test "t" {\n    let p = "assets/human/a.b"\n    if !std.sys.Fs.exists(p)? { return }\n'
+                                    '    std.sys.Fs.read(p)?\n}\n'), [])
+        self.assertEqual(self.found('test "t" { assert true }\n'), [])
+
+    def test_helpers_and_constants_in_another_file_are_followed(self):
+        helper = 'priv const REAL: str = "assets/human/body.behuman"\nfn body() -> u8 {\n    std.sys.Fs.read(REAL)?\n}\n'
+        self.assertEqual(len(self.found(helper, 'test "t" {\n    body()?\n}\n')), 1)
+        guarded = 'fn body() -> u8 {\n    %s\n    %s\n}\n' % (self.SKIP, self.OPEN)
+        self.assertEqual(self.found(guarded, 'test "t" {\n    body()?\n    %s\n}\n' % self.OPEN), [])
 
 
 if __name__ == "__main__":
