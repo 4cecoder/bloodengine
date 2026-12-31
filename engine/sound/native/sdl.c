@@ -8,11 +8,13 @@
 #include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define SDL_CALLS(X) X(SDL_InitSubSystem) X(SDL_QuitSubSystem) X(SDL_SetHint) X(SDL_SetHintWithPriority) X(SDL_OpenAudioDeviceStream) \
-    X(SDL_ResumeAudioStreamDevice) X(SDL_DestroyAudioStream) X(SDL_PutAudioStreamData) X(SDL_Delay)
+    X(SDL_ResumeAudioStreamDevice) X(SDL_DestroyAudioStream) X(SDL_PutAudioStreamData) X(SDL_Delay) \
+    X(SDL_GetHint) X(SDL_GetNumAudioDrivers) X(SDL_GetAudioDriver) X(SDL_GetError)
 #define DECLARE_SDL(f) static __typeof__(f) *p_##f;
 SDL_CALLS(DECLARE_SDL)
 
@@ -111,19 +113,47 @@ static void SDLCALL fill(void *me, SDL_AudioStream *to, int wanted, int total) {
     }
 }
 
+/* Why there is silence, said once. */
+static char why[256];
+static void silent(const char *because, const char *more) {
+    if (why[0]) return;
+    snprintf(why, sizeof why, "no sound: %s%s", because, more);
+    fprintf(stderr, "%s\n", why);
+}
+
+/* As for the screen (window.h): unless SDL_AUDIO_DRIVER names one, SDL isn't offered the drivers that only pretend to play. */
+static int speakers_only(void) {
+    const char *asked = p_SDL_GetHint(SDL_HINT_AUDIO_DRIVER);
+    if (asked && *asked) return 1;
+    char list[256] = "";
+    size_t at = 0;
+    for (int i = 0, n = p_SDL_GetNumAudioDrivers(); i < n; i++) {
+        const char *d = p_SDL_GetAudioDriver(i);
+        if (!strcmp(d, "dummy") || !strcmp(d, "disk")) continue;
+        int k = snprintf(list + at, sizeof list - at, "%s%s", at ? "," : "", d);
+        if (k < 0 || (size_t)k >= sizeof list - at) break;
+        at += (size_t)k;
+    }
+    if (!at) return 0;
+    p_SDL_SetHint(SDL_HINT_AUDIO_DRIVER, list);
+    return 1;
+}
+
+static int loaded_sdl;
 static int open_from(const char *library) {
-    static int loaded_sdl;
     if (stream) return 1;
-    if (!loaded_sdl && !load_sdl(library)) return 0;
+    if (!loaded_sdl && !load_sdl(library)) { silent("SDL3 isn't installed, or is too old", ""); return 0; }
     loaded_sdl = 1;
     /* Ctrl-C goes on stopping a program that only makes sound. */
     p_SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-    if (!p_SDL_InitSubSystem(SDL_INIT_AUDIO)) return 0;
+    if (!speakers_only()) { silent("this SDL3 was built without PipeWire, PulseAudio and ALSA", ""); return 0; }
+    if (!p_SDL_InitSubSystem(SDL_INIT_AUDIO)) { silent("SDL3 found no sound device: ", p_SDL_GetError()); return 0; }
     const SDL_AudioSpec spec = { SDL_AUDIO_F32, 2, 48000 };
     stream = p_SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, fill, NULL);
     if (stream && p_SDL_ResumeAudioStreamDevice(stream)) return 1;
     if (stream) p_SDL_DestroyAudioStream(stream);
     stream = NULL;
+    silent("the sound device could not be opened: ", p_SDL_GetError());
     p_SDL_QuitSubSystem(SDL_INIT_AUDIO);
     return 0;
 }
@@ -162,10 +192,18 @@ void bs_room(float w, float s) {
     pthread_mutex_unlock(&lock);
 }
 
+/* For the tests: an SDL built with drivers that only pretend. */
+static int f_inits;
+static const char *SDLCALL f_hint(const char *a) { (void)a; return NULL; }
+static int SDLCALL f_count(void) { return 2; }
+static const char *SDLCALL f_driver(int i) { return i ? "disk" : "dummy"; }
+static bool SDLCALL f_start(SDL_InitFlags f) { (void)f; f_inits++; return false; }
+
 /* For the tests, which are never to be heard. 0 where there is nothing here to try.
  *   0: `in` is gain, pan, rate and echo in thousandths, then a sound in thousandths; `out` gets it mixed, left and right in turn.
  *   1: opening with no SDL3 to be had: `out[0]` is what opening said.
- *   2: opening on SDL's own silent device and playing into it: `out[0]` opened, `out[1]` frames were asked for. */
+ *   2: opening on SDL's own silent device and playing into it: `out[0]` opened, `out[1]` frames were asked for.
+ *   3: opening an SDL that has only pretending drivers: `out[0]` opened, `out[1]` times SDL was started, `out[2]` it said why. */
 int bs_probe(int what, const int *in, int n, int *out, int m) {
     if (what == 0 && n > 6 && m <= 2 * CHUNK) {
         float x[64], got[2 * CHUNK];
@@ -182,6 +220,19 @@ int bs_probe(int what, const int *in, int n, int *out, int m) {
         return 1;
     }
     if (what == 1 && m >= 1 && !stream) { out[0] = open_from("libSDL3-that-is-not-there.so"); return 1; }
+    if (what == 3 && m >= 3 && !stream) {
+        if (!load_sdl("libSDL3.so.0")) return 0;
+        p_SDL_GetHint = f_hint; p_SDL_GetNumAudioDrivers = f_count; p_SDL_GetAudioDriver = f_driver; p_SDL_InitSubSystem = f_start;
+        f_inits = 0; why[0] = 0;
+        int was = loaded_sdl;
+        loaded_sdl = 1;
+        out[0] = open_from("libSDL3.so.0");
+        out[1] = f_inits;
+        out[2] = strstr(why, "built without") != NULL;
+        load_sdl("libSDL3.so.0");
+        loaded_sdl = was;
+        return 1;
+    }
     if (what == 2 && m >= 2) {
         if (!load_sdl("libSDL3.so.0")) return 0;
         p_SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);

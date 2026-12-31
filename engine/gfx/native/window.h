@@ -14,7 +14,8 @@
 #if HAS_SDL
 #define SDL_CALLS(X) X(SDL_Init) X(SDL_QuitSubSystem) X(SDL_GetError) X(SDL_SetHint) X(SDL_CreateWindow) X(SDL_DestroyWindow) X(SDL_RaiseWindow) \
     X(SDL_PollEvent) X(SDL_GetWindowSize) X(SDL_GetWindowSizeInPixels) X(SDL_GetWindowPixelDensity) X(SDL_SetWindowRelativeMouseMode) \
-    X(SDL_GetWindowFlags) X(SDL_SetWindowFullscreen) X(SDL_SetWindowSize) X(SDL_GetMouseState) X(SDL_Vulkan_CreateSurface)
+    X(SDL_GetWindowFlags) X(SDL_SetWindowFullscreen) X(SDL_SetWindowSize) X(SDL_GetMouseState) X(SDL_Vulkan_CreateSurface) \
+    X(SDL_GetHint) X(SDL_GetNumVideoDrivers) X(SDL_GetVideoDriver)
 #define DECLARE_SDL(f) static __typeof__(f) *p_##f;
 SDL_CALLS(DECLARE_SDL)
 
@@ -239,6 +240,25 @@ static void shut_window(void) {
     memset(&W, 0, sizeof W);
 }
 
+/* SDL falls back by itself to drivers with no screen: the game would run unseen, and evdev reads the machine's keyboards and mice
+ * whosever they are. So unless SDL_VIDEO_DRIVER names one, only the others are offered. 0 if this SDL3 has no others. */
+static int screens_only(void) {
+    const char *asked = p_SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
+    if (asked && *asked) return 1;
+    char list[256] = "";
+    size_t at = 0;
+    for (int i = 0, n = p_SDL_GetNumVideoDrivers(); i < n; i++) {
+        const char *d = p_SDL_GetVideoDriver(i);
+        if (!strcmp(d, "offscreen") || !strcmp(d, "dummy") || !strcmp(d, "evdev")) continue;
+        int k = snprintf(list + at, sizeof list - at, "%s%s", at ? "," : "", d);
+        if (k < 0 || (size_t)k >= sizeof list - at) break;
+        at += (size_t)k;
+    }
+    if (!at) return 0;
+    p_SDL_SetHint(SDL_HINT_VIDEO_DRIVER, list);
+    return 1;
+}
+
 static int sdl_loaded;
 int bg_texture_read(int ix, void *out, int n);
 static int open_the_window(int w, int h, const char *title, int flags) {
@@ -246,6 +266,7 @@ static int open_the_window(int w, int h, const char *title, int flags) {
     sdl_loaded = 1;
     if (!can_show) { fail("no window: this card or driver has no swapchain"); return 0; }
     if (W.win) return 1;
+    if (!screens_only()) { fail("no window: this SDL3 was built without Wayland and X11; install one that has them"); return 0; }
 #define SURFACE_LOAD(f) if (!(f = (PFN_##f)vkGetInstanceProcAddr(instance, #f))) { fail("no window: Vulkan has no surfaces here"); return 0; }
     SURFACE_CALLS(SURFACE_LOAD)
 #define SWAP_LOAD(f) f = (PFN_##f)vkGetDeviceProcAddr(dev, #f);
@@ -335,11 +356,14 @@ void bg_sharpness(float most);
 void bg_pass_end(void);
 int bg_pass_begin(int color, int resolve, int depth, const float *clear, int flags);
 static int window_picture(void);
-static struct { int w, h, surfaces, fills, held, full, events, at; SDL_Event queue[8]; } F;
-static bool SDLCALL f_init(SDL_InitFlags f) { (void)f; return true; }
+static struct { int w, h, surfaces, fills, held, full, events, at, inits; SDL_Event queue[8]; const char *built[6]; int nbuilt; const char *asked; char offered[256]; } F;
+static bool SDLCALL f_init(SDL_InitFlags f) { (void)f; F.inits++; return true; }
 static void SDLCALL f_quit(SDL_InitFlags f) { (void)f; }
 static const char *SDLCALL f_error(void) { return "none"; }
-static bool SDLCALL f_hint(const char *a, const char *b) { (void)a; (void)b; return true; }
+static bool SDLCALL f_hint(const char *a, const char *b) { if (!strcmp(a, SDL_HINT_VIDEO_DRIVER)) snprintf(F.offered, sizeof F.offered, "%s", b); return true; }
+static const char *SDLCALL f_get_hint(const char *a) { return !strcmp(a, SDL_HINT_VIDEO_DRIVER) ? F.asked : NULL; }
+static int SDLCALL f_drivers(void) { return F.nbuilt; }
+static const char *SDLCALL f_driver(int i) { return F.built[i]; }
 static SDL_Window *SDLCALL f_create(const char *t, int w, int h, SDL_WindowFlags f) { (void)t; (void)f; F.w = w; F.h = h; return (SDL_Window *)&F; }
 static void SDLCALL f_destroy(SDL_Window *w) { (void)w; }
 static bool SDLCALL f_raise(SDL_Window *w) { (void)w; return true; }
@@ -379,6 +403,38 @@ static void paint(int n, float *st, unsigned char *keys) {
     }
 }
 
+static void stand_in(void) {
+    p_SDL_Init = f_init; p_SDL_QuitSubSystem = f_quit; p_SDL_GetError = f_error; p_SDL_SetHint = f_hint; p_SDL_CreateWindow = f_create;
+    p_SDL_DestroyWindow = f_destroy; p_SDL_RaiseWindow = f_raise; p_SDL_PollEvent = f_poll; p_SDL_GetWindowSize = f_size;
+    p_SDL_GetWindowSizeInPixels = f_pixels; p_SDL_GetWindowPixelDensity = f_density; p_SDL_SetWindowRelativeMouseMode = f_relative;
+    p_SDL_GetWindowFlags = f_flags; p_SDL_SetWindowFullscreen = f_full; p_SDL_SetWindowSize = f_resize; p_SDL_GetMouseState = f_mouse;
+    p_SDL_Vulkan_CreateSurface = f_surface; p_SDL_GetHint = f_get_hint; p_SDL_GetNumVideoDrivers = f_drivers; p_SDL_GetVideoDriver = f_driver;
+    memset(&F, 0, sizeof F);
+    F.built[0] = "wayland"; F.nbuilt = 1;
+}
+
+/* Which drivers SDL would be offered: `in` is whether one is asked for by name, then those it was built with (0 wayland, 1 x11,
+ * 2 kmsdrm, 3 offscreen, 4 dummy, 5 evdev). `out`: whether it may start, whether SDL was started, and a bit for each offered. */
+static int drivers(const int *in, int n, int *out, int m) {
+    static const char *const names[6] = { "wayland", "x11", "kmsdrm", "offscreen", "dummy", "evdev" };
+    if (m < 3 || n < 1 || n > 7) return 0;
+#define KEEP_SDL(f) __typeof__(f) *real_##f = p_##f;
+    SDL_CALLS(KEEP_SDL)
+    stand_in();
+    F.nbuilt = n - 1;
+    for (int i = 1; i < n; i++) F.built[i - 1] = names[in[i] >= 0 && in[i] < 6 ? in[i] : 4];
+    F.asked = in[0] ? "offscreen" : NULL;
+    out[0] = screens_only();
+    out[1] = F.inits;
+    out[2] = 0;
+    for (int d = 0; d < 6; d++) if (strstr(F.offered, names[d])) out[2] |= 1 << d;
+    /* With none to offer, opening a window stops before SDL is started. */
+    if (!out[0] && W.win == NULL && can_show) { int was = sdl_loaded; sdl_loaded = 1; open_the_window(100, 100, "none", 1); sdl_loaded = was; out[1] = F.inits; }
+#define GIVE_BACK(f) p_##f = real_##f;
+    SDL_CALLS(GIVE_BACK)
+    return 1;
+}
+
 /* 0 if this machine has no surface of that kind, or a real window is open. */
 static int pretend(int *out, int m) {
     static float st[16];
@@ -389,18 +445,12 @@ static int pretend(int *out, int m) {
     int up = W.win == NULL && bg_init();
     if (chose) unsetenv("BG_SOFTWARE");
     if (!up || !can_show || m < 24 || !vkGetInstanceProcAddr(instance, "vkCreateHeadlessSurfaceEXT")) return 0;
-#define KEEP_SDL(f) __typeof__(f) *real_##f = p_##f;
     SDL_CALLS(KEEP_SDL)
     int was_loaded = sdl_loaded;
     float was_sharp = sharpness;
-    p_SDL_Init = f_init; p_SDL_QuitSubSystem = f_quit; p_SDL_GetError = f_error; p_SDL_SetHint = f_hint; p_SDL_CreateWindow = f_create;
-    p_SDL_DestroyWindow = f_destroy; p_SDL_RaiseWindow = f_raise; p_SDL_PollEvent = f_poll; p_SDL_GetWindowSize = f_size;
-    p_SDL_GetWindowSizeInPixels = f_pixels; p_SDL_GetWindowPixelDensity = f_density; p_SDL_SetWindowRelativeMouseMode = f_relative;
-    p_SDL_GetWindowFlags = f_flags; p_SDL_SetWindowFullscreen = f_full; p_SDL_SetWindowSize = f_resize; p_SDL_GetMouseState = f_mouse;
-    p_SDL_Vulkan_CreateSurface = f_surface;
+    stand_in();
     sdl_loaded = 1;
     sharpness = 8;
-    memset(&F, 0, sizeof F);
     memset(out, 0, (size_t)m * sizeof *out);
     out[0] = open_the_window(400, 300, "pretend", 1);
     if (out[0]) {
@@ -442,7 +492,6 @@ static int pretend(int *out, int m) {
         out[22] = W.win == NULL;
         out[23] = F.fills;
     }
-#define GIVE_BACK(f) p_##f = real_##f;
     SDL_CALLS(GIVE_BACK)
     sdl_loaded = was_loaded;
     sharpness = was_sharp;
@@ -458,6 +507,7 @@ static int pretend(int *out, int m) {
  *   1: `in` is a window's points, the screen's density and the sharpness, both in hundredths. `out`: the picture's size, its scale.
  *   2: what a swapchain's answer `in[0]` calls for.
  *   3: opening with no SDL3 to be had says so.
+ *   5: which of SDL's drivers may be tried (`drivers`).
  *   4: the window that isn't there, opened, painted, resized, its surface lost, closed: `out` says what was seen. */
 int bg_window_probe(int what, const int *in, int n, int *out, int m) {
     if (!HAS_SDL) return 0;
@@ -471,6 +521,7 @@ int bg_window_probe(int what, const int *in, int n, int *out, int m) {
     if (what == 3) { load_sdl("libSDL3-that-is-not-there.so"); return 1; }
 #if HAS_SDL
     if (what == 4) return pretend(out, m);
+    if (what == 5) return drivers(in, n, out, m);
     if (what == 0 && m >= 8 + 256) {
         Hands h = { 0 };
         for (int i = 0; i + 2 < n; i += 3) {
