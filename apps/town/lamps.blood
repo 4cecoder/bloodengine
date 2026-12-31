@@ -35,6 +35,8 @@ fn building_lamps(all: [be.place.Storey], built: [be.place.Building]) -> Vec<be.
             let through = be.place.goes_through(place.rooms[r].kind)
             // A lamp on a wall or a table shines all round, one on the ceiling down.
             let down = y > all[i].floor + all[i].height - 0.9 && !through
+            // Two lit boxes of one fitting are one lamp, and would take two of the few places.
+            if (for o in out { if be.core.abs(o.at.x - b.at.x) < 0.15 && be.core.abs(o.at.z - b.at.z) < 0.15 && be.core.abs(o.at.y - y) < 0.15 { break true } } else { false }) { continue }
             out.push(be.render.Lamp {
                 at: be.core.Vec3.new(b.at.x, y, b.at.z)
                 low: be.core.Vec3.new(q.x0 - 0.02, if through { y - 4.2 } else { all[i].floor - 0.05 }, q.y0 - 0.02)
@@ -103,28 +105,70 @@ fn lamps_near(all: [be.render.Lamp], eye: be.core.Vec3, reach: f32 = 24.0, most:
     out
 }
 
-priv fn holds(l: be.render.Lamp, p: be.core.Vec3) -> bool { p.x >= l.low.x && p.x <= l.high.x && p.y >= l.low.y && p.y <= l.high.y && p.z >= l.low.z && p.z <= l.high.z }
+/// How far `p` is from `eye` for lighting it: one on another floor counts as far off.
+priv fn lamp_way(p: be.core.Vec3, eye: be.core.Vec3) -> f32 {
+    let d = p.sub(eye)
+    std.f32.sqrt(d.x * d.x + d.z * d.z + 6.0 * d.y * d.y)
+}
 
-/// The lamps that light the hotel about `eye`: first those that burn in the room it is in, then that room's windows, then what
-/// is nearest elsewhere. Only a few light a room, and by distance alone the windows next door put the bed lamps out. The lamps'
-/// own light doesn't fall with the day's and the windows' does: both are told in terms of the room's, `daylight`.
+/// The lamps that light the hotel about `eye`, ranked in one list by how far off the room it
+/// lights is, nothing for the room the eye is in, and less by how far off the lamp is. So a room's own lamps come before the windows next door, a room seen through its door is
+/// lit from the hall, and since both distances change smoothly, and the last kept fade out, nothing steps as a wall is crossed.
+/// The lamps' own light doesn't fall with the day's and the windows' does: both are told in terms of the room's, `daylight`.
 fn hotel_lamps(burning: [be.render.Lamp], windows: [be.render.Lamp], daylight: f32, eye: be.core.Vec3) -> Vec<be.render.Lamp> {
-    let groups: [Vec<be.render.Lamp>; 3] = [[], [], []]
+    let all: Vec<be.render.Lamp> = []
     for i in 0..burning.len() {
         let l = burning[i]
         l.strength = l.strength * 0.9 / daylight
-        groups[if holds(l, eye) { 0 } else { 2 }].push(l)
+        all.push(l)
     }
     let day = be.core.max(daylight - 0.05, 0.0)
     for i in 0..windows.len() {
         let l = windows[i]
         l.strength = l.strength * day / 0.55 * 0.9 / daylight
-        if day > 0.0 { groups[if holds(l, eye) { 1 } else { 2 }].push(l) }
+        all.push(l)
     }
+    let near: Vec<(f32, u64)> = []
+    for i in 0..all.len() {
+        let l = all[i]
+        let room = be.core.Vec3.new(be.core.clamp(eye.x, l.low.x, l.high.x), be.core.clamp(eye.y, l.low.y, l.high.y), be.core.clamp(eye.z, l.low.z, l.high.z))
+        let far = lamp_way(room, eye) + NEAR_LAMP * lamp_way(l.at, eye)
+        if far < HOTEL_REACH { near.push((far, i)) }
+    }
+    near.sort_by_key({ p => (p.0 * 1000.0).to_i64() })
+    // No one room takes all the places: a long corridor would leave none for the bedroom seen through its door.
+    let kept: Vec<(f32, u64, f32)> = []
+    for k in 0..near.len() {
+        let (far, i) = near[k]
+        let (before, edge) = (0u64, HOTEL_REACH)
+        for (other, j) in near {
+            if all[j].low.x != all[i].low.x || all[j].low.y != all[i].low.y || all[j].low.z != all[i].low.z { continue }
+            if before == ROOM_LAMPS { edge = other; break }
+            before += 1
+        }
+        if far < edge { kept.push((far, i, be.core.saturate((edge - far) / ROOM_FADE))) }
+    }
+    let most = be.render.LAMPS
+    let edge: f32 = if kept.len() > most { kept[most].0 } else { HOTEL_REACH }
     let out: Vec<be.render.Lamp> = []
-    for g in groups { for l in lamps_near(g.view_of(), eye, 24.0, INDOOR_LAMPS - out.len()) { out.push(l) } }
+    for (far, i, within) in kept {
+        if out.len() == most { break }
+        let l = all[i]
+        l.share = be.core.min(within, be.core.saturate((edge - far) / LAMP_FADE))
+        out.push(l)
+    }
     out
 }
+
+/// How much a metre to a lamp counts against a metre to its room, how far down the list so counted a lamp fades out before the
+/// first one left behind, and past what count none is looked at.
+const NEAR_LAMP: f32 = 0.1
+const LAMP_FADE: f32 = 0.6
+/// The same within one room, where only the lamps' own distances differ: about two metres of them.
+const ROOM_FADE: f32 = 0.2
+const HOTEL_REACH: f32 = 9.0
+/// The most lamps one room has among those kept.
+const ROOM_LAMPS: u64 = 6
 
 /// How many lamps a room is lit by: under a full ceiling more make no difference. A street takes all that the shaders look at.
 const INDOOR_LAMPS: u64 = 6
