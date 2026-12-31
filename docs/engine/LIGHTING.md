@@ -18,11 +18,11 @@ lamps end, the same light goes on. The daylight's factor falls off as the cube o
 ceiling are within 30%, and the test fails past that. Others it only prints: ceilings to 36% short, a ward's reception 46% over,
 and under stairs nothing like it. Daylight: by a bedroom window, curtains away, the floor is about 11.5 times as bright as
 across the room (the tracer: 13). Over the day it goes with the light out of doors: at 8 about half as much as the tracer has
-against noon, at 17.6 a quarter more. A hall's floor between its lamps is as even as the tracer's.
+against noon, at 17.6 a sixth more. A hall's floor between its lamps is as even as the tracer's.
 
 What doesn't work: shut and open doors are alike; on walls the far light is the floor's value times 0.8, and the ceiling's times
 0.35; the grid is flat, so a tall room is lit alike from skirting to ceiling; far lamps cast no shadows from the things in the
-way; the share a thing sends back (half) was picked, not derived; the eye does not open further indoors early and late.
+way; a tall hall gets nothing from the lamps of the storey over it, and the hospital's reception is dim at night; the share a thing sends back (half) was picked, not derived; the eye does not open further indoors early and late.
 
 ## Reproduce it
 
