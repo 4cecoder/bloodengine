@@ -73,7 +73,8 @@ def main():
     said = blood("--format", "json")
     try:
         report = json.loads(said.stdout)
-    except json.JSONDecodeError:
+        report["findings"]
+    except (json.JSONDecodeError, KeyError):
         sys.exit(f"lint: `blood lint` did not report (exit {said.returncode}):\n{said.stdout[-2000:]}{said.stderr[-2000:]}")
     failing, advice, unused = warnings(report, allowed(PENDING.read_text() if PENDING.exists() else ""))
     said = blood("--dead")
