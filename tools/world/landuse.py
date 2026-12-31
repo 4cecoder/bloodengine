@@ -170,7 +170,8 @@ def bake(source):
     grid = np.zeros((SIDE, SIDE), np.uint8)
     # The smaller thing lies on the larger: a pitch in a park, a park in a residential district.
     for kind, poly, _ in sorted(areas, key=lambda a: (-a[1].area, a[2])):
-        paint(grid, poly, kind)
+        # A field's cells run a little past it, so that no bush or tuft stands on its edge.
+        paint(grid, poly.buffer(2.5) if kind in (PITCH, COURT, SANDCOURT) else poly, kind)
     low, water, h = lowland()
     silent = fill(grid, low, water, h)
     for line in paths:
