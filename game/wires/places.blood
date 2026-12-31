@@ -1,0 +1,114 @@
+/// Where a pole or a meter may stand, and whether a line can hang between two places.
+namespace rio.wires
+
+priv fn square_at(x:f32,z:f32) -> u64 { ((x+8000.0)/32.0).floor().to_u64()*1000+((z+8000.0)/32.0).floor().to_u64() }
+
+/// The nearest place to stand beside the road for what is in it, half a metre in from the kerb; none if it isn't in the road or
+/// there's nowhere within 9 m.
+priv fn off_road(ground: rio.land.Land, paving: rio.streets.StreetPlan,x:f32,z:f32) -> Option<(f32,f32)> {
+    if paving.contact(x,z)!=.Some(0) { return .None }
+    for ring in 1..19 {
+        let r=ring.to_f32()*0.5
+        for i in 0..24 {
+            let t=be.core.TAU*i.to_f32()/24.0
+            let (c,s)=(be.core.cos(t),be.core.sin(t))
+            if paving.contact(x+c*r,z+s*r)!=.Some(0) {
+                let (qx,qz)=(x+c*(r+0.45),z+s*(r+0.45))
+                return .Some(if paving.contact(qx,qz)==.Some(0) { (x+c*r,z+s*r) } else { (qx,qz) })
+            }
+        }
+    }
+    .None
+}
+
+/// The houses by the 32 m squares they touch, in the town's own metres.
+priv fn by_square(lots:Vec<rio.facades.Parcel>) -> Map<u64,Vec<u64>> {
+    let out:Map<u64,Vec<u64>> = Map.new()
+    let none:Vec<u64> = []
+    for k in 0..lots.len() {
+        let (lo,hi)=((1.0e6f32,1.0e6f32),(-1.0e6f32,-1.0e6f32))
+        for p in lots[k].ring {
+            lo=(be.core.min(lo.0,p.x),be.core.min(lo.1,p.z))
+            hi=(be.core.max(hi.0,p.x),be.core.max(hi.1,p.z))
+        }
+        let x=lo.0
+        while x<hi.0+32.0 {
+            let z=lo.1
+            while z<hi.1+32.0 {
+                let key=square_at(be.core.min(x,hi.0),be.core.min(z,hi.1))
+                let there=(out.get(key) ?? none).clone()
+                if !there.contains(k) { there.push(k); out.insert(key,there) }
+                z+=32.0
+            }
+            x+=32.0
+        }
+    }
+    out
+}
+
+/// Why a line can't hang there: 0 it can, 1 a house is in the way, 2 it's too low. Ends in the map's metres, heights above the ground at
+/// each. A house's own line may touch its house, `spare` metres from the far end.
+priv fn fouls(ground: rio.land.Land, paving: rio.streets.StreetPlan, lots: Vec<rio.facades.Parcel>,houses:Map<u64,Vec<u64>>,a:(f32,f32),b:(f32,f32),from_:f32,to:f32,slack:f32,spare:f32) -> u64 {
+    let none:Vec<u64> = []
+    let p=ground.local(be.core.Vec3.new(a.0,0.0,a.1))
+    let q=ground.local(be.core.Vec3.new(b.0,0.0,b.1))
+    let start=ground.height(p.x,p.z)+from_
+    let rise=ground.height(q.x,q.z)+to-start
+    let long=q.sub(p).length()
+    let n=be.core.max(long.ceil(),2.0).to_u64()
+    for i in 1..n {
+        let t=i.to_f32()/n.to_f32()
+        if (1.0-t)*long<spare { break }
+        let (x,z)=(p.x+(q.x-p.x)*t,p.z+(q.z-p.z)*t)
+        let y=start+hangs(t,long,rise,slack)
+        for k in (houses.get(square_at(x,z)) ?? none) {
+            let lot=lots[k]
+            if y<lot.top+0.6 && lot.over(x,z) { return 1 }
+        }
+        let clear=y-ground.height(x,z)
+        let w=(a.0+(b.0-a.0)*t,a.1+(b.1-a.1)*t)
+        if clear<(if paving.contact(w.0,w.1)==.Some(0) { WIRE_ROAD } else { WIRE_LOW }) { return 2 }
+    }
+    0
+}
+
+/// How far a meter's middle is from the corner of its house: the walls' ends are bare for 0.45 m and more (`Parcel.field`).
+priv const METER_IN:f32=0.24
+
+/// Where the meter surveyed at (x, z) belongs: on the nearest wall within 4 m, at the end where the downpipe isn't. Map metres and turn.
+priv fn meter_spot(ground: rio.land.Land, lots: Vec<rio.facades.Parcel>,houses:Map<u64,Vec<u64>>,x:f32,z:f32) -> Option<(f32,f32,f32)> {
+    let p=ground.local(be.core.Vec3.new(x,0.0,z))
+    let none:Vec<u64> = []
+    let best=16.0f32
+    let hit:Option<(f32,f32,f32)>=.None
+    for i in 0..9 {
+        for k in (houses.get(square_at(p.x+4.0*((i%3).to_f32()-1.0),p.z+4.0*((i/3).to_f32()-1.0))) ?? none) {
+            let lot=lots[k]
+            let core=lot.inset(lot.recess())
+            // A hillside house's lower storey fills its whole outline.
+            if core.is_empty() || lot.style==.Hillside && lot.levels>1 { core=lot.ring.clone() }
+            for e in 0..core.len() {
+                let a=be.core.level_at(core[e],0.0)
+                let d=be.core.level_at(core[(e+1)%core.len()],0.0).sub(a)
+                let long=d.length()
+                if long<1.2 { continue }
+                let along=d.scale(1.0/long)
+                let t=be.core.clamp(be.core.level_at(p,0.0).sub(a).dot(along),0.0,long)
+                let far=be.core.level_at(p,0.0).sub(a.add(along.scale(t))).lengthsq()
+                if far>=best { continue }
+                best=far
+                let away=be.shape.left(along).scale(-1.0)
+                let q=a.add(along.scale(METER_IN)).add(away.scale(0.005))
+                let w=ground.world(q.x,q.z)
+                hit=.Some((w.x,w.z,be.core.atan2(-away.x,away.z)+ground.turn))
+            }
+        }
+    }
+    hit
+}
+
+/// The ground's height at a place on the map.
+priv fn level_there(ground: rio.land.Land,x:f32,z:f32) -> f32 {
+    let p=ground.local(be.core.Vec3.new(x,0.0,z))
+    ground.height(p.x,p.z)
+}

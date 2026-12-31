@@ -1,0 +1,218 @@
+/// Puts the supply up: the poles beside the road, the spans and the lines between them, the meters and their houses' lines.
+namespace rio.wires
+
+/// Which of the runs of poles joined by wires a pole belongs to, and joining two.
+priv fn root(mut part:Vec<u64>,k:u64) -> u64 {
+    let r=k
+    while part[r]!=r { part[r]=part[part[r]]; r=part[r] }
+    r
+}
+
+priv fn join(mut part:Vec<u64>,a:u64,b:u64) {
+    let (x,y)=(root(mut part,a),root(mut part,b))
+    part[y]=x
+}
+
+/// The poles beside the road and the spans between them, before any line is tried against the houses.
+struct Stringing { out: Supply, near: Map<u64,Vec<u64>>, was: Vec<(f32,f32)>, spans: Vec<(u64,Strung)> }
+
+/// A meter's place on its house, and the line to it, if it has a house and a pole can reach it.
+struct Metered { node: u64, at: Strung, line: Option<HouseLine> }
+
+priv fn poles_and_spans(ground: rio.land.Land, paving: rio.streets.StreetPlan,b:[u8],first:u64,n:u64,w:Wires) -> Stringing {
+    let out=Supply {}
+    let near:Map<u64,Vec<u64>> = Map.new()
+    let none:Vec<u64> = []
+    // Where the poles were is what the cables' ends are found by; where they are now is beside the road.
+    let was:Vec<(f32,f32)> = []
+    for node in 1..=n {
+        let r=first+36*(node-1)
+        let model=be.core.u32_at(b,r)
+        if model!=w.pole && model!=w.transformer { continue }
+        let (x,z)=(be.core.metres_at(b,r+4),be.core.metres_at(b,r+8))
+        let key=square_at(x,z)
+        let there=(near.get(key) ?? none).clone()
+        there.push(out.poles.len())
+        near.insert(key,there)
+        was.push((x,z))
+        let turn=be.core.metres_at(b,r+12)*0.001
+        if off_road(ground,paving,x,z) is .Some(q) { x=q.0; z=q.1; out.moved+=1 }
+        out.poles.push(Support { x,z,turn,node })
+    }
+    let spans:Vec<(u64,Strung)> = []
+    for node in 1..=n {
+        let r=first+36*(node-1)
+        if be.core.u32_at(b,r)!=w.span { continue }
+        let (x,z)=(be.core.metres_at(b,r+4),be.core.metres_at(b,r+8))
+        let turn=be.core.metres_at(b,r+12)*0.001
+        let long=be.core.metres_at(b,r+28)*0.1
+        let ends=[NONE,NONE]
+        for e in 0..2 {
+            let (px,pz)=if e==0 { (x,z) } else { (x+be.core.cos(turn)*long,z+be.core.sin(turn)*long) }
+            let best=1.0f32
+            for i in 0..9 {
+                for k in (near.get(square_at(px+32.0*((i%3).to_f32()-1.0),pz+32.0*((i/3).to_f32()-1.0))) ?? none) {
+                    let d=(was[k].0-px)*(was[k].0-px)+(was[k].1-pz)*(was[k].1-pz)
+                    if d<best { best=d; ends[e]=k }
+                }
+            }
+        }
+        if ends[0]==NONE || ends[1]==NONE || ends[0]==ends[1] { out.loose+=1; out.placed.insert(node,Strung { kept:false }); continue }
+        let (p,q)=(out.poles[ends[0]],out.poles[ends[1]])
+        let (dx,dz)=(q.x-p.x,q.z-p.z)
+        let along=be.core.atan2(dz,dx)
+        spans.push((node,Strung { x:p.x,z:p.z,turn:along,long:be.core.max(std.f32.sqrt(dx*dx+dz*dz),1.02),from_:ends[0],to:ends[1] }))
+    }
+    Stringing { out, near, was, spans }
+}
+
+/// Why the span can't hang where it was surveyed (`fouls`). The slackest line on it is the lowest.
+priv fn span_fouls(ground: rio.land.Land, paving: rio.streets.StreetPlan, lots: Vec<rio.facades.Parcel>,houses:Map<u64,Vec<u64>>,poles:[Support],s:Strung) -> u64 {
+    let (p,q)=(poles[s.from_],poles[s.to])
+    fouls(ground,paving,lots,houses,(p.x,p.z),(q.x,q.z),WIRE_LAST,WIRE_LAST,0.36,0.0)
+}
+
+/// The nodes of the survey's meters, if houses have lines of their own.
+priv fn meters(b:[u8],first:u64,n:u64,w:Wires) -> Vec<u64> {
+    let out:Vec<u64> = []
+    if w.drop!=NONE { for node in 1..=n { if be.core.u32_at(b,first+36*(node-1))==w.meter { out.push(node) } } }
+    out
+}
+
+/// A meter put on the bare end of its house's wall, clear of every window, and the line to it from the nearest pole that carries
+/// something and can reach it. It turns on the poles alone, not on other meters, so meters may be done in any order.
+priv fn metered(ground: rio.land.Land, paving: rio.streets.StreetPlan, lots: Vec<rio.facades.Parcel>,houses:Map<u64,Vec<u64>>,near:Map<u64,Vec<u64>>,poles:[Support],b:[u8],first:u64,node:u64) -> Metered {
+    let none:Vec<u64> = []
+    let r=first+36*(node-1)
+    let (x,z)=(be.core.metres_at(b,r+4),be.core.metres_at(b,r+8))
+    let turn=0.0f32
+    // None without a house.
+    let q=meter_spot(ground,lots,houses,x,z)
+    if q is .Some(spot) { x=spot.0; z=spot.1; turn=spot.2 } else { return Metered { node, at: Strung { x,z,kept:false }, line: .None } }
+    let found:Vec<(u64,u64)> = []
+    for i in 0..9 {
+        for k in (near.get(square_at(x+32.0*((i%3).to_f32()-1.0),z+32.0*((i/3).to_f32()-1.0))) ?? none) {
+            let p=poles[k]
+            let d=(p.x-x)*(p.x-x)+(p.z-z)*(p.z-z)
+            if p.lines>0 && d>9.0 && d<900.0 { found.push(((d*100.0).to_u64(),k)) }
+        }
+    }
+    found.sort_by_key({ f => f.0 })
+    let line:Option<HouseLine> = .None
+    for j in 0..std.num.min(found.len(),3) {
+        let p=poles[found[j].1]
+        if fouls(ground,paving,lots,houses,(p.x,p.z),(x,z),DROP_FROM,DROP_TO,0.4,1.5)!=0 { continue }
+        let (from_,to)=(ground.local(be.core.Vec3.new(p.x,0.0,p.z)),ground.local(be.core.Vec3.new(x,0.0,z)))
+        line=.Some(HouseLine { x:p.x,z:p.z,turn:be.core.atan2(z-p.z,x-p.x),long:be.core.max(be.core.level_at(to,0.0).sub(be.core.level_at(from_,0.0)).length(),1.02),
+            rise:ground.height(to.x,to.z)+DROP_TO-ground.height(from_.x,from_.z)-DROP_FROM,node,pole:found[j].1 })
+        break
+    }
+    Metered { node, at: Strung { x,z,turn }, line }
+}
+
+/// Takes down the spans that can't hang, joins what's left, and turns the poles' arms: `why` is each span's `span_fouls`.
+priv fn hang_spans(ground: rio.land.Land, paving: rio.streets.StreetPlan, lots: Vec<rio.facades.Parcel>,houses:Map<u64,Vec<u64>>,mut out:Supply,near:Map<u64,Vec<u64>>,was:[(f32,f32)],move spans:Vec<(u64,Strung)>,why:[u64]) {
+    let none:Vec<u64> = []
+    for k in 0..spans.len() {
+        if why[k]!=0 { spans[k].1.kept=false; if why[k]==1 { out.blocked+=1 } else { out.low+=1 }; continue }
+        // Directions without a sense add up at twice their angle.
+        for e in [spans[k].1.from_,spans[k].1.to] {
+            out.poles[e].c2+=be.core.cos(2.0*spans[k].1.turn)
+            out.poles[e].s2+=be.core.sin(2.0*spans[k].1.turn)
+            out.poles[e].lines+=1
+        }
+    }
+    // No pole stands on its own: the shortest lines that can hang join what is apart, and a handful that still leads nowhere comes down.
+    let part:Vec<u64> = []
+    for k in 0..out.poles.len() { part.push(k) }
+    for (_,s) in spans { if s.kept { join(mut part,s.from_,s.to) } }
+    let maybe:Vec<(u64,u64,u64)> = []
+    for k in 0..out.poles.len() {
+        for i in 0..25 {
+            for j in (near.get(square_at(was[k].0+32.0*((i%5).to_f32()-2.0),was[k].1+32.0*((i/5).to_f32()-2.0))) ?? none) {
+                if j<=k || root(mut part,j)==root(mut part,k) { continue }
+                let (dx,dz)=(out.poles[j].x-out.poles[k].x,out.poles[j].z-out.poles[k].z)
+                let d=std.f32.sqrt(dx*dx+dz*dz)
+                if d>4.0 && d<JOIN_MOST { maybe.push(((d*100.0).to_u64(),k,j)) }
+            }
+        }
+    }
+    maybe.sort_by_key({ m => m.0 })
+    for (_,k,j) in maybe {
+        if root(mut part,j)==root(mut part,k) { continue }
+        let (p,q)=(out.poles[k],out.poles[j])
+        if fouls(ground,paving,lots,houses,(p.x,p.z),(q.x,q.z),WIRE_LAST,WIRE_LAST,0.36,0.0)!=0 { continue }
+        join(mut part,k,j)
+        let s=Strung { x:p.x,z:p.z,turn:be.core.atan2(q.z-p.z,q.x-p.x),long:be.core.max(std.f32.sqrt((q.x-p.x)*(q.x-p.x)+(q.z-p.z)*(q.z-p.z)),1.02),from_:k,to:j }
+        out.joins.push(s)
+        for e in [k,j] {
+            out.poles[e].c2+=be.core.cos(2.0*s.turn)
+            out.poles[e].s2+=be.core.sin(2.0*s.turn)
+            out.poles[e].lines+=1
+        }
+    }
+    let size:Vec<u64> = Vec.filled(part.len(),0)
+    for k in 0..part.len() { size[root(mut part,k)]+=1 }
+    let stands:Vec<bool> = []
+    for k in 0..part.len() { stands.push(size[root(mut part,k)]>=LEAST_RUN); if !stands[k] { out.poles[k].lines=0; out.down+=1 } }
+    // A crossarm is square to the lines it carries, turned whichever way keeps the lamp over the road.
+    for k in 0..out.poles.len() {
+        let p=out.poles[k]
+        if p.lines>0 && p.c2*p.c2+p.s2*p.s2>0.01 {
+            let arm=be.core.atan2(p.s2,p.c2)*0.5+1.5707964
+            p.turn=p.turn+quarter(arm-p.turn)
+            out.poles[k]=p
+        }
+        out.placed.insert(p.node,Strung { x:p.x,z:p.z,turn:p.turn,kept:stands[k] })
+    }
+    for i in 0..out.joins.len() {
+        out.joins[i].near=quarter(out.poles[out.joins[i].from_].turn-out.joins[i].turn-1.5707964)
+        out.joins[i].far=quarter(out.poles[out.joins[i].to].turn-out.joins[i].turn-1.5707964)
+        out.joins[i].kept=stands[out.joins[i].from_]
+    }
+    for (node,s) in spans {
+        let q=s
+        if !stands[s.from_] { q.kept=false }
+        if q.kept {
+            let t=0.25+0.05*(node%9).to_f32()
+            let at=(q.x+be.core.cos(q.turn)*q.long*t,q.z+be.core.sin(q.turn)*q.long*t)
+            let (a,b,c)=(level_there(ground,q.x,q.z),level_there(ground,q.x+be.core.cos(q.turn)*q.long,q.z+be.core.sin(q.turn)*q.long),level_there(ground,at.0,at.1))
+            out.perches.insert(out.poles[s.from_].node,(at.0,at.1,a+10.8+hangs(t,q.long,b-a,1.0)-c,q.turn))
+        }
+        q.near=quarter(out.poles[s.from_].turn-s.turn-1.5707964)
+        q.far=quarter(out.poles[s.to].turn-s.turn-1.5707964)
+        out.placed.insert(node,q)
+    }
+}
+
+priv fn Supply.take_meter(mut out:Supply,m:Metered) {
+    out.placed.insert(m.node,m.at)
+    if m.line is .Some(d) { out.drops.push(d) }
+}
+
+/// Puts up the supply from the bake's `n` records at `first`.
+pub fn string_up(ground: rio.land.Land, paving: rio.streets.StreetPlan, lots: Vec<rio.facades.Parcel>,b:[u8],first:u64,n:u64,w:Wires) -> Supply {
+    let houses=by_square(lots)
+    let a=poles_and_spans(ground,paving,b,first,n,w)
+    let why:Vec<u64> = []
+    for (_,s) in a.spans { why.push(span_fouls(ground,paving,lots,houses,a.out.poles,s)) }
+    let Stringing { out, near, was, spans } = move a
+    hang_spans(ground,paving,lots,houses,mut out,near,was,spans,why)
+    for node in meters(b,first,n,w) {
+        let m=metered(ground,paving,lots,houses,near,out.poles,b,first,node)
+        out.take_meter(m)
+    }
+    out
+}
+
+/// As `string_up`, the lines tried against the houses side by side: the same supply.
+pub fn string_up_spread(ground: rio.land.Land, paving: rio.streets.StreetPlan, lots: Vec<rio.facades.Parcel>,b:[u8],first:u64,n:u64,w:Wires) -> Supply needs { std.tasks.Tasks } {
+    let houses=by_square(lots)
+    let a=poles_and_spans(ground,paving,b,first,n,w)
+    let why=std.tasks.par_map(a.spans, |s| span_fouls(ground,paving,lots,houses,a.out.poles,s.1))
+    let Stringing { out, near, was, spans } = move a
+    hang_spans(ground,paving,lots,houses,mut out,near,was,spans,why)
+    let nodes=meters(b,first,n,w)
+    for m in std.tasks.par_map(nodes, |node| metered(ground,paving,lots,houses,near,out.poles,b,first,node)) { out.take_meter(m) }
+    out
+}
