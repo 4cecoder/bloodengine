@@ -1,38 +1,106 @@
 /// What the lamps and windows of a storey's rooms give back off their walls, floor and ceiling, worked out once on a fine grid of the
-/// plan, a space at a time (a room, or rooms with an open way between them), so that none of it goes through a wall. It is the integrating enclosure (all a room's surfaces send on
-/// rho / (1 - rho) of what reaches them, spread over its whole inside), with what each lamp gives gathered about the lamp, so that a long
-/// hall is brighter by its lamps than between them. docs/engine/LIGHTING.md has how close it comes to the path tracer.
+/// plan, a space at a time (a room, or rooms with an open way between them), so that none of it goes through a wall. Each lamp's own
+/// light is followed to the floor, walls and ceiling about it, and what each sends back of it is added up; the integrating enclosure
+/// then has it sent round until it is gone (1 / (1 - the mean albedo)). It is gathered about the lamp, so that a long hall is
+/// brighter by its lamps than between them. Nothing is fitted. docs/engine/LIGHTING.md has how close it comes to the path tracer.
 namespace be.light
 
-/// A lamp as the light it gives out: how much in all, in the units of the surface it falls on.
+/// A lamp as the shaders light by it: its strength, and whether it shines down more than up.
 @derive(Copy)
-pub struct Glow { pub at: be.core.Vec3, pub flux: f32 }
+pub struct Glow { pub at: be.core.Vec3, pub strength: f32, pub down: bool }
+
+/// The shaders' lamp (`lamp_light`) on a surface at `p` with normal `n`.
+pub fn Glow.on(l: Glow, p: be.core.Vec3, n: be.core.Vec3) -> f32 {
+    let d = l.at.sub(p)
+    let d2 = d.dot(d)
+    let way = d.scale(1.0 / std.f32.sqrt(d2 + 0.0001))
+    let shed: f32 = if l.down { 0.35 + 0.65 * be.core.saturate(way.y) } else { 1.0 }
+    l.strength * shed * be.core.saturate(n.dot(way) * 0.87 + 0.13) / (d2 + 0.35)
+}
+
+/// A room's mean colour by where a lamp's light lands: its floor, its walls below and above `DADO`, and its ceiling.
+pub struct Faces {
+    pub floor: be.core.Vec3
+    pub low: be.core.Vec3
+    pub high: be.core.Vec3
+    pub ceiling: be.core.Vec3
+    /// How much can be seen of the things standing in the room, in square metres, and their colour: they take light too.
+    pub things: f32 = 0.0
+    pub colour: be.core.Vec3 = be.core.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// The share of the lamps' light that nothing stands in the way of, and how high the ceiling is (0 for the storey's own).
+    pub clear: f32 = 1.0
+    pub up: f32 = 0.0
+    /// How far under the storey's floor the room's own floor is: a tall hall seen from the storey over it.
+    pub down: f32 = 0.0
+}
+
+/// How high the lower band of a wall goes.
+pub const DADO: f32 = 1.1
 
 /// A rectangle of the plan cut into squares `cell` metres wide, `wide` along x and `deep` along z.
 @derive(Copy)
 pub struct Sheet { pub x: f32, pub z: f32, pub cell: f32, pub wide: u64, pub deep: u64 }
 
-/// How far along a room a lamp's bounced light carries, in metres, and the share of it that goes everywhere alike.
+/// How far along a room a lamp's bounced light carries, in metres, the share of it that goes everywhere alike, and how far off
+/// either is still counted.
 const CARRY: f32 = 2.5
 const EVERYWHERE: f32 = 0.03
-/// The enclosure's sum comes to nearly twice what the path tracer finds (some of a ceiling lamp's light goes into the ceiling about it,
-/// and dark faces are hit more often than their area says): this much of it is kept, fitted to four of the hotel's rooms.
-const KEPT: f32 = 0.55
+const REACH: f32 = 14.0
+/// The side of the patches a lamp's light is followed to, in metres.
+const PATCH: f32 = 0.6
 
 /// The most that one square can hold, of the lamps' light and of the daylight's factor.
 pub const MOST_GLOW: f32 = 8.0
 pub const MOST_DAY: f32 = 2.0
-/// The daylight in a room with no window, over the hotel's even fill; the most the windows can add to it; how strongly they count,
-/// and the count at which they add half of that most.
-const BORROWED: f32 = 0.35
-const BY_WINDOWS: f32 = 1.45
-const WINDOW_GAIN: f32 = 5.0
-const HALF: f32 = 0.9
+/// The daylight's factor over the hotel's even fill, far from any window, and what a unit of window light adds.
+const BORROWED: f32 = 0.1
+const BY_WINDOWS: f32 = 2.5
 
-/// Adds one storey's rooms into `texels`, which is `stride` squares wide, at (`left`, `top`): four bytes a square, the lamps' light in
-/// red, green and blue (the square root of its share of `MOST_GLOW`) and the daylight's factor in alpha. `albedo` is each room's mean.
+/// Light and the area it fell on or left.
+@derive(Copy)
+priv struct Sum { sent: be.core.Vec3, albedo: be.core.Vec3, area: f32 }
+
+/// One flat side of a room's box, from `from`, `u` and `v` along its edges, facing `n` inwards.
+priv fn Sum.side(mut s: Sum, lamps: [Glow], from: be.core.Vec3, u: be.core.Vec3, v: be.core.Vec3, n: be.core.Vec3, colour: be.core.Vec3) {
+    let (a, b) = (u.length(), v.length())
+    if a <= 0.0 || b <= 0.0 { return }
+    let nu = be.core.ceil(a / PATCH).to_u64()
+    let nv = be.core.ceil(b / PATCH).to_u64()
+    let each = a * b / (nu * nv).to_f32()
+    s.area += a * b
+    s.albedo = s.albedo.add(colour.scale(a * b))
+    for i in 0..nu {
+        for j in 0..nv {
+            let p = from.add(u.scale((i.to_f32() + 0.5) / nu.to_f32())).add(v.scale((j.to_f32() + 0.5) / nv.to_f32()))
+            let got: f32 = 0.0
+            for l in lamps {
+                let d = l.at.sub(p)
+                if d.dot(d) <= REACH * REACH { got += l.on(p, n) }
+            }
+            s.sent = s.sent.add(colour.scale(got * each))
+        }
+    }
+}
+
+/// What a room's box sends back of its own lamps' light the first time, its area, and its albedo summed by area.
+priv fn Sum.room(mut s: Sum, q: be.place.Box2, floor: f32, height: f32, f: Faces, lamps: [Glow]) {
+    let (w, d) = (q.x1 - q.x0, q.y1 - q.y0)
+    let low = be.core.min(DADO, height)
+    s.side(lamps, be.core.Vec3.new(q.x0, floor, q.y0), be.core.Vec3.new(w, 0.0, 0.0), be.core.Vec3.new(0.0, 0.0, d), be.core.Vec3.new(0.0, 1.0, 0.0), f.floor)
+    s.side(lamps, be.core.Vec3.new(q.x0, floor + height, q.y0), be.core.Vec3.new(w, 0.0, 0.0), be.core.Vec3.new(0.0, 0.0, d), be.core.Vec3.new(0.0, -1.0, 0.0), f.ceiling)
+    for (y, tall, colour) in [(floor, low, f.low), (floor + low, height - low, f.high)] {
+        s.side(lamps, be.core.Vec3.new(q.x0, y, q.y0), be.core.Vec3.new(w, 0.0, 0.0), be.core.Vec3.new(0.0, tall, 0.0), be.core.Vec3.new(0.0, 0.0, 1.0), colour)
+        s.side(lamps, be.core.Vec3.new(q.x0, y, q.y1), be.core.Vec3.new(w, 0.0, 0.0), be.core.Vec3.new(0.0, tall, 0.0), be.core.Vec3.new(0.0, 0.0, -1.0), colour)
+        s.side(lamps, be.core.Vec3.new(q.x0, y, q.y0), be.core.Vec3.new(0.0, 0.0, d), be.core.Vec3.new(0.0, tall, 0.0), be.core.Vec3.new(1.0, 0.0, 0.0), colour)
+        s.side(lamps, be.core.Vec3.new(q.x1, y, q.y0), be.core.Vec3.new(0.0, 0.0, d), be.core.Vec3.new(0.0, tall, 0.0), be.core.Vec3.new(-1.0, 0.0, 0.0), colour)
+    }
+}
+
+/// Adds one storey's rooms into `texels`, which is `stride` squares wide, at (`left`, `top`): four bytes a square. The first are the
+/// bounced light in red, green and blue (the square root of its share of `MOST_GLOW`) and the daylight's factor in alpha; those
+/// `below` bytes further on have in red the lamps' own light on the floor there, the same way. `faces` is each room's colours.
 /// Rooms in the open and squares in no room are left as they are.
-pub fn light_storey(s: be.place.Storey, albedo: [be.core.Vec3], lamps: [Glow], sheet: Sheet, mut texels: Vec<u8>, stride: u64, left: u64, top: u64) {
+pub fn light_storey(s: be.place.Storey, faces: [Faces], lamps: [Glow], sheet: Sheet, mut texels: Vec<u8>, stride: u64, left: u64, top: u64, below: u64) {
     // Rooms with an open way between them, the stretches of a hall and the lobby off it, hold light as one: apart, the light stepped
     // at the line between them.
     let space = Vec.with_capacity<u64>(s.place.rooms.len())
@@ -44,12 +112,14 @@ pub fn light_storey(s: be.place.Storey, albedo: [be.core.Vec3], lamps: [Glow], s
         for i in 0..space.len() { if space[i] == b { space[i] = a } }
     }
     let glows: Vec<Vec<Glow>> = []
+    // Each room's own lamps: their light is followed round the room they hang in.
+    let own: Vec<Vec<Glow>> = []
     // Each space's windows: where they are and how wide an opening.
     let panes: Vec<Vec<(f32, f32, f32)>> = []
-    for _ in s.place.rooms { glows.push([]); panes.push([]) }
+    for _ in s.place.rooms { glows.push([]); own.push([]); panes.push([]) }
     for l in lamps {
         let r = s.place.room_at(l.at.x, l.at.z, 0)
-        if r != be.mind.NO_ROOM { glows[space[r.to_u64()]].push(l) }
+        if r != be.mind.NO_ROOM { glows[space[r.to_u64()]].push(l); own[r.to_u64()].push(l) }
     }
     for w in s.place.windows {
         let h = be.core.radians(w.heading)
@@ -60,16 +130,21 @@ pub fn light_storey(s: be.place.Storey, albedo: [be.core.Vec3], lamps: [Glow], s
     }
     for i in 0..s.place.rooms.len() {
         if space[i] != i { continue }
-        let at: Vec<(u64, f32, f32)> = []
-        let inside: f32 = 0.0
-        let paint = be.core.Vec3.splat(0.0)
+        // Fine squares two by two: the light is worked out once for each half metre or so.
+        let by: u64 = if sheet.cell < 0.4 { 2 } else { 1 }
+        let at: Vec<(u64, u64)> = []
+        let spots: Vec<(f32, f32)> = []
+        let seen: Map<u64, u64> = Map.new()
+        let sum = Sum { sent: be.core.Vec3.splat(0.0), albedo: be.core.Vec3.splat(0.0), area: 0.0 }
         for k in 0..s.place.rooms.len() {
             if space[k] != i || be.place.in_the_open(s.place.rooms[k].kind) { continue }
             let room = s.place.rooms[k]
             let q = be.place.bounds(room)
-            let all = 2.0 * ((q.x1 - q.x0) * (q.y1 - q.y0) + (q.x1 - q.x0 + q.y1 - q.y0) * s.height)
-            inside += all
-            paint = paint.add(albedo[k].scale(all))
+            let before = sum.sent
+            sum.room(q, s.floor - faces[k].down, faces[k].down + if faces[k].up > 0.0 { faces[k].up } else { s.height }, faces[k], own[k].view_of())
+            sum.sent = before.add(sum.sent.sub(before).scale(faces[k].clear))
+            sum.area += faces[k].things
+            sum.albedo = sum.albedo.add(faces[k].colour.scale(faces[k].things))
             let z0 = be.core.clamp(be.core.floor((q.y0 - sheet.z) / sheet.cell), 0.0, sheet.deep.to_f32()).to_u64()
             let x0 = be.core.clamp(be.core.floor((q.x0 - sheet.x) / sheet.cell), 0.0, sheet.wide.to_f32()).to_u64()
             for row in z0..sheet.deep {
@@ -78,41 +153,57 @@ pub fn light_storey(s: be.place.Storey, albedo: [be.core.Vec3], lamps: [Glow], s
                 for col in x0..sheet.wide {
                     let x = sheet.x + (col.to_f32() + 0.5) * sheet.cell
                     if x > q.x1 { break }
-                    if room.contains(x, z) { at.push((4 * ((top + row) * stride + left + col), x, z)) }
+                    if !room.contains(x, z) { continue }
+                    let four = (row / by) * 1000000 + col / by
+                    let spot = seen.get(four) ?? spots.len()
+                    if spot == spots.len() { spots.push((x, z)); seen.insert(four, spot) }
+                    at.push((4 * ((top + row) * stride + left + col), spot))
                 }
             }
         }
         if at.is_empty() { continue }
-        let rho = paint.scale(1.0 / inside)
-        let gain = rgb(rho.x / (1.0 - rho.x), rho.y / (1.0 - rho.y), rho.z / (1.0 - rho.z)).scale(KEPT / inside)
-        let light = Vec.filled<f32>(at.len(), 0.0)
+        let rho = sum.albedo.scale(1.0 / sum.area)
+        let gain = rgb(1.0 / (1.0 - rho.x), 1.0 / (1.0 - rho.y), 1.0 / (1.0 - rho.z)).scale(1.0 / sum.area)
+        let light = Vec.filled<f32>(spots.len(), 0.0)
+        let own_light = Vec.filled<f32>(spots.len(), 0.0)
+        let all: f32 = 0.0
+        for l in glows[i] { all += l.strength }
         for l in glows[i] {
-            let near = Vec.with_capacity<f32>(at.len())
-            let sum: f32 = 0.0
-            for (_, x, z) in at {
-                let d = std.f32.sqrt((x - l.at.x) * (x - l.at.x) + (z - l.at.z) * (z - l.at.z))
-                let k = be.core.exp(-d / CARRY) + EVERYWHERE
-                near.push(k)
-                sum += k
+            let near: Vec<(u64, f32)> = []
+            let total: f32 = 0.0
+            for t in 0..spots.len() {
+                let (x, z) = spots[t]
+                let d2 = (x - l.at.x) * (x - l.at.x) + (z - l.at.z) * (z - l.at.z)
+                if d2 > REACH * REACH { continue }
+                let k = be.core.exp(-std.f32.sqrt(d2) / CARRY) + EVERYWHERE
+                near.push((t, k))
+                total += k
+                own_light[t] += l.on(be.core.Vec3.new(x, s.floor + 0.05, z), be.core.Vec3.new(0.0, 1.0, 0.0))
             }
-            // Over the space it comes to the enclosure's even share, wherever it is gathered.
-            let each = l.flux * at.len().to_f32() / sum
-            for t in 0..at.len() { light[t] += each * near[t] }
+            // Over the space it comes to this lamp's share of what was sent back, wherever it is gathered.
+            let each = l.strength / all * spots.len().to_f32() / total
+            for (t, k) in near { light[t] += each * k }
         }
         let open: f32 = 0.0
         for p in panes[i] { open += p.2 }
         let mean = be.core.min((rho.x + rho.y + rho.z) / 3.0, 0.8)
-        let even = open * mean / (1.0 - mean) / inside
-        for t in 0..at.len() {
-            let (k, x, z) = at[t]
+        let even = open * mean / (1.0 - mean) / sum.area
+        let lit_by = sum.sent.mul(gain)
+        for (k, t) in at {
+            let (x, z) = spots[t]
+            // A window seen from the floor: its middle about 1.4 m up, so the light falls off as the cube of the way to it.
             let direct: f32 = 0.0
-            for p in panes[i] { direct += 0.5 * p.2 / (be.core.PI * ((x - p.0) * (x - p.0) + (z - p.1) * (z - p.1)) + 2.0 * p.2) }
-            let lit = gain.scale(light[t])
+            for p in panes[i] {
+                let d2 = (x - p.0) * (x - p.0) + (z - p.1) * (z - p.1) + 2.0
+                direct += p.2 * 1.4 / (std.f32.sqrt(d2) * (be.core.PI * d2 + p.2))
+            }
+            let lit = lit_by.scale(light[t])
             texels[k] = byte(std.f32.sqrt(lit.x / MOST_GLOW))
             texels[k + 1] = byte(std.f32.sqrt(lit.y / MOST_GLOW))
             texels[k + 2] = byte(std.f32.sqrt(lit.z / MOST_GLOW))
-            let day = WINDOW_GAIN * (even + direct)
-            texels[k + 3] = byte((BORROWED + BY_WINDOWS * day / (day + HALF)) / MOST_DAY)
+            texels[k + 3] = byte((BORROWED + BY_WINDOWS * (even + direct)) / MOST_DAY)
+            texels[k + below] = byte(std.f32.sqrt(own_light[t] / MOST_GLOW))
+            texels[k + below + 3] = 255
         }
     }
 }

@@ -452,10 +452,14 @@ float3 street_light(float3 world, float3 n, constant Frame& f) {
     return lamp_light(world, n, f).rgb * float3(1.0, 0.78, 0.52) * f.lamp_n.y;
 }
 
-// What the lamps have left on the walls about `world` (`be.light.light_storey`), and in w how bright the daylight is there over the even
+// What the lamps have left on the walls about `world` (`be.light.light_storey`), and how bright the daylight is there over the even
 // fill. It is read a little way out along the normal, so that a wall shows its own room's and nothing of the room behind it.
-float4 glow_at(float3 world, float3 n, constant Frame& f, texture2d<float> glow) {
-    float4 none = float4(0.0, 0.0, 0.0, 1.0);
+// `dim` is how far the even fill is turned down by a lamp near by: not at all where it is worked out here, since only the few
+// listed lamps would do it, and it would end where they do.
+struct Lit { float4 bounce; float own; float dim; };
+Lit no_lit() { Lit l; l.bounce = float4(0.0, 0.0, 0.0, 1.0); l.own = 0.0; l.dim = 0.42; return l; }
+Lit glow_at(float3 world, float3 n, constant Frame& f, texture2d<float> glow) {
+    Lit none = no_lit();
     int floors = int(f.glow_at.w);
     float3 p = world + n * 0.25;
     if (floors <= 0 || p.y > f.glow_tile.w) return none;
@@ -466,26 +470,38 @@ float4 glow_at(float3 world, float3 n, constant Frame& f, texture2d<float> glow)
     if (any(t < float2(0.0)) || any(t > f.glow_tile.xy)) return none;
     int cols = int(f.glow_tile.z);
     float2 corner = float2(float(k % cols), float(k / cols)) * f.glow_tile.xy;
-    float4 c = glow.sample(smooth_s, (corner + clamp(t, float2(0.5), f.glow_tile.xy - 0.5)) / f.glow_size.xy, level(0.0));
+    float2 at = corner + clamp(t, float2(0.5), f.glow_tile.xy - 0.5);
+    float4 c = glow.sample(smooth_s, at / f.glow_size.xy, level(0.0));
     // Where no storey has a room the picture is empty, and nothing is changed.
     if (c.a <= 0.0) return none;
-    return float4(c.rgb * c.rgb * 8.0 * f.glow_gain.rgb, c.a * 2.0);
+    float d = glow.sample(smooth_s, (at + float2(0.0, f.glow_size.z)) / f.glow_size.xy, level(0.0)).r;
+    Lit l;
+    l.dim = 0.0;
+    l.bounce = float4(c.rgb * c.rgb * 8.0 * f.glow_gain.rgb, c.a * 2.0);
+    // Worked out on the floor: a wall gets somewhat less of it, and the ceiling about the lamps much less.
+    l.own = d * d * 8.0 * (n.y > 0.5 ? 1.0 : (n.y < -0.5 ? 0.35 : 0.8));
+    return l;
 }
 
+// The lamps' light that the listed lamps don't bring here: what all of the room's give, less what `listed` already has of it. Close
+// by a listed lamp (`near`) there is little to add, and on a wall under one the floor's value would stand as a bright stripe.
+float3 unlisted(Lit lit, float3 listed, float near, constant Frame& f) { return max(lit.own * f.glow_gain.rgb - listed, 0.0) * saturate(1.0 - near); }
+
 // The light all around: the sky and ground outside, and the walls, floor and lamps inside. `lit` is `glow_at` there.
-float3 ambient_at(float3 world, float3 n, constant Frame& f, float4 room, float4 lit) {
-    float3 inside = room.rgb * lit.w * (0.9 - 0.1 * n.y + 0.06 * n.x);
-    float near_lamp = 0.0;
+float3 ambient_at(float3 world, float3 n, constant Frame& f, float4 room, Lit lit) {
+    float3 inside = room.rgb * lit.bounce.w * (0.9 - 0.1 * n.y + 0.06 * n.x);
+    float3 listed = float3(0.0);
+    float near = 0.0;
     if (room.w > 0.0 && f.lamp_n.x > 0.0) {
         float4 l = lamp_light(world, n, f);
-        inside = inside * (1.0 - 0.42 * l.w) + room.rgb * l.rgb;
-        near_lamp = l.w;
+        listed = room.rgb * l.rgb;
+        near = l.w;
+        inside = inside * (1.0 - lit.dim * l.w) + listed;
     }
-    // Where none of the listed lamps reaches, the far end of a hall, their own light is made up for too.
-    inside += lit.rgb * (1.0 + (1.0 - near_lamp)) * (1.0 + 0.06 * n.x);
+    inside += lit.bounce.rgb * (1.0 + 0.06 * n.x) + unlisted(lit, listed, near, f);
     return mix(ambient_light(n, f) + street_light(world, n, f), inside, room.w);
 }
-float3 ambient_at(float3 world, float3 n, constant Frame& f, float4 room) { return ambient_at(world, n, f, room, float4(0.0, 0.0, 0.0, 1.0)); }
+float3 ambient_at(float3 world, float3 n, constant Frame& f, float4 room) { return ambient_at(world, n, f, room, no_lit()); }
 float3 ambient_at(float3 world, float3 n, constant Frame& f) { return ambient_at(world, n, f, indoors(world, f)); }
 
 constexpr sampler smooth_s(filter::linear, address::clamp_to_edge);
@@ -803,12 +819,13 @@ float3 shade(float3 world, float3 n, float3 base, float rough, float metal, floa
     }
     // Sky light: diffuse from the hemisphere, specular from what's mirrored.
     float4 room = lk.room.w < 0.0 ? indoors(world, f) : lk.room;
-    float4 lit = room.w > 0.0 ? glow_at(world, n, f, mp.glow) : float4(0.0, 0.0, 0.0, 1.0);
+    Lit lit = no_lit();
+    if (room.w > 0.0) lit = glow_at(world, n, f, mp.glow);
     float3 amb = ambient_at(world, n, f, room, lit) * base * (1.0 - metal) * shade_colour(ao, base) * keep;
     float occl = mix(1.0, saturate(0.4 + 0.6 * sh), 0.5) * ao;
     // Under a coat the paint's own gloss is dull, and the coat's is what's sharp.
     // What a room's gloss mirrors has the lamps' light on it too.
-    float4 seen_room = float4(room.rgb * lit.w + lit.rgb, room.w);
+    float4 seen_room = float4(room.rgb * lit.bounce.w + lit.bounce.rgb, room.w);
     float3 env = mirror(world, bent, v, cs > 0.0 ? max(rough, 0.72) : rough, occl, frag, f, mp, seen_room);
     // Rough dielectrics seen very aslant (a road under a low sun) mirror less than the fit says: their own relief hides the rest.
     float aslant = mix(1.0, saturate(0.3 + 2.0 * ndv), saturate((rough - 0.55) * 2.5) * (1.0 - metal));

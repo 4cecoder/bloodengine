@@ -5,17 +5,29 @@
 spending a shadow sample. People need contact shadows now. Their effect on average room
 colour can wait. Keep the CPU path tracer for measurements.
 
-## The town's hotel: light left on the walls
+## The town's rooms: light left on the walls
 
-The town doesn't run the probe grids above. `light_storey` works out once, when the hotel loads, what each room's lamps give
-back off its surfaces, on a 25 cm grid of each storey's plan, a space (a room, or rooms with an open way between) at a time.
-It is the integrating enclosure gathered about each lamp, kept at 0.55 to agree with the tracer. The shaders read it
-25 cm out from a surface; its alpha is how bright daylight is there, highest by windows. `apps/town/glow_tests.blood` traces
-four spaces (lift lobby, a hall, a bedroom, the ballroom): floor, walls and ceiling were each within 21% when fitted.
+The town doesn't run the probe grids above. `light_storey` works out once, at load, what each room's lamps and windows leave in
+it, on a 25 cm grid of each storey's plan (50 cm for a plan as large as the hospital's), a space (a room, or rooms with an open way between) at a time. Each lamp's light, as
+the shaders cast it, is followed to the floor, walls and ceiling of its room, in the colours that can be seen there; things
+standing about send back half of what they catch in the way. The enclosure then sends it round (ρ/(1−ρ)), gathered about each
+lamp. A second picture holds all of a space's lamps' own light on its floor, so that far off, where the shaders' few listed
+lamps end, the same light goes on. The daylight's factor falls off as the cube of the way from a window.
 
-What doesn't work: shut and open doors are alike, furniture shades nothing, a ceiling and a floor read the same, and the grid
-is flat, so a tall room is lit alike from skirting to ceiling. The daylight is a fitted falloff: in a bedroom the floor by the window is about 5 times as bright
-as across the room (2.9 before), where the tracer, with the curtains away, has 13.
+`apps/town/glow_tests.blood` holds it against the path tracer. Lamps: in thirteen rooms of the hotel and hospital floor, walls and
+ceiling are within 30%, and the test fails past that. Others it only prints: ceilings to 36% short, the hospital's lobby floor 50% over,
+and under stairs nothing like it. Daylight: by a bedroom window, curtains away, the floor is about 11.5 times as bright as
+across the room (the tracer: 13). Over the day it goes with the light out of doors: at 8 about half as much as the tracer has
+against noon, at 17.6 a sixth more. A hall's floor between its lamps is as even as the tracer's.
+
+What doesn't work: shut and open doors are alike; on walls the far light is the floor's value times 0.8, and the ceiling's times
+0.35; the grid is flat, so a tall room is lit alike from skirting to ceiling; far lamps cast no shadows from the things in the
+way; the share a thing sends back (half) was picked, not derived; the eye does not open further indoors early and late.
+
+A hall open to the storey over it counts the lamps up there, and its upper walls are worked out with the whole height. The
+hospital's has round lamps let in under its ceiling's slats, three metres apart, and a lit band over the welcome desk; each
+stair's landing has a bulkhead lamp. A clear pane sends back 8% of what reaches it: its colour in the kit is what it lets
+through.
 
 ## Reproduce it
 
