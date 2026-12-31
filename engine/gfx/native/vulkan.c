@@ -99,6 +99,10 @@ static uint32_t family;
 static unsigned long long held_memory, staged;
 static int lost;
 
+/* Hears the window while the game is loading; see window.h. */
+static void pulse(void);
+static void loading_heard(int on);
+
 /* ---- memory: big blocks, cut up first-fit ---- */
 typedef struct Gap { VkDeviceSize at, size; struct Gap *next; } Gap;
 typedef struct Slab { VkDeviceMemory mem; VkDeviceSize size; uint32_t type; int images; char *map; Gap *gaps; struct Slab *next; } Slab;
@@ -316,7 +320,13 @@ static Pipe *pipes_made;
 
 static void wait_for(Pipe *p) {
     pthread_mutex_lock(&making);
-    while (!p->done) pthread_cond_wait(&made_one, &making);
+    while (!p->done) {
+        /* A first start waits seconds here for the driver. */
+        struct timespec soon; clock_gettime(CLOCK_REALTIME, &soon);
+        soon.tv_nsec += 50000000; if (soon.tv_nsec >= 1000000000) { soon.tv_nsec -= 1000000000; soon.tv_sec++; }
+        pthread_cond_timedwait(&made_one, &making, &soon);
+        pulse();
+    }
     pthread_mutex_unlock(&making);
 }
 
@@ -522,6 +532,7 @@ int bg_init(void) {
 
 /* ---- buffers ---- */
 int bg_buffer(int size, int dynamic) {
+    pulse();
     if (!bg_init()) return 0;
     if (size <= 0) { fail("bad buffer size"); return 0; }
     Buf *b = calloc(1, sizeof *b);
@@ -565,6 +576,7 @@ static int upload(Raw *to, VkDeviceSize offset, const void *data, VkDeviceSize n
 }
 
 int bg_buffer_write(int ix, int offset, const void *data, int n) {
+    pulse();
     Buf *b = get(&bufs, ix);
     if (!b) { fail("write to a missing buffer"); return 0; }
     if (offset < 0 || n < 0 || (long)offset + n > b->size) { fail("write past the end of a buffer"); return 0; }
@@ -591,6 +603,7 @@ static void to_general(VkCommandBuffer c, VkImage image, VkImageAspectFlags a) {
 }
 
 int bg_texture(int w, int h, int fmt, int usage, int samples) {
+    pulse();
     if (!bg_init()) return 0;
     if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || pf(fmt) == VK_FORMAT_UNDEFINED) { fail("bad texture size or format"); return 0; }
     int mips = 1;
@@ -642,6 +655,7 @@ static void make_mips(VkCommandBuffer c, Tex *t) {
 }
 
 int bg_texture_write(int ix, const void *data, int n) {
+    pulse();
     Tex *t = get(&texs, ix);
     if (!t) { fail("write to a missing texture"); return 0; }
     if (t->usage & 2) { fail("render targets can't be written"); return 0; }
@@ -922,6 +936,7 @@ static unsigned long long made_from(VkShaderModule mod) {
 }
 
 int bg_pipeline(const unsigned char *src, const unsigned char *vs, const unsigned char *fs, const int *d, int nd) {
+    pulse();
     if (!bg_init()) return 0;
     if (nd < 9 || d[7] < 0 || d[7] > 4 || d[8] < 0 || d[8] > 16 || nd != 9 + d[7] + 3 * d[8]) { fail("bad pipeline description"); return 0; }
     VkShaderModule v = shader((const char *)src, (const char *)vs, (const char *)fs, 0), f = VK_NULL_HANDLE;
@@ -1218,7 +1233,16 @@ static void time_commit(const char *name) {
     lab_cur[i] += gpu_ms_last;
 }
 void bg_timing(int on) { timing = on; nlab = 0; nframes = 0; memset(lab_cur, 0, sizeof lab_cur); memset(lab_sum, 0, sizeof lab_sum); memset(lab_frame, 0, sizeof lab_frame); }
-void bg_label(const unsigned char *name) { snprintf(label, sizeof label, "%s", (const char *)name); }
+void bg_label(const unsigned char *name) {
+    /* "load:begin" and "load:end" bracket the making of the town, "load:pulse" is a moment inside it with no drawing to do. */
+    if (!strncmp((const char *)name, "load:", 5)) {
+        if (!strcmp((const char *)name, "load:begin")) loading_heard(1);
+        else if (!strcmp((const char *)name, "load:end")) loading_heard(0);
+        else pulse();
+        return;
+    }
+    snprintf(label, sizeof label, "%s", (const char *)name);
+}
 static int cmp_d(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 int bg_report(char *out, int n) {
     char *p = out;

@@ -148,12 +148,64 @@ priv fn edges_of(ix: [u32], vertices: u64) -> Vec<(u32, u32)> {
 
 /// The shape at every vertex. Takes a while for a whole body, so do it once: people are alike enough to share it.
 pub fn shape_of(positions: [be.core.Vec3], normals: [be.core.Vec3], indices: [u32]) -> Vec<Shape> {
+    let s = seeing(positions, normals, indices)
+    let n = positions.len()
+    let thick: Vec<f32> = Vec.filled(n, 0.0)
+    let open: Vec<f32> = Vec.filled(n, 1.0)
+    let curve = s.curve.clone()
+    if indices.len() > 0 {
+        let grid = Grid.new(positions, indices)
+        for v in 0..n {
+            if s.count[v] == 0.0 { continue }
+            curve[v] = be.core.max(0.0, curve[v] / s.count[v])
+            let (t, o) = looked(mut grid, s.ways, positions, indices, normals[v], v)
+            thick[v] = t
+            open[v] = o
+        }
+    }
+    gathered(s.edges, s.count, move curve, move thick, move open)
+}
+
+/// As `shape_of`, the rays cast on as many cores as there are: the same bits.
+pub fn shape_of_many(positions: [be.core.Vec3], normals: [be.core.Vec3], indices: [u32]) -> Vec<Shape> needs { std.tasks.Tasks } {
+    let s = seeing(positions, normals, indices)
+    let n = positions.len()
+    let thick: Vec<f32> = Vec.filled(n, 0.0)
+    let open: Vec<f32> = Vec.filled(n, 1.0)
+    let curve = s.curve.clone()
+    if indices.len() > 0 {
+        let grid = Grid.new(positions, indices)
+        let all: Vec<u64> = []
+        for v in 0..n { if s.count[v] != 0.0 { all.push(v) } }
+        let ways = s.ways.clone()
+        // A ray marks the triangles it has tried in its grid, so each lot of rays has a grid of its own.
+        let lot = all.len() / (4 * std.tasks.Tasks.width()) + 1
+        let lots: Vec<u64> = []
+        for i in 0..(all.len() + lot - 1) / lot { lots.push(i * lot) }
+        let seen = std.tasks.par_map(lots, |first| {
+            let mine = grid.clone()
+            let found: Vec<(f32, f32)> = []
+            let end = if first + lot < all.len() { first + lot } else { all.len() }
+            for v in all.slice(first, end) { found.push(looked(mut mine, ways, positions, indices, normals[v], v)) }
+            found
+        })
+        for i in 0..all.len() {
+            let v = all[i]
+            curve[v] = be.core.max(0.0, curve[v] / s.count[v])
+            thick[v] = seen[i / lot][i % lot].0
+            open[v] = seen[i / lot][i % lot].1
+        }
+    }
+    gathered(s.edges, s.count, move curve, move thick, move open)
+}
+
+priv struct Seeing { edges: Vec<(u32, u32)>, count: Vec<f32>, curve: Vec<f32>, ways: Vec<be.core.Vec3> }
+
+priv fn seeing(positions: [be.core.Vec3], normals: [be.core.Vec3], indices: [u32]) -> Seeing {
     let n = positions.len()
     let edges = edges_of(indices, n)
     let count: Vec<f32> = Vec.filled(n, 0.0)
     let curve: Vec<f32> = Vec.filled(n, 0.0)
-    let thick: Vec<f32> = Vec.filled(n, 0.0)
-    let open: Vec<f32> = Vec.filled(n, 1.0)
     for (a, b) in edges {
         let p = a.to_u64()
         let q = b.to_u64()
@@ -171,24 +223,25 @@ pub fn shape_of(positions: [be.core.Vec3], normals: [be.core.Vec3], indices: [u3
         let a = i.to_f32() * 2.39996
         ways.push(be.core.Vec3 { x: r * be.core.cos(a), y: r * be.core.sin(a), z: std.f32.sqrt(1.0 - r * r) })
     }
-    if indices.len() > 0 {
-        let grid = Grid.new(positions, indices)
-        for v in 0..n {
-            if count[v] == 0.0 { continue }
-            curve[v] = be.core.max(0.0, curve[v] / count[v])
-            let up = normals[v]
-            thick[v] = grid.reach(positions, indices, positions[v].sub(up.scale(0.0002)), up.scale(-1.0), 0.1)
-            let side = norm(if be.core.abs(up.z) > 0.9 { be.core.Vec3 { x: 0.0, y: up.z, z: -up.y } } else { be.core.Vec3 { x: up.y, y: -up.x, z: 0.0 } })
-            let other = up.cross(side)
-            let from = positions[v].add(up.scale(0.0008))
-            let sum: f32 = 0.0
-            for w in ways {
-                let way = side.scale(w.x).add(other.scale(w.y)).add(up.scale(w.z))
-                sum += grid.reach(positions, indices, from, way, REACH) / REACH
-            }
-            open[v] = sum / RAYS.to_f32()
-        }
+    Seeing { edges, count, curve, ways }
+}
+
+/// How thick the body is under vertex `v` and how much of the sky it sees.
+priv fn looked(mut grid: Grid, ways: [be.core.Vec3], positions: [be.core.Vec3], indices: [u32], up: be.core.Vec3, v: u64) -> (f32, f32) {
+    let thick = grid.reach(positions, indices, positions[v].sub(up.scale(0.0002)), up.scale(-1.0), 0.1)
+    let side = norm(if be.core.abs(up.z) > 0.9 { be.core.Vec3 { x: 0.0, y: up.z, z: -up.y } } else { be.core.Vec3 { x: up.y, y: -up.x, z: 0.0 } })
+    let other = up.cross(side)
+    let from = positions[v].add(up.scale(0.0008))
+    let sum: f32 = 0.0
+    for w in ways {
+        let way = side.scale(w.x).add(other.scale(w.y)).add(up.scale(w.z))
+        sum += grid.reach(positions, indices, from, way, REACH) / REACH
     }
+    (thick, sum / RAYS.to_f32())
+}
+
+priv fn gathered(edges: [(u32, u32)], count: [f32], move curve: Vec<f32>, move thick: Vec<f32>, move open: Vec<f32>) -> Vec<Shape> {
+    let n = count.len()
     smooth(mut curve, edges, count, 2)
     // In logarithms thin parts count, so an ear stays an ear next to the head.
     for v in 0..n { thick[v] = be.core.log(be.core.max(thick[v], 0.0001)) }

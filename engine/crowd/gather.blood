@@ -48,28 +48,72 @@ pub struct Gathering {
     priv pristine: Vec<Vec<be.core.Vec3>>
 }
 
+/// One body baked, before the card has it.
+priv struct Baked { near: be.render.ThrongMesh, far: be.render.ThrongMesh, joints: u64, all: Vec<f32>, lift: Vec<f32>, hips: f32, shoulders: f32, legs: f32 }
+
+/// Person `seed` baked: nothing but what the baker holds and the seed.
+priv fn baked(baker: Baker, seed: i64, sources: [CycleSource]) -> Baked fails { CrowdError } {
+    let w = baker.wearer(seed)?
+    let made = baker.bodies(w)
+    let lift: Vec<f32> = []
+    let all = baker.cycles(mut w, made, sources, mut lift)
+    Baked { near: made.near.clone(), far: made.far.clone(), joints: made.joints.len(), all, lift, hips: w.hips_y(), shoulders: w.shoulders_y(), legs: w.legs }
+}
+
+/// The baker and who it is to bake.
+priv struct Order { baker: Baker, seeds: Vec<i64>, sources: Vec<CycleSource>, missing: Vec<str> }
+
+priv fn order(body: [u8], levels: [u8], move kit: be.life.Kit) -> Order fails { be.human.BadModel, CrowdError } {
+    let baker = Baker.new(body, levels, kit)?
+    let seeds: Vec<i64> = []
+    for k in kinds() { seeds.push(k.seed()) }
+    let (sources, missing) = cycle_sources(baker.kit, 1.0)
+    Order { baker, seeds, sources, missing }
+}
+
 /// Bakes `THRONG_BODIES` people and puts them on the card. `body`, `levels` (body_throng.belod) and `kit` as `Baker.new` has them.
 pub fn Gathering.new(seed: i64, body: [u8], levels: [u8], move kit: be.life.Kit) -> Gathering needs { be.gfx.Gpu } fails { be.gfx.GpuError, be.human.BadModel, CrowdError } {
-    let baker = Baker.new(body, levels, kit)?
-    let list = kinds()
-    let seeds: Vec<i64> = []
-    for k in list { seeds.push(k.seed()) }
-    let (sources, missing) = cycle_sources(baker.kit, 1.0)
-    let kinds: Vec<be.render.ThrongKind> = []
+    let o = order(body, levels, kit)?
+    let made: Vec<Baked> = []
+    for s in o.seeds { made.push(baked(o.baker, s, o.sources)?) }
+    gathered(seed, o, made)?
+}
+
+/// As `new`, the bodies baked on as many cores as there are: the same bodies in the same order.
+pub fn Gathering.new_many(seed: i64, body: [u8], levels: [u8], move kit: be.life.Kit) -> Gathering needs { be.gfx.Gpu, std.tasks.Tasks } fails { be.gfx.GpuError, be.human.BadModel, CrowdError } {
+    let o = order(body, levels, kit)?
+    let baker = o.baker
+    let sources = o.sources
+    let made: Vec<Baked> = []
+    let at: u64 = 0
+    while at < o.seeds.len() {
+        let end = if at + std.tasks.Tasks.width() < o.seeds.len() { at + std.tasks.Tasks.width() } else { o.seeds.len() }
+        for one in move std.tasks.par_map(o.seeds.slice(at, end), |s| try baked(baker, s, sources)) {
+            match move one {
+                .Ok(b) => made.push(b),
+                .Err(e) => fail e,
+            }
+        }
+        be.gfx.Gpu.label("load:pulse")
+        at = end
+    }
+    gathered(seed, o, made)?
+}
+
+priv fn gathered(seed: i64, move o: Order, move made: Vec<Baked>) -> Gathering needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let cards: Vec<be.render.ThrongKind> = []
     let legs: Vec<f32> = []
     let lifts: Vec<Vec<f32>> = []
     let bands: Vec<(f32, f32)> = []
-    for s in seeds {
-        let w = baker.wearer(s)?
-        let made = baker.bodies(w)
-        let lift: Vec<f32> = []
-        let all = baker.cycles(mut w, made, sources, mut lift)
-        lifts.push(lift)
-        bands.push((w.hips_y(), w.shoulders_y()))
-        let k = be.render.ThrongKind.new(made.near, made.far, made.joints.len(), sources.len(), all, w.hips_y(), w.shoulders_y())?
-        kinds.push(k)
-        legs.push(w.legs)
+    for b in made {
+        lifts.push(b.lift.clone())
+        bands.push((b.hips, b.shoulders))
+        cards.push(be.render.ThrongKind.new(b.near, b.far, b.joints, o.sources.len(), b.all.clone(), b.hips, b.shoulders)?)
+        legs.push(b.legs)
     }
+    let list = kinds()
+    let seeds = o.seeds.clone()
+    let baker = o.baker
     // The baked bodies of each age and sex, and where each one's outfit is worn.
     let variants: Vec<Vec<u32>> = []
     for _ in 0..8u64 { variants.push([]) }
@@ -82,7 +126,7 @@ pub fn Gathering.new(seed: i64, body: [u8], levels: [u8], move kit: be.life.Kit)
         outfits.push(list[i].outfit)
     }
     let mob = Mob.new(seed, wardrobe_of(baker.m), variants, legs, places, outfits, stride_table(baker.kit.gaits))
-    Gathering { mob, throng: be.render.Throng.new(kinds)?, missing, kinds: seeds.len(), seeds: seeds.clone(), sources: sources.clone(), pool: [], handed: 0, pins: [], lifts, bands, pristine: [] }
+    Gathering { mob, throng: be.render.Throng.new(cards)?, missing: o.missing.clone(), kinds: seeds.len(), seeds: seeds.clone(), sources: o.sources.clone(), pool: [], handed: 0, pins: [], lifts, bands, pristine: [] }
 }
 
 /// The `nth` wardrobe entry of a bucket (an age and sex), for pictures.
@@ -174,12 +218,30 @@ pub fn Gathering.free(g: Gathering) needs { be.gfx.Gpu } {
 
 /// Adds the bodies of the crowd's own that near people are given: `POOL_EACH` of each baked body, out of sight until wanted.
 pub fn Gathering.recruit(mut g: Gathering, mut crowd: Crowd) needs { be.gfx.Gpu } fails { CrowdError } {
-    for k in 0..g.seeds.len() {
-        for _ in 0..POOL_EACH {
-            let id = crowd.add(g.seeds[k], Intent.standing(be.core.Vec3.new(0.0, -1000.0, 0.0), 0.0))?
-            g.pool.push(Slot { id, kind: k.to_u32(), owner: NO_AGENT })
-            g.pristine.push(crowd.people[id].neutral.vertices.clone())
-        }
+    for seed in g.seeds { for _ in 0..POOL_EACH { let _ = crowd.add(seed, out_of_sight())? } }
+    g.enlist(crowd, g.seeds.len() * POOL_EACH)
+}
+
+/// As `recruit`, their bodies worked out on as many cores as there are.
+pub fn Gathering.recruit_many(mut g: Gathering, mut crowd: Crowd) needs { be.gfx.Gpu, std.tasks.Tasks } fails { CrowdError } {
+    // The `POOL_EACH` of a kind are one person, so each is worked out once and copied.
+    let intents: Vec<Intent> = []
+    for _ in g.seeds { intents.push(out_of_sight()) }
+    crowd.add_alike(g.seeds, intents, POOL_EACH)?
+    g.enlist(crowd, g.seeds.len() * POOL_EACH)
+}
+
+priv fn out_of_sight() -> Intent { Intent.standing(be.core.Vec3.new(0.0, -1000.0, 0.0), 0.0) }
+
+/// How many bodies of the crowd's own are kept for the throng's near people.
+pub fn Gathering.pooled(g: Gathering) -> u64 { g.pool.len() }
+
+/// The last `n` of the crowd are the throng's near bodies, `POOL_EACH` of each kind in turn.
+priv fn Gathering.enlist(mut g: Gathering, crowd: Crowd, n: u64) {
+    let first = crowd.people.len() - n
+    for i in 0..n {
+        g.pool.push(Slot { id: first + i, kind: (i / POOL_EACH).to_u32(), owner: NO_AGENT })
+        g.pristine.push(crowd.people[first + i].neutral.vertices.clone())
     }
 }
 
