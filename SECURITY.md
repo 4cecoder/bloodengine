@@ -1,9 +1,10 @@
 # Security
 
-**Please don't open a public issue for a security fault.** On the repository's [Security page](https://github.com/4cecoder/bloodengine/security),
-press **Report a vulnerability**. Only you and the maintainers can read it.
+**Please don't write the details of a security fault in a public issue.** Private reports aren't switched on for this repository yet. Until they
+are, open an issue that says only that you have found a security fault and which part of the engine it is in, and wait for a maintainer to
+arrange a private way to send the rest.
 
-Say what an attacker could do, how to make it happen, and the commit and system you saw it on. A short script or file that shows it helps most.
+In the private report, say what an attacker could do, how to make it happen, and the commit and system you saw it on. A short script or file that shows it helps most.
 Please leave time for a fix before telling others. Fixes go to `main`; there are no older versions to mend yet.
 
 ## What counts
