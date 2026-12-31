@@ -3,6 +3,8 @@
 A version's scope is locked before it is finished. What is asked for after that goes to the next version; only a crash or a security
 fault gets in later. A version ships when every line of it passes, or is struck out here with the reason.
 
+Every `package.blood` carries the version being worked on, now `0.1.0-dev`. `-dev` comes off, and the tag is made, on the day it ships.
+
 ## 0.1.0: walk around Rio — LOCKED 2026-12-27
 
 One Mac app that a person opens and walks around in: the hospital's campus on its mountain, with Rio around it.

@@ -13,6 +13,8 @@
 The first game made with it is set in a seaside part of Rio de Janeiro. You can walk around it, and the goal is that you can't tell the
 players from the locals.
 
+[Make your own two-player game](docs/start/MAKE_A_GAME.md) with `tools/new night_walk`.
+
 <table>
   <tr>
     <td><img src="docs/pictures/sunset.jpg" alt="Two people on the red cycle path at sunset, a woman in a straw hat sitting on the verge"></td>

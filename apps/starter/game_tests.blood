@@ -1,0 +1,140 @@
+namespace starter
+
+priv fn replay(rate: u64) -> u64 {
+    let state = match_start(17)
+    let timer = be.game.Timer {}
+    let last: u64 = 0
+    for frame in 1..=rate * 48 {
+        let now = frame * 1000000000 / rate
+        for _ in 0..timer.advance(now - last) {
+            step(mut state, [be.game.Input { x: 1 }, be.game.Input { z: -1 }])
+        }
+        last = now
+    }
+    digest(state)
+}
+
+test "one replay, three picture rates" {
+    let h = replay(60)
+    assert h == replay(60)
+    assert h == replay(30)
+    assert h == replay(144)
+}
+
+test "timeout and restart" {
+    let s = match_start(7)
+    for _ in 0..2700u64 { step(mut s, [be.game.Input {}, be.game.Input {}]) }
+    assert s.pause == 90
+    for _ in 0..90u64 { step(mut s, [be.game.Input {}, be.game.Input {}]) }
+    assert s.tick == 0 && s.pause == 0
+}
+
+test "a wrong tag exposes the attacker for two seconds" {
+    let s = match_start(7)
+    s.tick = 1200
+    s.playing = [true, true]
+    s.people[0] = Walker {}
+    s.people[1].x = 5000
+    s.people[2] = Walker { x: 400 }
+    step(mut s, [be.game.Input { a: true }, be.game.Input {}])
+    assert s.people[0].shown == 120
+    assert s.score[0] == 0
+    for _ in 0..119u64 { step(mut s, [be.game.Input { a: true }, be.game.Input {}]) }
+    assert s.people[0].shown == 1
+    step(mut s, [be.game.Input {}, be.game.Input {}])
+    assert s.people[0].shown == 0
+}
+
+test "only a fresh tag in the open phase scores, three wins finish the match and a tag starts another" {
+    let s = match_start(12)
+    for round in 0..3u64 {
+        s.playing = [true, true]
+        s.people[0] = Walker {}
+        s.people[1] = Walker { x: 10 }
+        s.tick = 1198
+        let press = [be.game.Input { a: true }, be.game.Input {}]
+        step(mut s, press)
+        step(mut s, press)
+        assert s.pause == 0
+        step(mut s, [be.game.Input {}, be.game.Input {}])
+        step(mut s, press)
+        assert s.score[0] == round + 1 && s.pause == 90
+        for _ in 0..90u64 { step(mut s, press) }
+    }
+    assert s.score[0] == 3 && s.pause == 0
+    let h = digest(s)
+    step(mut s, [be.game.Input { x: 1 }, be.game.Input {}])
+    assert digest(s) == h
+    step(mut s, [be.game.Input {}, be.game.Input { a: true }])
+    assert s.score[0] == 0 && s.score[1] == 0 && s.tick == 0
+}
+
+/// Observe displacements, never the input or the bot's intentions. Each five-second
+/// sample falls in a bin by mean squared speed and number of velocity changes.
+priv fn observe(mut bins: Vec<i32>, speed: u64, changes: u64, weight: i32) {
+    let bucket = std.num.min(10, speed / (30 * SPEED.to_u64() * SPEED.to_u64()))
+    bins[bucket * 16 + std.num.min(changes, 15)] += weight
+}
+
+test "speed and turns do not give away a player following a walking script" {
+    // Cross, hesitate, sidestep, double back. Vary the length of each press.
+    let route = [6i32, 9, 8, 5, 4, 1, 2, 3, 6, 8, 7, 4, 2, 5, 1, 9, 3, 7]
+    let training: Vec<i32> = Vec.filled(176, 0)
+    let bins: Vec<i32> = Vec.filled(176, 0)
+    for seed in 1..=512u64 {
+        let s = match_start(seed.to_i64())
+        s.playing[0] = true
+        let rng = be.core.Random.seeded(12345 + seed.to_i64())
+        let next = seed % route.len()
+        let hold: i32 = 0
+        let input = be.game.Input {}
+        let speed = [0u64, 0u64]
+        let turns = [0u64, 0u64]
+        let dx = [0i32, 0]
+        let dz = [0i32, 0]
+        for t in 1..=1200u64 {
+            if hold == 0 {
+                let key = route[next] - 1
+                input = be.game.Input { x: key % 3 - 1, z: key / 3 - 1 }
+                hold = rng.next_int_between(18, 91)
+                next = (next + 1) % route.len()
+            }
+            hold -= 1
+            let before = [s.people[0], s.people[2]]
+            step(mut s, [input, be.game.Input {}])
+            for i in 0..2u64 {
+                let x = s.people[2 * i].x - before[i].x
+                let z = s.people[2 * i].z - before[i].z
+                speed[i] += (x * x + z * z).to_u64()
+                if x != dx[i] || z != dz[i] { turns[i] += 1 }
+                dx[i] = x
+                dz[i] = z
+                if t % 300 == 0 {
+                    let weight: i32 = if i == 0 { 1 } else { -1 }
+                    if seed <= 256 { observe(mut training, speed[i], turns[i], weight) }
+                    else { observe(mut bins, speed[i], turns[i], weight) }
+                    speed[i] = 0
+                    turns[i] = 0
+                }
+            }
+        }
+    }
+    // Start with all bots, then switch each bin where players were more common in training.
+    let right: i32 = 1024
+    for i in 0..bins.len() { if training[i] > 0 { right += bins[i] } }
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("Speed and turns: $right / 2048 correct") }
+    assert right * 100 < 2048 * 62
+}
+
+test "a bot and a keyboard walking the same chords stay together through stops and turns" {
+    let s = match_start(777)
+    s.playing[0] = true
+    s.people[0] = s.people[2]
+    for t in 0..600u64 {
+        let k = be.game.Input { x: (t / 30 % 3).to_i32() - 1, z: (t / 90 % 3).to_i32() - 1 }
+        s.people[2].plan = k
+        s.people[2].hold = 2
+        step(mut s, [k, be.game.Input {}])
+        assert s.people[0].x == s.people[2].x && s.people[0].z == s.people[2].z
+    }
+}
