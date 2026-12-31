@@ -66,7 +66,7 @@ The one map of the repository. Inside `engine/`, the folder table in the [README
 
 ## Checks
 
-`tools/ci/static.sh` is what GitHub runs on a pull request besides building and testing. It needs `blood`, Python and clang.
+`tools/ci/static.sh` is what GitHub runs on a pull request besides the tests. It needs `blood`, Python and clang.
 
 - **Lint.** Any warning fails. Advice is counted and printed. A definition nothing calls fails in `apps/`, or when it is `priv`;
   a public one in the engine is only counted. There is no `blood-lint.json`: nothing is switched off. `tools/ci/lint_pending.txt`

@@ -12,6 +12,10 @@ step "tests that need the human models" python3 tools/ci/models.py
 step "leaks" python3 tools/ci/leaks.py "${1:-}"
 step "docs" python3 tools/docs/check.py
 step "types" blood check --all-errors
+# `check` compiles the tests with the rest, so a program that uses what only a test file defines passes it and does not build.
+built=$(mktemp)
+step "the game builds" blood build --release town.main -o "$built"
+rm -f "$built"
 step "lint and dead code" python3 tools/ci/lint.py
 step "native code" tools/ci/native.sh
 if [ "${#failed[@]}" != 0 ]; then printf 'FAILED: %s\n' "${failed[@]}"; exit 1; fi
