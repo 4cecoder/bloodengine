@@ -74,7 +74,7 @@ Tripadvisor and two others refused or challenged automated reading and were left
 
 ## The sea front
 
-`apps/town/front.blood` lays Barra's front along the map's own cycle path (way 29915543, 7.9 km, `tools/world/front.py` into
+`game/beachfront/front.blood` lays Barra's front along the map's own cycle path (way 29915543, 7.9 km, `tools/world/front.py` into
 `assets/world/front.csv`), bends and all. From the water inland: sand, dunes with creepers and duckboards, a low wall, the walk, the cycle
 path, Avenida Lucio Costa 8 m further in, and only then buildings; the ground climbs from the water to the road. The walk's pictures in black,
 white and red stone are original, a whole one every 40 m (`calcada` in `engine/render/surface.blood`). Widths, furniture and spacing are

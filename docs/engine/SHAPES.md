@@ -67,7 +67,7 @@ same metre convention. Simple boxes keep their topology at every detail.
 
 The graded survey has 65 houses and five cottages. Town.read separates their
 records before Grounds.parse, leaving blank lines to preserve seed and error
-positions. [Homes.site](../../apps/town/homes.blood) builds one tile per site.
+positions. [Homes.site](../../game/homes/homes.blood) builds one tile per site.
 The survey supplies the roof flats. Sample the grade at the survey anchor, just
 as for those flats. The eastern face of the brick infill is the only exposed one.
 Forty-two attached footprints marked `door=none` get no leaf.
