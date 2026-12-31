@@ -137,8 +137,9 @@ each bank has, and where the bar and gym lie on 18. The photographs show the Gav
 - The entrance has no canopy, lettering, flags, slats, ramp or rail; the podium's top has no white band; the posts of the glass wall
   stop at each slab (a thin dark line shows each storey).
 - Glass is a dark box: the pool's balustrade and the roof rail are plain 1.1 m walls; the gym's glass wall is windows with frames.
-- Rooms have the ceiling tiles of the engine, not plain white; no curtains, mirrors, pictures or sconces; beds have no skirt of their
-  own colour; bathrooms are plain (a vanity top, a mirror box would be the next step).
+- Each kind of room has its look in one table, `LOOKS` in `windsor.py`. `engine/place/hotel_rooms_tests.blood` fails on a thing
+  hanging in the air, in a doorway, a wall or another thing, a room without what its kind needs, or a bed head against nothing.
+- Mirrors reflect nothing, lamps make no pools of their own, and every bath and guest room is laid out alike.
 - There is no garage, though listings speak of paid parking.
 - Door leaves are solid. Hotel's pool water is a single box.
 - No spa, no second restaurant: none was found. The convention centre and the other two hotels are not made.

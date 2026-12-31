@@ -9,6 +9,8 @@ pub struct Storey {
     pub place: be.mind.Place
     /// What each wall is faced with, by its `look=` word; empty for none.
     pub looks: Vec<str>
+    /// The file's `finish KIND wall=Stuff dado=Stuff dado_h=H rail=Stuff floor=Stuff door=Stuff` lines: a look for each kind of room.
+    pub finishes: Vec<str> = []
 }
 
 /// The storeys of a file: its text is cut at the `level` lines. Links from one storey to another are left out, since stairs and
@@ -20,13 +22,14 @@ pub fn storeys(text: str) -> Vec<Storey> fails { be.mind.PlaceError } {
     let height: f32 = 3.0
     let part: Vec<str> = []
     let looks: Vec<str> = []
+    let finishes: Vec<str> = []
     let at: u64 = 0
     let any = false
     for raw in text.lines() {
         at += 1
         let line = raw.trim()
         if line.starts_with("level ") {
-            if any { out.push(Storey { name: name.clone(), floor, height, place: be.mind.Place.parse(std.text.join(part, "\n"))?, looks: looks.clone() }) }
+            if any { out.push(Storey { name: name.clone(), floor, height, place: be.mind.Place.parse(std.text.join(part, "\n"))?, looks: looks.clone(), finishes: finishes.clone() }) }
             let ws = be.mind.words(line)
             if ws.len() < 2 { fail be.mind.PlaceError { line: at, why: "a level needs a name: level NAME floor=0 h=3" } }
             name = ws[1].clone()
@@ -38,11 +41,12 @@ pub fn storeys(text: str) -> Vec<Storey> fails { be.mind.PlaceError } {
             continue
         }
         if line.starts_with("link ") && line.contains(" kind=") { continue }
+        if line.starts_with("finish ") { finishes.push(line.clone()); continue }
         if line.starts_with("wall ") { looks.push(be.mind.value_of(be.mind.words(line), "look") ?? "") }
         if line.starts_with("room ") { any = true }
         part.push(line)
     }
-    if any { out.push(Storey { name, floor, height, place: be.mind.Place.parse(std.text.join(part, "\n"))?, looks }) }
+    if any { out.push(Storey { name, floor, height, place: be.mind.Place.parse(std.text.join(part, "\n"))?, looks, finishes }) }
     out
 }
 
@@ -270,6 +274,117 @@ priv fn hospital_landing(mut out: Building,s: Storey,b: Box2) {
     }
 }
 
+@derive(Copy)
+priv struct Finish { wall: Option<Stuff>, dado: Option<Stuff>, dado_h: f32, rail: Option<Stuff>, floor: Option<Stuff>, door: Option<Stuff> }
+
+priv fn stuff_of(name: str) -> Option<Stuff> {
+    for i in 0..STUFF_NAMES.len() { if STUFF_NAMES[i] == name { return .Some(STUFFS[i]) } }
+    .None
+}
+
+priv fn stuff_in(ws: Vec<str>, key: str) -> Option<Stuff> { stuff_of(be.mind.value_of(ws, key) ?? "") }
+
+/// The look of a kind of room on this storey: the lowest levels have one for them all.
+priv fn finish_of(s: Storey, kind: str) -> Option<Finish> {
+    let want = if s.floor < -1.0 && kind != "stairs" && kind != "lift" && kind != "changing" { "below" } else { kind }
+    for line in s.finishes {
+        let ws = be.mind.words(line)
+        if ws.len() < 2 || ws[1] != want { continue }
+        return .Some(Finish { wall: stuff_in(ws, "wall"), dado: stuff_in(ws, "dado"), dado_h: be.mind.number_or(ws, "dado_h", 1.0, 0) catch { e => { dbg(e.why.clone()); 1.0 } }, rail: stuff_in(ws, "rail"), floor: stuff_in(ws, "floor"), door: stuff_in(ws, "door") })
+    }
+    .None
+}
+
+/// The look of the smallest room that holds the point: a bath lies inside its guest room.
+priv fn finish_at(s: Storey, x: f32, y: f32) -> Option<Finish> {
+    let best: f32 = 1.0e9
+    let kind = ""
+    for r in s.place.rooms {
+        if !r.contains(x, y) { continue }
+        let b = bounds(r)
+        let area = (b.x1 - b.x0) * (b.y1 - b.y0)
+        if area < best { best = area; kind = r.kind.clone() }
+    }
+    if kind == "" || in_the_open(kind) { return .None }
+    finish_of(s, kind)
+}
+
+priv fn finish_tiled(look: Option<Finish>) -> bool {
+    match look { .Some(l) => l.wall == .Some(.Ceramic), .None => true }
+}
+
+/// Whether a wall stands between two of the hotel's indoor rooms, one of them a guest's room or a guests' corridor.
+priv fn within_the_hotel(p: be.mind.Place, w: be.mind.Wall) -> bool {
+    let n = across(w)
+    let lived = false
+    for side in [-1.0f32, 1.0] {
+        let r = p.room_at((w.x1 + w.x2) * 0.5 + n.x * side * 0.4, (w.y1 + w.y2) * 0.5 + n.z * side * 0.4, 0)
+        if r == be.mind.NO_ROOM || in_the_open(p.rooms[r.to_u64()].kind) || p.rooms[r.to_u64()].group != "windsor" { return false }
+        let kind = p.rooms[r.to_u64()].kind.clone()
+        if kind == "corridor" || kind == "guest_room" || kind == "suite" { lived = true }
+    }
+    lived
+}
+
+/// The layers of a look on one face of a stretch of wall: the facing, the panel up to its height, and the rail on top of that.
+priv fn finish_face(l: Finish, b: Block, n: be.core.Vec3, thick: f32, bare: bool, mut out: Vec<Block>) {
+    if bare { if l.wall is .Some(to) { out.push(skin(b, n, thick, 0.0, b.size.y, 0.012, to).as(.Inner)) } }
+    let under = l.dado_h - b.at.y
+    if l.dado is .Some(to) && under > 0.02 { out.push(skin(b, n, thick, 0.0, be.core.min(b.size.y, under), 0.017, to).as(.Inner)) }
+    if l.rail is .Some(to) && under > 0.02 && under <= b.size.y { out.push(skin(b, n, thick, under - 0.01, 0.045, 0.03, to).as(.Inner)) }
+}
+
+/// A brass plate with the number beside every guest room's door, on the corridor's side.
+priv fn room_numbers(s: Storey, mut out: Vec<Block>) {
+    for d in s.place.doors {
+        let a = s.place.rooms[d.a.to_u64()]
+        let b = s.place.rooms[d.b.to_u64()]
+        if a.group != "windsor" { continue }
+        let first = a.kind == "guest_room" || a.kind == "suite"
+        let mine = if first { a.clone() } else { b.clone() }
+        let other = if first { b.clone() } else { a.clone() }
+        if mine.kind != "guest_room" && mine.kind != "suite" || other.kind != "corridor" { continue }
+        let h = be.core.radians(d.heading)
+        let along = be.core.Vec3.new(be.core.cos(h), 0.0, be.core.sin(h))
+        let n = be.core.Vec3.new(-along.z, 0.0, along.x)
+        let mid = be.core.Vec3.new(d.hinge_x, 0.0, d.hinge_y).add(along.scale(d.width + 0.22))
+        if !other.contains(mid.x + n.x * 0.3, mid.z + n.z * 0.3) { n = n.scale(-1.0) }
+        let at = mid.add(n.scale(0.093))
+        let turn = be.core.atan2(-n.x, n.z)
+        out.push(block(at.x, s.floor + 1.5, at.z, 0.2, 0.12, 0.012, turn, .Metal))
+        let parts = std.text.split(mine.name, ".")
+        let face = at.add(n.scale(0.009))
+        for p in figures(parts[parts.len() - 1].replace("suite", "S").replace("r", ""), 0.06, .PaintBlack) { out.push(p.moved(face.x, s.floor + 1.56, face.z, turn)) }
+    }
+}
+
+/// An air grille and a smoke detector in a hotel's ceiling.
+/// Whether nothing already on a ceiling at `y` overlaps a fitting `wide` by `deep` about (x, z).
+priv fn clear_of(out: [Block], x: f32, y: f32, z: f32, wide: f32, deep: f32) -> bool {
+    for k in out {
+        if k.size.x > 1.5 || k.size.z > 1.5 || be.core.abs(k.at.y + k.size.y - y) > 0.06 { continue }
+        if be.core.abs(k.at.x - x) < (k.size.x + wide) * 0.5 + 0.05 && be.core.abs(k.at.z - z) < (k.size.z + deep) * 0.5 + 0.05 { return false }
+    }
+    true
+}
+
+/// A grille and a detector, each in the first place along the ceiling that no lamp has taken.
+priv fn vents(kind: str, b: Box2, y: f32, mut out: Vec<Block>) {
+    if kind == "lift" || kind == "shaft" || kind == "stairs" { return }
+    for (stuff, wide, high, deep, first) in [(Stuff.Metal, 0.5f32, 0.014f32, 0.2f32, 0.37f32), (.Trim, 0.11, 0.035, 0.11, 0.63)] {
+        let done = false
+        for dz in [0.5f32, 0.34, 0.66, 0.22, 0.78] {
+            for dx in [0.0f32, 0.13, -0.13, 0.26, -0.22] {
+                let x = b.x0 + (b.x1 - b.x0) * (first + dx)
+                let z = b.y0 + (b.y1 - b.y0) * dz
+                if done || !clear_of(out.view_of(), x, y, z, wide, deep) { continue }
+                out.push(block(x, y - high, z, wide, high, deep, 0.0, stuff))
+                done = true
+            }
+        }
+    }
+}
+
 fn facing(look: str) -> Option<Stuff> {
     if look == "terracotta" { return .Some(.Terracotta) }
     if look == "panel" { return .Some(.Panel) }
@@ -309,7 +424,58 @@ priv fn across(w: be.mind.Wall) -> be.core.Vec3 { be.core.Vec3.new(w.y1 - w.y2, 
 /// Whether the room on side `n` of the wall carries on past one of its ends.
 priv fn goes_round(p: be.mind.Place, w: be.mind.Wall, r: u32, n: be.core.Vec3, far: bool) -> bool {
     let u = be.core.Vec3.new(w.x2 - w.x1, 0.0, w.y2 - w.y1).normalize().scale(if far { 0.3 } else { -0.3 })
-    p.room_at((if far { w.x2 } else { w.x1 }) + u.x + n.x * 0.3, (if far { w.y2 } else { w.y1 }) + u.z + n.z * 0.3, 0) == r
+    let beyond = p.room_at((if far { w.x2 } else { w.x1 }) + u.x + n.x * 0.3, (if far { w.y2 } else { w.y1 }) + u.z + n.z * 0.3, 0)
+    // A hotel corridor is several rooms of the plan: round a corner from one into the next is still round the outside of it.
+    beyond == r || (beyond != be.mind.NO_ROOM && p.rooms[r.to_u64()].group == "windsor" && p.rooms[beyond.to_u64()].kind == p.rooms[r.to_u64()].kind)
+}
+
+/// A pier of the hotel's front stands out into its rooms where two of them meet, where no one face of it is in either: its
+/// half on their side is wrapped in paint, ends and all.
+priv fn line_piers(s: Storey, w: be.mind.Wall, from: u64, core: Stuff, mut faced: Vec<Block>) {
+    let along = be.core.Vec3.new(w.x2 - w.x1, 0.0, w.y2 - w.y1).normalize()
+    for side in [-1.0f32, 1.0] {
+        let n = across(w).scale(side)
+        let paint: Option<Stuff> = .None
+        for u in [-0.4f32, 0.4] {
+            let q = be.core.Vec3.new((w.x1 + w.x2) * 0.5, 0.0, (w.y1 + w.y2) * 0.5).add(along.scale(u)).add(n.scale(w.thick * 0.5 + 0.05))
+            let r = s.place.room_at(q.x, q.z, 0)
+            if r == be.mind.NO_ROOM || s.place.rooms[r.to_u64()].group != "windsor" { continue }
+            let kind = s.place.rooms[r.to_u64()].kind.clone()
+            if kind != "corridor" && kind != "guest_room" && kind != "suite" { continue }
+            let look = finish_at(s, q.x, q.z)
+            paint = .Some(match look { .Some(l) => l.wall ?? .Plaster, .None => .Plaster })
+        }
+        let stuff = paint ?? continue
+        for i in from..faced.len() {
+            let b = faced[i]
+            if b.stuff != core { continue }
+            let half = w.thick * 0.5 + 0.012
+            faced.push(Block { at: b.at.add(n.scale(half * 0.5)), size: be.core.Vec3.new(b.size.x + 0.024, b.size.y, half), turn: b.turn, stuff }.as(.Inner))
+        }
+    }
+}
+
+/// Where the end of a clad wall shows in a guest's corridor or room, at an outer corner, it is painted over.
+priv fn cap_ends(s: Storey, w: be.mind.Wall, from: u64, core: Stuff, mut faced: Vec<Block>) {
+    let along = be.core.Vec3.new(w.x2 - w.x1, 0.0, w.y2 - w.y1).normalize()
+    for i in from..faced.len() {
+        let b = faced[i]
+        if b.stuff != core { continue }
+        for end in [-1.0f32, 1.0] {
+            let out = along.scale(end)
+            let tip = b.at.add(out.scale(b.size.x * 0.5))
+            for across_by in [-0.45f32, 0.0, 0.45] {
+                let q = tip.add(out.scale(0.004)).add(across(w).scale(w.thick * across_by))
+                let r = s.place.room_at(q.x, q.z, 0)
+                if r == be.mind.NO_ROOM || s.place.rooms[r.to_u64()].group != "windsor" { continue }
+                let kind = s.place.rooms[r.to_u64()].kind.clone()
+                if kind != "corridor" && kind != "guest_room" && kind != "suite" { continue }
+                let paint: Stuff = match finish_at(s, q.x, q.z) { .Some(l) => l.wall ?? .Plaster, .None => .Plaster }
+                faced.push(Block { at: tip.add(out.scale(0.006)), size: be.core.Vec3.new(0.012, b.size.y, w.thick + 0.024), turn: b.turn, stuff: paint }.as(.Inner))
+                break
+            }
+        }
+    }
 }
 
 /// A stretch of a wall, cut off at the ends of the wall's line unless it may go on past them.
@@ -352,7 +518,7 @@ priv fn glass_rail(w: be.mind.Wall, mut out: Vec<Block>) {
 /// A hotel's ceiling: smooth and white, with small round lamps let into it.
 priv fn downlights(kind: str, b: Box2, y: f32, mut out: Vec<Block>) {
     if kind == "plant" || kind == "stairs" || kind == "lift" || kind == "shaft" { return }
-    let apart: f32 = if (b.x1 - b.x0) * (b.y1 - b.y0) > 60.0 { 2.4 } else { 1.7 }
+    let apart: f32 = if (b.x1 - b.x0) * (b.y1 - b.y0) > 60.0 { 2.6 } else { 2.2 }
     let nx = be.core.max(((b.x1 - b.x0) / apart).round(), 1.0).to_u64()
     let ny = be.core.max(((b.y1 - b.y0) / apart).round(), 1.0).to_u64()
     for i in 0..nx {
@@ -488,7 +654,11 @@ pub fn build_storey(all: [Storey], i: u64) -> Building {
         if w.height < 2.0 && w.x1 == w.x2 { w.height -= 0.003 }
         let from = faced.len()
         if looks[k] == "rail" { glass_rail(w, mut faced); continue }
-        build_wall(plain, w, facing(looks[k]) ?? .Plaster, mut faced)
+        // A partition inside the hotel wears no outdoor facing: its end at a corner showed the cladding's joints, like a drainpipe.
+        let worn = if within_the_hotel(s.place, w) { "" } else { looks[k] }
+        build_wall(plain, w, facing(worn) ?? .Plaster, mut faced)
+        if facing(worn) is .Some(_) { cap_ends(s, w, from, facing(worn) ?? .Plaster, mut faced) }
+        if w.thick >= 0.3 && facing(worn) is .Some(_) { line_piers(s, w, from, facing(worn) ?? .Plaster, mut faced) }
         // Which sides are rooms: they get plaster over the facing, a skirting, and a rail where beds and trolleys go by.
         for side in [-1.0f32, 1.0] {
             let n = across(w).scale(side)
@@ -496,16 +666,30 @@ pub fn build_storey(all: [Storey], i: u64) -> Building {
             if r == be.mind.NO_ROOM || w.height < 2.0 { continue }
             let kind = s.place.rooms[r.to_u64()].kind.clone()
             if in_the_open(kind) { continue }
+            let mx = (w.x1 + w.x2) * 0.5 + n.x * (w.thick * 0.5 + 0.05)
+            let my = (w.y1 + w.y2) * 0.5 + n.z * (w.thick * 0.5 + 0.05)
+            let look = finish_at(s, mx, my)
             for face in from..faced.len() {
-                if faced[face].stuff != (facing(looks[k]) ?? .Plaster) { continue }
+                if faced[face].stuff != (facing(worn) ?? .Plaster) { continue }
                 // Round the outside of a corner it goes on as the wall does; inside one it stops at the wall's line, or it would show
                 // through the wall it meets.
                 let b = clipped(w, faced[face], goes_round(s.place, w, r, n, false), goes_round(s.place, w, r, n, true))
                 if b.size.x < 0.02 { continue }
-                if facing(looks[k]) is .Some(_) { faced.push(skin(b, n, w.thick, 0.0, b.size.y, 0.012, .Plaster)) }
-                if kind == "toilet" { faced.push(skin(b, n, w.thick, 0.0, be.core.min(b.size.y, be.core.max(2.4 - b.at.y, 0.01)), 0.02, .Ceramic)); continue }
+                let over: Option<Stuff> = match look { .Some(l) => l.wall, .None => .None }
+                if facing(worn) is .Some(_) {
+                    let inner = skin(b, n, w.thick, 0.0, b.size.y, 0.012, over ?? .Plaster)
+                    faced.push(if s.place.rooms[r.to_u64()].group == "windsor" { inner.as(.Inner) } else { inner })
+                }
+                if look is .Some(l) {
+                    finish_face(l, b, n, w.thick, facing(worn) is .None, mut faced)
+                    if l.wall is .Some(_) { if b.at.y > 0.0 || b.size.y < 0.5 { continue } }
+                }
+                if kind == "toilet" && look is .None { faced.push(skin(b, n, w.thick, 0.0, be.core.min(b.size.y, be.core.max(2.4 - b.at.y, 0.01)), 0.02, .Ceramic)); continue }
                 if b.at.y > 0.0 || b.size.y < 0.5 { continue }
-                faced.push(skin(b, n, w.thick, 0.03, 0.115, 0.022, .Trim))
+                // Tiles go down to the floor; anything else has a skirting.
+                if (kind == "toilet" || look is .Some(_)) && finish_tiled(look) { continue }
+                let skirting = skin(b, n, w.thick, 0.03, 0.115, 0.022, .Trim)
+                faced.push(if s.place.rooms[r.to_u64()].group == "windsor" { skirting.as(.Inner) } else { skirting })
                 if kind == "corridor" || kind == "ambulance_hall" {
                     if s.place.rooms[r.to_u64()].group=="hospital" && b.size.y>1.02 && b.size.x>0.52 {
                         // Leave room at returns and stop short of the door casing.
@@ -541,6 +725,7 @@ pub fn build_storey(all: [Storey], i: u64) -> Building {
     for part in roof_parts(s) { out.blocks.push(part) }
     roof_doors(s,mut out.leaves)
     out.walls = out.blocks.len()
+    room_numbers(s, mut out.blocks)
     for b in flat.things { out.blocks.push(b.moved(0.0, y, 0.0, 0.0)) }
     if s.place.rooms.len()>0 && s.place.rooms[0].group=="hospital" { task_lamps(mut out,s,i) }
     for rid in 0..s.place.rooms.len() {
@@ -561,7 +746,9 @@ pub fn build_storey(all: [Storey], i: u64) -> Building {
         }
         else if r.kind != "void" && r.kind != "skylight" && !(shaft && i > 0) {
             // A room inside a room, such as a bathroom, has its floor on top of the other's.
-            out.floors.push(slab(b, y, if r.kind == "bath" { 0.036 } else { 0.03 }, if r.group == "windsor" && y < -1.0 && r.kind != "stairs" && r.kind != "changing" { .Concrete } else if r.group == "windsor" && r.kind == "corridor" { .Carpet } else { floor_of(r.kind) }))
+            let floor = slab(b, y, if r.kind == "bath" { 0.036 } else { 0.03 }, if finish_of(s, r.kind) is .Some(l) && l.floor is .Some(to) { to } else if r.group == "windsor" && y < -1.0 && r.kind != "stairs" && r.kind != "changing" { .Concrete } else if r.group == "windsor" && r.kind == "corridor" { .Carpet } else { floor_of(r.kind) })
+            // Seen from the street, a hotel floor upstairs is behind its own walls and the ceiling slab under it.
+            out.floors.push(if r.group == "windsor" && y > 1.0 && !in_the_open(r.kind) { floor.as(.Inner) } else { floor })
         }
         if open_air { continue }
         let above = i + 1 < all.len()
@@ -571,7 +758,13 @@ pub fn build_storey(all: [Storey], i: u64) -> Building {
             out.ceilings.push(slab(b, y + s.height - 0.3, 0.28, if r.kind == "plant" || r.group == "windsor" && y < -1.0 { .Concrete } else { .Ceiling }))
             if r.group == "windsor" && y < -1.0 { services(r.kind, b, y + s.height - 0.3, rid, mut out.ceilings) }
             else if r.group=="hospital" { room_lamps(mut out,s,i,rid,b,y+s.height-0.3) }
-            else if r.group=="windsor" && r.kind!="store" && r.kind!="staff" && r.kind!="laundry" && r.kind!="kitchen" { downlights(r.kind,b,y+s.height-0.3,mut out.ceilings) }
+            else if r.group=="windsor" && r.kind!="store" && r.kind!="staff" && r.kind!="laundry" && r.kind!="kitchen" {
+                let lamps: Vec<Block> = []
+                downlights(r.kind,b,y+s.height-0.3,mut lamps)
+                // Over a room inside this one, its bath, the ceiling is that room's and has its own.
+                for k in lamps { if s.place.room_at(k.at.x, k.at.z, 0) == rid.to_u32() { out.ceilings.push(k) } }
+                if r.kind != "bath" { vents(r.kind,b,y+s.height-0.3,mut out.ceilings) }
+            }
             else { fit_ceiling(r.kind, b, y + s.height - 0.3, mut out.ceilings) }
         }
         if goes_on && r.kind == "escalator" { for f in escalator_blocks(b, y, s.height) { out.blocks.push(f) } }
@@ -580,7 +773,18 @@ pub fn build_storey(all: [Storey], i: u64) -> Building {
         if !goes_on && from_below { for f in stair_end(b, y + 0.03, all[i - 1].height) { out.blocks.push(f) } }
     }
     for k in 0..s.place.doors.len() {
-        for l in leaves(s.place, k, y) { out.leaves.push(l.clone()) }
+        let d = s.place.doors[k]
+        let to: Option<Stuff> = .None
+        for side in [d.a, d.b] {
+            let r = s.place.rooms[side.to_u64()]
+            if r.kind == "stairs" || r.kind == "lift" { continue }
+            if finish_of(s, r.kind) is .Some(l) && l.door is .Some(_) { to = l.door }
+        }
+        for l in leaves(s.place, k, y) {
+            let leaf = l.clone()
+            if to is .Some(stuff) { for i in 0..leaf.blocks.len() { if leaf.blocks[i].stuff == .Wood { leaf.blocks[i].stuff = stuff } } }
+            out.leaves.push(leaf)
+        }
         for b in tracks(s.place, k) { out.blocks.push(b.moved(0.0, y, 0.0, 0.0)) }
     }
     for q in s.place.items { if q.kind == "stall" { out.leaves.push(stall_leaf(q, y)) } }

@@ -17,11 +17,20 @@ fn building_lamps(all: [be.place.Storey], built: [be.place.Building]) -> Vec<be.
                 count[r.to_u64()] += 1.0
             }
         }
+        let halls = Vec.filled<u64>(place.rooms.len(), 0)
         for (b, r) in found {
+            // In the hotel a bedroom is lit by the lamps by its beds and not by its ceiling, and along a hall every second lamp
+            // burns: pools of light, with dimmer floor between them.
+            let kind = place.rooms[r].kind.clone()
+            let hotel = place.rooms[r].group == "windsor"
+            let bedroom = hotel && (kind == "guest_room" || kind == "suite")
+            let hall = hotel && (kind == "corridor" || kind == "lift_lobby")
+            if bedroom && b.at.y > all[i].floor + all[i].height - 0.9 { continue }
+            if hall { halls[r] += 1; if halls[r] % 2 == 0 { continue } }
             let q = be.place.bounds(place.rooms[r])
             let share = (q.x1 - q.x0) * (q.y1 - q.y0) / count[r]
             // Under a ceiling full of lamps the light is even, and none of them shows on its own.
-            if share < 7.0 { continue }
+            if share < 7.0 && !bedroom && !hall { continue }
             let y = b.at.y + b.size.y * 0.5
             let through = be.place.goes_through(place.rooms[r].kind)
             // A lamp on a wall or a table shines all round, one on the ceiling down.
@@ -30,8 +39,44 @@ fn building_lamps(all: [be.place.Storey], built: [be.place.Building]) -> Vec<be.
                 at: be.core.Vec3.new(b.at.x, y, b.at.z)
                 low: be.core.Vec3.new(q.x0 - 0.02, if through { y - 4.2 } else { all[i].floor - 0.05 }, q.y0 - 0.02)
                 high: be.core.Vec3.new(q.x1 + 0.02, if through { y + 3.2 } else { all[i].floor + all[i].height }, q.y1 + 0.02)
-                strength: be.core.min(share * 0.36, 8.0), down, open: through
+                strength: if bedroom { 1.6 } else if hall { 4.5 } else { be.core.min(share * 0.36, 8.0) }, down, open: through
             })
+        }
+    }
+    out
+}
+
+/// How bright a hotel room's daylight looks to the eye at the hour `scene` is lit for: about 0.6 at noon, a third of that late in
+/// the afternoon, and next to nothing after sunset. It goes by what the sun and the low sky give a flat surface out of doors.
+fn indoor_daylight(scene: be.render.Scene) -> f32 {
+    let even = be.core.Vec3.new(0.25, 0.6, 0.15)
+    let bright = scene.sun.color.dot(even) * be.core.max(scene.sun.toward.y, 0.1) + scene.sky.horizon.dot(even)
+    let share = be.core.min(bright / 2.1, 1.0)
+    0.03 + 1.2 * share * share * share
+}
+
+/// The daylight at each window of a hotel room, as a lamp just inside it, so that a room is bright by its windows and falls off
+/// towards its door. Its strength is for a daylight of 1.
+fn window_lamps(all: [be.place.Storey], built: [be.place.Building]) -> Vec<be.render.Lamp> {
+    let out: Vec<be.render.Lamp> = []
+    for i in 0..built.len() {
+        let place = all[i].place
+        for w in place.windows {
+            let h = be.core.radians(w.heading)
+            let n = be.core.Vec3.new(-be.core.sin(h), 0.0, be.core.cos(h))
+            for side in [-1.0f32, 1.0] {
+                let x = w.x + n.x * side * 0.7
+                let z = w.y + n.z * side * 0.7
+                let r = place.room_at(x, z, 0)
+                if r == be.mind.NO_ROOM || be.place.in_the_open(place.rooms[r.to_u64()].kind) || place.rooms[r.to_u64()].group != "windsor" { continue }
+                let q = be.place.bounds(place.rooms[r.to_u64()])
+                out.push(be.render.Lamp {
+                    at: be.core.Vec3.new(x, all[i].floor + w.sill + w.height * 0.6, z)
+                    low: be.core.Vec3.new(q.x0 - 0.02, all[i].floor - 0.05, q.y0 - 0.02)
+                    high: be.core.Vec3.new(q.x1 + 0.02, all[i].floor + all[i].height, q.y1 + 0.02)
+                    strength: 4.0, down: false, open: false
+                })
+            }
         }
     }
     out
@@ -55,6 +100,29 @@ fn lamps_near(all: [be.render.Lamp], eye: be.core.Vec3, reach: f32 = 24.0, most:
         l.share = be.core.saturate((edge - far) / (edge * 0.3))
         out.push(l)
     }
+    out
+}
+
+priv fn holds(l: be.render.Lamp, p: be.core.Vec3) -> bool { p.x >= l.low.x && p.x <= l.high.x && p.y >= l.low.y && p.y <= l.high.y && p.z >= l.low.z && p.z <= l.high.z }
+
+/// The lamps that light the hotel about `eye`: first those that burn in the room it is in, then that room's windows, then what
+/// is nearest elsewhere. Only a few light a room, and by distance alone the windows next door put the bed lamps out. The lamps'
+/// own light doesn't fall with the day's and the windows' does: both are told in terms of the room's, `daylight`.
+fn hotel_lamps(burning: [be.render.Lamp], windows: [be.render.Lamp], daylight: f32, eye: be.core.Vec3) -> Vec<be.render.Lamp> {
+    let groups: [Vec<be.render.Lamp>; 3] = [[], [], []]
+    for i in 0..burning.len() {
+        let l = burning[i]
+        l.strength = l.strength * 0.9 / daylight
+        groups[if holds(l, eye) { 0 } else { 2 }].push(l)
+    }
+    let day = be.core.max(daylight - 0.05, 0.0)
+    for i in 0..windows.len() {
+        let l = windows[i]
+        l.strength = l.strength * day / 0.55 * 0.9 / daylight
+        if day > 0.0 { groups[if holds(l, eye) { 1 } else { 2 }].push(l) }
+    }
+    let out: Vec<be.render.Lamp> = []
+    for g in groups { for l in lamps_near(g.view_of(), eye, 24.0, INDOOR_LAMPS - out.len()) { out.push(l) } }
     out
 }
 

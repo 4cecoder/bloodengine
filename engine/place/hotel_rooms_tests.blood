@@ -1,0 +1,331 @@
+/// What a program can find wrong inside a building: things in the air, in a doorway, in a wall or in one another, a room without
+/// what its kind needs, and a bed whose head is against nothing. The hotel must come out clean; the hospital is only counted.
+namespace be.place
+
+@derive(Copy)
+priv struct Hull { low: be.core.Vec3, high: be.core.Vec3 }
+
+priv fn hull(b: Block) -> Hull {
+    let a = b.axes()
+    let x = 0.5 * (be.core.abs(a[0].x) * b.size.x + be.core.abs(a[2].x) * b.size.z)
+    let z = 0.5 * (be.core.abs(a[0].z) * b.size.x + be.core.abs(a[2].z) * b.size.z)
+    Hull { low: be.core.Vec3.new(b.at.x - x, b.at.y, b.at.z - z), high: be.core.Vec3.new(b.at.x + x, b.at.y + b.size.y, b.at.z + z) }
+}
+
+priv fn overlap(a: Hull, b: Hull, by: f32) -> bool {
+    a.low.x < b.high.x - by && a.high.x > b.low.x + by && a.low.y < b.high.y - by && a.high.y > b.low.y + by && a.low.z < b.high.z - by && a.high.z > b.low.z + by
+}
+
+priv fn boxes_of(t: be.mind.Item) -> Vec<Hull> {
+    let out: Vec<Hull> = []
+    for b in furniture(t.kind) { out.push(hull(b.moved(t.x, 0.0, t.y, be.core.radians(t.heading)))) }
+    out
+}
+
+priv fn walls_of(p: be.mind.Place) -> Vec<Hull> {
+    let out: Vec<Hull> = []
+    for w in p.walls {
+        let h = w.thick * 0.5
+        out.push(Hull { low: be.core.Vec3.new(be.core.min(w.x1, w.x2) - (if w.x1 == w.x2 { h } else { 0.0 }), 0.0, be.core.min(w.y1, w.y2) - (if w.y1 == w.y2 { h } else { 0.0 })),
+            high: be.core.Vec3.new(be.core.max(w.x1, w.x2) + (if w.x1 == w.x2 { h } else { 0.0 }), w.height, be.core.max(w.y1, w.y2) + (if w.y1 == w.y2 { h } else { 0.0 })) })
+    }
+    out
+}
+
+/// Whether some part of the thing is held up by nothing: not the floor, a wall, or a part that is.
+priv fn hanging_part(parts: [Hull], walls: [Hull]) -> bool {
+    let held: Vec<bool> = []
+    for b in parts {
+        let h = b.low.y < 0.09
+        if !h { for w in walls { if overlap(b, w, -0.035) { h = true; break } } }
+        held.push(h)
+    }
+    let more = true
+    while more {
+        more = false
+        for i in 0..parts.len() {
+            if held[i] { continue }
+            for j in 0..parts.len() { if held[j] && overlap(parts[i], parts[j], -0.012) { held[i] = true; more = true; break } }
+        }
+    }
+    for h in held { if !h { return true } }
+    false
+}
+
+/// What a room of a kind can't be without: one of each list.
+priv fn needs(kind: str) -> Vec<Vec<str>> {
+    if kind == "bath" { return [["toilet"], ["basin", "basins", "sink", "compact_sink"], ["shower", "bathtub"]] }
+    if kind == "toilet" { return [["toilet"], ["basin", "basins", "sink", "compact_sink"], ["stall"]] }
+    if kind == "guest_room" { return [["double_bed", "twin_beds"], ["wardrobe"], ["tv_desk", "tv_desk_stand"]] }
+    if kind == "kitchen" { return [["range"], ["prep_table"], ["fridge"], ["sink", "compact_sink"]] }
+    if kind == "plant" { return [["water_tank", "pump_set", "chiller_set", "boiler", "genset", "transformer", "switchboard", "air_handler", "chiller"]] }
+    []
+}
+
+priv struct Faults { hanging: Vec<str>, doors: Vec<str>, walls: Vec<str>, each: Vec<str>, lacking: Vec<str>, headless: Vec<str> }
+
+priv fn faults(all: [Storey]) -> Faults {
+    let out = Faults { hanging: [], doors: [], walls: [], each: [], lacking: [], headless: [] }
+    for s in all {
+        let p = s.place
+        let walls = walls_of(p)
+        let near: Vec<(Vec<Hull>, Hull)> = []
+        for t in p.items {
+            let parts = boxes_of(t)
+            let whole = Hull { low: be.core.Vec3.new(1.0e9, 1.0e9, 1.0e9), high: be.core.Vec3.new(-1.0e9, -1.0e9, -1.0e9) }
+            for b in parts {
+                whole.low = be.core.Vec3.new(be.core.min(whole.low.x, b.low.x), be.core.min(whole.low.y, b.low.y), be.core.min(whole.low.z, b.low.z))
+                whole.high = be.core.Vec3.new(be.core.max(whole.high.x, b.high.x), be.core.max(whole.high.y, b.high.y), be.core.max(whole.high.z, b.high.z))
+            }
+            let name = "${t.kind} ${t.name}"
+            // A palm's fronds climb out of their boxes, so they can't be asked what holds them.
+            if t.kind != "surgical_light" && t.kind != "canopy" && t.kind != "palm" && hanging_part(parts, walls) { out.hanging.push(name.clone()) }
+            // A palm's fronds reach over a low wall.
+            for w in walls {
+                if t.kind == "palm" { break }
+                if !overlap(whole, w, 0.03) { continue }
+                let hit = false
+                for b in parts { if overlap(b, w, 0.03) { hit = true; break } }
+                if hit { out.walls.push(name.clone()); break }
+            }
+            // A step and a half clear before and behind every door, over the middle of its width.
+            for d in p.doors {
+                let a = be.core.radians(d.heading)
+                let x = d.hinge_x + d.width * 0.5 * be.core.cos(a)
+                let z = d.hinge_y + d.width * 0.5 * be.core.sin(a)
+                let wide = be.core.min(d.width * 0.5, 0.3)
+                let ex = be.core.abs(be.core.cos(a)) * wide + be.core.abs(be.core.sin(a)) * 1.1
+                let ez = be.core.abs(be.core.sin(a)) * wide + be.core.abs(be.core.cos(a)) * 1.1
+                let way = Hull { low: be.core.Vec3.new(x - ex, 0.1, z - ez), high: be.core.Vec3.new(x + ex, 1.9, z + ez) }
+                if !overlap(whole, way, 0.0) { continue }
+                let hit = false
+                for b in parts { if overlap(b, way, 0.0) { hit = true; break } }
+                if hit { out.doors.push("$name at ${d.name}") }
+            }
+            for k in 0..near.len() {
+                if !overlap(whole, near[k].1, 0.03) { continue }
+                let other = p.items[k]
+                if (t.kind == "toilet" && other.kind == "stall" || t.kind == "stall" && other.kind == "toilet") { continue }
+                let hit = false
+                for b in parts { for c in near[k].0 { if overlap(b, c, 0.03) { hit = true; break } }; if hit { break } }
+                if hit { out.each.push("$name in ${other.name}") }
+            }
+            if t.kind == "double_bed" || t.kind == "twin_beds" {
+                // The middle of the headboard, a hand's breadth behind it.
+                let a = be.core.radians(t.heading)
+                let x = t.x - 1.14 * be.core.cos(a)
+                let z = t.y - 1.14 * be.core.sin(a)
+                let behind = false
+                for w in walls { if x > w.low.x - 0.08 && x < w.high.x + 0.08 && z > w.low.z - 0.08 && z < w.high.z + 0.08 { behind = true; break } }
+                if !behind { out.headless.push(name.clone()) }
+            }
+            near.push((parts, whole))
+        }
+        for r in p.rooms {
+            let want = needs(r.kind)
+            if want.len() == 0 { continue }
+            for any in want {
+                let found = false
+                for t in p.items { if r.contains(t.x, t.y) { for k in any { if t.kind == k { found = true } } } }
+                if !found { out.lacking.push("${r.kind} ${r.name} has no ${any[0]}") }
+            }
+        }
+    }
+    out
+}
+
+/// How many of each kind, and the first of them: enough to know what to mend.
+priv fn tell(name: str, list: [str]) {
+    dbg("$name: ${list.len()}")
+    let kinds: Vec<str> = []
+    for item in list {
+        let kind = be.mind.words(item)[0].clone()
+        let seen = false
+        for k in kinds { if k == kind { seen = true; break } }
+        if seen { continue }
+        kinds.push(kind.clone())
+        let n: u64 = 0
+        for other in list { if be.mind.words(other)[0] == kind { n += 1 } }
+        dbg("    $n like $item")
+    }
+}
+
+test "in the hotel nothing hangs in the air, blocks a door, goes through a wall or another thing, and no room lacks what it is for" {
+    provide { std.sys.Host } {
+        let f = faults(storeys(std.sys.Fs.read_text("assets/world/windsor.txt")?)?)
+        tell("hanging", f.hanging); tell("in a doorway", f.doors); tell("in a wall", f.walls); tell("in each other", f.each); tell("lacking", f.lacking); tell("bed head on nothing", f.headless)
+        assert f.hanging.len() == 0
+        assert f.doors.len() == 0
+        assert f.walls.len() == 0
+        assert f.each.len() == 0
+        assert f.lacking.len() == 0
+        assert f.headless.len() == 0
+    }
+}
+
+test "the hospital's faults of the same kinds are counted" {
+    provide { std.sys.Host } {
+        let f = faults(storeys(std.sys.Fs.read_text("assets/world/hospital.txt")?)?)
+        tell("hanging", f.hanging); tell("in a doorway", f.doors); tell("in a wall", f.walls); tell("in each other", f.each); tell("lacking", f.lacking); tell("bed head on nothing", f.headless)
+    }
+}
+
+test "a guest floor has tiled baths, a panelled corridor and a number by every room's door" {
+    provide { std.sys.Host } {
+        let all = storeys(std.sys.Fs.read_text("assets/world/windsor.txt")?)?
+        for i in 0..all.len() {
+            if all[i].name != "9" { continue }
+            let b = build_storey(all, i)
+            let rooms: u64 = 0
+            for r in all[i].place.rooms { if r.kind == "guest_room" || r.kind == "suite" { rooms += 1 } }
+            let plates: u64 = 0
+            let tiles: u64 = 0
+            let panels: u64 = 0
+            for k in b.blocks {
+                if k.stuff == .Metal && be.core.abs(k.size.x - 0.2) < 0.001 && be.core.abs(k.size.y - 0.12) < 0.001 { plates += 1 }
+                if k.stuff == .Ceramic && be.core.abs(k.size.z - 0.012) < 0.001 && k.size.y > 2.0 { tiles += 1 }
+                if k.stuff == .Walnut && be.core.abs(k.size.z - 0.017) < 0.001 { panels += 1 }
+            }
+            assert plates == rooms
+            assert tiles >= 3 * rooms
+            assert panels >= 20
+        }
+    }
+}
+
+/// Pairs of small flat things on one ceiling (lamps, grilles, detectors) that lie over one another.
+priv fn crowded(all: [Storey]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        let fittings: Vec<Block> = []
+        for k in build_storey(all, i).ceilings { if k.size.y <= 0.06 && k.size.x <= 1.5 && k.size.z <= 1.5 { fittings.push(k) } }
+        for a in 0..fittings.len() {
+            for b in a + 1..fittings.len() {
+                let (p, q) = (fittings[a], fittings[b])
+                // A fitting and its own bezel share a middle.
+                let one = be.core.abs(p.at.x - q.at.x) < 0.01 && be.core.abs(p.at.z - q.at.z) < 0.01
+                if !one && p.stuff != q.stuff && overlap(hull(p), hull(q), 0.005) { out.push("${all[i].name} at ${p.at.x} ${p.at.y} ${p.at.z} ${p.size.x} and ${q.size.x} at ${q.at.x} ${q.at.y} ${q.at.z}") }
+            }
+        }
+    }
+    out
+}
+
+test "no grille or detector on a hotel ceiling lies over a lamp" {
+    provide { std.sys.Host } {
+        let found = crowded(storeys(std.sys.Fs.read_text("assets/world/windsor.txt")?)?)
+        tell("crowded ceilings", found)
+        assert found.len() == 0
+    }
+}
+
+test "a hotel print is one of four, flat shapes inside its frame, and only the frame and mat are left from afar" {
+    let counts: Vec<u64> = []
+    for seed in 0..4u64 {
+        let p = hotel_furniture_at("picture", seed)
+        let shapes: u64 = 0
+        for k in p {
+            if k.form is .Motif(_) {
+                shapes += 1
+                assert be.core.abs(k.at.z) + k.size.z * 0.5 <= 0.401
+                assert k.at.y >= 1.249 && k.at.y + k.size.y <= 1.851
+            }
+        }
+        assert shapes >= 3 && plainer(p, 0.16, 0.012).len() == p.len() - shapes
+        for c in counts { assert c != p.len() * 100 + solid(p).indices.len() }
+        counts.push(p.len() * 100 + solid(p).indices.len())
+    }
+}
+
+/// Pieces of an outdoor facing, with its joints like a downpipe's brackets, that stand inside the building by a guest corridor or a bedroom.
+priv fn outdoor_indoors(all: [Storey]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        let p = all[i].place
+        let b = build_storey(all, i)
+        for n in 0..b.walls {
+            let k = b.blocks[n]
+            if k.stuff != .Panel { continue }
+            // The room either side of it, a little out from each face.
+            let across = k.axes()[2].scale(k.size.z * 0.5 + 0.25)
+            let one = p.room_at(k.at.x + across.x, k.at.z + across.z, 0)
+            let two = p.room_at(k.at.x - across.x, k.at.z - across.z, 0)
+            if one == be.mind.NO_ROOM || two == be.mind.NO_ROOM { continue }
+            let (a, c) = (p.rooms[one.to_u64()].kind.clone(), p.rooms[two.to_u64()].kind.clone())
+            if in_the_open(a) || in_the_open(c) { continue }
+            let lived = a == "corridor" || a == "guest_room" || a == "suite" || c == "corridor" || c == "guest_room" || c == "suite"
+            if lived { out.push("${all[i].name} by $a and $c at ${k.at.x} ${k.at.z}") }
+        }
+    }
+    out
+}
+
+/// The cladding an eye inside a guest room or corridor meets, walking its sides and looking out at each at chest height. A wall
+/// between two rooms is not the only way it gets there: a pier of the front stands into them.
+priv fn cladding_seen(all: [Storey]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        let p = all[i].place
+        let b = build_storey(all, i)
+        let high = all[i].floor + 1.5
+        let panels: Vec<Block> = []
+        let chest: Vec<Block> = []
+        for k in b.blocks { if k.at.y - k.size.y < high && k.at.y + k.size.y > high { if k.stuff == .Panel { panels.push(k) } else { chest.push(k) } } }
+        for r in 0..p.rooms.len() {
+            let room = p.rooms[r]
+            if room.group != "windsor" || (room.kind != "guest_room" && room.kind != "suite" && room.kind != "corridor") { continue }
+            let q = bounds(room)
+            for k in panels {
+                let reach = k.size.x + k.size.z
+                if k.at.x + reach < q.x0 || k.at.x - reach > q.x1 || k.at.z + reach < q.y0 || k.at.z - reach > q.y1 { continue }
+                // Points just off each face of the cladding: in this room with nothing over them, it shows.
+                for axis in [0u64, 2] {
+                    let n = k.axes()[axis]
+                    let t = k.axes()[2 - axis]
+                    let (deep, wide) = if axis == 0 { (k.size.x, k.size.z) } else { (k.size.z, k.size.x) }
+                    for side in [-1.0f32, 1.0] {
+                        for u in [-0.45f32, -0.25, 0.0, 0.25, 0.45] {
+                            let at = k.at.add(n.scale(side * (deep * 0.5 + 0.004))).add(t.scale(u * wide))
+                            let e = be.core.Vec3.new(at.x, high, at.z)
+                            if p.room_at(e.x, e.z, 0) != r.to_u32() { continue }
+                            let covered = chest.view_of().any({ c => c.holds(e) }) || panels.view_of().any({ c => c.holds(e) })
+                            if !covered && out.len() < 400 { out.push("${all[i].name} in ${room.kind} at ${e.x} ${e.z}") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+test "an eye in a guest room or corridor meets no outdoor cladding, piers of the front included" {
+    provide { std.sys.Host } {
+        let found = cladding_seen(storeys(std.sys.Fs.read_text("assets/world/windsor.txt")?)?)
+        tell("cladding seen indoors", found)
+        assert found.is_empty()
+    }
+}
+
+test "no outdoor facing shows its joints like a drainpipe in a guest corridor or a bedroom" {
+    provide { std.sys.Host } {
+        let found = outdoor_indoors(storeys(std.sys.Fs.read_text("assets/world/windsor.txt")?)?)
+        tell("outdoor facing indoors", found)
+        assert found.len() == 0
+    }
+}
+
+test "at an outer corner of a hotel corridor the paint covers the wall's end" {
+    provide { std.sys.Host } {
+        let all = storeys(std.sys.Fs.read_text("assets/world/windsor.txt")?)?
+        for i in 0..all.len() {
+            if all[i].name != "8" { continue }
+            let b = build_storey(all, i)
+            // Just off the end of the wall along z=9.2, where the wall going south turns from it.
+            for z in [9.14f32, 9.17, 9.195] {
+                let at = be.core.Vec3.new(7.2755, all[i].floor + 1.5, z)
+                assert b.blocks.view_of().any({ k => k.holds(at) })
+            }
+        }
+    }
+}

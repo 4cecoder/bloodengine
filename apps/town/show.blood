@@ -15,6 +15,8 @@ priv const FURNISHED: f32 = 45.0
 struct Shown {
     /// The storey the viewer is inside on, or less than nothing outside.
     from_storey: i64 = -1
+    /// How many storeys off rooms can be seen from where the eye is: none, but by a stair or a void.
+    through: i64 = 0
     /// For pictures and checks (`throng weather`): the rain from 0 to 1 and the sea's surface in metres that people stand in, or below 0 and -999 for the day's own.
     forced_rain: f32 = -1.0
     forced_sea: f32 = -1000.0
@@ -41,6 +43,10 @@ struct Shown {
     sight: be.place.Sight
     groups: Vec<Group>
     lamps: Vec<be.render.Lamp>
+    /// The hotel's daylight at its windows, how many of the indoor boxes are the hotel's, and how bright its daylight is now.
+    daylights: Vec<be.render.Lamp> = []
+    hotel_boxes: u64 = 0
+    daylight: f32 = 0.6
     /// How far the eye has closed for the lamps of the street, 0 to 1.
     lamplit: f32 = 0.0
     /// What the sky alone opens the eye to.
@@ -79,14 +85,22 @@ fn object(blocks: [be.place.Block], casts: bool, kit: [be.render.Material]) -> b
 }
 
 /// Boxes with plainer versions of themselves for afar. A pixel is about 3 cm wide at 25 m and 10 cm at 90 m.
-priv fn layered(blocks: [be.place.Block], casts: bool, kit: [be.render.Material]) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+/// With `few`, the plainer ones are of fewer colours: each one less is a draw less for every tile.
+priv fn layered(blocks: [be.place.Block], casts: bool, kit: [be.render.Material], few: bool = false) -> be.render.Object needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let o = object(blocks, casts, kit)?
     for (from, least, thin) in [(25.0f32, 0.16f32, 0.012f32), (80.0, 0.6, 0.07)] {
         let some = be.place.plainer(blocks, least, thin)
         // With nothing left, what there was last is drawn.
+        if few { for i in 0..some.len() { some[i].stuff = from_afar(some[i].stuff) } }
         if !some.is_empty() { o.coarse.push((from, object(some, casts, kit)?.mesh)) }
     }
     o
+}
+
+/// What of the hotel's shell passes for what from 25 m: white trim for the ceiling, door wood and stone for the panels, one
+/// curtain's cloth for another's.
+priv fn from_afar(s: be.place.Stuff) -> be.place.Stuff {
+    if s == .Trim { .Ceiling } else if s == .Wood || s == .Granite { .Panel } else if s == .Drape { .Curtain } else { s }
 }
 
 /// The loose things of a storey sorted by the rooms they stand in, and the rooms into groups of a few near each other.
@@ -120,7 +134,7 @@ priv fn Furnished.put(mut f: Furnished, sight: be.place.Sight, storey: u64, b: b
 }
 
 /// The boxes in tiles, an object each, so that only those in view are drawn.
-priv fn tiled(blocks: [be.place.Block], casts: bool, tile: f32, kit: [be.render.Material], mut out: Vec<be.render.Object>) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+priv fn tiled(blocks: [be.place.Block], casts: bool, tile: f32, kit: [be.render.Material], mut out: Vec<be.render.Object>, few: bool = false) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let where_: Map<u64, u64> = Map.new()
     let tiles: Vec<Vec<be.place.Block>> = []
     for b in blocks {
@@ -129,7 +143,7 @@ priv fn tiled(blocks: [be.place.Block], casts: bool, tile: f32, kit: [be.render.
         if k == tiles.len() { tiles.push([]); where_.insert(key, k) }
         tiles[k].push(b)
     }
-    for t in tiles { out.push(layered(t, casts, kit)?) }
+    for t in tiles { out.push(layered(t, casts, kit, few)?) }
 }
 
 /// A shape of triangles with plainer ones of itself for afar: points a quarter of a metre apart are joined from 60 m, and 70 cm apart from 140.
@@ -211,7 +225,8 @@ fn show(t: Town, kit: [be.render.Material], open: bool) -> Shown needs { be.gfx.
             if k.size.y > 0.1 { if !(open && i + 1 == t.built.len()) { shell.push(k) } } else { rooms.put(sight, i, k, mut shell) }
         }
         for k in b.walls..b.blocks.len() { rooms.put(sight, i, b.blocks[k], mut shell) }
-        tiled(shell, true, 48.0, kit, mut scene.objects)?
+        for k in lodged(t.all[i], i) { rooms.put(sight, i, k, mut shell) }
+        tiled(shell, true, 48.0, kit, mut scene.objects, (for r in t.all[i].place.rooms { if r.group == "windsor" { break true } } else { false }))?
         for k in 0..rooms.lists.len() { pending.push((i, rooms.members[k].clone(), rooms.lists[k].clone())) }
     }
     from.push(scene.objects.len())
@@ -287,9 +302,13 @@ fn show(t: Town, kit: [be.render.Material], open: bool) -> Shown needs { be.gfx.
             let low = be.core.Vec3.new(b.x0 + 0.1, t.all[i].floor - 0.1, b.y0 + 0.1)
             let high = be.core.Vec3.new(b.x1 - 0.1, t.all[i].floor + t.all[i].height - 0.1, b.y1 - 0.1)
             let n = scene.indoors.len()
-            if n > 0 && scene.indoors[n - 1].low.sub(low).length() < t.all[i].floor + 1.0 && be.core.abs(scene.indoors[n - 1].low.x - low.x) + be.core.abs(scene.indoors[n - 1].high.x - high.x) + be.core.abs(scene.indoors[n - 1].low.z - low.z) + be.core.abs(scene.indoors[n - 1].high.z - high.z) < 1.0 { scene.indoors[n - 1].high.y = high.y } else { scene.indoors.push(be.render.Indoors { low, high }) }
+            if n > 0 && scene.indoors[n - 1].low.sub(low).length() < t.all[i].floor + 1.0 && be.core.abs(scene.indoors[n - 1].low.x - low.x) + be.core.abs(scene.indoors[n - 1].high.x - high.x) + be.core.abs(scene.indoors[n - 1].low.z - low.z) + be.core.abs(scene.indoors[n - 1].high.z - high.z) < 1.0 { scene.indoors[n - 1].high.y = high.y } else { scene.indoors.push(be.render.Indoors { low, high, light: 1.0 }) }
         }
     }
+    // In the hotel's town the boxes so far are all the hotel's.
+    let guests = false
+    for s in t.all { for r in s.place.rooms { if r.group == "windsor" { guests = true } } }
+    let hotel_boxes = if guests { scene.indoors.len() } else { 0 }
     for c in g.covers { scene.indoors.push(be.render.Indoors { low: c.at.add(be.core.Vec3.new(c.size.x * -0.5, 0.0, c.size.z * -0.5)), high: c.at.add(be.core.Vec3.new(c.size.x * 0.5, c.size.y, c.size.z * 0.5)), turn: c.turn, soft: 7.0, light: 0.62 }) }
 
     let neighbourhood_from = scene.objects.len()
@@ -314,7 +333,7 @@ fn show(t: Town, kit: [be.render.Material], open: bool) -> Shown needs { be.gfx.
     for k in scene.objects { casts.push(k.casts_shadow) }
     let outside = Outside {}
     if !t.land.is_empty() { outside.bare=.Some(bare); outside.canopy.prepare(mut scene)?; outside.fittings.things.prepare(mut scene)? }
-    Shown { city, air, outside,scene, from, casts, neighbourhood, first_door, first_car, contents_from, grounds_from, sight, groups, street: if t.land.is_empty() { [] } else { t.land[0].street_lamps() }, lamps: if open { [] } else { building_lamps(t.all, t.built) }, neighbourhood_from, air_from, people_from, looks, kit: kit.to_vec() }
+    Shown { city, air, outside,scene, from, casts, neighbourhood, first_door, first_car, contents_from, grounds_from, sight, groups, street: if t.land.is_empty() { [] } else { t.land[0].street_lamps() }, lamps: if open { [] } else { building_lamps(t.all, t.built) }, daylights: if open { [] } else { window_lamps(t.all, t.built) }, hotel_boxes, neighbourhood_from, air_from, people_from, looks, kit: kit.to_vec() }
 }
 
 fn Shown.free(mut s: Shown) needs { be.gfx.Gpu } {
@@ -387,7 +406,8 @@ fn Shown.follow(mut s: Shown, mut t: Town, at: be.core.Vec3, everything: bool) n
     }
     for i in 0..t.doors.len() {
         let m = t.doors[i].leaf.middle()
-        let seen = everything || m.sub(at).length() < 60.0 && (be.core.abs(m.y - at.y) < 8.0 || m.sub(at).length() < 60.0 && be.core.abs(m.x - at.x) + be.core.abs(m.z - at.z) < 9.0)
+        // Far off, a door is inside its walls, however one looks: flying shows what is near through walls, not the whole town's rooms.
+        let seen = m.sub(at).length() < 60.0 && (everything || be.core.abs(m.y - at.y) < 8.0 || be.core.abs(m.x - at.x) + be.core.abs(m.z - at.z) < 9.0)
         let k = s.first_door + i
         s.scene.objects[k].visible = seen
         s.scene.objects[k].casts_shadow = seen
@@ -395,6 +415,7 @@ fn Shown.follow(mut s: Shown, mut t: Town, at: be.core.Vec3, everything: bool) n
     }
     s.everything = everything
     s.from_storey = if !everything && !t.room(at).is_empty() && !is_open(t, at) { t.storey(at.y).to_i64() } else { -1 }
+    s.through = if s.from_storey >= 0 && opens_up(t, at) { 1 } else { 0 }
     // From inside, only the storeys that could be seen are drawn.
     let mine = t.storey(at.y)
     let r = t.room(at)
@@ -410,6 +431,13 @@ fn Shown.follow(mut s: Shown, mut t: Town, at: be.core.Vec3, everything: bool) n
     }
 }
 
+/// Whether the room about `at` looks into the storeys above and below.
+priv fn opens_up(t: Town, at: be.core.Vec3) -> bool {
+    let p = t.all[t.storey(at.y)].place
+    let r = p.room_at(at.x, at.z, 0)
+    r != be.mind.NO_ROOM && be.place.goes_through(p.rooms[r.to_u64()].kind)
+}
+
 priv fn is_open(t: Town, at: be.core.Vec3) -> bool {
     let p = t.all[t.storey(at.y)].place
     let r = p.room_at(at.x, at.z, 0)
@@ -423,6 +451,13 @@ fn Shown.lit(mut s: Shown, t: Town, d: Day) {
     d.light(mut s.scene, be.core.radians(if hotel { 12.7 } else { -75.0 }), if g.nx > 0 { g.datum } else { 5.0 })
     s.open_eye = s.scene.exposure
     d.sea(mut s.scene)
+    if s.hotel_boxes > 0 {
+        // The hotel's rooms have the daylight that comes in, not the eye's opening for the street: the dimming sky stays dim
+        // indoors, and its lamps then carry the rooms.
+        s.daylight = indoor_daylight(s.scene)
+        let shown = s.scene.exposure * s.scene.room_light.y / be.render.ROOM_LIGHT.y
+        for i in 0..s.hotel_boxes { s.scene.indoors[i].light = s.daylight * 0.74 / be.core.max(shown, 0.001) }
+    }
     if !s.self_.is_empty() {
         s.self_[0].crowd.climate = d.climate()
         if s.forced_rain >= 0.0 { s.self_[0].crowd.climate.rain = s.forced_rain }
@@ -434,7 +469,7 @@ fn Shown.lit(mut s: Shown, t: Town, d: Day) {
 /// Draws the rooms that can be seen from `eye`, and the shadows of those, and no others.
 fn Shown.rooms(mut s: Shown, eye: be.core.Vec3) {
     let out = s.from_storey < 0
-    s.scene.lamps = if !s.lamps_on || out && s.scene.street <= 0.0 { [] } else if out { lamps_near(s.street.view_of(), eye, STREET_REACH, be.render.LAMPS) } else { lamps_near(s.lamps.view_of(), eye) }
+    s.scene.lamps = if !s.lamps_on || out && s.scene.street <= 0.0 { [] } else if out { lamps_near(s.street.view_of(), eye, STREET_REACH, be.render.LAMPS) } else if s.hotel_boxes == 0 { lamps_near(s.lamps.view_of(), eye) } else { hotel_lamps(s.lamps.view_of(), s.daylights.view_of(), s.daylight, eye) }
     if !out { s.scene.street = 0.0 }
     // Among burning lamps the eye goes by them, and what they don't reach stays dark. It takes half a second to change.
     s.lamplit += 0.1 * (s.scene.street * lamplit(s.scene.lamps.view_of(), eye) - s.lamplit)
@@ -447,7 +482,8 @@ fn Shown.rooms(mut s: Shown, eye: be.core.Vec3) {
         let g = s.scene.objects[s.groups[gi].object]
         let away: f32 = if g.mesh.ball is .Some(b) { b.0.sub(eye).length() - b.1 } else { 0.0 }
         let mine = s.from_storey
-        if !s.everything && (if mine < 0 { away > FURNISHED } else { (s.groups[gi].storey.to_i64() - mine).abs() > 1 }) {
+        // From far outside nothing in a room is seen, flying or not.
+        if if mine < 0 { away > FURNISHED } else { !s.everything && (s.groups[gi].storey.to_i64() - mine).abs() > s.through } {
             s.scene.objects[s.groups[gi].object].visible = false
             s.scene.objects[s.groups[gi].object].casts_shadow = false
             continue
