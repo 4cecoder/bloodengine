@@ -1,0 +1,170 @@
+namespace be.place
+
+priv fn put_down(t: be.mind.Item) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for b in furniture(t.kind) { out.push(b.moved(t.x, 0.0, t.y, be.core.radians(t.heading))) }
+    out
+}
+
+/// Whether a body 40 cm wide may stand at (x, y) within the box.
+priv fn clear_at(b: Box2, near: [Block], x: f32, y: f32) -> bool {
+    if x < b.x0 + 0.27 || x > b.x1 - 0.27 || y < b.y0 + 0.27 || y > b.y1 - 0.27 { return false }
+    for h in [0.3f32, 0.8, 1.4] {
+        for k in [(0.0f32, 0.0f32), (0.2, 0.0), (-0.2, 0.0), (0.0, 0.2), (0.0, -0.2), (0.14, 0.14), (-0.14, -0.14), (0.14, -0.14), (-0.14, 0.14)] {
+            for o in near { if o.holds(be.core.Vec3.new(x + k.0, h, y + k.1)) { return false } }
+        }
+    }
+    true
+}
+
+priv fn square_of(b: Box2, x: f32, y: f32) -> u64 {
+    let step: f32 = 0.05
+    let (wide, deep) = (((b.x1 - b.x0) / step).to_u64(), ((b.y1 - b.y0) / step).to_u64())
+    let col = be.core.min(((be.core.max(x, b.x0) - b.x0) / step).to_u64().to_f32(), (wide - 1).to_f32()).to_u64()
+    let row = be.core.min(((be.core.max(y, b.y0) - b.y0) / step).to_u64().to_f32(), (deep - 1).to_f32()).to_u64()
+    row * wide + col
+}
+
+/// Whether someone can walk from `from` to `to` inside the box without coming within 20 cm of anything in `near`.
+priv fn walks(b: Box2, near: [Block], from: (f32, f32), to: (f32, f32)) -> bool {
+    let step: f32 = 0.05
+    let (wide, deep) = (((b.x1 - b.x0) / step).to_u64(), ((b.y1 - b.y0) / step).to_u64())
+    let seen = Vec.filled<bool>(wide * deep, false)
+        let todo: Vec<u64> = [square_of(b, from.0, from.1)]
+    let goal = square_of(b, to.0, to.1)
+    while true {
+        let k = todo.pop() ?? break
+        if k == goal { return true }
+        for (dx, dy) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+            let (x, y) = ((k % wide).to_i64() + dx, (k / wide).to_i64() + dy)
+            if x < 0 || y < 0 || x >= wide.to_i64() || y >= deep.to_i64() { continue }
+            let n = y.to_u64() * wide + x.to_u64()
+            if seen[n] { continue }
+            seen[n] = true
+            if clear_at(b, near, b.x0 + (x.to_f32() + 0.5) * step, b.y0 + (y.to_f32() + 0.5) * step) { todo.push(n) }
+        }
+    }
+    false
+}
+
+test "every hospital bathroom has a shower that can be reached from its door" {
+    provide { std.sys.Host } {
+        let all = storeys(std.sys.Fs.read_text("assets/world/hospital.txt")?)?
+        let baths: u64 = 0
+        let bad: Vec<str> = []
+        for s in all {
+            let p = s.place
+            for r in 0..p.rooms.len() {
+                let room = p.rooms[r]
+                if room.kind != "bath" { continue }
+                baths += 1
+                let q = bounds(room)
+                let near: Vec<Block> = []
+                let shower: Option<(f32, f32)> = .None
+                for t in p.items {
+                    if !room.contains(t.x, t.y) { continue }
+                    if t.kind == "wet_shower" {
+                        let a = be.core.radians(t.heading)
+                        shower = .Some((t.x + 0.5 * be.core.cos(a), t.y + 0.5 * be.core.sin(a)))
+                    } else { for b in put_down(t) { near.push(b) } }
+                }
+                let at = shower ?? { bad.push("${room.name} has none"); continue }
+                let reached = false
+                for d in p.doors {
+                    let a = be.core.radians(d.heading)
+                    let (x, y) = (d.hinge_x + d.width * 0.5 * be.core.cos(a), d.hinge_y + d.width * 0.5 * be.core.sin(a))
+                    for (dx, dy) in [(0.35f32, 0.0f32), (-0.35, 0.0), (0.0, 0.35), (0.0, -0.35)] {
+                        if x + dx > q.x0 && x + dx < q.x1 && y + dy > q.y0 && y + dy < q.y1 && walks(q, near.view_of(), (x + dx, y + dy), at) { reached = true }
+                    }
+                }
+                if !reached { bad.push("${room.name} can't be walked to") }
+            }
+        }
+        for k in 0..be.core.min(bad.len().to_f32(), 8.0).to_u64() { let _ = dbg(bad[k].clone()) }
+        assert baths > 200 && bad.is_empty()
+    }
+}
+
+test "in the hospital every mirror lies against its wall and every sign has a wall behind it or rods above it" {
+    provide { std.sys.Host } {
+        let all = storeys(std.sys.Fs.read_text("assets/world/hospital.txt")?)?
+        let mirrors: u64 = 0
+        let signs: u64 = 0
+        let bad: Vec<str> = []
+        for i in 0..all.len() {
+            let s = all[i]
+            let built = build_storey(all, i)
+            for t in s.place.items {
+                if t.kind != "compact_sink" && t.kind != "basins" && t.kind != "wayfinder" && t.kind != "board" { continue }
+                let a = be.core.radians(t.heading)
+                if t.kind == "wayfinder" {
+                    signs += 1
+                    for z in [-0.36f32, 0.36] {
+                        let (x, y) = (t.x - be.core.sin(a) * z, t.y + be.core.cos(a) * z)
+                        // The rods come with the storey's lamps: from the sign's top to the ceiling.
+                        for h in [2.63f32, s.height - 0.32] {
+                            let p = be.core.Vec3.new(x, s.floor + h, y)
+                            if !built.blocks.view_of().any({ k => k.holds(p) }) { bad.push("${t.kind} ${t.name} hangs from nothing") }
+                        }
+                    }
+                    continue
+                }
+                for b in put_down(t) {
+                    let flat = b.stuff == .Mirror || t.kind == "board" && b.stuff == .Walnut
+                    if !flat { continue }
+                    if b.stuff == .Mirror { mirrors += 1 } else { signs += 1 }
+                    // Just behind the middle of its back, 2 cm clear of it.
+                    let back = b.size.x * 0.5 + 0.02
+                    let p = be.core.Vec3.new(b.at.x - back * be.core.cos(a), s.floor + b.at.y + b.size.y * 0.5, b.at.z - back * be.core.sin(a))
+                    let held = false
+                    for k in 0..built.walls { if built.blocks[k].holds(p) { held = true; break } }
+                    if !held { bad.push("${t.kind} ${t.name} at ${t.x} ${t.y} has nothing behind it") }
+                }
+            }
+        }
+        for k in 0..be.core.min(bad.len().to_f32(), 8.0).to_u64() { let _ = dbg(bad[k].clone()) }
+        let _ = dbg("mirrors $mirrors signs $signs bad ${bad.len()}")
+        assert mirrors > 200 && signs > 30 && bad.is_empty()
+    }
+}
+
+test "a hospital lift's two leaves each have their own finger marks by the meeting edge and scuffs low down" {
+    for door in 0..200u64 {
+        let a = lift_wear(door, 0, 0.6)
+        let b = lift_wear(door, 1, 0.6)
+        for marks in [a.view_of(), b.view_of()] {
+            let (hands, scuffs): (u64, u64) = (0, 0)
+            for k in marks {
+                assert k.at.x - k.size.x * 0.5 > 0.0 && k.at.x + k.size.x * 0.5 < 0.6
+                if k.at.y > 0.9 && k.at.y < 1.5 { assert k.at.x > 0.6 - 0.25; hands += 1 } else { assert k.at.y < 0.35; scuffs += 1 }
+            }
+            assert hands >= 12 && scuffs == 8
+        }
+        // Hardly a mark of one lies where a mark of the other does, on either face.
+        let shared: u64 = 0
+        for k in a { for q in b { if be.core.abs(k.at.x - q.at.x) < 0.004 && be.core.abs(k.at.y - q.at.y) < 0.004 { shared += 1 } } }
+        assert shared * 3 < a.len()
+    }
+}
+
+test "an operating theatre's walls are tiled to above head height" {
+    provide { std.sys.Host } {
+        let all = storeys(std.sys.Fs.read_text("assets/world/hospital.txt")?)?
+        let b = build_storey(all, 2)
+        for r in all[2].place.rooms {
+            if r.kind != "theatre" { continue }
+            let q = bounds(r)
+            let tiled: u64 = 0
+            for k in b.blocks { if k.stuff == .Ceramic && k.size.y > 1.8 && k.at.x > q.x0 - 0.2 && k.at.x < q.x1 + 0.2 && k.at.z > q.y0 - 0.2 && k.at.z < q.y1 + 0.2 { tiled += 1 } }
+            assert tiled >= 4
+        }
+    }
+}
+
+test "a slip is only its two broad faces, and is gone from afar" {
+    let all = [block(0.0, 1.0, 0.0, 0.3, 0.2, 0.003, 0.0, .Sheet).as(.Slip)]
+    let s = solid_edged(all)
+    assert s.points.len() == 8 && s.indices.len() == 12
+    for n in s.normals { assert be.core.abs(n.normalize().z) > 0.99 }
+    assert plainer(all, 0.01, 0.0).is_empty()
+}
