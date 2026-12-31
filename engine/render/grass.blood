@@ -93,7 +93,8 @@ pub struct Fringe {
 
 /// The most lines, of eight numbers each, and the vertices drawn for one: its blades, then the two triangles of its dark line.
 priv const FRINGE_LINES: u64 = 6000
-priv const FRINGE_BLADES: u64 = 44
+/// Room for five tufts a line, fifteen blades each, three triangles a blade; those not there are folded away.
+priv const FRINGE_BLADES: u64 = 5 * 15
 
 pub fn Fringe.new() -> Fringe needs { be.gfx.Gpu } fails { be.gfx.GpuError } { Fringe { buffer: be.gfx.Gpu.buffer(FRINGE_LINES * 32, false)? } }
 
@@ -110,7 +111,7 @@ pub fn Fringe.write(f: Fringe, data: [f32]) -> Fringe needs { be.gfx.Gpu } fails
 fn Fringe.draw(f: Fringe) needs { be.gfx.Gpu } {
     if f.lines == 0 { return }
     be.gfx.Gpu.set_vertices(0, f.buffer, 0)
-    be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, (f.lines * (FRINGE_BLADES * 3 + 6)).to_u32())
+    be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, (f.lines * (FRINGE_BLADES * 9 + 6)).to_u32())
 }
 
 const GRASS_MSL: str = """
@@ -292,13 +293,14 @@ fragment float4 fs_grass(GOut in [[stage_in]], constant Frame& f [[buffer(0)]], 
     return float4(finish(c, in.clip.xy, f), 1.0);
 }
 
-// One line of the fringe: 44 blades leaning out over its edge, then a dark strip on the paving's side.
+// One line of the fringe: tufts of blades that share a root, bare stretches between them, and a dark strip on the paving's side.
+// Heights are what shows above the paving: at a kerb the blades are as much longer as the lawn lies below it.
 vertex GOut vs_fringe(uint vid [[vertex_id]], device const float4* lines [[buffer(0)]], constant Frame& f [[buffer(4)]], texture2d<float> turf [[texture(21)]]) {
     GOut o;
     o.fade = 1.0;
     o.clip = float4(0, 0, -2, 1);
     o.world = float3(0); o.n = float3(0, 1, 0); o.colour = float3(0); o.up = 0;
-    uint line = vid / 138, k = vid % 138;
+    uint line = vid / 681, k = vid % 681;
     float4 first = lines[line * 2], second = lines[line * 2 + 1];
     float3 a = first.xyz, b = second.xyz;
     float lift = first.w, kind = second.w;
@@ -308,33 +310,63 @@ vertex GOut vs_fringe(uint vid [[vertex_id]], device const float4* lines [[buffe
     if (seen.w < -1.0 || abs(seen.x) > seen.w * 1.3 + 1.5) return o;
     float2 way = normalize(b.xz - a.xz);
     float3 open = float3(-way.y, 0.0, way.x), along = float3(way.x, 0.0, way.y);
-    if (k >= 132) {
+    if (k >= 675) {
         // The dark line: on the paving at a kerb, on the ground at a foot.
-        uint m = k - 132;
+        uint m = k - 675;
         float t = (m == 1 || m == 4 || m == 5) ? 1.0 : 0.0, out_ = (m == 2 || m == 3 || m == 5) ? 1.0 : 0.0;
         o.world = mix(a, b, t) + open * (kind < 0.5 ? -0.09 * out_ : 0.09 * out_) + float3(0, lift + 0.006, 0);
         o.up = -1.0 - out_;
         o.clip = on_screen(f, o.world);
         return o;
     }
-    uint blade = k / 3, corner = k % 3;
-    float2 seed = floor(a.xz * 7.0) + float(blade) * 13.7;
+    bool foot = kind > 0.5;
+    uint slot = k / 135, blade = (k % 135) / 9, corner = k % 9;
+    float places = min(5.0, floor(distance(a.xz, b.xz) * 5.0 + hash21(floor(a.xz * 11.0) + 3.0)));
+    if (float(slot) >= places) return o;
+    float2 seed = floor(a.xz * 23.0) + float(slot) * 17.3;
     float r = hash21(seed), s = hash21(seed.yx + 31.0), t = hash21(seed + 77.0);
-    float u = (float(blade) + r) / 44.0;
-    // Uneven: in places the mower comes close and in places it leaves a tuft.
-    float tuft = smoothstep(0.35, 0.75, noise2(mix(a.xz, b.xz, u) * 2.3 + 9.0));
-    float root_in = 0.005 + 0.06 * s * s;
-    float3 root = mix(a, b, u) + open * root_in;
-    // (From ground that lies `lift` below the paving, so as much taller, and seen over its edge.)
-    float over = (0.05 + 0.06 * tuft) * (0.6 + 0.8 * t) * (lift > 0.0 ? 1.0 : 1.35), tall = lift + over;
-    float3 lean = -open * (0.01 + 0.07 * s * t + root_in) + along * (r - 0.5) * 0.07;
-    float wide = max(0.0022 + 0.0018 * r, distance(root, f.cam.xyz) * 0.0011);
-    float3 side = along * cos(t * 6.28) + open * sin(t * 6.28);
-    float up = corner == 2 ? 1.0 : 0.0;
-    o.world = corner == 2 ? root + float3(0, tall, 0) + lean : root + side * (corner == 0 ? -wide : wide);
-    o.n = normalize(float3(0, 1, 0) + cross(side, float3(0, 1, 0)) * 0.4);
-    o.colour = turf_of(turf, root.xz) * (0.7 + 0.6 * t) * mix(0.45, 1.6, up);
-    o.up = up;
+    float3 at = mix(a, b, (float(slot) + 0.1 + 0.8 * r) / places);
+    // Bare stretches, fewer at a foot, where the mower can't come so close.
+    if (hash21(seed + 131.0) < (foot ? 0.06 : 0.2)) return o;
+    uint many = uint(foot ? 12.0 + s * 3.99 : 8.0 + s * 7.99);
+    if (blade >= many) return o;
+    // The height changes slowly along the edge, with some chance on top.
+    float height = mix(0.055, 0.135, smoothstep(0.3, 0.7, noise2(at.xz * 0.6 + 7.0))) * (0.55 + 0.9 * t);
+    if (foot) height *= 0.9;
+    float2 own = seed + float(blade) * 7.7;
+    float p = hash21(own), q = hash21(own.yx + 5.0), w = hash21(own + 19.0), bend = hash21(own + 43.0);
+    float3 radial = float3(cos(p * 6.283), 0.0, sin(p * 6.283));
+    float3 root = at + open * (foot ? 0.012 + 0.04 * t : 0.001 + 0.01 * t) + radial * (0.012 + 0.035 * s) * q;
+    float rise = height * (0.6 + 0.55 * w);
+    // Over the paving at a kerb, away from the wall at a foot.
+    float3 away = foot ? open : -open;
+    // (Each tuft is swept a little one way or the other along the edge.)
+    float3 d = normalize(radial * 0.8 + away * (foot ? 0.5 : 1.1) + along * (r - 0.5) * 1.6 + float3(0, 0.001, 0));
+    if (foot) d -= 2.0 * open * min(dot(d, open), 0.0);
+    float3 up = float3(0, 1, 0), knee, tip;
+    if (bend < 0.5) {
+        knee = root + up * (lift + rise * 0.6) + d * rise * 0.12;
+        tip = root + up * (lift + rise) + d * rise * 0.55;
+    } else if (bend < 0.75 || foot) {
+        knee = root + up * (lift + rise * 0.85) + d * rise * 0.35;
+        tip = knee + d * rise * 0.85 - up * rise * 0.45;
+    } else {
+        // Over the edge and lying on the paving with its tip.
+        knee = root + up * (lift + rise * 0.45);
+        tip = at - open * (0.025 + 0.075 * q) + along * (w - 0.5) * 0.09 + up * (lift + 0.005);
+    }
+    float wide = max((0.0017 + 0.0014 * q) * (foot ? 1.4 : 1.0), distance(root, f.cam.xyz) * 0.0007);
+    float3 side = normalize(cross(tip - root, f.cam.xyz - root) + float3(1e-6, 0, 0)) * wide;
+    float3 corners[9] = { root - side, root + side, knee + side * 0.65, root - side, knee + side * 0.65, knee - side * 0.65,
+        knee - side * 0.65, knee + side * 0.65, tip };
+    o.world = corners[corner];
+    float high = corner == 8 ? 1.0 : (corner == 0 || corner == 1 || corner == 3 ? 0.0 : 0.55);
+    o.n = normalize(up + cross(side / wide, up) * 0.35);
+    float3 colour = turf_of(turf, root.xz) * (0.8 + 0.4 * w);
+    // Now and then one is straw-dry.
+    if (hash21(own + 101.0) < 0.06) colour = colour.g * float3(1.5, 1.2, 0.55);
+    o.colour = colour * mix(0.75, 2.1, high * high);
+    o.up = high;
     o.clip = on_screen(f, o.world);
     return o;
 }
