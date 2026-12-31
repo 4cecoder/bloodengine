@@ -40,15 +40,15 @@ Gathered a 32 m tile at a time, nearest first, about 0.6 ms a frame: a walk's fi
 for it each frame, which is why it starts as near as 55 m. None of it is collided with.
 
 A wood seen from outside is closed, so by the eye's distance (in the shader, so that nothing jumps) its trees are sunk by up to
-45%, grown by up to a fifth and widened by up to 45%, and beyond 130 m each has a second, lower crown beside it. Beyond 230 m every
-third tree stands, half as large again. Where the ground is painted as wood but the habitat plants nothing (steep faces), one tree
-to 8 m is put there from 140 m.
+45%, grown by up to a fifth and widened by up to 45%, and each has a second, lower crown beside it. Where the ground is painted as
+wood but the habitat plants nothing (steep faces), a tree to 8 m is planted, at hand as far off.
+
+Which trees there are never turns on where the eye is: players share one world, so nothing is thinned or taken out of the way of a
+view. The hospital keeps its view as a campus does, by ground fixed on the map: the slope below its front and the verge of its drive
+are lawn and low bushes (`be.land.campus_view`, matched in `surface.blood`).
 
 A tree of the far wood is wholly there or not: one of its sides and heights, cut at a coverage that falls with distance. Drawn as a
 share of each pixel, with the picture picked per pixel, a sparse crown's small mips stood against the sky as dust.
-
-A tree of it that would stand in front of the hospital, seen from where the eye is, is left out (`hides`): the showpiece stays in
-sight, over a gap in the wood.
 
 The painted ground under and beyond it (`wild` in `surface.blood`) is a canopy's light and dark with no round crowns outlined.
 
@@ -66,7 +66,7 @@ graphics layer's `held` counts buffers only; the pictures are added to `held_mb`
 - A far picture is softer than the model at the switch, and a forest tree's thinnest branches are lost.
 - Far pictures don't sway leaf by leaf, only as a whole.
 - The far wood casts no shadows and takes none but the clouds'; its sides change at once, without a blend, as one walks round.
-- The trees on steep faces aren't there closer than 140 m: walking up to such a face, they go.
+- From elsewhere than the shore and the drive, trees may hide the hospital, as they would.
 - Far wood hides some of what stands low behind it, and it rises a little over the old skyline.
 - Pachira, the scanned shrubs, clusia, tree ferns, climbers and bamboo have no far picture (`without_picture` says why).
 - Above some 40° (from a helicopter) a crown is seen as from 40°.
