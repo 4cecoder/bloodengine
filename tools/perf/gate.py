@@ -1,6 +1,6 @@
 """The performance gate: is this build within its budgets, and no slower than the last one accepted?
 
-  tools/build OUT                             first: only the game as players get it is judged, or compared with (tools/lto.py)
+  tools/build OUT                             first: the game as players get it (tools/lto.py), where the limits were taken from it
   gate.py BINARY [--against ACCEPTED_BINARY]   exits 1 and says why if not
                                               (without --against, a slow card brings in the last build that passed)
   gate.py BINARY --accept "why"                writes what it measured as the new limits
@@ -172,26 +172,46 @@ def moved(limits, by):
 def keep(binary, now):
     KEPT.mkdir(parents=True, exist_ok=True)
     shutil.copy2(binary, KEPT / "accepted")
-    shutil.copy2(lto.note_path(binary), lto.note_path(KEPT / "accepted"))
+    lto.note_path(KEPT / "accepted").unlink(missing_ok=True)
+    if lto.note_path(binary).exists():
+        shutil.copy2(lto.note_path(binary), lto.note_path(KEPT / "accepted"))
     (KEPT / "accepted.json").write_text(json.dumps(now))
 
 
-def refused(binaries):
-    """Why these can't be judged, or None. A build without link-time optimisation takes some per cent more work than what is shipped,
-    by an amount that moves with any function: neither it nor a limit taken from it says anything about the other."""
-    why = [w for b in binaries if (w := lto.why_not(b))]
-    return "PERFORMANCE GATE FAILED\n  " + "\n  ".join(why) if why else None
+def kind(binary):
+    """What sort of build this is, as a limits file's "built" says it: "lto" for the game as players get it, "plain" for any other."""
+    return "lto" if lto.why_not(binary) is None else "plain"
 
 
-def kept_numbers():
-    """What the last build that passed took, if it is still there and is the game as players get it."""
+def refused(binaries, built):
+    """Why these can't be judged against limits taken from a `built` build, or None. A plain build takes some per cent more work than
+    what is shipped, by an amount that moves with any function: neither says anything about the other."""
+    if built == "lto" and (why := [w for b in binaries if (w := lto.why_not(b))]):
+        return "PERFORMANCE GATE FAILED\n  " + "\n  ".join(why)
+    if len({kind(b) for b in binaries}) > 1:
+        return "PERFORMANCE GATE FAILED\n  only builds of one kind are compared: " + ", ".join(f"{b} is {kind(b)}" for b in binaries)
+    return None
+
+
+def kept_numbers(binary):
+    """What the last build that passed took, if it is still there and is a build of the same kind as this one."""
     build, numbers = KEPT / "accepted", KEPT / "accepted.json"
     if not build.exists() or not numbers.exists():
         return {}
-    if why := lto.why_not(build):
-        print("the last build that passed isn't compared with: " + why)
+    if kind(build) != kind(binary):
+        print(f"the last build that passed is {kind(build)} and this one {kind(binary)}, so they aren't compared")
         return {}
     return json.loads(numbers.read_text())
+
+
+def accepted(old, now, why, built):
+    """The limits file with `now` accepted, saying what kind of build it was taken from."""
+    new = {**old, "slack": SLACK, "scenes": {n: {k: got[k] for k in COUNTS + WORK + TIMES} for n, got in now.items()},
+           "why": (old.get("why", []) + [why])[-20:]}
+    new.pop("built", None)
+    if built == "lto":
+        new = {"built": built, **new}
+    return new
 
 
 def table(now):
@@ -265,33 +285,40 @@ def test():
     assert list(compared(new, {"street": one}, both, both, 1)[2]) == ["street"], "a scene the kept build never had is not compared"
     print("ok: a kept build that can't run is passed over")
     with tempfile.TemporaryDirectory() as folder:
-        game = pathlib.Path(folder) / "town"
+        game, plain = pathlib.Path(folder) / "town", pathlib.Path(folder) / "plain"
         game.write_bytes(b"a game")
-        assert "no note" in refused([game]) and "tools/build" in refused([game])
+        plain.write_bytes(b"a plain game")
         lto.note(game, "a compiler", 3)
-        assert refused([game]) is None and lto.why_not(game, mac=False) is None
+        # Limits from plain builds (a file that doesn't say) judge either kind; limits from the optimised game judge only that.
+        assert refused([plain], None) is None and refused([game], None) is None
+        assert refused([game], "lto") is None
+        assert "no note" in refused([plain], "lto") and "tools/build" in refused([plain], "lto")
+        assert "one kind" in refused([game, plain], None) and refused([game, plain], "lto")
+        assert accepted({"why": []}, {}, "w", kind(game))["built"] == "lto"
+        assert "built" not in accepted({"built": "lto", "why": []}, {}, "w", kind(plain))
         game.write_bytes(b"another game")
-        assert "not the file" in refused([game])
+        assert "not the file" in refused([game], "lto")
         lto.note(game, "a compiler", 0)
         assert "without link-time optimisation" in lto.why_not(game, mac=False) and lto.why_not(game, mac=True)
         lto.note(game, "Apple's", 0, ignored="Apple's ld kept nothing")
         assert lto.why_not(game, mac=True) is None and lto.why_not(game, mac=False)
-    print("ok: only a build linked with optimisation across units is judged")
+    print("ok: limits from the optimised game judge only that, and only builds of one kind are compared")
 
 
 def main(args):
     if "--test" in args:
         return test()
-    if why := refused([args[0]] + ([args[args.index("--against") + 1]] if "--against" in args else [])):
+    old = json.loads(FILE.read_text()) if FILE.exists() else {}
+    # --accept takes what it is given and writes down its kind.
+    built = None if "--accept" in args else old.get("built")
+    if why := refused([args[0]] + ([args[args.index("--against") + 1]] if "--against" in args else []), built):
         sys.exit(why)
+    if "--accept" not in args and built != "lto":
+        print("these limits were taken from plain builds; make it with tools/build and --accept to move on")
     if "--accept" in args:
         why = args[args.index("--accept") + 1]
         now = best([run(args[0]), run(args[0])])
-        old = json.loads(FILE.read_text()) if FILE.exists() else {"why": []}
-        old["slack"] = SLACK
-        old["scenes"] = {n: {k: got[k] for k in COUNTS + WORK + TIMES} for n, got in now.items()}
-        old["why"] = (old["why"] + [why])[-20:]
-        FILE.write_text(json.dumps(old, indent=2) + "\n")
+        FILE.write_text(json.dumps(accepted(old, now, why, kind(args[0])), indent=2) + "\n")
         print(table(now))
         return print("accepted:", why)
     limits = json.loads(FILE.read_text())
@@ -313,7 +340,7 @@ def main(args):
                 print(f"goal not met yet: {name} {k} {got[k]:.1f}, goal {goal}")
     bad = judge(now, limits, before)
     slower = {}
-    then = kept_numbers()
+    then = kept_numbers(args[0])
     warm = card_over(now, limits, then) if not before else []
     if warm:
         print("card over what was accepted, so the last build that passed is run beside: " + ", ".join(warm))

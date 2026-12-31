@@ -4,7 +4,8 @@ The game is compiled in well over a hundred units, and only at link time can a c
 code takes a few per cent more work, and how much moves whenever any function does. Blood's `--lto` is silently ignored when the linker
 doesn't match the compiler, so nothing is taken on trust: `tools/build` asks the linker to keep the code it generates at link time
 (its cache), which it only has when it optimised across units, and writes what it found beside the game, tied to its bytes.
-`tools/perf/gate.py` judges no build without that note.
+Where its limits were taken from such builds (`"built": "lto"`), `tools/perf/gate.py`
+judges no build without that note.
 """
 import glob
 import hashlib
