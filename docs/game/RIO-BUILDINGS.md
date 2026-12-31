@@ -24,7 +24,7 @@ Written from photographs, not from the building code: the code texts reachable f
 - Pale plaster, grouped narrow balconies with metal rails in columns, window air-conditioners, rooftop plant rooms and water tanks of different heights.
 
 ## What the city code does with these
-- `apps/town/frontwall.blood`: front wall, railing and gate for houses, between the footprint and the road map's first road cell. Three kinds (solid plastered 1.9 m; dado 1.0 m plus railing to 1.9 m; pebble-dash dado 1.2 m plus railing to 2.0 m), piers 2.15 m, a pedestrian gate 1.05 m centred on the door's place, a vehicle gate 2.7 m on some. `front_runs` is tested to keep the gate clear of the ends and each other.
+- `game/facades/frontwall.blood`: front wall, railing and gate for houses, between the footprint and the road map's first road cell. Three kinds (solid plastered 1.9 m; dado 1.0 m plus railing to 1.9 m; pebble-dash dado 1.2 m plus railing to 2.0 m), piers 2.15 m, a pedestrian gate 1.05 m centred on the door's place, a vehicle gate 2.7 m on some. `front_runs` is tested to keep the gate clear of the ends and each other.
 - House eaves: pale soffit, white fascia, a downpipe; the canopy over the door is a slab with a soffit, on posts for some and absent on others.
 
 ## House front detail (`apps/town/colonial.blood`), measured from the photographs above, +-10%
