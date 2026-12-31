@@ -4,7 +4,7 @@
 
 # Blood Engine
 
-[![Checks on Linux and macOS](https://github.com/4cecoder/bloodengine/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/4cecoder/bloodengine/actions/workflows/check.yml)
+[![Checks](https://github.com/4cecoder/bloodengine/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/4cecoder/bloodengine/actions/workflows/check.yml)
 [![MIT licence](https://img.shields.io/badge/licence-MIT-dc1f3a)](LICENSE)
 
 **A free, open source 3D engine for believable people and places. It is multiplayer from the start and written in
