@@ -10,7 +10,7 @@ plant's far picture is taken from its own level 0.
 | 0 to 15 m (forest 0 to 10) | level 0: scanned broad trees 70 to 85 thousand triangles, palms and forest trees from the growers | |
 | to 40 m (forest 22, then level 2 to 45) | level 1 (20 to 24 thousand for a scanned tree), then level 2 | |
 | beyond, to 55 m in the forest, 176 m in streets | a **far picture**, placed each frame | 2 triangles |
-| 55 to 900 m | the **far wood**: the forest's canopy as far pictures, written once | 2 triangles, 32 bytes |
+| 55 to 450 m | the **far wood**: the forest's canopy as far pictures, written once | 2 triangles, 32 bytes |
 
 Levels cross over by dither, as before; the far picture is one more level.
 
@@ -42,6 +42,9 @@ Beyond 230 m every third tree, half as large again. Where the ground is painted 
 faces), one tree to 8 m is put there from 140 m, since the paint read as heaps of green balls. None of this is collided with.
 
 ## What doesn't work
+
+- Nothing stands beyond 450 m, where the hills keep their painted cover; 900 m looked the same from the shore and cost 0.45 ms
+  more card. Nearer than that the painted round crowns still show between the trees wherever the habitat plants thinly.
 
 - Not tried on Metal. It uses only what `shim.m` already does (a multisampled render target, resolve, `bg_mipmaps`, instancing,
   `[[sample_mask]]`), but none of it has run there.
