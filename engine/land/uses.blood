@@ -1,0 +1,142 @@
+/// What the map says each 4.5 m cell of the land is used for, and its playing fields. Baked by tools/world/landuse.py from
+/// © OpenStreetMap contributors' data (ODbL). It is only drawn: nothing that players share asks it where they may go.
+namespace be.land
+
+pub const USE_NONE: u8 = 0
+pub const USE_WETLAND: u8 = 1
+pub const USE_SCRUB: u8 = 2
+pub const USE_WOOD: u8 = 3
+pub const USE_PARK: u8 = 4
+pub const USE_PITCH: u8 = 5
+pub const USE_PARKING: u8 = 9
+pub const USE_SITE: u8 = 10
+pub const USE_BROWNFIELD: u8 = 11
+pub const USE_GOLF: u8 = 12
+pub const USE_PLOT: u8 = 14
+pub const USE_PATH: u8 = 15
+
+/// A playing field: its middle and half its size in metres, which way its length runs, and whether it is football's (0), a hard
+/// court (1) or sand (2).
+@derive(Copy)
+pub struct Pitch { pub x: f32, pub z: f32, pub turn: f32, pub long: f32, pub short: f32, pub sort: u8 }
+
+/// The rows as runs, each where it ends and its kind, so that the whole land costs under a megabyte.
+pub struct Uses {
+    priv runs: Vec<u32> = []
+    priv rows: Vec<u32> = []
+    pub pitches: Vec<Pitch> = []
+}
+
+priv fn half(b: [u8], at: u64) -> u32 { b[at].to_u32() + 256 * b[at + 1].to_u32() }
+
+priv fn metres(b: [u8], at: u64) -> f32 {
+    let v = half(b, at) + 65536 * half(b, at + 2)
+    if v < 0x80000000 { v.to_f32() } else { -((0xffffffff - v).to_f32() + 1.0) }
+}
+
+pub fn uses(b: [u8]) -> Uses fails { BadMap } {
+    if b.len() < 8 || b[0] != 85 || b[1] != 83 || b[2] != 69 || b[3] != 49 || half(b, 4).to_u64() != SIDE { fail BadMap {} }
+    let out = Uses {}
+    let at: u64 = 8
+    for _ in 0..SIDE {
+        if at + 2 > b.len() { fail BadMap {} }
+        let n = half(b, at).to_u64()
+        at += 2
+        if at + 3 * n > b.len() { fail BadMap {} }
+        out.rows.push(out.runs.len().to_u32())
+        let end: u32 = 0
+        for _ in 0..n {
+            end += half(b, at + 1)
+            if b[at] > 15 || end.to_u64() > SIDE { fail BadMap {} }
+            out.runs.push(end * 16 + b[at].to_u32())
+            at += 3
+        }
+        if end.to_u64() != SIDE { fail BadMap {} }
+    }
+    out.rows.push(out.runs.len().to_u32())
+    if at + 4 > b.len() { fail BadMap {} }
+    let n = (half(b, at) + 65536 * half(b, at + 2)).to_u64()
+    at += 4
+    if b.len() != at + 17 * n { fail BadMap {} }
+    for _ in 0..n {
+        out.pitches.push(Pitch { x: metres(b, at) * 0.01, z: metres(b, at + 4) * 0.01, turn: metres(b, at + 8) * 0.0001,
+            long: half(b, at + 12).to_f32() * 0.01, short: half(b, at + 14).to_f32() * 0.01, sort: b[at + 16] })
+        at += 17
+    }
+    out
+}
+
+/// The kind of the cell at column `i` of row `j`.
+fn Uses.cell(u: Uses, i: u64, j: u64) -> u8 {
+    let low = u.rows[j].to_u64()
+    let high = u.rows[j + 1].to_u64()
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if (u.runs[middle - 1] / 16).to_u64() <= i { low = middle } else { high = middle }
+    }
+    (u.runs[low] % 16).to_u8()
+}
+
+/// What the land at (x, z) is used for: `USE_NONE` off the map, or if no map of uses was loaded.
+pub fn Uses.at(u: Uses, x: f32, z: f32) -> u8 {
+    if u.rows.len() <= SIDE || be.core.abs(x) > 5990.0 || be.core.abs(z) > 5990.0 { return USE_NONE }
+    u.cell((x / STEP + 1333.5).to_u64(), (z / STEP + 1333.5).to_u64())
+}
+
+/// How many squares, two cells a side, the grid of fields has along each side.
+pub const FIELD_SIDE: u64 = 1334
+/// How many fields' lines of the picture's last rows, three pixels each.
+pub const FIELDS_A_ROW: u64 = 222
+
+/// The whole grid as a picture for the card, 667 pixels wide and four bytes to each. First `SIDE` rows, four cells to a pixel. Then
+/// `FIELD_SIDE` rows, two squares of 9 m to a pixel: the number, from 1, of a playing field that reaches into the square (two bytes,
+/// low first), or 0. Then each field's own line of three pixels: x and z (quarter metres from -8192), its turn (65536 to the circle),
+/// half its length and width (quarter metres) and its sort. Empty if none was loaded.
+pub fn Uses.picture(u: Uses) -> Vec<u8> {
+    let wide: u64 = 667 * 4
+    if u.rows.len() <= SIDE { return [] }
+    let lines = (u.pitches.len() + FIELDS_A_ROW - 1) / FIELDS_A_ROW
+    let out: Vec<u8> = Vec.filled(wide * (SIDE + FIELD_SIDE + lines), 0)
+    for j in 0..SIDE {
+        let from_: u64 = 0
+        for r in u.rows[j].to_u64()..u.rows[j + 1].to_u64() {
+            let end = (u.runs[r] / 16).to_u64()
+            let kind = (u.runs[r] % 16).to_u8()
+            for i in from_..end { out[j * wide + i] = kind }
+            from_ = end
+        }
+    }
+    for n in 0..u.pitches.len() {
+        let q = u.pitches[n]
+        let dx = be.core.cos(q.turn)
+        let dz = be.core.sin(q.turn)
+        // The squares that any of the field and a metre about it may be in: a square's corner is 6.4 m from its middle.
+        let reach = q.long + q.short + 13.0
+        let low_i = ((q.x - reach) / 9.0 + 667.0).to_u64()
+        let low_j = ((q.z - reach) / 9.0 + 667.0).to_u64()
+        for gj in low_j..low_j + (reach / 4.5).to_u64() + 2 {
+            for gi in low_i..low_i + (reach / 4.5).to_u64() + 2 {
+                if gi >= FIELD_SIDE || gj >= FIELD_SIDE { continue }
+                // A square's two cells are 4.5 m each and the first one's middle is at (2g - 1333) cells.
+                let cx = (gi.to_f32() * 2.0 - 1332.5) * STEP - q.x
+                let cz = (gj.to_f32() * 2.0 - 1332.5) * STEP - q.z
+                if be.core.abs(cx * dx + cz * dz) > q.long + 7.5 || be.core.abs(cz * dx - cx * dz) > q.short + 7.5 { continue }
+                let at = (SIDE + gj) * wide + gi * 2
+                out[at] = ((n + 1) % 256).to_u8()
+                out[at + 1] = ((n + 1) / 256).to_u8()
+            }
+        }
+        let at = (SIDE + FIELD_SIDE + n / FIELDS_A_ROW) * wide + (n % FIELDS_A_ROW) * 12
+        let turn = q.turn / be.core.TAU
+        let turned = turn - std.f32.floor(turn)
+        let fields: Vec<u64> = [((q.x + 8192.0) * 4.0 + 0.5).to_u64(), ((q.z + 8192.0) * 4.0 + 0.5).to_u64(), (turned * 65536.0).to_u64() % 65536]
+        for k in 0..3u64 {
+            out[at + 2 * k] = (fields[k] % 256).to_u8()
+            out[at + 2 * k + 1] = (fields[k] / 256).to_u8()
+        }
+        out[at + 6] = be.core.min(q.long * 4.0 + 0.5, 255.0).to_u8()
+        out[at + 7] = be.core.min(q.short * 4.0 + 0.5, 255.0).to_u8()
+        out[at + 8] = q.sort
+    }
+    out
+}

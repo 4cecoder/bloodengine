@@ -146,7 +146,14 @@ priv fn populate(t: Terrain, x: f32, z: f32, seed: u64, zones: [Reserve], mut ou
     }
     let r = unit(seed,20)
     let size = unit(seed,30)
-    let v = unit(seed,40)
+    let used = t.uses.at(x,z)
+    if !surveyed && !garden && !street && (ground==.Grass || ground==.Soil) && used!=USE_NONE && used!=USE_PLOT {
+        // Wood on flat ground is wood like any other; the rest of the open land grows what its use lets it.
+        if used!=USE_WOOD { open_growth(used,p,distance,seed,mut out) }
+        else if flat_land(p) { flat_wood(p,seed,mut out) }
+        else { wooded(t,x,z,p,i,seed,distance,zones,mut out) }
+        return
+    }
     if ground==.Rock {
         if r<0.18 { out.push(plant(.RockPlant,p,0.08+0.42*size,0.0,seed)) }
         return
@@ -157,6 +164,108 @@ priv fn populate(t: Terrain, x: f32, z: f32, seed: u64, zones: [Reserve], mut ou
         else { out.push(plant(.Mown,p,0.04+size*0.05,0.0,seed)) }
         return
     }
+    wooded(t,x,z,p,i,seed,distance,zones,mut out)
+}
+
+/// The seeds of what the open land grows of itself: this, and 32 bits of its own.
+pub const OPEN_SEEDS: u64 = 1125899906842624
+/// Whether the open land grew a plant. A wood's seeds are whole hashes, most of them above `OPEN_SEEDS`: it's the top half that tells.
+pub fn is_open(seed: u64) -> bool { seed/4294967296==OPEN_SEEDS/4294967296 }
+
+/// The seeds of what grows where the land's use calls for a wood on flat ground: this, and 32 bits of their own.
+pub const FLAT_SEEDS: u64 = 2251799813685248
+pub fn is_flat_wood(seed: u64) -> bool { seed/4294967296==FLAT_SEEDS/4294967296 }
+
+/// Whether `p` lies in the low land, under 25 m up, its knolls and banks too: a wood there is seen from outside against the sky.
+/// Higher it's the mountain's forest, whatever the land's use calls it.
+priv fn flat_land(p: be.core.Vec3) -> bool { p.y<25.0 }
+
+/// Such a wood is seen from outside, against the sky, and our trees' coarse levels aren't good enough for a mass of them yet. It
+/// is left as rough grass and scrub: clumps of thicket bushes, and a small dark-leaved tree here and there, one at most to each
+/// square of 30 m.
+priv fn flat_wood(p: be.core.Vec3, seed: u64, mut out: Vec<Plant>) {
+    let own = FLAT_SEEDS+(seed&0xffffffff)
+    let size = unit(seed,30)
+    let i = ((p.x+6000.0)/30.0).to_u64()
+    let j = ((p.z+6000.0)/30.0).to_u64()
+    let square = be.core.hash_word(be.core.hash_word(be.core.HASH_START,i),j)
+    let x = (i.to_f32()+0.2+0.6*unit(square,10))*30.0-6000.0
+    let z = (j.to_f32()+0.2+0.6*unit(square,20))*30.0-6000.0
+    // The square's tree stands in the one cell of two metres that holds its point.
+    if unit(square,30)<0.6 && ((x+6000.0)*0.5).to_u64()==((p.x+6000.0)*0.5).to_u64() && ((z+6000.0)*0.5).to_u64()==((p.z+6000.0)*0.5).to_u64() {
+        out.push(plant(.StreetTree,p,4.0+1.4*unit(square,40),0.2,own))
+        return
+    }
+    if thicket(p.x,p.z,60) < -0.2 && unit(seed,20)<0.85 {
+        let v = unit(seed,40)
+        let tall: f32 = if v<0.25 { 0.6 } else if v<0.75 { 1.15 } else { 1.9 }
+        out.push(plant(.Shrub,p,tall*(0.85+0.3*size),0.0,own))
+    }
+}
+
+/// How far outside the nearest thicket a place on the map is, in metres, where about `many` of 256 squares of 5 m hold one. The
+/// card works out the same (`thicket` in surface.blood), from the same numbers, to lay dead leaves under the bushes and to paint
+/// them where they're too far off to be drawn. The squares are bent out of their rows, thickets crowd in some patches of 20 m and
+/// thin out in others, and they're of every size from 1.25 m to 3.25 m from middle to edge, so that neighbours run together.
+pub fn thicket(x: f32, z: f32, many: u64) -> f32 {
+    let u = x+1.9*be.core.sin(z*0.21)+0.8*be.core.sin(z*0.57+x*0.11)
+    let v = z+1.9*be.core.sin(x*0.19)+0.8*be.core.sin(x*0.49-z*0.13)
+    let base_x = ((u+6000.0)/5.0-0.5).to_u64()
+    let base_z = ((v+6000.0)/5.0-0.5).to_u64()
+    let out: f32 = 9.0
+    for k in 0..4u64 {
+        let i = base_x+(k&1)
+        let j = base_z+(k>>1)
+        let h = (i*374761393+j*668265263)&0xffffffff
+        h = ((h^(h>>13))*1274126177)&0xffffffff
+        h = h^(h>>16)
+        let crowd = ((i/4)*2246822519+(j/4)*3266489917)&0xffffffff
+        let thick = many*(100+((crowd^(crowd>>15))>>7&255))/224
+        if (h&255)>=thick { continue }
+        let mid_x = (i.to_f32()+0.5+(((h>>8)&255).to_f32()/255.0-0.5)*0.8)*5.0-6000.0
+        let mid_z = (j.to_f32()+0.5+(((h>>16)&255).to_f32()/255.0-0.5)*0.8)*5.0-6000.0
+        let dx = u-mid_x
+        let dz = v-mid_z
+        let big = (h>>24).to_f32()/255.0
+        out = be.core.min(out,std.f32.sqrt(dx*dx+dz*dz)-(1.25+2.0*big))
+    }
+    out
+}
+
+/// What one two-metre cell of open land grows. Restinga is mostly thickets (moitas) of waxy scrub, of three sizes, with sand,
+/// creepers and bromeliads between them; reeds stand in clumps in wet ground and mangrove by the open water; a park has its trees
+/// well apart; a building site, a field, a pitch and a car park are kept bare.
+priv fn open_growth(used: u8, p: be.core.Vec3, distance: f32, seed: u64, mut out: Vec<Plant>) {
+    let r = unit(seed,20)
+    let size = unit(seed,30)
+    // Reed beds are some 7 m across.
+    let patch = be.core.hash_word(be.core.hash_word(be.core.HASH_START,((p.x+6000.0)/7.0).to_u64()),((p.z+6000.0)/7.0).to_u64())
+    let thick = unit(patch,10)
+    let own = OPEN_SEEDS+(seed&0xffffffff)
+    if used==USE_SCRUB || used==USE_BROWNFIELD {
+        if thicket(p.x,p.z,if used==USE_SCRUB { 215 } else { 60 }) < -0.2 {
+            // A quarter low, a half waist high, a quarter taller than a person.
+            let v = unit(seed,40)
+            let tall: f32 = if v<0.25 { 0.6 } else if v<0.75 { 1.15 } else { 1.9 }
+            if r<0.85 { out.push(plant(.Shrub,p,tall*(0.85+0.3*size),0.0,own)) }
+            else { out.push(plant(.Garden,p,0.3+size*0.35,0.0,own)) }
+        } else if r<0.05 { out.push(plant(.Herb,p,0.1+size*0.15,0.0,own)) }
+    } else if used==USE_WETLAND {
+        // Reeds in stands along the lagoons' edges.
+        if thick<0.5 && r<0.45 { out.push(plant(.Fern,p,0.7+size*0.9,0.0,own)) }
+        else if thick>0.8 && distance<14.0 && r<0.2 { out.push(plant(.Shrub,p,1.6+size*1.8,0.0,own)) }
+    } else if used==USE_PARK {
+        if r<0.014 { out.push(plant(.StreetTree,p,4.5+size*4.0,0.24,own)) }
+    } else if used==USE_GOLF {
+        if r<0.004 { out.push(plant(.Palm,p,6.0+size*4.0,0.25,own)) }
+    }
+}
+
+priv fn wooded(t: Terrain, x: f32, z: f32, p: be.core.Vec3, i: u64, seed: u64, distance: f32, zones: [Reserve], mut out: Vec<Plant>) {
+    let r = unit(seed,20)
+    let size = unit(seed,30)
+    let v = unit(seed,40)
+    let ground = t.ground(x,z)
     let h = habitat(p.y,t.normal(x,z),(flags(t,i)&8)!=0,distance)
     if r*2500.0 < h.stems {
         let large = r*2500.0<h.large
@@ -196,9 +305,9 @@ priv fn populate(t: Terrain, x: f32, z: f32, seed: u64, zones: [Reserve], mut ou
         }
         // And in most such places a clump of fern or a young palm beside it, from knee to chest.
         let beside = be.core.hash_word(third,31)
-        let p = be.core.Vec3.new(x+0.7,t.height(x+0.7,z+0.3),z+0.3)
-        if unit(beside,0)<0.7 && t.ground(p.x,p.z)==ground && t.open(p.x,p.z,zones) {
-            if unit(beside,1)<0.8 { out.push(plant(.Fern,p,0.6+size*0.7,0.0,beside)) } else { out.push(plant(.Sapling,p,0.8+v*0.6,0.0,beside)) }
+        let near = be.core.Vec3.new(x+0.7,t.height(x+0.7,z+0.3),z+0.3)
+        if unit(beside,0)<0.7 && t.ground(near.x,near.z)==ground && t.open(near.x,near.z,zones) {
+            if unit(beside,1)<0.8 { out.push(plant(.Fern,near,0.6+size*0.7,0.0,beside)) } else { out.push(plant(.Sapling,near,0.8+v*0.6,0.0,beside)) }
         }
     }
     // Where the wood opens on a path, a road or a clearing the light comes in from the side, and it is thick from knee to head.

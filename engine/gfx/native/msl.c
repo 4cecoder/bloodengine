@@ -416,7 +416,7 @@ typedef struct { const char *name; Type *type; int inout; const char *attr; int 
 typedef struct Fn {
     const char *name; const char *stage; /* "vertex", "fragment" or NULL */
     Type *ret; Param *p; int np; int body; /* token of '{', or -1 */ int line, order;
-    int used; const char *out; struct Fn *next;
+    int used; const char *out; Var *before; /* the constants and samplers above it, all it may name: Metal reads from the top */ struct Fn *next;
 } Fn;
 static Fn *fns, **fn_end;
 static Type *ret_type;   /* of the function being written */
@@ -1268,7 +1268,7 @@ static void parse_top(Text *globals) {
         while (is(peek(k), "const") || is(peek(k), "constant") || is(peek(k), "constexpr")) k++;
         if (k == 0 && starts_type(0) && peek(1).kind == 'i' && is(peek(2), "(") && !is(peek(0), "sampler")) {
             Fn *f = alloc(sizeof *f);
-            f->stage = stage; f->line = line; f->order = order++;
+            f->stage = stage; f->line = line; f->order = order++; f->before = global_vars;
             f->ret = parse_type();
             if (!f->ret) die(line, "auto as a return type");
             f->name = name_here();
@@ -1542,7 +1542,7 @@ static char *translate(const char *vertex, const char *fragment, int stage) {
             Fn *f = in_order[i];
             if (!f->used || done[i]) continue;
             done[i] = 1; again = 1;
-            vars = global_vars;
+            vars = f->before;
             ret_type = f->ret;
             Text out = { 0 };
             put(&out, "#line %d\n%s %s(", f->line, glsl(f->ret), f->out);
