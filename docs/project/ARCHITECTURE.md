@@ -24,6 +24,8 @@ The engine holds nothing about Rio, the hotel or the hospital. A game package th
 - **Its own tests**, that run without the rest of the game.
 - **Deciding apart from drawing.** What players share is worked out in one place, with no card; how it looks is worked out from that.
 - **Names say the subject**, not the kind of code: `kiosk`, never `utils`, `common` or `helpers`.
+- **A type and its methods live together.** Blood finds `value.name()` only in the type's own package: a function another package hangs on a
+  type is called `Type.name(value)`, so there is no adding to a type from outside.
 
 ## Adding something
 
