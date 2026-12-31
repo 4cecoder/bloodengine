@@ -13,8 +13,8 @@ It is the integrating enclosure gathered about each lamp, kept at 0.55 to agree 
 25 cm out from a surface; its alpha is how bright daylight is there, highest by windows. `apps/town/glow_tests.blood` traces
 four spaces (lift lobby, a hall, a bedroom, the ballroom): floor, walls and ceiling were each within 21% when fitted.
 
-What doesn't work: shut and open doors are alike, furniture shades nothing, a ceiling and a floor read the same, and people's
-skin and hair don't read it. The daylight is a fitted falloff: in a bedroom the floor by the window is about 5 times as bright
+What doesn't work: shut and open doors are alike, furniture shades nothing, a ceiling and a floor read the same, and the grid
+is flat, so a tall room is lit alike from skirting to ceiling. The daylight is a fitted falloff: in a bedroom the floor by the window is about 5 times as bright
 as across the room (2.9 before), where the tracer, with the curtains away, has 13.
 
 ## Reproduce it
