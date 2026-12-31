@@ -76,6 +76,8 @@ The one map of the repository. Inside `engine/`, the folder table in the [README
   errors and runs clang's analyzer. Without the Vulkan, shaderc and SDL3 headers it says so and reads less; GitHub fetches them.
 - **Leaks.** Home folders, keys, tokens and private e-mail addresses in the lines a change adds.
 - **Models.** A test that reads `assets/human` must first pass over where it is missing, as it is in a fresh clone.
+- **How it's put together** ([ARCHITECTURE](docs/project/ARCHITECTURE.md)): layers, no loops, functions to 100 lines, files to 800, and
+  a sentence and tests for every package. `tools/ci/structure_list.txt` holds what was already over, and only gets shorter.
 - **Docs**, below.
 
 Weekly, not on each change: the tests of the graphics and file readers under AddressSanitizer and UBSan (memory leaks are off: the

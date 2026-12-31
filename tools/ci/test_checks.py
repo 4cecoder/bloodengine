@@ -5,6 +5,7 @@ import unittest
 import leaks
 import lint
 import models
+import structure
 
 
 def finding(rule, severity, path="a.blood", line=1):
@@ -89,6 +90,54 @@ class Models(unittest.TestCase):
         self.assertEqual(len(self.found(helper, 'test "t" {\n    body()?\n}\n')), 1)
         guarded = 'fn body() -> u8 {\n    %s\n    %s\n}\n' % (self.SKIP, self.OPEN)
         self.assertEqual(self.found(guarded, 'test "t" {\n    body()?\n    %s\n}\n' % self.OPEN), [])
+
+
+class Structure(unittest.TestCase):
+    def package(self, folder, name, deps=(), said="/// What it is.\n", test=True):
+        listed = ", ".join(f'Dep {{ name: "{d}", caps: [] }}' for d in deps)
+        files = {f"{folder}/package.blood": f'{said}Package {{\n    name: "{name}"\n    deps: [{listed}]\n}}\n'}
+        if test:
+            files[f"{folder}/a_tests.blood"] = 'test "t" { assert true }\n'
+        return files
+
+    def test_a_sound_tree_passes(self):
+        files = {**self.package("engine/core", "be.core"), **self.package("engine/a", "be.a", ["be.core"]),
+                 **self.package("apps/x", "x", ["be.a"])}
+        self.assertEqual(structure.measure(files), ({}, []))
+
+    def test_layers_and_loops(self):
+        files = {**self.package("engine/core", "be.core", ["be.a"]), **self.package("engine/a", "be.a", ["x"]),
+                 **self.package("apps/x", "x", ["be.a"])}
+        faults = structure.measure(files)[1]
+        self.assertIn("be.core depends on be.a", faults[1] + faults[0])
+        self.assertTrue(any("be.a depends on x" in f for f in faults))
+        self.assertTrue(any("loop: be.a -> x -> be.a" in f for f in faults))
+
+    def test_sentence_and_tests_are_asked_for(self):
+        files = self.package("engine/a", "be.a", said="/// One. Two.\n", test=False)
+        self.assertEqual(structure.measure(files)[0], {("sentence", "engine/a"): 2, ("tests", "engine/a"): 0})
+        said = "/// `be.a`: cars, e.g. taxis.\n///\n/// More. And more.\n"
+        self.assertEqual(structure.measure(self.package("engine/a", "be.a", said=said))[0], {})
+
+    def test_long_functions_and_files_but_not_tables_or_shader_text(self):
+        body = "    let a = 1\n" * 99
+        files = self.package("engine/a", "be.a")
+        files["engine/a/f.blood"] = 'pub fn A.long(x: str) -> u64 needs { std.sys.Fs } fails { E } {\n%s    "}"\n}\nfn short() { 1 }\n' % body
+        files["engine/a/t.blood"] = "const T: [u8] = [\n" + "    0\n" * 900 + "]\n"
+        files["engine/a/s.blood"] = 'fn shader() -> str {\n    """\n' + "{ fn x\n" * 900 + '    """\n}\n'
+        self.assertEqual(structure.measure(files)[0], {("function", "engine/a/f.blood A.long"): 102})
+        files["engine/a/f.blood"] = "fn a() {\n}\n" * 401
+        self.assertEqual(structure.measure(files)[0], {("file", "engine/a/f.blood"): 802})
+
+    def test_the_list_only_shrinks(self):
+        was = structure.read_list("# why\nfunction 120 a/f.blood f\nfile 900 a/f.blood\n")
+        over = {("function", "a/f.blood f"): 121}
+        said = structure.judge(over, was)
+        self.assertTrue("may not grow" in said[0] and "Delete the line" in said[1])
+        self.assertEqual(len(structure.judge({}, was)), 2)
+        self.assertEqual(structure.judge(was, was), [])
+        self.assertEqual(structure.grown(was, {("function", "b/g.blood f"): 110}), [])
+        self.assertEqual(len(structure.grown(was, {("function", "a/f.blood f"): 130, ("function", "a/f.blood g"): 101})), 2)
 
 
 if __name__ == "__main__":
