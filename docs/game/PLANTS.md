@@ -164,12 +164,13 @@ the potted lobby palm is blocks. Sea almond, fig, flamboyant and ipê are untouc
 
 ## The forest's trees and floor (`wild.blood`, ids 24 to 30)
 
-What `Terrain.forest` scatters is drawn as these, not as the garden species: two canopy trees, an understorey tree, one in a
-hundred a quaresmeira or ipê in flower, saplings (29) and patches of dead leaves and fallen wood (30). A tree is a buttressed,
-furrowed, lichened bole with roots, a second leader, limbs, slack lianas, on some a climber, and two-triangle leaves in two rows
-along twigs, dark in the crown's heart. Litter lies thicker in hollows and thinner on ridges and by paths, and under a tall tree the
-ground's mask thins the grass. Up to 380,000 triangles of the wood are drawn a frame, nearest first, to 70 m.
-Species ids once ran into the yards' batch keys (100 and up), and forest trees were drawn as lamp posts, shelters and walls.
-Still wrong: leaves are flat diamonds with no picture and look like cut paper within a metre; there is too little between knee and
-head height for Atlantic forest; limbs and lianas read as wires; litter and roots do not follow a slope; the first frame after a
-jump has no litter mask; grass still grows on the open slopes between trees as evenly as before.
+What `Terrain.forest` scatters is drawn as these, not as the garden species. A tree is a buttressed, forked bole with roots, limbs
+that thin to twigs, on some a liana or climber, and a few score of sprays: bent cards that wear a twig of photographed leaves
+(`assets/scans/wild_spray`) and wood that wears photographed bark (`wild_bark`), both drawn by the scan pipeline, with moss low on
+the side away from the sun. The pale tree and the two in flower are the dark tree again, tinted. Under gaps in the crowns (nearly
+half the wood, in 7 m patches) saplings, shrubs (29) and ferns come up together. Under a tall tree the ground wears photographed
+leaf litter on any slope and the grass thins. Up to 380,000 triangles of the wood are drawn a frame, to 62 m.
+
+Still wrong: the understorey is far thinner than the Atlantic forest's wall of green; all leaves are one species' leaves; the forest
+view costs about 1 ms more card time than before; palms have pale untextured-looking trunks; grass tufts and red earth still
+repeat on open slopes; the first frame after a jump has no litter.
