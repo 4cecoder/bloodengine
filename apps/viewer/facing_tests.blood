@@ -1,0 +1,51 @@
+/// What the lit shader does with a normal that relief has tipped past the eye. The part that needs a card passes over without one.
+namespace viewer
+
+priv const PROBE: str = """
+vertex float4 vs(uint v [[vertex_id]]) {
+    float2 p = float2((v << 1) & 2, v & 2);
+    return float4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+// `k`: the normal told and the way the face itself looks, with the eye along +z.
+struct Probe { float4 n; float4 face; };
+fragment float4 fs(float4 pos [[position]], constant Probe& k [[buffer(0)]]) {
+    return float4(held_to_eye(k.n.xyz, k.face.xyz, float3(0.0, 0.0, 1.0)) * 0.5 + 0.5, 1.0);
+}
+"""
+
+/// How far towards the eye the normal comes out, -1 to 1.
+priv fn toward(n: (f32, f32), face: f32) -> f32 needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let desc = be.gfx.PipelineDesc.new("#include <metal_stdlib>\nusing namespace metal;\n${be.render.FACING_MSL}\n$PROBE", "vs", "fs")
+    desc.color = .Some(.Rgba8)
+    let p = be.gfx.Gpu.pipeline(desc)?
+    let t = be.gfx.Gpu.texture(4, 4, .Rgba8, true, true, 1)?
+    let pass = be.gfx.Pass.new()
+    pass.color = t
+    be.gfx.Gpu.begin_pass(pass)?
+    be.gfx.Gpu.set_pipeline(p)
+    be.gfx.Gpu.fragment_constants(0, [n.0, 0.0, n.1, 0.0, 0.0, 0.0, face, 0.0])
+    be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+    be.gfx.Gpu.end_pass()
+    be.gfx.Gpu.finish()
+    let out: Vec<u8> = Vec.filled(4 * 4 * 4, 0)
+    be.gfx.Gpu.read_texture(t, mut out)?
+    out[2].to_f32() / 127.5 - 1.0
+}
+
+test "the lit shader holds a tipped normal to the eye" {
+    assert be.render.MSL.contains("n = held_to_eye(n, in.n,")
+}
+
+test "relief that tips a normal past the eye doesn't turn it over, and a real back is left alone" {
+    provide { be.gfx.Native, be.gfx.Gpu.Metal } {
+        let there = try { be.gfx.Gpu.open()?; true } catch { be.gfx.GpuError { .. } => false }
+        if !there { return }
+        // A face turned to the eye, its relief tipped just past: brought back to just short of edge-on.
+        let tipped = toward((0.98, -0.2), 1.0)?
+        assert tipped > 0.0 && tipped < 0.1
+        // The back of a thin thing: left for `shade` to turn over.
+        assert toward((0.0, -1.0), -1.0)? < -0.9
+        // Nothing tipped: nothing changed.
+        assert toward((0.6, 0.8), 1.0)? > 0.75
+    }
+}
