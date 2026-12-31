@@ -1,0 +1,134 @@
+namespace town
+
+test "the trees that have a far picture, and where each goes over to it" {
+    assert (card_from(SCAN_KEY) ?? 0.0)==level_end(1) && (card_from(SCAN_KEY+5*SCAN_STEP) ?? 0.0)==level_end(1)
+    assert (card_from(3*be.plants.LEVELS) ?? 0.0)==level_end(1)
+    // A forest tree at its own nearer distance, where its level 2 ends.
+    assert (card_from(WILD_KEY+24*be.plants.LEVELS) ?? 0.0)==wild_end(2)
+    // Not the scanned shrubs, herbs, or what stands in a yard.
+    assert card_from(SCAN_KEY+3*SCAN_STEP) is .None && card_from(11*be.plants.LEVELS) is .None && card_from(YARD_KEY) is .None
+}
+
+priv fn at(base:u64,d:f32) -> Shoot { Shoot { at:be.core.Vec3.new(0.0,0.0,d),angle:0.0,size:1.0,key:base,distance:d,near:true } }
+
+@timeout(ms: 120000)
+test "a far tree takes over from its model across the switch, one model or picture a frame" {
+    provide { std.sys.Host, be.gfx.Gpu.Metal } {
+        // With no graphics card there is nothing to try.
+        be.gfx.Gpu.open() catch { be.gfx.GpuError { why } => return }
+        let v=Canopy {}
+        let scene=be.render.Scene.new()
+        let poses:Vec<Vec<f32>>=[]
+        let base:u64=4*be.plants.LEVELS
+        let from=level_end(1)
+        let added=false
+        assert !v.far(at(base,from*0.8),base,mut scene,mut poses,mut added)? && !added && scene.foliage.is_empty()
+        // The first frame beyond grows the model, the next takes its picture; meanwhile the model is drawn.
+        assert !v.far(at(base,from*2.0),base,mut scene,mut poses,mut added)? && added && !v.slots.contains(CARD_KEY+base)
+        let second=false
+        v.far(at(base,from*2.0),base,mut scene,mut poses,mut second)?
+        let k=v.slots.get(CARD_KEY+base) ?? scene.foliage.len()
+        assert k<scene.foliage.len()
+        assert scene.foliage[k].card && scene.foliage[k].lo==from && scene.foliage[k].hi>1000.0
+        poses[k].clear()
+        // Within the crossing over both are placed; well beyond it, the picture alone.
+        assert !v.far(at(base,from*0.95),base,mut scene,mut poses,mut added)? && poses[k].len()==8
+        assert !v.far(at(base,from*1.05),base,mut scene,mut poses,mut added)? && poses[k].len()==16
+        assert v.far(at(base,from*1.2),base,mut scene,mut poses,mut added)? && poses[k].len()==24
+        // A plant whose level isn't chosen by its distance keeps to its model.
+        let held=at(base,from*2.0)
+        held.plain=true
+        assert !v.far(held,base,mut scene,mut poses,mut added)? && poses[k].len()==24
+    }
+}
+
+/// How many of a picture's pixels aren't the bare sky's, and their mean colour.
+priv fn seen(shot:[u8],sky:[u8]) -> (u64,f32,f32,f32) {
+    let n:u64=0
+    let r:f32=0.0
+    let g:f32=0.0
+    let b:f32=0.0
+    for i in 0..shot.len()/4 {
+        let apart=(shot[i*4].to_i32()-sky[i*4].to_i32()).abs()+(shot[i*4+1].to_i32()-sky[i*4+1].to_i32()).abs()+(shot[i*4+2].to_i32()-sky[i*4+2].to_i32()).abs()
+        if apart>24 { n+=1; r+=shot[i*4].to_f32(); g+=shot[i*4+1].to_f32(); b+=shot[i*4+2].to_f32() }
+    }
+    let k=std.num.max(n,1).to_f32()
+    (n,r/k,g/k,b/k)
+}
+
+@timeout(ms: 180000)
+test "a far picture covers as much as its tree and in much the same colour, lit from before and behind" {
+    provide { std.sys.Host, be.gfx.Gpu.Metal } {
+        be.gfx.Gpu.open() catch { be.gfx.GpuError { why } => return }
+        let r=be.render.Renderer.new(320,240,true)?
+        let model=be.plants.grow(4,7,0)
+        let full=be.render.Foliage.new(leaves(model),model.index)?
+        let parts:Vec<be.render.Foliage>=[full]
+        let card=be.render.Foliage.card(parts.view_of())?
+        let scene=be.render.Scene.new()
+        scene.hides=false
+        let pose:Vec<f32>=[0.0,0.0,0.0,1.0,1.0,0.0,0.3,0.96]
+        let cam=be.render.Camera.orbiting(be.core.Vec3.new(0.0,5.0,0.0),22.0)
+        cam.pitch=0.1
+        for z in [1.0f32,-1.0] {
+            scene.sun.toward=be.core.Vec3.new(0.4,0.8,z).normalize()
+            let shots:Vec<Vec<u8>>=[]
+            // Bare sky, the tree, its picture.
+            for which in 0..3u64 {
+                scene.foliage=if which==0 { [] } else if which==1 { [full] } else { [card] }
+                for _ in 0..4 {
+                    if which>0 { scene.foliage[0].place(pose.view_of())? }
+                    r.frame(scene,cam)?
+                }
+                shots.push(r.pixels()?)
+            }
+            let (n,red,green,blue)=seen(shots[1],shots[0])
+            let (m,red_,green_,blue_)=seen(shots[2],shots[0])
+            let share=m.to_f32()/std.num.max(n,1).to_f32()
+            std.sys.Stdio.eprintln("z $z pixels $n $m colour $red $green $blue / $red_ $green_ $blue_")
+            assert n>600 && share>0.75 && share<1.3
+            assert be.core.abs(red-red_)<22.0 && be.core.abs(green-green_)<22.0 && be.core.abs(blue-blue_)<22.0
+        }
+    }
+}
+
+test "the far wood takes in the tiles round the eye, nearest first, and none that the near ones cover" {
+    let tiles=wood_tiles(1000.0,-2000.0)
+    let last:f32=0.0
+    let furthest:f32=0.0
+    for (u,v) in tiles {
+        let dx=u.to_f32()*32.0+16.0-1000.0
+        let dz=v.to_f32()*32.0+16.0+2000.0
+        let d=(dx*dx+dz*dz).sqrt()
+        // Nearest first, to the metre.
+        assert d>=last-1.0 && d<=WOOD_FAR
+        last=d
+        furthest=be.core.max(furthest,d)
+    }
+    // Out to the end of the circle: about its area in tiles.
+    assert furthest>WOOD_FAR-32.0 && tiles.len()>2350 && tiles.len()<2620
+}
+
+priv fn sent(w:FarWood,base:u64,x:f32) -> u64 { (w.poses(be.core.Vec3.new(x,0.0,0.0)).get(base) ?? Vec.new()).len()/8 }
+
+test "far trees are the forest's canopy, where they are planted, and thinner far off" {
+    let tree=be.land.Plant { group:.Canopy, at:be.core.Vec3.new(0.0,50.0,0.0), turn:0.5, height:12.0, diameter:0.4, seed:HASHED_SEEDS+1234567 }
+    let low=be.land.Plant { group:.Understorey, at:tree.at, turn:0.0, height:4.0, diameter:0.1, seed:HASHED_SEEDS+9 }
+    let street=be.land.Plant { group:.StreetTree, at:tree.at, turn:0.0, height:8.0, diameter:0.2, seed:HASHED_SEEDS+9 }
+    let found=far_trees([tree,low,street])
+    assert found.len()==1 && found[0].base>=WILD_KEY && found[0].at.y==tree.at.y && !found[0].fill
+    let w=FarWood {}
+    let trees:Vec<FarTree> = []
+    for i in 0..300u64 { trees.push(FarTree { at:be.core.Vec3.new(600.0,0.0,i.to_f32()*0.1),turn:0.0,size:1.0,base:found[0].base,look:0.0,seed:i*65536 }) }
+    w.tiles.insert(tile_key(0,0),trees)
+    w.wanted=[(0i32,0i32)]
+    w.next=1
+    assert sent(w,found[0].base,300.0)==300
+    assert sent(w,found[0].base,0.0)==100
+    // Those put on steep faces go in a batch of their own, which begins farther off: well within that they aren't sent.
+    let steep:Vec<FarTree> = []
+    for i in 0..300u64 { steep.push(FarTree { at:be.core.Vec3.new(600.0,0.0,i.to_f32()*0.1),turn:0.0,size:1.0,base:found[0].base,look:0.0,seed:i*65536,fill:true }) }
+    w.tiles.insert(tile_key(0,0),steep)
+    assert sent(w,found[0].base+FILL_KEY,300.0)==300 && sent(w,found[0].base,300.0)==0
+    assert sent(w,found[0].base+FILL_KEY,590.0)==0
+}

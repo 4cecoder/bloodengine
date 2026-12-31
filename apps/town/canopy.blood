@@ -17,6 +17,8 @@ struct Canopy {
     /// The forest's sprays of leaves and its bark (assets/scans, `wild_*`), once loaded.
     spray:Vec<be.gfx.Texture> = []
     wood_bark:Vec<be.gfx.Texture> = []
+    /// Whether the far wood stands, so that the forest's near pictures end where it begins.
+    wooded:bool = false
 }
 
 /// What a palm is cut into: its trunk and crown shaft for the scan pipeline (the bark picture wrapped `wraps` times round, in
@@ -214,6 +216,8 @@ fn level_end(lv:u64) -> f32 { if lv==0 { 15.0 } else if lv==1 { 40.0 } else if l
 /// The wood's plants are a couple of metres apart, so their levels end nearer: at the streets' distances the wood's triangles ran out
 /// some 17 m from the eye, and the slopes beyond, planted as they are, stood bare. They have batches of their own, `WILD_KEY` on.
 const WILD_KEY:u64=5000
+/// The far pictures' slots: `CARD_KEY` and the key of the level 0 that each is taken from.
+const CARD_KEY:u64=2199023255552
 fn wild_end(lv:u64) -> f32 { if lv==0 { 10.0 } else if lv==1 { 22.0 } else if lv==2 { 45.0 } else { 1.0e9 } }
 fn batch_end(wood:bool,lv:u64) -> f32 { if wood { wild_end(lv) } else { level_end(lv) } }
 fn wild_level(d:f32) -> u64 { if d<wild_end(0) { 0 } else if d<wild_end(1) { 1 } else if d<wild_end(2) { 2 } else { 3 } }
@@ -252,6 +256,97 @@ const WILD_LIMIT:u64=700000
 /// Whether `tris` may still be drawn with `left` triangles to spend.
 fn affords(left:u64,tris:u64,key:u64) -> bool { tris<=left || (tris<=CHEAP_TREE && key/be.plants.LEVELS==3) }
 
+/// Grows the model of this key and its batches, at the end of the scene's.
+fn Canopy.grow(mut v:Canopy,mut scene:be.render.Scene,mut poses:Vec<Vec<f32>>,plain:bool,key:u64) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let k=scene.foliage.len()
+    if key>=YARD_KEY { scene.foliage.push(yard_batch(key-YARD_KEY)?) } else {
+        let id=species_of(key)
+        let model=be.plants.grow(id,7,key%be.plants.LEVELS)
+        if pictured(id) && !v.spray.is_empty() && !v.wood_bark.is_empty() {
+            let cards=scan_part(model,be.plants.LEAF)
+            let wood=scan_part(model,be.plants.WOOD)
+            // The wood first: the card then skips the leaves that a trunk hides.
+            let trunk=be.render.Foliage.new(wood.points,wood.index)?
+            trunk.scan=true
+            trunk.colour=v.wood_bark[0]; trunk.normal=v.wood_bark[1]; trunk.rough=v.wood_bark[2]
+            scene.foliage.push(trunk)
+            let front=be.render.Foliage.new(cards.points,cards.index)?
+            front.scan=true
+            front.leaf=true
+            front.twin=true
+            front.shadeless=key%be.plants.LEVELS>0
+            front.colour=v.spray[0]; front.normal=v.spray[1]; front.rough=v.spray[2]
+            scene.foliage.push(front)
+            poses.push([])
+        } else if id<=4 && !v.bark.is_empty() {
+            // A palm or an embaúba: leaves as before, and its ringed trunk with photographed bark, placed where the fronds are.
+            let parts=palm_parts(model,palm_wraps(id))
+            if parts.rest.is_empty() { parts.rest=[0,1,2] }
+            scene.foliage.push(be.render.Foliage.new(leaves(model),parts.rest)?)
+            let trunk=be.render.Foliage.new(parts.trunk,parts.trunk_index)?
+            trunk.scan=true
+            trunk.twin=true
+            trunk.plain=true
+            trunk.colour=v.bark[0]; trunk.normal=v.bark[1]; trunk.rough=v.bark[2]
+            scene.foliage.push(trunk)
+            poses.push([])
+        } else {
+            scene.foliage.push(be.render.Foliage.new(leaves(model),model.index)?)
+        }
+    }
+    v.slots.insert(batch_key(plain,key),k)
+    poses.push([])
+}
+
+/// Where a kind of tree goes over to its far picture, in metres, if it has one: the street's broad trees and palms where level 1 ends,
+/// the forest's (whose levels end nearer) where level 2 does. `base` is the key of its level 0.
+fn card_from(base:u64) -> Option<f32> {
+    if base>=SCAN_KEY {
+        let kind=(base-SCAN_KEY)/SCAN_STEP
+        return if kind==0 || kind==5 || kind==6 { .Some(level_end(1)) } else { .None }
+    }
+    if base>=YARD_KEY { return .None }
+    let id=species_of(base)
+    if base>=WILD_KEY { return if id<=4 || id>=24 && id<=26 { .Some(wild_end(2)) } else { .None } }
+    if id<=4 { .Some(level_end(1)) } else { .None }
+}
+
+/// Whether the far picture of the model at `base` is there, making it if not: the full model one frame, its picture another.
+fn Canopy.picture(mut v:Canopy,base:u64,mut scene:be.render.Scene,mut poses:Vec<Vec<f32>>,mut added:bool) -> bool needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if v.slots.contains(CARD_KEY+base) { return true }
+    if added { return false }
+    added=true
+    let full=v.slots.get(base) ?? scene.foliage.len()
+    if full==scene.foliage.len() {
+        v.grow(mut scene,mut poses,false,base)?
+        return false
+    }
+    // A scanned tree's three batches, or a model's leaves and wood.
+    let parts:Vec<be.render.Foliage>=[scene.foliage[full]]
+    let j=full+1
+    while j<scene.foliage.len() && scene.foliage[j].twin { parts.push(scene.foliage[j]); j+=1 }
+    v.slots.insert(CARD_KEY+base,scene.foliage.len())
+    scene.foliage.push(be.render.Foliage.card(parts.view_of())?)
+    poses.push([])
+    true
+}
+
+/// Places `p` in its kind's far picture if it is far enough for one, making the picture when it is first wanted (one new model a
+/// frame, as ever). Says whether that is all that's to be drawn of it.
+fn Canopy.far(mut v:Canopy,p:Shoot,base:u64,mut scene:be.render.Scene,mut poses:Vec<Vec<f32>>,mut added:bool) -> bool needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let from=card_from(base) ?? return false
+    let cross=scene.cross
+    if p.plain || p.distance<(if cross { from*0.88 } else { from }) { return false }
+    if !v.picture(base,mut scene,mut poses,mut added)? { return false }
+    let at=v.slots.get(CARD_KEY+base) ?? return false
+    if poses[at].len()>=scene.foliage[at].room()*8 { return false }
+    scene.foliage[at].lo=if cross { from } else { 0.0 }
+    // A forest tree hands over to the far wood, once that stands.
+    scene.foliage[at].hi=if !cross { 0.0 } else if v.wooded && base>=WILD_KEY && base<YARD_KEY { FAR_FROM } else { 1.0e9 }
+    p.place(mut poses[at])
+    p.distance>(if cross { from*1.12 } else { 0.0 })
+}
+
 /// Start with the closest instance. Grow at most one missing prototype in a
 /// frame. All copies of that species and level then share its index buffer.
 /// Street and yard trees take the finest level their distance allows; where
@@ -275,6 +370,7 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
     let tree_draws:u64=0
     for p in list {
         if p.key>=SCAN_KEY {
+            if v.far(p,p.key,mut scene,mut poses,mut added)? { continue }
             // A scanned tree: three batches a level, placed together. Level 0 to 15 m, 1 to 40 m, 2 to 100 m, 3 beyond.
             let want=level_for(p.distance)
             for lv in want..4 {
@@ -296,6 +392,7 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
             continue
         }
         if p.car() && (for at in v.full { if at==p.at { break true } } else { false }) { continue }
+        if (p.wild || p.near) && p.key<YARD_KEY && v.far(p,p.key/be.plants.LEVELS*be.plants.LEVELS,mut scene,mut poses,mut added)? { continue }
         let key=p.key
         let own=false
         if p.wild {
@@ -331,43 +428,7 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
         let k=v.slots.get(batch_key(p.plain,key)) ?? scene.foliage.len()
         if k==scene.foliage.len() {
             if added { continue }
-            if key>=YARD_KEY { scene.foliage.push(yard_batch(key-YARD_KEY)?) } else {
-                let id=species_of(key)
-                let model=be.plants.grow(id,7,key%be.plants.LEVELS)
-                if pictured(id) && !v.spray.is_empty() && !v.wood_bark.is_empty() {
-                    let cards=scan_part(model,be.plants.LEAF)
-                    let wood=scan_part(model,be.plants.WOOD)
-                    // The wood first: the card then skips the leaves that a trunk hides.
-                    let trunk=be.render.Foliage.new(wood.points,wood.index)?
-                    trunk.scan=true
-                    trunk.colour=v.wood_bark[0]; trunk.normal=v.wood_bark[1]; trunk.rough=v.wood_bark[2]
-                    scene.foliage.push(trunk)
-                    let front=be.render.Foliage.new(cards.points,cards.index)?
-                    front.scan=true
-                    front.leaf=true
-                    front.twin=true
-                    front.shadeless=key%be.plants.LEVELS>0
-                    front.colour=v.spray[0]; front.normal=v.spray[1]; front.rough=v.spray[2]
-                    scene.foliage.push(front)
-                    poses.push([])
-                } else if id<=4 && !v.bark.is_empty() {
-                    // A palm or an embaúba: leaves as before, and its ringed trunk with photographed bark, placed where the fronds are.
-                    let parts=palm_parts(model,palm_wraps(id))
-                    if parts.rest.is_empty() { parts.rest=[0,1,2] }
-                    scene.foliage.push(be.render.Foliage.new(leaves(model),parts.rest)?)
-                    let trunk=be.render.Foliage.new(parts.trunk,parts.trunk_index)?
-                    trunk.scan=true
-                    trunk.twin=true
-                    trunk.plain=true
-                    trunk.colour=v.bark[0]; trunk.normal=v.bark[1]; trunk.rough=v.bark[2]
-                    scene.foliage.push(trunk)
-                    poses.push([])
-                } else {
-                    scene.foliage.push(be.render.Foliage.new(leaves(model),model.index)?)
-                }
-            }
-            v.slots.insert(batch_key(p.plain,key),k)
-            poses.push([])
+            v.grow(mut scene,mut poses,p.plain,key)?
             added=true
         }
         let tris=scene.foliage[k].count.to_u64()/3
@@ -426,7 +487,9 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
             let step:u64=4
             let wood=key>=WILD_KEY && key<YARD_KEY
             scene.foliage[i].lo=if level[i]==0 || !v.slots.contains(key-1) { 0.0 } else { batch_end(wood,level[i]-1) }
-            scene.foliage[i].hi=if level[i]+1<step && !v.slots.contains(key+1) { 1.0e9 } else { batch_end(wood,level[i]) }
+            let base=if key>=SCAN_KEY { key-key%SCAN_STEP } else { key/be.plants.LEVELS*be.plants.LEVELS }
+            let carded=v.slots.contains(CARD_KEY+base) && (card_from(base) ?? 0.0)==batch_end(wood,level[i])
+            scene.foliage[i].hi=if level[i]+1<step && !v.slots.contains(key+1) && !carded { 1.0e9 } else { batch_end(wood,level[i]) }
         }
     }
     let first:u64=0
@@ -438,6 +501,7 @@ fn Canopy.follow(mut v:Canopy,l:Landscape,tiles:[Grove],eye:be.core.Vec3,mut sce
             continue
         }
         first=i
+        if scene.foliage[i].fixed { continue }
         scene.foliage[i].place(poses[i])?
     }
 }

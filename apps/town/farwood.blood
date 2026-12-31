@@ -1,0 +1,180 @@
+/// The forest beyond the tiles of plants about the eye: its canopy trees as far pictures, out to `WOOD_FAR`, so that woods and hills
+/// are made of the same trees from the path under them to the skyline, and not of painted balls with nothing between. Gathered a tile
+/// at a time, and written to the card only when it has changed.
+namespace town
+
+/// Where the far wood takes over from the pictures placed each frame (nearer than the near plants' reach, so that walking costs the
+/// processor nothing for what stands beyond), where the trees put on steep faces begin, how far it all goes, and beyond where only
+/// every third tree stands, grown half as large again: a crown there is a few pixels.
+const FAR_FROM:f32=55.0
+const FILL_FROM:f32=140.0
+const WOOD_FAR:f32=900.0
+const WOOD_THIN:f32=450.0
+/// How long a picture may spend gathering tiles.
+const WOOD_NS:u64=600000
+/// How far one walks before the wood is gathered about the new place, and how many tiles are gathered before what there is is shown.
+const WOOD_STALE:f32=48.0
+const WOOD_SHOW:u64=500
+/// Tiles remembered before the memory is emptied.
+const WOOD_KEPT:u64=9000
+
+/// A far tree: where, turned and sized how, of which model (its level 0's key), in what flower, and whether it was put on a steep
+/// face where nothing is planted.
+@derive(Copy)
+struct FarTree { at:be.core.Vec3, turn:f32, size:f32, base:u64, look:f32, seed:u64, fill:bool=false }
+
+/// Added to a model's key for its batch of trees on steep faces.
+const FILL_KEY:u64=1125899906842624
+
+struct FarWood {
+    /// The trees of the tiles gathered so far.
+    tiles:Map<u64,Vec<FarTree>> = Map.new()
+    /// The tiles wanted about `centre`, nearest first, and how many of them are dealt with.
+    wanted:Vec<(i32,i32)> = []
+    next:u64 = 0
+    shown:u64 = 0
+    centre:be.core.Vec3 = be.core.Vec3.ZERO
+    /// The batches that stand, by model (and `FILL_KEY`), at their places in the scene.
+    batches:Map<u64,u64> = Map.new()
+}
+
+fn tile_key(x:i32,z:i32) -> u64 { (x+100000).to_u64()*1000003+(z+100000).to_u64() }
+
+/// The tiles of 32 m whose middles are within `WOOD_FAR` of the world's (x, z), nearest first.
+fn wood_tiles(x:f32,z:f32) -> Vec<(i32,i32)> {
+    let cx=(x/32.0).floor().to_i32()
+    let cz=(z/32.0).floor().to_i32()
+    let reach=(WOOD_FAR/32.0).to_i32()+1
+    let found:Vec<(u64,i32,i32)> = []
+    for j in 0..(reach*2+1).to_u64() {
+        for i in 0..(reach*2+1).to_u64() {
+            let u=cx+i.to_i32()-reach
+            let v=cz+j.to_i32()-reach
+            let dx=u.to_f32()*32.0+16.0-x
+            let dz=v.to_f32()*32.0+16.0-z
+            let d=(dx*dx+dz*dz).sqrt()
+            if d<=WOOD_FAR { found.push((d.to_u64(),u,v)) }
+        }
+    }
+    found.sort_by_key({ t => t.0 })
+    let out:Vec<(i32,i32)> = []
+    for (_,u,v) in found { out.push((u,v)) }
+    out
+}
+
+/// The canopy trees among a tile's plants that have far pictures: the forest's, each as the near ones are chosen (`wild_model`).
+fn far_trees(plants:[be.land.Plant]) -> Vec<FarTree> {
+    let out:Vec<FarTree> = []
+    for p in plants {
+        if !wild(p) || !(p.group==.Emergent || p.group==.Canopy || p.group==.Palm) { continue }
+        let (model,smaller,look)=wild_model(species(p))
+        let base=WILD_KEY+model*be.plants.LEVELS
+        if card_from(base) is .None { continue }
+        out.push(FarTree { at:p.at,turn:p.turn,size:p.height/GROWN[species(p)]*smaller,base,look,seed:p.seed })
+    }
+    out
+}
+
+/// Faces too steep for the habitat to plant are painted as wood all the same (`wild` in surface.blood), and from outside they
+/// read as heaps of green balls. One tree to every 8 m there, where the planting left none, out of the same three forest models.
+fn Landscape.steep_trees(l:Landscape,x:i32,z:i32,mut out:Vec<FarTree>) {
+    for j in 0..16u64 {
+        let seed=be.core.hash_end(be.core.hash_word(be.core.hash_word(be.core.HASH_START,tile_key(x,z)),j))
+        let wx=x.to_f32()*32.0+(j%4).to_f32()*8.0+(seed%64).to_f32()*0.1
+        let wz=z.to_f32()*32.0+(j/4).to_f32()*8.0+(seed/64%64).to_f32()*0.1
+        if be.core.abs(wx)>5980.0 || be.core.abs(wz)>5980.0 { continue }
+        let h=l.map.height(wx,wz)
+        if h<8.0 { continue }
+        let dx=l.map.height(wx+4.0,wz)-l.map.height(wx-4.0,wz)
+        let dz=l.map.height(wx,wz+4.0)-l.map.height(wx,wz-4.0)
+        let steep=1.0-8.0/(dx*dx+64.0+dz*dz).sqrt()
+        // Flatter is grass or planted; steeper is bare rock.
+        if steep<0.06 || steep>0.45 { continue }
+        let ground=l.map.ground(wx,wz)
+        if ground==.Road || ground==.Wet || ground==.Sand { continue }
+        let at=l.local(be.shape.point(wx,wz))
+        at.y=l.drawn(at.x,at.z)
+        if l.reserved(be.core.Vec3.new(wx,h,wz)) { continue }
+        if l.street.covers(at.x,at.z) || l.condo_holds(at.x,at.z,2.0) || l.front.keeps(at.x,at.z) { continue }
+        if l.inside(at.x,at.z) && (l.map.sites[0].mask(l.map.sites[0].local(wx,wz))&63)<6 { continue }
+        if (for t in out { let a=t.at.sub(at); if a.x*a.x+a.z*a.z<30.0 { break true } } else { false }) { continue }
+        let model=24+seed/4096%3
+        let height=6.0+(seed/16384%7).to_f32()
+        out.push(FarTree { at,turn:(seed/131072%628).to_f32()*0.01,size:height/GROWN[model],base:WILD_KEY+model*be.plants.LEVELS,look:0.0,seed,fill:true })
+    }
+}
+
+/// The placements of each model's trees about `eye`, as the card takes them.
+fn FarWood.poses(w:FarWood,eye:be.core.Vec3) -> Map<u64,Vec<f32>> {
+    let out:Map<u64,Vec<f32>> = Map.new()
+    for k in 0..std.num.min(w.next,w.wanted.len()) {
+        let (u,v)=w.wanted[k]
+        let trees=w.tiles.get(tile_key(u,v)) ?? continue
+        for t in trees {
+            let d=t.at.sub(eye).length()
+            let thin=d>WOOD_THIN
+            // What is well within where the card begins to show them needn't be sent.
+            let from=if t.fill { FILL_FROM } else { FAR_FROM }
+            if d<from-WOOD_STALE-30.0 || thin && t.seed/65536%3!=0 { continue }
+            let key=if t.fill { t.base+FILL_KEY } else { t.base }
+            let list=out.get(key) ?? Vec.new()
+            let p=Shoot { at:t.at,angle:t.turn,size:if thin { t.size*1.5 } else { t.size },key:t.base,distance:d,look:t.look }
+            p.place(mut list)
+            out.insert(key,list)
+        }
+    }
+    out
+}
+
+/// Gathers tiles until `until` (0 for no limit), and stands the trees when enough have come in. True once the wood about the eye is
+/// whole and standing.
+fn FarWood.follow(mut w:FarWood,mut v:Canopy,l:Landscape,eye:be.core.Vec3,until:u64,mut scene:be.render.Scene) -> bool needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let stale=w.wanted.is_empty() || w.centre.sub(eye).length()>WOOD_STALE
+    if stale {
+        let at=l.world(eye.x,eye.z)
+        w.wanted=wood_tiles(at.x,at.z)
+        w.next=0
+        w.shown=0
+        w.centre=eye
+        if w.tiles.len()>WOOD_KEPT { w.tiles=Map.new() }
+    }
+    while w.next<w.wanted.len() {
+        if until!=0 && std.perf.now_ns()>until { break }
+        let (x,z)=w.wanted[w.next]
+        if !w.tiles.contains(tile_key(x,z)) {
+            let trees=far_trees(l.plants(x,z).view_of())
+            // Only the few that are kept are set on the ground as it's drawn: that costs more than finding them.
+            for i in 0..trees.len() { let at=trees[i].at; if !l.inside(at.x,at.z) { trees[i].at.y+=l.drawn(at.x,at.z)-l.height(at.x,at.z) } }
+            l.steep_trees(x,z,mut trees)
+            w.tiles.insert(tile_key(x,z),trees)
+        }
+        w.next+=1
+    }
+    let whole=w.next>=w.wanted.len()
+    // Once when the wood is first whole about here, and in steps before that only when there's none standing to keep.
+    if w.shown>=w.wanted.len() || !whole && (v.wooded || w.next<w.shown+WOOD_SHOW) { return whole }
+    // The models' pictures first, one a frame.
+    let poses=w.poses(eye)
+    let added=false
+    let none=Vec.filled<Vec<f32>>(scene.foliage.len(),[])
+    let kinds:Vec<u64> = []
+    for key in poses.keys_view() { kinds.push(key) }
+    kinds.sort()
+    for key in kinds { if !v.picture(key%FILL_KEY,mut scene,mut none,mut added)? { return false } }
+    for key in kinds {
+        let card=scene.foliage[v.slots.get(CARD_KEY+key%FILL_KEY) ?? continue]
+        let list=poses.get(key) ?? continue
+        let stood=card.stand(list.view_of(),if !scene.cross { 0.0 } else if key>=FILL_KEY { FILL_FROM } else { FAR_FROM })?
+        let k=w.batches.get(key) ?? scene.foliage.len()
+        if k<scene.foliage.len() {
+            scene.foliage[k].leave()
+            scene.foliage[k]=stood
+        } else {
+            w.batches.insert(key,scene.foliage.len())
+            scene.foliage.push(stood)
+        }
+    }
+    v.wooded=true
+    w.shown=w.next
+    whole
+}
