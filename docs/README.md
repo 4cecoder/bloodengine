@@ -73,6 +73,7 @@ Notes for the one game we are making: a city where you cannot tell who is a play
 
 ## The project
 
+- [How the code is put together](project/ARCHITECTURE.md): layers, what a package owes the rest, and where a new thing goes
 - [Roadmap](project/ROADMAP.md): what the engine is going to have, and where each part comes from
 - [What the big studios' engines do](project/AAA.md): a survey from public sources, and what we do about it
 - [Releases](project/RELEASES.md): versions and what is in each

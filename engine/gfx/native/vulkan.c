@@ -152,7 +152,10 @@ static int reserve(VkMemoryRequirements r, VkMemoryPropertyFlags want, int image
     Slab *s = calloc(1, sizeof *s);
     if (vkAllocateMemory(dev, &info, NULL, &s->mem) != VK_SUCCESS) { free(s); return 0; }
     s->size = size; s->type = (uint32_t)type; s->images = images;
-    if (want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) vkMapMemory(dev, s->mem, 0, VK_WHOLE_SIZE, 0, (void **)&s->map);
+    /* Memory we are to write into and can't map is no use: give it back rather than keep it. */
+    if ((want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && vkMapMemory(dev, s->mem, 0, VK_WHOLE_SIZE, 0, (void **)&s->map) != VK_SUCCESS) {
+        vkFreeMemory(dev, s->mem, NULL); free(s); return 0;
+    }
     s->gaps = malloc(sizeof *s->gaps);
     *s->gaps = (Gap){ 0, size, NULL };
     s->next = slabs; slabs = s;
@@ -188,6 +191,8 @@ static int raw_new(Raw *r, VkDeviceSize size, VkMemoryPropertyFlags want) {
     r->addr = vkGetBufferDeviceAddress(dev, &a);
     r->map = r->mem.slab->map ? r->mem.slab->map + r->mem.at : NULL;
     r->size = size;
+    /* `reserve` has seen to it; this says so where the analyzer can read it. */
+    if ((want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !r->map) { vkDestroyBuffer(dev, r->b, NULL); r->b = VK_NULL_HANDLE; return 0; }
     return 1;
 }
 
@@ -973,7 +978,7 @@ static void build_shared(Pipe *p) {
     size_t now = 0;
     if (cache && p->p && vkGetPipelineCacheData(dev, cache, &now, NULL) == VK_SUCCESS) {
         void *data = malloc(now);
-        if (data && vkGetPipelineCacheData(dev, cache, &now, data) == VK_SUCCESS && (now != size || memcmp(data, had, now))) {
+        if (data && vkGetPipelineCacheData(dev, cache, &now, data) == VK_SUCCESS && (now != size || !had || memcmp(data, had, now))) {
             /* The thread too: with no lock to be had, two alike in one program may be here at once. */
             snprintf(tmp, sizeof tmp, "%s.%d.%lx", path, (int)getpid(), (unsigned long)pthread_self());
             if ((f = fopen(tmp, "wb"))) {

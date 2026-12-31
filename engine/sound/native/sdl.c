@@ -113,7 +113,7 @@ static bool SDLCALL f_start(SDL_InitFlags f) { (void)f; f_inits++; return false;
  *   3: opening an SDL that has only pretending drivers: `out[0]` opened, `out[1]` times SDL was started, `out[2]` it said why. */
 int bs_probe(int what, const int *in, int n, int *out, int m) {
     if (what == 0 && n > 6 && m <= 2 * CHUNK) {
-        float x[64], got[2 * CHUNK];
+        float x[64], got[2 * CHUNK] = { 0 };
         int len = n - 4 > 64 ? 64 : n - 4;
         for (int i = 0; i < len; i++) x[i] = in[4 + i] / 1000.0f;
         int id = bs_load(x, len);
