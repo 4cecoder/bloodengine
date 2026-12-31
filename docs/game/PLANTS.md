@@ -162,10 +162,14 @@ Still not right: leaflets have no picture (no midrib or wax streak), no sand is 
 Seen but not yet done for the next round: scanned island trees have leaves as big as plates, too few and too light (`LEVELS` in `plant.py`: more leaves, less growth);
 the potted lobby palm is blocks. Sea almond, fig, flamboyant and ipê are untouched.
 
-## The forest's trees (`wild.blood`, ids 24 to 28)
+## The forest's trees and floor (`wild.blood`, ids 24 to 30)
 
-What `Terrain.forest` scatters is drawn as these, not as the garden species: two canopy trees, an understorey tree, and one in a
-hundred a quaresmeira or ipê in flower. Each is a trunk, limbs, lianas and clumps of two-triangle leaves, at most 9,000 triangles
-near. Up to 420,000 triangles of the wood are drawn a frame, nearest first, to 70 m; beyond it the ground is painted as crowns.
-Still wrong: leaves are flat diamonds with no picture, bark is one colour, there is no litter, no fallen wood and little between knee
-and head height, and yards' furniture stands among the trees where the forest is not cleared for it.
+What `Terrain.forest` scatters is drawn as these, not as the garden species: two canopy trees, an understorey tree, one in a
+hundred a quaresmeira or ipê in flower, saplings (29) and patches of dead leaves and fallen wood (30). A tree is a buttressed,
+furrowed, lichened bole with roots, a second leader, limbs, slack lianas, on some a climber, and two-triangle leaves in two rows
+along twigs, dark in the crown's heart. Litter lies thicker in hollows and thinner on ridges and by paths, and under a tall tree the
+ground's mask thins the grass. Up to 380,000 triangles of the wood are drawn a frame, nearest first, to 70 m.
+Species ids once ran into the yards' batch keys (100 and up), and forest trees were drawn as lamp posts, shelters and walls.
+Still wrong: leaves are flat diamonds with no picture and look like cut paper within a metre; there is too little between knee and
+head height for Atlantic forest; limbs and lianas read as wires; litter and roots do not follow a slope; the first frame after a
+jump has no litter mask; grass still grows on the open slopes between trees as evenly as before.
