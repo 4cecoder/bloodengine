@@ -26,7 +26,7 @@ west of the origin (`assets/world/mall.txt`, `tools/world/mall.py`).
 ## Rules
 
 - Blood's own guide: `~/.blood/default/share/skill/SKILL.md`. Put `~/.blood/bin` on the PATH.
-- Before a commit: `blood check`, `blood lint <packages you changed>` with no findings, and `blood test --release` in full. A second
+- Before a commit: `tools/ci/static.sh` (types, lint, dead code, native code, leaks, docs: what GitHub runs) and `blood test --release` in full. A second
   `blood test` in the same folder cancels the first.
 - Tests come with the code. Try a few planted bugs in a scratch copy, and see that the tests catch them.
 - Play must give the same bits on every machine: use `be.core` for maths (`be.core.sin`, not the system's), its hashes and its random
