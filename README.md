@@ -35,11 +35,11 @@ Every picture is straight from the engine, only cropped. All of them show work i
 - Cars, buses, bicycles and boats
 - Scripts that play the game and take pictures, for testing and for AI coding agents
 
-**What is still to come:** online matches between real players, a packaged download, pictures and sound on Linux, Windows, a visual editor, and a guide to
+**What is still to come:** online matches between real players, a packaged download, Linux proven on real desktops, Windows, a visual editor, and a guide to
 making your own game. The [roadmap](docs/project/ROADMAP.md) has the details.
 
-It needs a Mac with Apple silicon to draw pictures. On Linux it builds, passes its tests and plays from scripts, but doesn't draw or make a
-sound yet: that is what [0.2.0](docs/project/RELEASES.md) is for. It is early, so expect rough edges. If you like where it is going,
+It runs on a Mac with Apple silicon. On Linux it now draws with Vulkan and opens a window through SDL3, but that has only been tried on a
+compositor with no monitor, and its sound has never been heard: see [VULKAN.md](docs/engine/VULKAN.md#a-window-and-sound). It is early, so expect rough edges. If you like where it is going,
 [a star on GitHub](https://github.com/4cecoder/bloodengine) helps others find it.
 
 ## Quick start
@@ -166,4 +166,5 @@ Blood Engine is [MIT licensed](LICENSE). Parts of it are ported from other proje
 | OpenStreetMap | Building footprints, infill and street surfaces in `assets/world/city.bin`, `assets/world/streets.bin`, `assets/world/clearance.bin`, `streets.grade` and the [street CSVs](docs/game/STREETS.md) (adapted database) | © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/) |
 | Copernicus WorldDEM-30 | Rio's heights, adapted, in `assets/world/land.bin` | [GLO-30 licence](licenses/Copernicus-GLO-30.pdf) and [required notices](docs/game/LAND.md#sources) |
 | Khronos PBR Neutral | The tone curve in `engine/light` | [Apache 2.0](licenses/Khronos-ToneMapping-Apache-2.0.txt) |
+| [SDL 3](https://github.com/libsdl-org/SDL) | The window and sound on Linux: loaded while running, not copied | [zlib](licenses/SDL3-Zlib.txt) |
 | Anton, Open Mono | The fonts of the website in `site/`, copied from the [Blood project](https://github.com/anomalyco/blood)'s site files (Open Mono is built on Iosevka by Renzhi Li) | [SIL OFL 1.1](site/vendor/landing-base/public/fonts/anton-OFL.txt), [Open Mono notes](site/vendor/landing-base/public/fonts/OpenMono-OFL.txt) |

@@ -5,12 +5,12 @@ then one small change. You need a Mac or a Linux machine, and a terminal. You do
 yet: you will read about 60 lines of it.
 
 Be honest with yourself about the size of this: it is a young project, and Blood itself is early too. Some steps download a lot,
-and the pictures only draw on macOS with Metal today. The first run below needs no graphics at all.
+and the window has so far only been seen on macOS. The first run below needs no graphics at all.
 
 ## What you need
 
 - A Mac with Apple Silicon, macOS 15 or newer, and the Xcode Command Line Tools (`xcode-select --install`); or Linux on x86-64 with
-  Clang. On Linux every step without pictures works. If Blood warns there that your Clang compiles loops wrongly, point `BLOOD_CC` at another version.
+  Clang. For the game itself see [On Linux](#on-linux). If Blood warns there that your Clang compiles loops wrongly, point `BLOOD_CC` at another version.
 - `git` and `curl`.
 
 ## 1. Install Blood
@@ -113,6 +113,25 @@ blood run --release viewer.main
 
 The second command opens a window with a person walking: drag to look around, press `F` for the face. We have not run these two
 for this page, because we were not allowed to open a window. If a step here fails, please [open an issue](https://github.com/4cecoder/bloodengine/issues).
+
+## On Linux
+
+You need a card with Vulkan 1.3, and from your distribution: SDL3, shaderc, and the Vulkan loader and headers, with the `-dev` or
+`-devel` packages where headers are apart (for instance `libsdl3-dev libshaderc-dev libvulkan-dev`, or `sdl3 shaderc
+vulkan-headers vulkan-icd-loader`; names differ, and these were not checked). Without the headers at build time there is no window.
+SDL3 must be built with Wayland or X11: some source builds have neither, and then the game says so and stops (or, for sound without
+PipeWire, PulseAudio or ALSA, stays silent).
+Then, in the engine's folder:
+
+```sh
+blood run --release town.main
+```
+
+Click to take the mouse, Escape to let it go, W A S D to walk, F11 for the whole screen; the rest is at the top of
+`apps/town/main.blood`. The window shows a bar while the town is made, about a minute on a busy machine; the first start also compiles shaders. Without `tools/human/build.sh` (step 7) there are no people.
+
+**Hardly tried:** the window, mouse and keys work on a compositor with no monitor; nobody has played on a real desktop or heard it. See
+[VULKAN.md](../engine/VULKAN.md#a-window-and-sound), and please report what happens.
 
 ## If it doesn't work
 
