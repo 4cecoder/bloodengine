@@ -26,6 +26,18 @@ How what differs is carried over:
 - The viewport is upside down, so up, winding and depth 0 to 1 are Metal's.
 - `pow` of a negative number to a whole power gives that power; `clamp` and `saturate` are `min` of `max`; `round`, `fmod`, `smoothstep` and signed `%` are written out; `discard_fragment` demotes.
 
+## Steady pictures
+
+A Mac has MetalFX; here `native/steady.h` gathers the small, shaken pictures itself, from published work (named beside each
+formula): last frame's picture is read where each pixel came from, drawn in to what its neighbours now allow, and dropped where
+last frame had something there that moved otherwise. The town looks near the Mac's, and the specks and beaded joints of drawing
+every pixel at once are gone. What doesn't work:
+
+- Distant window grids still shimmer a little with the camera still.
+- A person walking close by has grainy edges, where what they uncover has had one frame to be drawn from.
+- A shadow moving over a busy ground may lag: nothing says that it moved. Not looked for closely.
+- Not compared with MetalFX in motion: only stills of the Mac's were there to compare.
+
 ## Not the same, or not shown to be
 
 - NaN: GLSL promises nothing about `min` and `max` of one. NVIDIA gives the other number, as Metal does; not tested. One NaN in
@@ -41,14 +53,11 @@ How what differs is carried over:
   the wait and made every frame five times dearer.
 - Relief can tip a normal past the eye, and `shade` then took the face for a thin thing's back and turned it over: black dots
   along paving joints. Such a normal is now held just short of edge-on where the face itself is turned to the eye.
-- One long paving joint in `pole-3m` is beaded, light and dark pixels in turn, where the Mac's is a smooth groove. Not looked
-  into.
-- The planters' concrete shows its holes (`surface.blood`, material 6) and `wear`'s splash dots as sharp black specks, where the
-  Mac's picture has them soft or not at all. Both are meant to be drawn; why the two differ is not found.
 - Derivatives after branches in `facade.blood`, `surface.blood`, `skin_shader.blood` and others are not audited.
-- `tools/perf/gate.py` keeps Linux's limits in `budgets_linux.json`; they were taken on a loaded machine and are provisional. At 1440x900, the town's own size, on a GTX 1070 the card takes 27 ms a frame in the
-  street, 14 in the lobby and 15 at the beach; 1.1 GB is held.
-- No scaler (`can_steady` is no, so four samples a pixel), no window, no sound.
+- `tools/perf/gate.py` keeps Linux's limits in `budgets_linux.json`; they were taken on a loaded machine and are provisional. At
+  1440x900, the town's own size, on a GTX 1070 the card takes 14 ms a frame in the street and 8 in the lobby and at the beach
+  (27, 14 and 15 before the upscaler); 1.1 GB is held. Triangles are over their old limits.
+- No window, no sound. `bg_sharpness`, the most pixels a point gets in a window, does nothing until there is one.
 - Every image stays in the general layout and every pass waits for the one before. Simple and safe, and not the fastest.
 
 ## With no driver

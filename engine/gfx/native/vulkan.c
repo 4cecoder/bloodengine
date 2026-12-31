@@ -866,7 +866,8 @@ static void build_shared(Pipe *p) {
     if (cache && p->p && vkGetPipelineCacheData(dev, cache, &now, NULL) == VK_SUCCESS) {
         void *data = malloc(now);
         if (data && vkGetPipelineCacheData(dev, cache, &now, data) == VK_SUCCESS && (now != size || memcmp(data, had, now))) {
-            snprintf(tmp, sizeof tmp, "%s.%d", path, (int)getpid());
+            /* The thread too: with no lock to be had, two alike in one program may be here at once. */
+            snprintf(tmp, sizeof tmp, "%s.%d.%lx", path, (int)getpid(), (unsigned long)pthread_self());
             if ((f = fopen(tmp, "wb"))) {
                 int whole = fwrite(data, 1, now, f) == now;
                 if (fclose(f) != 0 || !whole || rename(tmp, path) != 0) remove(tmp);
