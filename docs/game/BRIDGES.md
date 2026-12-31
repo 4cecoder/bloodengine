@@ -17,7 +17,7 @@ Ramp (one lane, 3.0 to 3.6 m wide, limit 25 or more) and Rail (none mapped) have
 
 ## The conflict check
 
-`blood test -k "town.the decks"` (apps/town/conflicts.blood) lists every pair of decks that cross or run together, and decks against parcels. Fixes by rule, in `design_bridges` (apps/town/culverts.blood): parallel decks of one real bridge are merged and a footway mapped beside a road deck is joined to it (apps/town/tidy.blood); where a deck crosses over another on a different layer with too little room it is raised (up to three passes); piers keep off other decks (`Roads.add_deck`); an own-culvert deck that runs along a survey deck is dropped.
+`blood test game/bridges -k "the decks"` (game/bridges/conflicts.blood) lists every pair of decks that cross or run together, and decks against parcels. Fixes by rule, in `design_bridges` (game/bridges/culverts.blood): parallel decks of one real bridge are merged and a footway mapped beside a road deck is joined to it (game/bridges/tidy.blood); where a deck crosses over another on a different layer with too little room it is raised (up to three passes); piers keep off other decks (`Roads.add_deck`); an own-culvert deck that runs along a survey deck is dropped.
 
 Counts, before (the tidy, raise and pier rules switched off) and after, both under today's definitions of the checks (the earlier table used the first definitions, which counted same-layer pairs in check 1 and a looser footprint in check 3):
 
@@ -40,4 +40,4 @@ Remaining, and why: headroom and doubled pairs are mostly stacked local streets 
 
 ## Colliders
 
-`blood test -k "every bridge"` (apps/town/bridge_walk.blood) walks each bridge end to end down the middle and both edges, checks parapets, walks under, and looks for car lanes on decks that do not carry cars, by kind. `Terrain.guards` supplies parapet, barrier and pier boxes to `play.blood` through `Landscape.guards`. Standing failures (ceilings in the test): feet not on the drawn deck 8 foot and 8 local; lip over 3 cm 6 foot, 14 local, 6 arterial. They are where the land is higher than the deck at an approach, or the deck sits a few centimetres under the ground.
+`blood test game/bridges -k "every bridge"` (game/bridges/bridge_walk.blood) walks each bridge end to end down the middle and both edges, checks parapets, walks under, and looks for car lanes on decks that do not carry cars, by kind. `Terrain.guards` supplies parapet, barrier and pier boxes to `play.blood` through `Landscape.guards`. Standing failures (ceilings in the test): feet not on the drawn deck 8 foot and 8 local; lip over 3 cm 6 foot, 14 local, 6 arterial. They are where the land is higher than the deck at an approach, or the deck sits a few centimetres under the ground.
