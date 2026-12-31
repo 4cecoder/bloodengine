@@ -23,6 +23,9 @@ struct Landscape {
     /// The sea's depths and the far land's colours, when they were worked out ahead (`prepare_spread`); empty, they're made as drawn.
     deep: Vec<f32> = []
     lies: Vec<u8> = []
+    /// Likewise when the swell's crests reach each point, and the retaining walls: none, or one.
+    crests: Vec<be.water.Field> = []
+    walls: Vec<be.land.Mesh> = []
 }
 
 /// The sea is sampled every 4 m, this many samples a side.
@@ -42,6 +45,14 @@ fn Landscape.sea_depth(l: Landscape) -> Vec<f32> {
     depth
 }
 
+/// When the swell's crests reach each point of the sea: found once, on a coarser grid than the depths.
+priv fn crests_over(move depth: Vec<f32>) -> be.water.Field {
+    let fine = be.water.Field { x0: -6000.0, z0: -6000.0, step: 4.0, nx: SEA_SIDE, nz: SEA_SIDE, data: depth }
+    let coarse = fine.coarse(3)
+    let arrival = be.water.arrival(coarse,be.water.swell_of(7,0).omega)
+    be.water.Field { x0: coarse.x0, z0: coarse.z0, step: coarse.step, nx: coarse.nx, nz: coarse.nz, data: arrival.data.clone() }
+}
+
 /// The relief map's colours, the lots' grounds drawn on them.
 fn Landscape.far_colours(l: Landscape) -> Vec<u8> {
     if !l.lies.is_empty() { return l.lies.clone() }
@@ -54,14 +65,17 @@ fn Landscape.far_colours(l: Landscape) -> Vec<u8> {
 fn Landscape.prepare_spread(mut l: Landscape) needs { std.tasks.Tasks } {
     let rows: Vec<u64> = []
     for j in 0..SEA_SIDE { rows.push(j) }
-    let (deep, lies) = scope {
+    let (deep, lies, walls) = scope {
         let colouring = fork { l.far_colours() }
+        let walling = fork { l.map.walls() }
         let deep: Vec<f32> = Vec.with_capacity(SEA_SIDE*SEA_SIDE)
         for row in std.tasks.par_map(rows, |j| l.sea_row(j)) { for x in row { deep.push(x) } }
-        (deep, std.tasks.Task.join_ok(move colouring))
+        (deep, std.tasks.Task.join_ok(move colouring), std.tasks.Task.join_ok(move walling))
     }
+    l.crests = [crests_over(deep.clone())]
     l.deep = deep
     l.lies = lies
+    l.walls = [walls]
     l.city.skylines_spread()
 }
 
@@ -447,13 +461,10 @@ fn Landscape.features(l: Landscape,mut scene: be.render.Scene) needs { be.gfx.Gp
     sea.tx=o.x
     sea.tz=o.z
     sea.dy=o.y
-    // When the swell's crests reach each point: found once, on a coarser grid.
-    let swell = be.water.swell_of(7,0)
-    let fine = be.water.Field { x0: -6000.0, z0: -6000.0, step: 4.0, nx: side, nz: side, data: depth }
-    let coarse = fine.coarse(3)
     be.gfx.Gpu.label("load:pulse")
-    let arrival = be.water.arrival(coarse,swell.omega)
-    sea.set_arrival(coarse.x0,coarse.z0,coarse.step,coarse.nx.to_u32(),coarse.nz.to_u32(),arrival.data)?
+    let found: Vec<be.water.Field> = if l.crests.is_empty() { [crests_over(move depth)] } else { [] }
+    let arrival = if found.is_empty() { l.crests[0] } else { found[0] }
+    sea.set_arrival(arrival.x0,arrival.z0,arrival.step,arrival.nx.to_u32(),arrival.nz.to_u32(),arrival.data)?
     scene.sea=.Some(sea)
     be.gfx.Gpu.label("load:pulse")
     // One ribbon of running water from every source to the sea, lying in the bed the land has cut for it.
@@ -471,7 +482,7 @@ fn Landscape.features(l: Landscape,mut scene: be.render.Scene) needs { be.gfx.Gp
         }
         scene.rivers.push(be.render.River.new(places,flow,ribbon.extra,ribbon.indices)?)
     }
-    let walls = l.map.walls()
+    let walls = if l.walls.is_empty() { l.map.walls() } else { l.walls[0].clone() }
     be.gfx.Gpu.label("load:pulse")
     l.feature(mut walls,8,mut scene)?
     be.gfx.Gpu.label("load:pulse")
