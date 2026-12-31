@@ -1,6 +1,6 @@
 # Drawing on Linux (Vulkan)
 
-`engine/gfx/native/vulkan.c` does what `shim.m` does, behind the same `bg_` functions, offscreen only. It needs Vulkan 1.3 and
+`engine/gfx/native/vulkan.c` does what `shim.m` does, behind the same `bg_` functions. It needs Vulkan 1.3 and
 `libshaderc_shared` (Apache 2.0, the system's own; nothing is linked or copied). With no card, no loader or no compiler it behaves
 as `none.c`. `BG_VALIDATE=1` turns the validation layer on, `BG_SOFTWARE=1` takes llvmpipe, `BG_NONE=1` acts as if there were nothing.
 
@@ -38,6 +38,24 @@ every pixel at once are gone. What doesn't work:
 - A shadow moving over a busy ground may lag: nothing says that it moved. Not looked for closely.
 - Not compared with MetalFX in motion: only stills of the Mac's were there to compare.
 
+## A window, and sound
+
+**Nobody has yet seen the game in a window on Linux.** It has not been opened on any compositor or X server.
+
+- `native/window.h`: SDL3 (zlib), loaded while running, makes the window on Wayland or X11. Window passes draw into a picture of
+  our own, and `bg_present` copies it to the swapchain, so a resize or a lost surface never reaches a pass. F11 or Alt+Return fills
+  the screen. Keys carry macOS's numbers, by where they are on the keyboard. Vsync off takes immediate, else mailbox.
+- `engine/sound/native/sdl.c`: the Mac's mixer, copied from `shim.c` (it is C, so a change there is wanted here too), into SDL3's
+  audio stream. No SDL3 or no device is silence.
+- With no SDL3 there is no window, one sentence says what to install, and drawing offscreen is as before.
+
+The tests feed events to the window's own code, and run its swapchain on a surface nobody sees (`VK_EXT_headless_surface`, on
+llvmpipe where the card can't) with every SDL call answered by a stand-in. The sound tests use SDL's silent device.
+
+Not tried, so not known to work: a real window on either system, a real card presenting, pixel density on a scaled screen, the
+held mouse, what a minimised window does, and sound from a loudspeaker. A headless compositor was to try the window, but the
+Weston here is built without one.
+
 ## Not the same, or not shown to be
 
 - NaN: GLSL promises nothing about `min` and `max` of one. NVIDIA gives the other number, as Metal does; not tested. One NaN in
@@ -57,17 +75,9 @@ every pixel at once are gone. What doesn't work:
 - `tools/perf/gate.py` keeps Linux's limits in `budgets_linux.json`; they were taken on a loaded machine and are provisional. At
   1440x900, the town's own size, on a GTX 1070 the card takes 14 ms a frame in the street and 8 in the lobby and at the beach
   (27, 14 and 15 before the upscaler); 1.1 GB is held. Triangles are over their old limits.
-- No window, no sound. `bg_sharpness`, the most pixels a point gets in a window, does nothing until there is one.
 - Every image stays in the general layout and every pass waits for the one before. Simple and safe, and not the fastest.
 
 ## With no driver
 
 With no Vulkan headers `vulkan.c` is `none.c`. With headers but no driver, a software driver only, or no loader, the same
-happens while running: the program links nothing but libc.
-
-## What a window and sound need
-
-- Window: a surface and swapchain (X11 or Wayland through SDL3, zlib licence, loaded while running like the rest), `bg_window` and
-  its input functions, frames in flight that do not wait for one another, and barriers per image in place of the general layout.
-- Sound is not the graphics code's: `engine/sound` links CoreAudio on the Mac only. Linux needs the same functions of its
-  `native/shim.c` over ALSA or PipeWire (or SDL3 again), loaded while running and silent when absent.
+happens while running: the program links nothing but libc, and SDL3 is opened only for a window or a sound.
