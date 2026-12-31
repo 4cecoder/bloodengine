@@ -8,6 +8,8 @@ It fails on a dependency against the layers, a loop between packages, a function
 a package without a one-sentence `///` or without tests. What was over when the check came in is in structure_list.txt, which may only
 get shorter.
 
+It also fails on a function of a kind that is kept in a list (LISTED) when nothing calls or lists it: the line in the list was forgotten.
+
 What is not counted against a limit, each recognised by the text alone so that nothing has to be marked by hand:
   tests        files named *_tests.blood, *_spec.blood or tests.blood (and `test` blocks are not functions)
   data tables  the lines of a top-level `const` whose value runs over several lines
@@ -190,6 +192,28 @@ def loop_faults(packages):
     return out
 
 
+# Kinds of function that are of no use until a list names them: (folder, how one is declared, how it is named, where to add it).
+LISTED = [
+    ("apps/town/script", r"^(?:pub |priv )?fn Script\.(\w+)\(mut \w+: Script, \w+: \[str\]\) -> Result<str, str>", r"(?<!fn Script)\.{0}\b",
+     "a script command that no script can give. Add its `Command {{ .. }}` line to apps/town/script/table.blood"),
+    ("apps/town/script", r"^(?:pub |priv )?fn (\w+_commands)\(\)", r"(?<!fn )\b{0}\b",
+     "a list of commands that is left out. Add it in `commands` in apps/town/script/table.blood"),
+    ("engine/place", r"^(?:pub |priv )?fn (\w+)\(mut \w+: Vec<Block>", r"(?<!fn )\b{0}\b",
+     "a thing that is never built. Add its arm to the `match` in `furniture_at` (furniture.blood) or `hotel_furniture_at` (hotel.blood)"),
+]
+
+
+def unlisted(files):
+    out = []
+    for folder, declared, named, say in LISTED:
+        code = {path: strip(text)[0] for path, text in files.items() if path.startswith(folder + "/") and not is_test_file(path)}
+        for path, text in sorted(code.items()):
+            for name in re.findall(declared, text, re.M):
+                if not any(re.search(named.format(name), other) for other in code.values()):
+                    out.append(f"{path}: {name} is {say.format()}.")
+    return out
+
+
 def measure(files):
     """`files` is {path: text} of every .blood file. Returns ({(kind, key): size} of what is over, and the layer and loop faults)."""
     packages, folders = {}, {}
@@ -224,7 +248,7 @@ def measure(files):
             over["sentence", folder] = sentences(said)
         if folder not in tested:
             over["tests", folder] = 0
-    return over, layer_faults(packages) + loop_faults(packages)
+    return over, layer_faults(packages) + loop_faults(packages) + unlisted(files)
 
 
 def write_list(over):

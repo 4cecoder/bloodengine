@@ -141,6 +141,22 @@ class Structure(unittest.TestCase):
         self.assertEqual(len(structure.grown(was, {("function", "a/f.blood f"): 130, ("function", "a/f.blood g"): 101})), 2)
 
 
+    def test_what_belongs_in_a_list_is_not_left_out_of_it(self):
+        head = "fn Script.{0}(mut s: Script, ws: [str]) -> Result<str, str> {{ .Ok(\"\") }}\n"
+        files = {
+            "apps/town/script/move.blood": head.format("hop") + head.format("skip"),
+            "apps/town/script/table.blood": 'fn more_commands() { [Command { name: "hop", does: .Here(Script.hop) }] }\nfn commands() { [] }\n',
+            "engine/place/pieces.blood": "priv fn legs(mut out: Vec<Block>) {}\nfn stool(mut out: Vec<Block>) { legs(mut out) }\n// stool(b)\n",
+        }
+        said = structure.unlisted(files)
+        self.assertEqual([f.split(" is ")[0] for f in said],
+                         ["apps/town/script/move.blood: skip", "apps/town/script/table.blood: more_commands", "engine/place/pieces.blood: stool"])
+        self.assertIn("`Command { .. }`", said[0])
+        files["engine/place/furniture.blood"] = 'fn furniture_at() { match k { "stool" => stool(mut b) } }\n'
+        files["apps/town/script/table.blood"] += "fn on() { s.skip(ws); all(more_commands()) }\n"
+        self.assertEqual(structure.unlisted(files), [])
+
+
 class Commands(unittest.TestCase):
     def test_the_page_s_table_is_made_from_the_list(self):
         source = 'fn a() { [\n    Command { name: "go", args: "X | Y Z", does: .Here(Script.go), help: "Goes, \\"far\\"." }\n] }\n'

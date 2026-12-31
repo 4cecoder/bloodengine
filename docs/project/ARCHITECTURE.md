@@ -37,7 +37,8 @@ a function kept in a list can't ask for them.
 ## Checked, not hoped for
 
 `tools/ci/static.sh` refuses a use against the layers, a loop, a function or file over its limit, and a package with no sentence or no tests.
-What was over a limit when the check came in is on a list that may only get shorter.
+What was over a limit when the check came in is on a list that may only get shorter. It also refuses a command or a piece of furniture
+that no list names.
 
 ## Where it stands
 
