@@ -225,7 +225,10 @@ static void destroy(Trash *t) {
 static void settle(Slot *s) {
     if (!s->in_flight) return;
     double t = now_ms();
-    if (vkWaitForFences(dev, 1, &s->fence, VK_TRUE, 20000000000ull) != VK_SUCCESS) { lost = 1; fprintf(stderr, "graphics: the card gave up on a frame\n"); }
+    /* In slices, so that a window being loaded is heard while a first picture takes the card long. */
+    VkResult got = VK_TIMEOUT;
+    for (int i = 0; i < 1000 && got == VK_TIMEOUT; i++) { got = vkWaitForFences(dev, 1, &s->fence, VK_TRUE, 20000000ull); pulse(); }
+    if (got != VK_SUCCESS) { lost = 1; fprintf(stderr, "graphics: the card gave up on a frame\n"); }
     wait_ms_total += now_ms() - t;
     vkResetFences(dev, 1, &s->fence);
     s->in_flight = 0;

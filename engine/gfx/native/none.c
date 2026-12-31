@@ -47,5 +47,6 @@ void bg_timing(int on) { (void)on; }
 void bg_label(const unsigned char *name) { (void)name; }
 int bg_report(char *out, int n) { (void)n; out[0] = 0; return 0; }
 int bg_heat(void) { return 0; }
+double bg_deaf(void) { return 0; }
 int bg_fetch(int ix) { (void)ix; return 0; }
 int bg_fetched(int ticket, void *out, int n) { (void)ticket; (void)out; (void)n; return 0; }

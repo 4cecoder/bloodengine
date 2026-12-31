@@ -647,6 +647,8 @@ int bg_heat(void) {
     return t < 1 && p.lowPowerModeEnabled ? 1 : t;
 }
 
+/* The window is kept by the Mac itself while loading; nothing is counted here. */
+double bg_deaf(void) { return 0; }
 void bg_stats(double *out) {
     out[0] = gpu_ms_last; out[1] = wait_ms_total;
     out[2] = tally_draws; out[3] = tally_triangles; out[4] = tally_sent; out[5] = tally_held;
