@@ -1,0 +1,98 @@
+/// The light that the hotel's lamps and windows leave on its walls, as the picture the shaders read: one sheet of the plan for every
+/// storey, side by side. The working out is `be.light.light_storey`; here are the lamps, the rooms' colours and the layout.
+namespace town
+
+/// Metres to a square of the sheet. Surfaces read it 25 cm out from themselves, so a square never reaches through a wall.
+const GLOW_CELL: f32 = 0.25
+/// Sheets side by side.
+const GLOW_COLS: u64 = 6
+/// The light a lamp on a ceiling gives out for each unit of its strength, and one that shines all round: the shaders' own lamp, summed
+/// over every way (4π for all round, and for a ceiling's 0.35 of that and 0.65 of π).
+const FLUX_DOWN: f32 = 6.44
+const FLUX_ROUND: f32 = 12.57
+
+/// The sheets before they are a texture.
+struct GlowSheets { sheet: be.light.Sheet, cols: u64, rows: u64, floors: Vec<f32>, top: f32, texels: Vec<u8> }
+
+/// The lamps of one storey's rooms, as what they give out.
+priv fn glows(lamps: [be.render.Lamp], s: be.place.Storey) -> Vec<be.light.Glow> {
+    let out: Vec<be.light.Glow> = []
+    for l in lamps {
+        if l.at.y < s.floor || l.at.y >= s.floor + s.height { continue }
+        out.push(be.light.Glow { at: l.at, flux: l.strength * if l.down { FLUX_DOWN } else { FLUX_ROUND } })
+    }
+    out
+}
+
+/// Each room's mean colour: that of every face that looks into it, by its area.
+fn room_albedo(s: be.place.Storey, built: be.place.Building, kit: [be.render.Material]) -> Vec<be.core.Vec3> {
+    let sum = Vec.filled<be.core.Vec3>(s.place.rooms.len(), be.core.Vec3.ZERO)
+    let area = Vec.filled<f32>(s.place.rooms.len(), 0.0)
+    for list in [built.blocks.clone(), built.floors.clone(), built.ceilings.clone()] {
+        for b in list {
+            if b.stuff == .Lamp { continue }
+            let axes = b.axes()
+            let size = [b.size.x, b.size.y, b.size.z]
+            let middle = b.at.add(be.core.Vec3.new(0.0, b.size.y * 0.5, 0.0))
+            let paint = kit[number_of(b.stuff)].base
+            for k in 0..3u64 {
+                let face = size[(k + 1) % 3] * size[(k + 2) % 3]
+                if face < 0.1 { continue }
+                for side in [-1.0f32, 1.0] {
+                    let p = middle.add(axes[k].scale(side * (size[k] * 0.5 + 0.06)))
+                    let r = s.place.room_at(p.x, p.z, 0)
+                    if r == be.mind.NO_ROOM { continue }
+                    let i = r.to_u64()
+                    sum[i] = sum[i].add(paint.scale(face))
+                    area[i] += face
+                }
+            }
+        }
+    }
+    for i in 0..sum.len() {
+        sum[i] = if area[i] > 0.0 { sum[i].scale(1.0 / area[i]) } else { be.core.Vec3.splat(0.4) }
+    }
+    sum
+}
+
+/// The sheets of every storey that has the hotel's rooms, lowest first, or nothing where there is no hotel.
+fn glow_sheets(all: [be.place.Storey], built: [be.place.Building], kit: [be.render.Material]) -> Option<GlowSheets> {
+    let which: Vec<u64> = []
+    let q = be.place.Box2 { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9 }
+    for i in 0..built.len() {
+        let any = false
+        for r in all[i].place.rooms {
+            if r.group != "windsor" || be.place.in_the_open(r.kind) { continue }
+            any = true
+            let b = be.place.bounds(r)
+            q = be.place.Box2 { x0: be.core.min(q.x0, b.x0), y0: be.core.min(q.y0, b.y0), x1: be.core.max(q.x1, b.x1), y1: be.core.max(q.y1, b.y1) }
+        }
+        if any { which.push(i) }
+    }
+    if which.is_empty() || which.len() > be.render.GLOW_FLOORS { return .None }
+    which.sort_by_key({ i => (all[i].floor * 100.0).to_i64() })
+    let sheet = be.light.Sheet { x: q.x0, z: q.y0, cell: GLOW_CELL,
+        wide: be.core.ceil((q.x1 - q.x0) / GLOW_CELL).to_u64(), deep: be.core.ceil((q.y1 - q.y0) / GLOW_CELL).to_u64() }
+    let cols = std.num.min(which.len(), GLOW_COLS)
+    let rows = (which.len() + cols - 1) / cols
+    let texels = Vec.filled<u8>(4 * cols * sheet.wide * rows * sheet.deep, 0)
+    let lamps = building_lamps(all, built, true)
+    let floors: Vec<f32> = []
+    let top: f32 = -1.0e9
+    for k in 0..which.len() {
+        let i = which[k]
+        let s = all[i]
+        floors.push(s.floor)
+        top = be.core.max(top, s.floor + s.height)
+        be.light.light_storey(s, room_albedo(s, built[i], kit).view_of(), glows(lamps.view_of(), s).view_of(), sheet,
+            mut texels, cols * sheet.wide, (k % cols) * sheet.wide, (k / cols) * sheet.deep)
+    }
+    .Some(GlowSheets { sheet, cols, rows, floors, top, texels })
+}
+
+fn GlowSheets.upload(g: GlowSheets) -> be.render.Glow needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let map = be.gfx.Gpu.texture((g.cols * g.sheet.wide).to_u32(), (g.rows * g.sheet.deep).to_u32(), .Rgba8, true, false, 1)?
+    be.gfx.Gpu.write_texture(map, g.texels.view_of())?
+    be.render.Glow { map, x: g.sheet.x, z: g.sheet.z, cell: g.sheet.cell, wide: g.sheet.wide, deep: g.sheet.deep,
+        cols: g.cols, rows: g.rows, floors: g.floors.clone(), top: g.top }
+}
