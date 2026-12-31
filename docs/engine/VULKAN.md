@@ -41,6 +41,8 @@ How what differs is carried over:
   the wait and made every frame five times dearer.
 - Relief can tip a normal past the eye, and `shade` then took the face for a thin thing's back and turned it over: black dots
   along paving joints. Such a normal is now held just short of edge-on where the face itself is turned to the eye.
+- One long paving joint in `pole-3m` is beaded, light and dark pixels in turn, where the Mac's is a smooth groove. Not looked
+  into.
 - The planters' concrete shows its holes (`surface.blood`, material 6) and `wear`'s splash dots as sharp black specks, where the
   Mac's picture has them soft or not at all. Both are meant to be drawn; why the two differ is not found.
 - Derivatives after branches in `facade.blood`, `surface.blood`, `skin_shader.blood` and others are not audited.
