@@ -16,8 +16,10 @@ import json, pathlib, re, shutil, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-FILE = HERE / "budgets.json"
-KEPT = pathlib.Path.home() / ".cache" / "bloodengine"
+# Another card and processor: Linux has limits of its own and keeps its own accepted build.
+MAC = sys.platform == "darwin"
+FILE = HERE / ("budgets.json" if MAC else "budgets_linux.json")
+KEPT = pathlib.Path.home() / ".cache" / ("bloodengine" if MAC else "bloodengine-linux")
 COUNTS = ["draws", "triangles", "held_mb", "sent_kb"]
 WORK = ["work", "work_slow", "work_worst"]
 TIMES = ["cpu_ms", "card_ms"]
@@ -77,7 +79,8 @@ def judge(now, limits, before=None):
             # What is sent wobbles by some per cent with what happens to be loading: the same build sent 232 and 242 at the beach.
             if got[k] > limit[k] * limits["slack"].get(k, limits["slack"]["counts"]) + 1:
                 bad.append(f"{name}: {k} {got[k]:.0f}, limit {limit[k]:.0f}")
-        for k in WORK:
+        # A system that won't let instructions be counted gives noughts: said by `unmeasured`, not judged.
+        for k in WORK if got["work"] and limit["work"] else []:
             if got[k] > limit[k] * limits["slack"][k] + 0.5:
                 where = f" (in {got['worst_stage']}, frame {got['worst_frame']:.0f}; the crowd's longest job was {got.get('crowd_job', '?')})" if k == "work_worst" else ""
                 bad.append(f"{name}: {k} {got[k]:.1f}, limit {limit[k]:.1f}{where}")
@@ -87,9 +90,14 @@ def judge(now, limits, before=None):
     return bad
 
 
+def unmeasured(now):
+    """The scenes whose work could not be counted."""
+    return [name for name, got in now.items() if not got["work"]]
+
+
 def drift(then, again):
     """How much more work the same build takes now than when it was kept: by scene and count, never under 1 nor over 1.4."""
-    return {n: {k: min(max(again[n][k] / then[n][k], 1.0), 1.4) for k in WORK} for n in again if n in then}
+    return {n: {k: min(max(again[n][k] / then[n][k], 1.0), 1.4) if then[n][k] else 1.0 for k in WORK} for n in again if n in then}
 
 
 def in_turns(now, then, mine, kept):
@@ -136,6 +144,10 @@ def test():
     assert by["street"] == {"work": 1.2, "work_slow": 1.0, "work_worst": 1.0}
     assert judge({"street": {**one, "work": 61}}, moved(limits, by)) == [] and len(judge({"street": {**one, "work": 67}}, moved(limits, by))) == 1
     assert drift({"street": one}, {"street": {**one, "work": 40}})["street"]["work"] == 1.0
+    none = {**one, "work": 0, "work_slow": 0, "work_worst": 0}
+    assert unmeasured({"street": none, "beach": one}) == ["street"] and judge({"street": none}, limits) == []
+    assert judge({"street": {**one, "work": 61}}, {"slack": SLACK, "scenes": {"street": none}}) == []
+    assert drift({"street": none}, {"street": one})["street"]["work"] == 1.0
     print("ok: the gate's own rules")
     # The machine slows by a sixth after the first look. The same build still passes, measured in turns; one that is a tenth worse still fails.
     def on(slow, own):
@@ -172,6 +184,8 @@ def main(args):
     else:
         now = best([run(args[0]), run(args[0])])
     print(table(now))
+    if unmeasured(now):
+        print("work was not measured (instructions can't be counted here): " + ", ".join(unmeasured(now)))
     for name, got in now.items():
         for k, goal in GOALS.items():
             if got[k] > goal:
@@ -190,4 +204,5 @@ def main(args):
     print("performance gate passed")
 
 
-main(sys.argv[1:])
+if __name__ == "__main__":
+    main(sys.argv[1:])

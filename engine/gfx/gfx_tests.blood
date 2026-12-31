@@ -208,3 +208,123 @@ fragment float4 fs() { return float4(1.0,0.0,0.0,1.0); }
         Gpu.free_texture(t)
     }
 }
+
+/// Each column of an eight-wide picture asks one thing that C++ and GLSL answer differently, and is green where the answer is Metal's.
+priv const TRAPS: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct Numbers { float3 a; float b; float2 c; float d; float4 rows[2]; packed_float3 e; float g; };
+vertex float4 vs(uint v [[vertex_id]]) {
+    float2 p = float2((v << 1) & 2, v & 2);
+    return float4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+void twice(float x, thread float& made) { made = x * 2.0; }
+float second(constant Numbers& n) { return n.b; }
+fragment float4 fs(float4 pos [[position]], constant Numbers& n [[buffer(0)]], constant float4* list [[buffer(1)]]) {
+    int i = int(pos.x);
+    bool ok = false;
+    if (i == 0) ok = n.a.z == 3.0 && second(n) == 4.0 && n.c.y == 6.0 && n.d == 7.0;
+    if (i == 1) ok = n.rows[1].w == 17.0 && n.e.z == 22.0 && n.g == 23.0;
+    if (i == 2) ok = abs(smoothstep(1.0, 0.0, 0.25) - 0.84375) < 0.001;
+    if (i == 3) { int m = int(n.a.x) - 8; uint u = 0u; u -= 1u; ok = m % 3 == -1 && m / 3 == -2 && u > 100u; }
+    if (i == 4) {
+        float made = 0.0;
+        twice(n.a.z, made);
+        auto q = float2(1.0, 2.0) * 2;
+        float3 all_ = 0.5;
+        ok = made == 6.0 && q.y == 4.0 && all_.z == 0.5 && !any(q < 1.5) && all(q >= float2(2.0, 4.0));
+    }
+#ifndef __METAL_VERSION__
+    // Not asked of Metal, which may give NaN for either: these keep a driver's NaN out of pictures that Metal's fast maths leaves whole.
+    if (i == 5) ok = abs(pow(-n.a.z, 2.0) - 9.0) < 0.001 && abs(pow(float3(-n.a.y), 3.0).z + 8.0) < 0.001 && normalize(float3(n.a.z - 3.0, n.a.z - 3.0, 0.0)).x == 0.0;
+    if (i == 5 && !ok) return float4(1.0, 0.0, 0.0, 1.0);
+#endif
+    if (i == 5) ok = round(-n.rows[0].x * 0.25) == -3.0 && fmod(-7.0, n.a.z) == -1.0 && select(1.0, 2.0, n.b > 0.0) == 2.0;
+    if (i == 6) { constant float4* at = list + 1; ok = at[1].y == 10.0 && list[0].x == 1.0; }
+    if (i == 7) ok = as_type<uint>(n.a.x) == 0x3F800000u && saturate(n.g) == 1.0 && clamp(int(n.g), 0, 5) == 5;
+    return ok ? float4(0.0, 1.0, 0.0, 1.0) : float4(1.0, 0.0, 0.0, 1.0);
+}
+"""
+
+test "what C++ does and GLSL doesn't is kept: layouts, reversed edges, signs, references and pointers" {
+    provide { Native, Gpu.Metal } {
+        if !have_device() { return }
+        let t = Gpu.texture(8, 1, .Rgba8, true, true, 1)?
+        let desc = PipelineDesc.new(TRAPS, "vs", "fs")
+        desc.color = .Some(.Rgba8)
+        let p = Gpu.pipeline(desc)?
+        let pass = Pass.new()
+        pass.color = t
+        pass.clear_color = .Some((0.0, 0.0, 0.0, 1.0))
+        Gpu.begin_pass(pass)?
+        Gpu.set_pipeline(p)
+        Gpu.fragment_constants(0, [1.0, 2.0, 3.0, 0.0, 4.0, 0.0, 5.0, 6.0, 7.0, 0.0, 0.0, 0.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 20.0, 21.0, 22.0, 23.0])
+        Gpu.fragment_constants(1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
+        Gpu.draw(NONE_BUFFER, 0, 3)
+        Gpu.end_pass()
+        Gpu.finish()
+        let out: Vec<u8> = Vec.filled(8 * 4, 0)
+        Gpu.read_texture(t, mut out)?
+        let columns: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+        for x in columns {
+            let green = (0u8, 255u8, 0u8, 255u8)
+            assert pixel(out, 8, x, 0) == green
+        }
+    }
+}
+
+/// A triangle in the upper half, wound against the clock with y up; its place from a vertex buffer, its colour from a texture
+/// held in a struct.
+priv const UPPER: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct Paint { texture2d<float> picture; };
+struct Out { float4 clip [[position]]; float2 uv; };
+vertex Out vs(uint v [[vertex_id]], device const float4* at [[buffer(0)]]) {
+    Out o;
+    o.clip = float4(at[v].xy, 0.5, 1.0);
+    o.uv = float2(0.75, 0.25);
+    return o;
+}
+float4 looked(Paint p, float2 uv) {
+    constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    return p.picture.sample(s, uv) + p.picture.read(uint2(0, 1)) * float(p.picture.get_width() - 2);
+}
+fragment float4 fs(Out in [[stage_in]], texture2d<float> picture [[texture(2)]]) {
+    Paint p = { picture };
+    return looked(p, in.uv);
+}
+"""
+
+test "up is up, a triangle wound against the clock faces the eye, and a texture in a struct is the one bound" {
+    provide { Native, Gpu.Metal } {
+        if !have_device() { return }
+        let picture = Gpu.texture(2, 2, .Rgba8, true, false, 1)?
+        // Upper left, upper right, lower left, lower right.
+        Gpu.write_texture(picture, [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 9, 9, 9, 255])?
+        let t = Gpu.texture(32, 32, .Rgba8, true, true, 1)?
+        let corners = Gpu.buffer(48, false)?
+        Gpu.write_f32(corners, 0, [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0])?
+        let culls: Vec<(Cull, u8)> = [(.Back, 255u8), (.Front, 0u8)]
+        for (cull, green) in culls {
+            let desc = PipelineDesc.new(UPPER, "vs", "fs")
+            desc.color = .Some(.Rgba8)
+            desc.cull = cull
+            let p = Gpu.pipeline(desc)?
+            let pass = Pass.new()
+            pass.color = t
+            pass.clear_color = .Some((0.0, 0.0, 0.0, 1.0))
+            Gpu.begin_pass(pass)?
+            Gpu.set_pipeline(p)
+            Gpu.set_vertices(0, corners, 0)
+            Gpu.set_texture(2, picture)
+            Gpu.draw(NONE_BUFFER, 0, 3)
+            Gpu.end_pass()
+            Gpu.finish()
+            let out: Vec<u8> = Vec.filled(32 * 32 * 4, 0)
+            Gpu.read_texture(t, mut out)?
+            assert pixel(out, 32, 16, 12) == (0, green, 0, 255)
+            assert pixel(out, 32, 16, 24) == (0, 0, 0, 255)
+        }
+    }
+}
