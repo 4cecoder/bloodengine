@@ -1,6 +1,7 @@
-# Checks, builds and tests every change on Linux and macOS, side by side, on GitHub's own machines, which cost nothing for a public
-# repository. Holds no secrets, publishes nothing, and never uses anybody's own computer: a stranger's pull request runs here.
-# The human models aren't in the repository, so tests that need them pass over; whoever publishes runs those too.
+# What a change must pass, on one of GitHub's own Linux machines, which cost nothing for a public repository. It holds no secrets, publishes
+# nothing, and never uses anybody's own computer: a stranger's pull request runs here. The tests tagged "slow" and macOS are left out, so
+# that an answer takes minutes: whoever publishes runs every test first, with the human models, which aren't in the repository, and
+# mac.yml runs them all on a Mac once a change is on main.
 name: check
 on:
   push:
@@ -16,58 +17,12 @@ defaults:
   run:
     shell: bash
 jobs:
-  run:
-    name: ${{ matrix.os == 'macos-15' && 'macOS' || 'Linux' }} ${{ matrix.job }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # GitHub often has no free Mac to give, and drops the job after 15 minutes: the Mac asks for two, Linux for five.
-        include:
-          - { os: ubuntu-24.04, job: build, build: true }
-          - { os: ubuntu-24.04, job: test 1, part: 1, of: 4 }
-          - { os: ubuntu-24.04, job: test 2, part: 2, of: 4 }
-          - { os: ubuntu-24.04, job: test 3, part: 3, of: 4 }
-          - { os: ubuntu-24.04, job: test 4, part: 4, of: 4 }
-          - { os: macos-15, job: build and test 1, build: true, part: 1, of: 2 }
-          - { os: macos-15, job: test 2, part: 2, of: 2 }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/blood
-          key: built-${{ matrix.os }}-${{ matrix.job }}-${{ hashFiles('workspace.blood') }}-${{ github.sha }}
-          restore-keys: built-${{ matrix.os }}-${{ matrix.job }}-${{ hashFiles('workspace.blood') }}-
-      # The Mac's C. Not yet seen to pass on GitHub's Mac, so it warns on the pull request and does not fail it.
-      - name: Native code
-        if: matrix.build && matrix.os == 'macos-15'
-        run: tools/ci/native.sh || echo "::warning title=Native code::The Mac's C did not pass; see this step's log"
-      - name: Two machines that agree, the same on Linux and macOS
-        if: matrix.build
-        run: |
-          blood run --release loopback_demo.main | tee agree.txt
-          [ "$(grep -c 12142581969140745543 agree.txt)" = 2 ]
-      - name: Build the game and walk through the hospital
-        if: matrix.build
-        run: |
-          blood build --release town.main -o town
-          ./town --script assets/scripts/first_visit.txt
-      # The tests run whether or not the build before them in the same job passed: one failure should not hide another.
-      - name: Test
-        if: ${{ !cancelled() && matrix.part }}
-        env:
-          PART: ${{ matrix.part }}
-          OF: ${{ matrix.of }}
-        run: tools/ci/tests.sh "$PART" "$OF"
-  # Everything that needs no build: tools/ci/static.sh runs the same at home.
-  static:
-    name: Linux static checks
+  linux:
+    name: Linux
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,16 +30,53 @@ jobs:
           # The leak check reads what the change adds, so it needs the commit the change starts from.
           fetch-depth: 0
       - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # What main last built. Only main saves it, so there is one, and pull requests start from it.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/blood
-          key: static-${{ hashFiles('workspace.blood') }}-${{ github.sha }}
-          restore-keys: static-${{ hashFiles('workspace.blood') }}-
+          key: built-${{ hashFiles('workspace.blood') }}-${{ github.sha }}
+          restore-keys: built-${{ hashFiles('workspace.blood') }}-
       - name: Static checks
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           NEED_HEADERS: 1
         run: |
           EXTRA_INCLUDE=$(tools/ci/headers.sh "$RUNNER_TEMP/headers")
           export EXTRA_INCLUDE
           tools/ci/static.sh "$BASE"
+      # Each of these runs whether or not the one before passed: one failure should not hide another.
+      - name: Is it only words?
+        id: words
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -n "$BASE" ] && changed=$(git diff --name-only "$BASE" HEAD) && [ -n "$changed" ] \
+              && ! grep -qvE '^(docs|site|licenses)/|^[A-Z_]+\.md$' <<< "$changed"; then
+              echo "only=true" >> "$GITHUB_OUTPUT"
+              echo "Only documents changed: nothing to build or test."
+          fi
+      - name: Two machines that agree, and a walk through the hospital
+        if: ${{ !cancelled() && steps.words.outputs.only != 'true' }}
+        run: tools/ci/walk.sh
+      - name: Tests
+        if: ${{ !cancelled() && steps.words.outputs.only != 'true' }}
+        run: tools/ci/tests.sh quick
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.words.outputs.only != 'true'
+        with:
+          path: ~/.cache/blood
+          key: built-${{ hashFiles('workspace.blood') }}-${{ github.sha }}
+  # Only the newest of what main has built is kept. It runs none of the repository's code, as it may delete.
+  forget:
+    name: Forget old builds
+    needs: linux
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          old=$(gh cache list --key built- --ref refs/heads/main --sort created_at --order desc --limit 100 --json id --jq '.[1:][].id')
+          for id in $old; do gh cache delete "$id"; done
