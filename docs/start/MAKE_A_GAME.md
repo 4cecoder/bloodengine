@@ -8,8 +8,8 @@ tools/new night_walk
 blood run --release night_walk.main
 ```
 
-A Mac with Metal opens a square full of walkers. **Linux draws nothing yet.**
-On Linux skip the window and run the replay below. You own the copy in `apps/night_walk`.
+A window opens on a square full of walkers, on a Mac with Metal or on Linux with Vulkan and SDL3
+([what Linux needs](GETTING_STARTED.md)). Without a window, run the replay below. You own the copy in `apps/night_walk`.
 
 ## Find yourself without giving yourself away
 
