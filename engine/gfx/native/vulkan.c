@@ -311,7 +311,7 @@ static Trash *trash(void) {
 }
 
 /* ---- resources ---- */
-typedef struct { int dynamic, copies; Raw r[FRAMES + 1]; int size; long born, blocks, *wrote; } Buf;
+typedef struct { int dynamic, copies; Raw r[FRAMES + 1]; int size; long born, blocks, *wrote; int narrow; } Buf;
 typedef struct { VkImage image; VkImageView view, target; Mem mem; int fmt, w, h, mips, samples, usage; } Tex;
 /* A pipeline is made by a thread of its own, and waited for only when first drawn with: the lit shaders take NVIDIA's compiler up to
  * a quarter of a minute each, and the town has eight of them. `v`, `f` and `d` say what it is, and `key` is the same for the same one in any
@@ -373,6 +373,8 @@ static int bpp(int f) { return f == 4 ? 8 : 4; }
 static VkImageAspectFlags aspect(int f) { return f == 5 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT; }
 
 int bg_buffer(int size, int dynamic);
+int bg_buffer_write(int ix, int offset, const void *data, int n);
+void bg_free(int kind, int ix);
 int bg_texture(int w, int h, int fmt, int usage, int samples);
 int bg_texture_write(int ix, const void *data, int n);
 int bg_init(void);
@@ -595,6 +597,22 @@ int bg_buffer_write(int ix, int offset, const void *data, int n) {
     if (b->wrote && offset % 256 == 0) b->wrote[current(b) * b->blocks + offset / 256] = frame_no + 1;
     memcpy(b->r[current(b)].map + offset, data, (size_t)n);
     return 1;
+}
+
+/* A buffer of indices of 16 bits each, for triangles among no more than 65,535 vertices. */
+int bg_indices16(const unsigned *data, int n) {
+    if (n <= 0) { fail("bad buffer size"); return 0; }
+    uint16_t *narrow = malloc((size_t)n * 2);
+    if (!narrow) { fail("out of memory for buffer"); return 0; }
+    for (int i = 0; i < n; i++) {
+        if (data[i] > 65534) { free(narrow); fail("an index too large for 16 bits"); return 0; }
+        narrow[i] = (uint16_t)data[i];
+    }
+    int ix = bg_buffer(n * 2, 0);
+    if (ix && !bg_buffer_write(ix, 0, narrow, n * 2)) { bg_free(0, ix); ix = 0; }
+    free(narrow);
+    if (ix) ((Buf *)get(&bufs, ix))->narrow = 1;
+    return ix;
 }
 
 /* ---- textures ---- */
@@ -1254,8 +1272,8 @@ static void tally(double triangles) {
     by_pass[i].draws++; by_pass[i].triangles += triangles;
 }
 static void indexed(Buf *b, int first, int count, int copies) {
-    if (first < 0 || (long)(first + (long)count) * 4 > b->size || !ready()) return;
-    vkCmdBindIndexBuffer(pass_cb(), b->r[current(b)].b, 0, VK_INDEX_TYPE_UINT32);
+    if (first < 0 || (long)(first + (long)count) * (b->narrow ? 2 : 4) > b->size || !ready()) return;
+    vkCmdBindIndexBuffer(pass_cb(), b->r[current(b)].b, 0, b->narrow ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(pass_cb(), (uint32_t)count, (uint32_t)copies, (uint32_t)first, 0, 0);
 }
 void bg_instances(int index, int count, int copies) {

@@ -29,6 +29,14 @@ state, and sokol_gfx takes large descriptor structs we would flatten in C anyway
 Metal was less code and gave readback and MSAA resolve for free. The `Gpu` interface is what a Vulkan or D3D backend
 would implement.
 
+## What a mesh takes on the card
+
+- A vertex is 24 bytes: its place and its normal, three floats each. Indices are 16 bits where the mesh has no more than 65,535
+  vertices, else 32.
+- A `dynamic` mesh keeps a copy for each frame under way. Where only places move, `Mesh.sliding` and `move_points` keep the normals once.
+- Normals are not packed. Their lengths and small leans carry what a face is (finishes, facade codes, box edges: see `solid_of` and
+  `walls.blood`), some in steps of a few millionths, which 4 bytes cannot hold. The Metal side of the 16-bit indices has not been run.
+
 ## A frame
 
 1. Shadow pass: the sun's orthographic view of a 7 m box around the figure into a 2048 depth map.

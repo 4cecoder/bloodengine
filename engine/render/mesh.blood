@@ -51,6 +51,8 @@ pub struct Mesh {
     pub skin: Option<SkinBuffers>
     /// `Mesh.strands` sets it: this is hair, and what each vertex knows about its strand is where the normals would be.
     priv strands: bool = false
+    /// Set by `Mesh.sliding`: the normals are kept once, and only `move_points` moves it.
+    priv still_normals: bool = false
     /// Set for a mesh that the card poses (`Mesh.posed`): its weights, shared with others of the same topology.
     priv rig: Option<Rig>
     priv palette: Option<Palette>
@@ -89,6 +91,15 @@ priv fn hull_of(points: [be.core.Vec3]) -> (be.core.Vec3, be.core.Vec3) {
 /// Makes a mesh from triangles (counter-clockwise from outside, three indices each). `dynamic` ones can be
 /// updated every frame. With no `parts` the whole mesh is one part with `material`.
 pub fn Mesh.new(positions: [be.core.Vec3], normals: [be.core.Vec3], indices: [u32], parts: [Part], dynamic: bool) -> Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    Mesh.made(positions, normals, indices, parts, dynamic, dynamic)?
+}
+
+/// A mesh whose places move, by `move_points`, and whose normals never do: it takes two thirds of the room of a dynamic one.
+pub fn Mesh.sliding(positions: [be.core.Vec3], normals: [be.core.Vec3], indices: [u32], parts: [Part]) -> Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    Mesh.made(positions, normals, indices, parts, true, false)?
+}
+
+priv fn Mesh.made(positions: [be.core.Vec3], normals: [be.core.Vec3], indices: [u32], parts: [Part], dynamic: bool, turns: bool) -> Mesh needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     if positions.len() == 0 || positions.len() != normals.len() || indices.len() == 0 || indices.len() % 3 != 0 {
         fail be.gfx.GpuError { why: "a mesh needs positions and as many normals, and whole triangles" }
     }
@@ -96,11 +107,10 @@ pub fn Mesh.new(positions: [be.core.Vec3], normals: [be.core.Vec3], indices: [u3
         if i.to_u64() >= positions.len() { fail be.gfx.GpuError { why: "a triangle uses a vertex that is not there" } }
     }
     let p = be.gfx.Gpu.buffer(positions.len() * 12, dynamic)?
-    let n = be.gfx.Gpu.buffer(positions.len() * 12, dynamic)?
-    let ib = be.gfx.Gpu.buffer(indices.len() * 4, false)?
+    let n = be.gfx.Gpu.buffer(positions.len() * 12, turns)?
+    let ib = index_buffer_of(indices, positions.len())?
     be.gfx.Gpu.write_vec3(p, 0, positions)?
     be.gfx.Gpu.write_vec3(n, 0, normals)?
-    be.gfx.Gpu.write_u32(ib, 0, indices)?
     let ps: Vec<Part> = []
     for part in parts {
         if part.eye is .Some(e) && !(e.radius > 0.0) { fail be.gfx.GpuError { why: "an eye needs a radius" } }
@@ -108,8 +118,19 @@ pub fn Mesh.new(positions: [be.core.Vec3], normals: [be.core.Vec3], indices: [u3
         ps.push(part.clone())
     }
     if ps.len() == 0 { ps.push(Part { first: 0, count: indices.len().to_u32(), material: Material.new(be.core.Vec3 { x: 0.8, y: 0.8, z: 0.8 }, 0.6, 0.0) }) }
-    Mesh { vertices: positions.len().to_u32(), indices: indices.len().to_u32(), parts: ps, positions: p, normals: n, index_buffer: ib, skin: .None, rig: .None, palette: .None, slot: 0, ball: if dynamic { .None } else { .Some(ball_of(positions)) } , hull: if dynamic { .None } else { .Some(hull_of(positions)) } }
+    Mesh { vertices: positions.len().to_u32(), indices: indices.len().to_u32(), parts: ps, positions: p, normals: n, index_buffer: ib, still_normals: dynamic && !turns, skin: .None, rig: .None, palette: .None, slot: 0, ball: if dynamic { .None } else { .Some(ball_of(positions)) } , hull: if dynamic { .None } else { .Some(hull_of(positions)) } }
 }
+
+/// The triangles' indices on the card, in 16 bits each where that reaches every vertex: half the size, and the same triangles.
+priv fn index_buffer_of(indices: [u32], vertices: u64) -> be.gfx.Buffer needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if vertices <= NARROW_VERTICES { return be.gfx.Gpu.index16(indices)? }
+    let ib = be.gfx.Gpu.buffer(indices.len() * 4, false)?
+    be.gfx.Gpu.write_u32(ib, 0, indices)?
+    ib
+}
+
+/// The most vertices a mesh can have and keep its indices in 16 bits.
+priv const NARROW_VERTICES: u64 = 65535
 
 /// Hair keeps its directions beside its strands' numbers, in `faces`, where other meshes have normals.
 fn Mesh.of_strands(positions: be.gfx.Buffer, faces: be.gfx.Buffer, index_buffer: be.gfx.Buffer, at: [be.core.Vec3], indices: u32, parts: [Part]) -> Mesh {
@@ -123,8 +144,15 @@ pub fn Mesh.update(m: Mesh, positions: [be.core.Vec3], normals: [be.core.Vec3]) 
     if positions.len() != m.vertices.to_u64() || normals.len() != m.vertices.to_u64() {
         fail be.gfx.GpuError { why: "an update must have as many vertices as the mesh" }
     }
+    if m.still_normals { fail be.gfx.GpuError { why: "a sliding mesh is moved by move_points" } }
     be.gfx.Gpu.write_vec3(m.positions, 0, positions)?
     be.gfx.Gpu.write_vec3(m.normals, 0, normals)?
+}
+
+/// Moves the vertices and leaves their normals: for a change of size or place that turns no face.
+pub fn Mesh.move_points(m: Mesh, positions: [be.core.Vec3]) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if positions.len() != m.vertices.to_u64() { fail be.gfx.GpuError { why: "an update must have as many vertices as the mesh" } }
+    be.gfx.Gpu.write_vec3(m.positions, 0, positions)?
 }
 
 /// Frees the mesh's buffers. A rig's are shared and stay until `Rig.free`.
@@ -175,6 +203,7 @@ pub fn Mesh.reshape(m: Mesh, first: u64, positions: [be.core.Vec3], normals: [be
     if positions.len() != normals.len() || first + positions.len() > m.vertices.to_u64() {
         fail be.gfx.GpuError { why: "a reshape must stay within the mesh" }
     }
+    if m.still_normals { fail be.gfx.GpuError { why: "a sliding mesh is moved by move_points" } }
     be.gfx.Gpu.write_vec3(m.positions, first * 12, positions)?
     be.gfx.Gpu.write_vec3(m.normals, first * 12, normals)?
 }
