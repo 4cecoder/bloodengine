@@ -842,6 +842,55 @@ static VkShaderModule module(const char *glsl, int stage) {
     return m;
 }
 
+/* The translation of a stage is kept beside the compiled ones: it is a second and a half of the loading thread's time at every start.
+ * It is filed under the source, its functions and this very program (its size and when it was written), so that a change to the
+ * translator is never served by what an older one made. A translation names samplers by their places in the list of all that have been
+ * met, so the list as it stood is filed with it: the kept one is taken only if its places are free or hold the same samplers here.
+ * NULL, with `why` filled, when it can't be translated. */
+static char *kept_translation(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    MslSampler had[MSL_SAMPLERS];
+    int count = 0;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    rewind(f);
+    int fine = fread(&count, sizeof count, 1, f) == 1 && count >= 0 && count <= MSL_SAMPLERS && fread(had, sizeof *had, (size_t)count, f) == (size_t)count;
+    for (int i = 0; fine && i < count && i < msl_sampler_count; i++) fine = !memcmp(&had[i], &msl_samplers[i], sizeof *had);
+    long n = fine ? size - ftell(f) : 0;
+    char *glsl = n > 0 ? malloc((size_t)n + 1) : NULL;
+    fine = glsl && fread(glsl, 1, (size_t)n, f) == (size_t)n;
+    fclose(f);
+    if (!fine) { free(glsl); return NULL; }
+    glsl[n] = 0;
+    for (; msl_sampler_count < count; msl_sampler_count++) msl_samplers[msl_sampler_count] = had[msl_sampler_count];
+    return glsl;
+}
+static char *translated(const char *source, const char *vs, const char *fs, int stage, char *why, size_t n) {
+    struct stat me;
+    if (stat("/proc/self/exe", &me) != 0) return msl_to_glsl(source, vs, fs, stage, why, n);
+    unsigned long long h = hash(source);
+    h = (h ^ hash(vs)) * 0x100000001b3ull;
+    h = (h ^ hash(fs)) * 0x100000001b3ull;
+    h = (h ^ (unsigned long long)me.st_size) * 0x100000001b3ull;
+    h = (h ^ (unsigned long long)me.st_mtim.tv_sec) * 0x100000001b3ull;
+    h = (h ^ (unsigned long long)me.st_mtim.tv_nsec) * 0x100000001b3ull;
+    char path[600], tmp[640];
+    snprintf(path, sizeof path, "%s/%016llx-%zu-%d.glsl", cache_dir(), h, strlen(source), stage);
+    char *glsl = kept_translation(path);
+    if (glsl || !(glsl = msl_to_glsl(source, vs, fs, stage, why, n))) return glsl;
+    /* The thread too: two tests of one program may be here at once. */
+    snprintf(tmp, sizeof tmp, "%s.%d.%lx", path, (int)getpid(), (unsigned long)pthread_self());
+    FILE *f = fopen(tmp, "wb");
+    if (f) {
+        int count = msl_sampler_count;
+        int whole = fwrite(&count, sizeof count, 1, f) == 1 && fwrite(msl_samplers, sizeof *msl_samplers, (size_t)count, f) == (size_t)count
+            && fwrite(glsl, 1, strlen(glsl), f) == strlen(glsl);
+        if (fclose(f) != 0 || !whole || rename(tmp, path) != 0) remove(tmp);
+    }
+    return glsl;
+}
+
 /* A stage of a source is translated once; most sources are shared by many pipelines. */
 typedef struct Made { char *source, *vs, *fs; int stage; VkShaderModule m; struct Made *next; unsigned long long key; } Made;
 static Made *made_list;
@@ -850,7 +899,7 @@ static VkShaderModule shader(const char *source, const char *vs, const char *fs,
     for (Made *m = made_list; m; m = m->next)
         if (m->stage == stage && !strcmp(m->vs, vs) && !strcmp(m->fs, other) && !strcmp(m->source, source)) return m->m;
     char why[900];
-    char *glsl = msl_to_glsl(source, vs, fs, stage, why, sizeof why);
+    char *glsl = translated(source, vs, fs, stage, why, sizeof why);
     if (!glsl) { char all[1000]; snprintf(all, sizeof all, "shader: %s", why); fail(all); return VK_NULL_HANDLE; }
     VkShaderModule mod = module(glsl, stage);
     unsigned long long key = hash(glsl);
