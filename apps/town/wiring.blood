@@ -211,8 +211,14 @@ priv fn Landscape.level_there(l:Landscape,x:f32,z:f32) -> f32 {
     l.height(p.x,p.z)
 }
 
-/// Puts up the supply from the bake's `n` records at `first`.
-fn Landscape.string_up(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Supply {
+/// The poles beside the road and the spans between them, before any line is tried against the houses.
+struct Stringing { out: Supply, near: Map<u64,Vec<u64>>, was: Vec<(f32,f32)>, spans: Vec<(u64,Strung)> }
+
+/// A meter's place on its house, and the line to it, if it has a house and a pole can reach it.
+@derive(Copy)
+struct Metered { node: u64, at: Strung, line: Option<HouseLine> }
+
+priv fn Landscape.poles_and_spans(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Stringing {
     let out=Supply {}
     let near:Map<u64,Vec<u64>> = Map.new()
     let none:Vec<u64> = []
@@ -256,12 +262,58 @@ fn Landscape.string_up(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Supply {
         let along=be.core.atan2(dz,dx)
         spans.push((node,Strung { x:p.x,z:p.z,turn:along,long:be.core.max(std.f32.sqrt(dx*dx+dz*dz),1.02),from_:ends[0],to:ends[1] }))
     }
-    let houses=l.city.by_square()
+    Stringing { out, near, was, spans }
+}
+
+/// Why the span can't hang where it was surveyed (`fouls`). The slackest line on it is the lowest.
+priv fn Landscape.span_fouls(l:Landscape,houses:Map<u64,Vec<u64>>,poles:[Support],s:Strung) -> u64 {
+    let (p,q)=(poles[s.from_],poles[s.to])
+    l.fouls(houses,(p.x,p.z),(q.x,q.z),WIRE_LAST,WIRE_LAST,0.36,0.0)
+}
+
+/// The nodes of the survey's meters, if houses have lines of their own.
+priv fn meters(b:[u8],first:u64,n:u64,w:Wires) -> Vec<u64> {
+    let out:Vec<u64> = []
+    if w.drop!=NONE { for node in 1..=n { if city_word(b,first+36*(node-1))==w.meter { out.push(node) } } }
+    out
+}
+
+/// A meter put on the bare end of its house's wall, clear of every window, and the line to it from the nearest pole that carries
+/// something and can reach it. It turns on the poles alone, not on other meters, so meters may be done in any order.
+priv fn Landscape.metered(l:Landscape,houses:Map<u64,Vec<u64>>,near:Map<u64,Vec<u64>>,poles:[Support],b:[u8],first:u64,node:u64) -> Metered {
+    let none:Vec<u64> = []
+    let r=first+36*(node-1)
+    let (x,z)=(metres(b,r+4),metres(b,r+8))
+    let turn=0.0f32
+    // None without a house.
+    let q=l.meter_spot(houses,x,z)
+    if q is .Some(spot) { x=spot.0; z=spot.1; turn=spot.2 } else { return Metered { node, at: Strung { x,z,kept:false }, line: .None } }
+    let found:Vec<(u64,u64)> = []
+    for i in 0..9 {
+        for k in (near.get(square_at(x+32.0*((i%3).to_f32()-1.0),z+32.0*((i/3).to_f32()-1.0))) ?? none) {
+            let p=poles[k]
+            let d=(p.x-x)*(p.x-x)+(p.z-z)*(p.z-z)
+            if p.lines>0 && d>9.0 && d<900.0 { found.push(((d*100.0).to_u64(),k)) }
+        }
+    }
+    found.sort_by_key({ f => f.0 })
+    let line:Option<HouseLine> = .None
+    for j in 0..std.num.min(found.len(),3) {
+        let p=poles[found[j].1]
+        if l.fouls(houses,(p.x,p.z),(x,z),DROP_FROM,DROP_TO,0.4,1.5)!=0 { continue }
+        let (from_,to)=(l.local(be.core.Vec3.new(p.x,0.0,p.z)),l.local(be.core.Vec3.new(x,0.0,z)))
+        line=.Some(HouseLine { x:p.x,z:p.z,turn:be.core.atan2(z-p.z,x-p.x),long:be.core.max(level_at(to,0.0).sub(level_at(from_,0.0)).length(),1.02),
+            rise:l.height(to.x,to.z)+DROP_TO-l.height(from_.x,from_.z)-DROP_FROM,node,pole:found[j].1 })
+        break
+    }
+    Metered { node, at: Strung { x,z,turn }, line }
+}
+
+/// Takes down the spans that can't hang, joins what's left, and turns the poles' arms: `why` is each span's `span_fouls`.
+priv fn Landscape.hang_spans(l:Landscape,houses:Map<u64,Vec<u64>>,mut out:Supply,near:Map<u64,Vec<u64>>,was:[(f32,f32)],move spans:Vec<(u64,Strung)>,why:[u64]) {
+    let none:Vec<u64> = []
     for k in 0..spans.len() {
-        let (p,q)=(out.poles[spans[k].1.from_],out.poles[spans[k].1.to])
-        // The slackest line on it is the lowest.
-        let why=l.fouls(houses,(p.x,p.z),(q.x,q.z),WIRE_LAST,WIRE_LAST,0.36,0.0)
-        if why!=0 { spans[k].1.kept=false; if why==1 { out.blocked+=1 } else { out.low+=1 }; continue }
+        if why[k]!=0 { spans[k].1.kept=false; if why[k]==1 { out.blocked+=1 } else { out.low+=1 }; continue }
         // Directions without a sense add up at twice their angle.
         for e in [spans[k].1.from_,spans[k].1.to] {
             out.poles[e].c2+=be.core.cos(2.0*spans[k].1.turn)
@@ -330,34 +382,37 @@ fn Landscape.string_up(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Supply {
         q.far=quarter(out.poles[s.to].turn-s.turn-1.5707964)
         out.placed.insert(node,q)
     }
-    // Each house's own line, from the nearest pole that carries something and can reach its meter.
-    if w.drop!=NONE {
-        for node in 1..=n {
-            let r=first+36*(node-1)
-            if city_word(b,r)!=w.meter { continue }
-            let (x,z)=(metres(b,r+4),metres(b,r+8))
-            // On the bare end of its house's wall, clear of every window; none without a house.
-            let q=l.meter_spot(houses,x,z)
-            if q is .Some(spot) { x=spot.0; z=spot.1; out.placed.insert(node,Strung { x,z,turn:spot.2 }) } else { out.placed.insert(node,Strung { x,z,kept:false }); continue }
-            let found:Vec<(u64,u64)> = []
-            for i in 0..9 {
-                for k in (near.get(square_at(x+32.0*((i%3).to_f32()-1.0),z+32.0*((i/3).to_f32()-1.0))) ?? none) {
-                    let p=out.poles[k]
-                    let d=(p.x-x)*(p.x-x)+(p.z-z)*(p.z-z)
-                    if p.lines>0 && d>9.0 && d<900.0 { found.push(((d*100.0).to_u64(),k)) }
-                }
-            }
-            found.sort_by_key({ f => f.0 })
-            for j in 0..std.num.min(found.len(),3) {
-                let p=out.poles[found[j].1]
-                if l.fouls(houses,(p.x,p.z),(x,z),DROP_FROM,DROP_TO,0.4,1.5)!=0 { continue }
-                let (from_,to)=(l.local(be.core.Vec3.new(p.x,0.0,p.z)),l.local(be.core.Vec3.new(x,0.0,z)))
-                out.drops.push(HouseLine { x:p.x,z:p.z,turn:be.core.atan2(z-p.z,x-p.x),long:be.core.max(level_at(to,0.0).sub(level_at(from_,0.0)).length(),1.02),
-                    rise:l.height(to.x,to.z)+DROP_TO-l.height(from_.x,from_.z)-DROP_FROM,node,pole:found[j].1 })
-                break
-            }
-        }
+}
+
+priv fn Supply.take_meter(mut out:Supply,m:Metered) {
+    out.placed.insert(m.node,m.at)
+    if m.line is .Some(d) { out.drops.push(d) }
+}
+
+/// Puts up the supply from the bake's `n` records at `first`.
+fn Landscape.string_up(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Supply {
+    let houses=l.city.by_square()
+    let a=l.poles_and_spans(b,first,n,w)
+    let why:Vec<u64> = []
+    for (_,s) in a.spans { why.push(l.span_fouls(houses,a.out.poles,s)) }
+    let Stringing { out, near, was, spans } = move a
+    l.hang_spans(houses,mut out,near,was,spans,why)
+    for node in meters(b,first,n,w) {
+        let m=l.metered(houses,near,out.poles,b,first,node)
+        out.take_meter(m)
     }
+    out
+}
+
+/// As `string_up`, the lines tried against the houses side by side: the same supply.
+fn Landscape.string_up_spread(l:Landscape,b:[u8],first:u64,n:u64,w:Wires) -> Supply needs { std.tasks.Tasks } {
+    let houses=l.city.by_square()
+    let a=l.poles_and_spans(b,first,n,w)
+    let why=std.tasks.par_map(a.spans, |s| l.span_fouls(houses,a.out.poles,s.1))
+    let Stringing { out, near, was, spans } = move a
+    l.hang_spans(houses,mut out,near,was,spans,why)
+    let nodes=meters(b,first,n,w)
+    for m in std.tasks.par_map(nodes, |node| l.metered(houses,near,out.poles,b,first,node)) { out.take_meter(m) }
     out
 }
 
