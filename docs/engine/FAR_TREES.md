@@ -35,9 +35,12 @@ the views are laid on a ring.
 
 ## The far wood
 
-Gathered a 32 m tile at a time, nearest first, about 0.6 ms a frame: a walk's first view fills over some seconds (a script's
-`shot` waits for all of it, loading doesn't). Again after 48 m of walking, when only the new tiles are worked out. Nothing is done
-for it each frame, which is why it starts as near as 55 m. None of it is collided with.
+About the starting place it is gathered whole as the game loads (about 600 tiles of 32 m; 0.1 to 0.2 s of processor, and the
+pictures). After 48 m of going it is gathered again about the new place, two new tiles a picture, nearest first, and the old wood
+stands until the new is whole. A count and not a time, so that the same way does the same work on every run. Each tile keeps its
+placements ready for the card. A script's `shot` and `time all` take it whole first, as nobody jumps about in play; the speed gate's
+`drive` scene goes at 15 m/s with the gathering in it (`time all NAME FRAMES speed M_PER_S`). Nothing is done for it each frame,
+which is why it starts as near as 55 m. None of it is collided with.
 
 A wood seen from outside is closed, so by the eye's distance (in the shader, so that nothing jumps) its trees are sunk by up to
 45%, grown by up to a fifth and widened by up to 45%, and each has a second, lower crown beside it. Where the ground is painted as
