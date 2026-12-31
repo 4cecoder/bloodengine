@@ -20,6 +20,48 @@ struct Landscape {
     street: HotelStreet = HotelStreet {}
     /// The hospital's outside, when it's the hotel that's loaded.
     shell: Vec<ShellPiece> = []
+    /// The sea's depths and the far land's colours, when they were worked out ahead (`prepare_spread`); empty, they're made as drawn.
+    deep: Vec<f32> = []
+    lies: Vec<u8> = []
+}
+
+/// The sea is sampled every 4 m, this many samples a side.
+const SEA_SIDE: u64 = 3001
+
+/// The depth of the water along one row of the sea's samples.
+priv fn Landscape.sea_row(l: Landscape, j: u64) -> Vec<f32> {
+    let row: Vec<f32> = Vec.with_capacity(SEA_SIDE)
+    for i in 0..SEA_SIDE { row.push(-l.map.height(-6000.0+i.to_f32()*4.0,-6000.0+j.to_f32()*4.0)) }
+    row
+}
+
+priv fn Landscape.sea_depth(l: Landscape) -> Vec<f32> {
+    if !l.deep.is_empty() { return l.deep.clone() }
+    let depth: Vec<f32> = Vec.with_capacity(SEA_SIDE*SEA_SIDE)
+    for j in 0..SEA_SIDE { for x in l.sea_row(j) { depth.push(x) } }
+    depth
+}
+
+/// The relief map's colours, the lots' grounds drawn on them.
+priv fn Landscape.far_colours(l: Landscape) -> Vec<u8> {
+    if !l.lies.is_empty() { return l.lies.clone() }
+    let lies = l.map.relief_map()
+    l.plot_grounds(mut lies)
+    lies
+}
+
+/// Works out ahead what drawing the land would otherwise stop to work out, side by side: the same numbers.
+fn Landscape.prepare_spread(mut l: Landscape) needs { std.tasks.Tasks } {
+    let rows: Vec<u64> = []
+    for j in 0..SEA_SIDE { rows.push(j) }
+    let (deep, lies) = scope {
+        let colouring = fork { l.far_colours() }
+        let deep: Vec<f32> = Vec.with_capacity(SEA_SIDE*SEA_SIDE)
+        for row in std.tasks.par_map(rows, |j| l.sea_row(j)) { for x in row { deep.push(x) } }
+        (deep, std.tasks.Task.join_ok(move colouring))
+    }
+    l.deep = deep
+    l.lies = lies
 }
 
 /// What the land takes from the town's ground: with this alone it can be laid, the town still unbuilt.
@@ -80,6 +122,7 @@ fn lay_land_spread(foot: Footing) -> Landscape needs { std.sys.Fs, std.tasks.Tas
     land.lay_streets()?
     land.alleys = land.dress_spread(std.sys.Fs.read("assets/world/alleys.bin")?)?
     land.build_up(foot.grade.datum==5.0)?
+    land.prepare_spread()
     land
 }
 
@@ -396,11 +439,8 @@ priv fn Landscape.feature(l: Landscape,mut m: be.land.Mesh,id: u64,mut scene: be
 /// the survey the sea falls away by the small-angle spherical sagitta.
 fn Landscape.features(l: Landscape,mut scene: be.render.Scene) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     // The sea and the lagoons: one sheet at sea level, shaded from a map of the water's depth, so the shore is smooth.
-    let side: u64 = 3001
-    let depth: Vec<f32> = Vec.with_capacity(side*side)
-    for j in 0..side { for i in 0..side {
-        depth.push(-l.map.height(-6000.0+i.to_f32()*4.0,-6000.0+j.to_f32()*4.0))
-    } }
+    let side = SEA_SIDE
+    let depth = l.sea_depth()
     let sea = be.render.Sea.new(-6000.0,-6000.0,4.0,side.to_u32(),side.to_u32(),depth.view_of())?
     let o = l.local(be.core.Vec3.new(0.0,0.0,0.0))
     let e = l.local(be.core.Vec3.new(1.0,0.0,0.0))
@@ -466,9 +506,7 @@ fn Outside.free(mut o: Outside) needs { be.gfx.Gpu } {
 priv fn Landscape.relief(l: Landscape) -> be.render.Relief needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
     let side = be.land.RELIEF_SIDE
     let map = be.gfx.Gpu.texture(side.to_u32(),side.to_u32(),.Rgba8,true,false,1)?
-    let lies = l.map.relief_map()
-    l.plot_grounds(mut lies)
-    be.gfx.Gpu.write_texture(map,lies)?
+    be.gfx.Gpu.write_texture(map,l.far_colours())?
     let o = l.world(0.0,0.0)
     be.render.Relief { map,turn: l.turn,x: o.x,z: o.z,cell: be.land.STEP,side: side.to_f32() }
 }
