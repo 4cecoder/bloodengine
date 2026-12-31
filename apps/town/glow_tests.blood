@@ -35,6 +35,7 @@ priv fn traced_room(s: be.place.Storey, built: be.place.Building, room: u64, kit
     let scene = be.light.Scene.new()
     let paints = Vec.filled<u64>(kit.len(), 0)
     for k in 0..kit.len() { paints[k] = scene.paint(be.light.Paint { albedo: kit[k].base }) }
+    paints[number_of(.Pane)] = scene.paint(be.light.Paint { albedo: gives_back(.Pane, kit) })
     for list in [built.blocks.clone(), built.floors.clone(), built.ceilings.clone()] {
         for b in list {
             if b.stuff == .Lamp { continue }
@@ -52,6 +53,26 @@ priv fn traced_room(s: be.place.Storey, built: be.place.Building, room: u64, kit
     }
     scene.build()
     scene
+}
+
+/// A storey and what's built on it, with the storey above it too where its hall is open up through that.
+priv fn whole(t: Town, storey: u64, room: u64) -> (be.place.Storey, be.place.Building) {
+    let s = t.all[storey].clone()
+    let built = t.built[storey].clone()
+    if storey + 1 >= t.all.len() { return (s, built) }
+    let above = t.all[storey + 1].place
+    let open = for k in space_of(s, room) {
+        let q = be.place.bounds(s.place.rooms[k])
+        let r = above.room_at((q.x0 + q.x1) * 0.5, (q.y0 + q.y1) * 0.5, 0)
+        if r != be.mind.NO_ROOM && above.rooms[r.to_u64()].kind == "void" { break true }
+    } else { false }
+    if open {
+        s.height += t.all[storey + 1].height
+        for b in t.built[storey + 1].blocks { built.blocks.push(b) }
+        for b in t.built[storey + 1].floors { built.floors.push(b) }
+        for b in t.built[storey + 1].ceilings { built.ceilings.push(b) }
+    }
+    (s, built)
 }
 
 /// The shaders' lamp (`lamp_light`) over points that can see it.
@@ -141,12 +162,12 @@ priv fn held(t: Town, kit: [be.render.Material], names: [str], most: f32) needs 
     let lamps = building_lamps(t.all, t.built, true)
     for name in names {
         let (storey, room) = find(t, name)
-        let s = t.all[storey]
+        let (s, up_to) = whole(t, storey, room)
         assert s.place.rooms[room].name == name
         let q = be.place.bounds(s.place.rooms[room])
         let space = space_of(s, room)
         let mine = lamps_in(s, space.view_of(), lamps.view_of())
-        let scene = traced_room(s, t.built[storey], room, kit)
+        let scene = traced_room(s, up_to, room, kit)
         let rng = be.core.Random.seeded(71)
         let traced = [0.0f32, 0.0, 0.0]
         let read_ = [0.0f32, 0.0, 0.0]
@@ -208,8 +229,8 @@ test "the light left on the walls is near the path tracer's in the hospital's ro
     provide { std.sys.Host } {
         let t = load_town("assets/world/hospital.txt", "assets/world/grounds.txt")?
         let kit = paints()?
-        held(t, kit.view_of(), ["7.medicines", "7.supplies", "7.hall_back", "7.clean", "3.desk"], 30.0)
-        held(t, kit.view_of(), ["7.room01", "7.room05", "1.reception"], 0.0)
+        held(t, kit.view_of(), ["7.medicines", "7.supplies", "7.hall_back", "7.clean", "3.desk", "1.reception"], 30.0)
+        held(t, kit.view_of(), ["7.room01", "7.room05", "1.lobby"], 0.0)
     }
 }
 
@@ -361,5 +382,48 @@ test "a room's daylight goes by the hour as the path tracer has it" {
             assert ours[h] > seen[h] / 2.3 && ours[h] < seen[h] * 1.5
         }
         assert ours[3] < 0.05 && seen[3] < 0.05
+    }
+}
+
+@timeout(ms: 900000)
+test "the hospital's tall reception is lit from up above, about as its corridor is, and brightest on the desk" {
+    provide { std.sys.Host } {
+        let t = load_town("assets/world/hospital.txt", "assets/world/grounds.txt")?
+        let kit = paints()?
+        let sheets = glow_sheets(t.all, t.built, kit.view_of()) ?? none()
+        let lamps = building_lamps(t.all, t.built, true)
+        let up = be.core.Vec3.new(0.0, 1.0, 0.0)
+        // The floor before and behind the desk, the floor of the corridor behind, and the desk's top.
+        let spots: [(str, str, f32, f32, f32); 4] = [("front", "1.lobby", 57.0, 0.05, 71.0), ("behind", "1.lobby", 57.0, 0.05, 64.0),
+            ("corridor", "1.hall_back", 57.0, 0.05, 41.8), ("desk", "1.lobby", 57.0, 1.12, 67.0)]
+        let got = [0.0f32, 0.0, 0.0, 0.0]
+        let game = [0.0f32, 0.0, 0.0, 0.0]
+        for i in 0..4u64 {
+            let (label, name, x, y, z) = spots[i]
+            let (storey, room) = find(t, name)
+            let (s, up_to) = whole(t, storey, room)
+            let space = space_of(s, room)
+            let mine = lamps_in(s, space.view_of(), lamps.view_of())
+            let scene = traced_room(s, up_to, room, kit.view_of())
+            let rng = be.core.Random.seeded(5)
+            for k in 0..9u64 {
+                let p = be.core.Vec3.new(x + 0.4 * (k % 3).to_f32() - 0.4, y, z + 0.4 * (k / 3).to_f32() - 0.4)
+                got[i] += (direct(scene, mine.view_of(), p, up) + bounced(scene, mine.view_of(), p, up, 64, mut rng)) / 9.0
+                let read_ = sheets.at(p, up)
+                game[i] += (read_.0 + read_.2) / 9.0
+            }
+            std.sys.Stdio.eprintln("TALL $label lamps ${mine.len()} traced ${got[i]} game ${game[i]}")
+        }
+        // The high lamps' own light reaches down to the lobby's floor, and every landing of a stair has its lamp.
+        let reaches = for l in lamps { if l.at.y > 8.0 && l.at.y < 9.6 && l.low.y < 0.0 && l.down && l.low.x < 25.0 && l.high.x > 80.0 { break true } } else { false }
+        assert reaches
+        let (ground, stair) = find(t, "1.stairs_west")
+        let on_stair = lamps_in(t.all[ground], [stair].to_vec().view_of(), lamps.view_of())
+        let bulkhead = for l in on_stair { if l.at.y > 2.3 && l.at.y < 2.45 { break true } } else { false }
+        assert bulkhead
+        let corridor = got[2]
+        assert got[0] > 0.8 * corridor && got[1] > 0.8 * corridor
+        assert got[3] > got[0] && got[3] > got[1] && got[3] > corridor
+        assert game[0] > 0.8 * game[2] && game[1] > 0.8 * game[2] && game[3] > game[2]
     }
 }
