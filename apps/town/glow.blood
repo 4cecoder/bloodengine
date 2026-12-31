@@ -4,12 +4,10 @@ namespace town
 
 /// Metres to a square of the sheet. Surfaces read it 25 cm out from themselves, so a square never reaches through a wall.
 const GLOW_CELL: f32 = 0.25
+/// The most squares of `GLOW_CELL`, over all storeys, before they're made wider.
+const MOST_SQUARES: f32 = 1000000.0
 /// Sheets side by side.
-const GLOW_COLS: u64 = 6
-/// The light a lamp on a ceiling gives out for each unit of its strength, and one that shines all round: the shaders' own lamp, summed
-/// over every way (4π for all round, and for a ceiling's 0.35 of that and 0.65 of π).
-const FLUX_DOWN: f32 = 6.44
-const FLUX_ROUND: f32 = 12.57
+const GLOW_COLS: u64 = 4
 
 /// The sheets before they are a texture.
 struct GlowSheets { sheet: be.light.Sheet, cols: u64, rows: u64, floors: Vec<f32>, top: f32, texels: Vec<u8> }
@@ -19,16 +17,169 @@ priv fn glows(lamps: [be.render.Lamp], s: be.place.Storey) -> Vec<be.light.Glow>
     let out: Vec<be.light.Glow> = []
     for l in lamps {
         if l.at.y < s.floor || l.at.y >= s.floor + s.height { continue }
-        out.push(be.light.Glow { at: l.at, flux: l.strength * if l.down { FLUX_DOWN } else { FLUX_ROUND } })
+        out.push(be.light.Glow { at: l.at, strength: l.strength, down: l.down })
     }
     out
 }
 
-/// Each room's mean colour: that of every face that looks into it, by its area.
-fn room_albedo(s: be.place.Storey, built: be.place.Building, kit: [be.render.Material]) -> Vec<be.core.Vec3> {
-    let sum = Vec.filled<be.core.Vec3>(s.place.rooms.len(), be.core.Vec3.ZERO)
-    let area = Vec.filled<f32>(s.place.rooms.len(), 0.0)
+priv fn mean(sum: be.core.Vec3, area: f32) -> be.core.Vec3 { if area > 0.0 { sum.scale(1.0 / area) } else { be.core.Vec3.splat(0.4) } }
+
+/// The side of the squares of the plan that boxes are filed under, to find what covers a place.
+const FILED: f32 = 2.0
+
+priv fn square(x: f32, z: f32) -> u64 { ((x / FILED).floor() + 4000.0).to_u64() * 10000 + ((z / FILED).floor() + 4000.0).to_u64() }
+
+/// Every box, by the squares of the plan it reaches into.
+priv struct Filed { find: Map<u64, u64>, lists: Vec<Vec<be.place.Block>> }
+
+priv fn Filed.add(mut f: Filed, b: be.place.Block) {
+    let c = be.core.cos(b.turn)
+    let s = be.core.sin(b.turn)
+    let ex = (be.core.abs(c) * b.size.x + be.core.abs(s) * b.size.z) * 0.5
+    let ez = (be.core.abs(s) * b.size.x + be.core.abs(c) * b.size.z) * 0.5
+    let x = b.at.x - ex
+    while x < b.at.x + ex + FILED {
+        let z = b.at.z - ez
+        while z < b.at.z + ez + FILED {
+            let key = square(be.core.min(x, b.at.x + ex), be.core.min(z, b.at.z + ez))
+            let k = f.find.get(key) ?? f.lists.len()
+            if k == f.lists.len() { f.lists.push([]); f.find.insert(key, k) }
+            f.lists[k].push(b)
+            z += FILED
+        }
+        x += FILED
+    }
+}
+
+/// The boxes that reach into the room's rectangle between two heights.
+priv fn Filed.near(f: Filed, q: be.place.Box2, low: f32, high: f32, mut out: Vec<be.place.Block>) {
+    let taken: Map<u64, u64> = Map.new()
+    let x = q.x0
+    while x < q.x1 + FILED {
+        let z = q.y0
+        while z < q.y1 + FILED {
+            let key = square(be.core.min(x, q.x1), be.core.min(z, q.y1))
+            let k = f.find.get(key) ?? f.lists.len()
+            z += FILED
+            if k == f.lists.len() { continue }
+            for b in f.lists[k] {
+                if b.at.y + b.size.y < low + 0.05 || b.at.y > high - 0.03 { continue }
+                let id = ((b.at.x + 2000.0) * 100.0).to_u64() * 100000000 + ((b.at.z + 2000.0) * 100.0).to_u64() * 100 + ((b.at.y - low + 1.0) * 10.0).to_u64()
+                if (taken.get(id) ?? 0) != 0 { continue }
+                taken.insert(id, 1)
+                out.push(b)
+            }
+        }
+        x += FILED
+    }
+}
+
+/// Whether `p` is inside a box, so that a face just behind it is not seen.
+priv fn Filed.covers(f: Filed, p: be.core.Vec3) -> bool {
+    let k = f.find.get(square(p.x, p.z)) ?? f.lists.len()
+    if k == f.lists.len() { return false }
+    for b in f.lists[k] {
+        if p.y < b.at.y || p.y > b.at.y + b.size.y { continue }
+        let dx = p.x - b.at.x
+        let dz = p.z - b.at.z
+        let c = be.core.cos(b.turn)
+        let s = be.core.sin(b.turn)
+        if be.core.abs(dx * c + dz * s) < b.size.x * 0.5 && be.core.abs(dz * c - dx * s) < b.size.z * 0.5 { return true }
+    }
+    false
+}
+
+/// Whether nothing of `boxes` is between `a` and `b`. A box that holds `a` is the lamp's own fitting.
+fn clear(boxes: [be.place.Block], a: be.core.Vec3, b: be.core.Vec3) -> bool {
+    let d = b.sub(a)
+    for q in boxes {
+        let c = be.core.cos(q.turn)
+        let s = be.core.sin(q.turn)
+        let (dx, dz) = (a.x - q.at.x, a.z - q.at.z)
+        let from = [dx * c + dz * s, a.y - q.at.y - q.size.y * 0.5, dz * c - dx * s]
+        let way = [d.x * c + d.z * s, d.y, d.z * c - d.x * s]
+        let half = [q.size.x * 0.5, q.size.y * 0.5, q.size.z * 0.5]
+        if be.core.abs(from[0]) < half[0] && be.core.abs(from[1]) < half[1] && be.core.abs(from[2]) < half[2] { continue }
+        let near: f32 = 0.0
+        let far: f32 = 1.0
+        for k in 0..3u64 {
+            if be.core.abs(way[k]) < 0.000001 {
+                if be.core.abs(from[k]) > half[k] { far = -1.0 }
+            } else {
+                let one = (-half[k] - from[k]) / way[k]
+                let two = (half[k] - from[k]) / way[k]
+                near = be.core.max(near, be.core.min(one, two))
+                far = be.core.min(far, be.core.max(one, two))
+            }
+            if near > far { break }
+        }
+        if near <= far { return false }
+    }
+    true
+}
+
+/// How many ways from a room's lamps to its walls, floor and ceiling are tried for things in between.
+const TRIED: u64 = 64
+
+/// The share of the light `lamps` throw at a room's surfaces that gets there.
+fn unshaded(boxes: [be.place.Block], lamps: [be.light.Glow], q: be.place.Box2, floor: f32, up: f32, seed: i64) -> f32 {
+    if lamps.is_empty() || boxes.is_empty() { return 1.0 }
+    // Just inside the walls, which stand on the room's edges.
+    let (x0, x1) = (q.x0 + 0.16, be.core.max(q.x1 - 0.16, q.x0 + 0.16))
+    let (z0, z1) = (q.y0 + 0.16, be.core.max(q.y1 - 0.16, q.y0 + 0.16))
+    let (w, d) = (x1 - x0, z1 - z0)
+    let areas = [w * d, w * d, w * up, w * up, d * up, d * up]
+    let all: f32 = 0.0
+    for a in areas { all += a }
+    let rng = be.core.Random.seeded(seed)
+    let thrown: f32 = 0.0
+    let got: f32 = 0.0
+    for t in 0..TRIED {
+        let at = (t.to_f32() + 0.5) / TRIED.to_f32() * all
+        let side: u64 = 0
+        let past: f32 = areas[0]
+        while side < 5 && at > past { side += 1; past += areas[side] }
+        let (u, v) = (rng.next_float(), rng.next_float())
+        let p = match side {
+            0 => be.core.Vec3.new(x0 + w * u, floor + 0.02, z0 + d * v),
+            1 => be.core.Vec3.new(x0 + w * u, floor + up - 0.02, z0 + d * v),
+            2 => be.core.Vec3.new(x0 + w * u, floor + up * v, z0),
+            3 => be.core.Vec3.new(x0 + w * u, floor + up * v, z1),
+            4 => be.core.Vec3.new(x0, floor + up * v, z0 + d * u),
+            _ => be.core.Vec3.new(x1, floor + up * v, z0 + d * u),
+        }
+        let n = match side { 0 => be.core.Vec3.new(0.0, 1.0, 0.0), 1 => be.core.Vec3.new(0.0, -1.0, 0.0), 2 => be.core.Vec3.new(0.0, 0.0, 1.0),
+            3 => be.core.Vec3.new(0.0, 0.0, -1.0), 4 => be.core.Vec3.new(1.0, 0.0, 0.0), _ => be.core.Vec3.new(-1.0, 0.0, 0.0) }
+        let l = lamps[t % lamps.len()]
+        let light = l.on(p, n)
+        thrown += light
+        if clear(boxes, l.at, p) { got += light }
+    }
+    // What a thing catches it sends some of back too: half of it, where it can still be seen.
+    if thrown > 0.0 { 0.5 + 0.5 * got / thrown } else { 1.0 }
+}
+
+/// Each room's colours by floor, walls and ceiling: of what can be seen of every face that looks into it, by its area.
+fn room_faces(s: be.place.Storey, built: be.place.Building, kit: [be.render.Material], lamps: [be.light.Glow]) -> Vec<be.light.Faces> {
+    let n = s.place.rooms.len()
+    // Floor, wall low and high, ceiling, and the things in the room.
+    let sum = Vec.filled<be.core.Vec3>(5 * n, be.core.Vec3.ZERO)
+    let area = Vec.filled<f32>(5 * n, 0.0)
+    let filed = Filed { find: Map.new(), lists: [] }
+    // The ceilings' height, by area, and each room's lamps.
+    let high = Vec.filled<f32>(n, 0.0)
+    let under = Vec.filled<f32>(n, 0.0)
+    let own: Vec<Vec<be.light.Glow>> = []
+    for _ in 0..n { own.push([]) }
+    for l in lamps {
+        let r = s.place.room_at(l.at.x, l.at.z, 0)
+        if r != be.mind.NO_ROOM { own[r.to_u64()].push(l) }
+    }
     for list in [built.blocks.clone(), built.floors.clone(), built.ceilings.clone()] {
+        for b in list { if b.stuff != .Lamp { filed.add(b) } }
+    }
+    // Past the first `walls` of the blocks are the things that stand about.
+    for (list, things) in [(built.blocks[..built.walls].to_vec(), false), (built.blocks[built.walls..].to_vec(), true), (built.floors.clone(), false), (built.ceilings.clone(), false)] {
         for b in list {
             if b.stuff == .Lamp { continue }
             let axes = b.axes()
@@ -36,33 +187,59 @@ fn room_albedo(s: be.place.Storey, built: be.place.Building, kit: [be.render.Mat
             let middle = b.at.add(be.core.Vec3.new(0.0, b.size.y * 0.5, 0.0))
             let paint = kit[number_of(b.stuff)].base
             for k in 0..3u64 {
-                let face = size[(k + 1) % 3] * size[(k + 2) % 3]
-                if face < 0.1 { continue }
+                let (i, j) = ((k + 1) % 3, (k + 2) % 3)
+                if size[i] * size[j] < 0.1 { continue }
                 for side in [-1.0f32, 1.0] {
-                    let p = middle.add(axes[k].scale(side * (size[k] * 0.5 + 0.06)))
-                    let r = s.place.room_at(p.x, p.z, 0)
-                    if r == be.mind.NO_ROOM { continue }
-                    let i = r.to_u64()
-                    sum[i] = sum[i].add(paint.scale(face))
-                    area[i] += face
+                    let out = axes[k].scale(side)
+                    let face = middle.add(out.scale(size[k] * 0.5 + 0.004))
+                    // A point for every metre or less of the face, and no more than six each way.
+                    let ni = std.num.min(be.core.ceil(size[i]).to_u64(), 6)
+                    let nj = std.num.min(be.core.ceil(size[j]).to_u64(), 6)
+                    let each = size[i] * size[j] / (ni * nj).to_f32()
+                    for u in 0..ni {
+                        for v in 0..nj {
+                            let p = face.add(axes[i].scale(size[i] * ((u.to_f32() + 0.5) / ni.to_f32() - 0.5))).add(axes[j].scale(size[j] * ((v.to_f32() + 0.5) / nj.to_f32() - 0.5)))
+                            let q = p.add(out.scale(0.05))
+                            let r = s.place.room_at(q.x, q.z, 0)
+                            if r == be.mind.NO_ROOM || p.y < s.floor - 0.02 || p.y > s.floor + s.height { continue }
+                            // What faces up high is the top of a ceiling, and what faces down low the underside of a floor.
+                            if out.y > 0.5 && p.y > s.floor + 1.5 || out.y < -0.5 && p.y < s.floor + 1.5 { continue }
+                            if filed.covers(p) { continue }
+                            let which: u64 = if out.y > 0.5 { 0 } else if out.y < -0.5 { 3 } else if p.y < s.floor + be.light.DADO { 1 } else { 2 }
+                            let at = 5 * r.to_u64() + if things { 4 } else { which }
+                            sum[at] = sum[at].add(paint.scale(each))
+                            area[at] += each
+                            if which == 3 && !things && p.y > s.floor + 1.8 { high[r.to_u64()] += each * (p.y - s.floor); under[r.to_u64()] += each }
+                        }
+                    }
                 }
             }
         }
     }
-    for i in 0..sum.len() {
-        sum[i] = if area[i] > 0.0 { sum[i].scale(1.0 / area[i]) } else { be.core.Vec3.splat(0.4) }
+    let out: Vec<be.light.Faces> = []
+    for r in 0..n {
+        let q = be.place.bounds(s.place.rooms[r])
+        let up = if under[r] > 0.0 { high[r] / under[r] } else { s.height }
+        // What stands anywhere near the room, each box once.
+        let boxes: Vec<be.place.Block> = []
+        if !own[r].is_empty() { filed.near(q, s.floor, s.floor + up, mut boxes) }
+        out.push(be.light.Faces { floor: mean(sum[5 * r], area[5 * r]), low: mean(sum[5 * r + 1], area[5 * r + 1]),
+            high: mean(sum[5 * r + 2], area[5 * r + 2]), ceiling: mean(sum[5 * r + 3], area[5 * r + 3]),
+            things: area[5 * r + 4], colour: mean(sum[5 * r + 4], area[5 * r + 4]), up,
+            clear: unshaded(boxes.view_of(), own[r].view_of(), q, s.floor, up, r.to_i64()) })
     }
-    sum
+    out
 }
 
-/// The sheets of every storey that has the hotel's rooms, lowest first, or nothing where there is no hotel.
+/// The sheets of every storey that has rooms indoors, lowest first: each storey's bounced light, and below all of those each one's
+/// lamps' own. Needs no card, so it can be worked out on another core.
 fn glow_sheets(all: [be.place.Storey], built: [be.place.Building], kit: [be.render.Material]) -> Option<GlowSheets> {
     let which: Vec<u64> = []
     let q = be.place.Box2 { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9 }
     for i in 0..built.len() {
         let any = false
         for r in all[i].place.rooms {
-            if r.group != "windsor" || be.place.in_the_open(r.kind) { continue }
+            if be.place.in_the_open(r.kind) { continue }
             any = true
             let b = be.place.bounds(r)
             q = be.place.Box2 { x0: be.core.min(q.x0, b.x0), y0: be.core.min(q.y0, b.y0), x1: be.core.max(q.x1, b.x1), y1: be.core.max(q.y1, b.y1) }
@@ -71,11 +248,15 @@ fn glow_sheets(all: [be.place.Storey], built: [be.place.Building], kit: [be.rend
     }
     if which.is_empty() || which.len() > be.render.GLOW_FLOORS { return .None }
     which.sort_by_key({ i => (all[i].floor * 100.0).to_i64() })
-    let sheet = be.light.Sheet { x: q.x0, z: q.y0, cell: GLOW_CELL,
-        wide: be.core.ceil((q.x1 - q.x0) / GLOW_CELL).to_u64(), deep: be.core.ceil((q.y1 - q.y0) / GLOW_CELL).to_u64() }
+    // Squares twice as wide for a plan as large as the hospital's, or they'd take four times the memory.
+    let fine = (q.x1 - q.x0) * (q.y1 - q.y0) * which.len().to_f32() < MOST_SQUARES * GLOW_CELL * GLOW_CELL
+    let cell = if fine { GLOW_CELL } else { 2.0 * GLOW_CELL }
+    let sheet = be.light.Sheet { x: q.x0, z: q.y0, cell,
+        wide: be.core.ceil((q.x1 - q.x0) / cell).to_u64(), deep: be.core.ceil((q.y1 - q.y0) / cell).to_u64() }
     let cols = std.num.min(which.len(), GLOW_COLS)
     let rows = (which.len() + cols - 1) / cols
-    let texels = Vec.filled<u8>(4 * cols * sheet.wide * rows * sheet.deep, 0)
+    let below = 4 * cols * sheet.wide * rows * sheet.deep
+    let texels = Vec.filled<u8>(2 * below, 0)
     let lamps = building_lamps(all, built, true)
     let floors: Vec<f32> = []
     let top: f32 = -1.0e9
@@ -84,14 +265,15 @@ fn glow_sheets(all: [be.place.Storey], built: [be.place.Building], kit: [be.rend
         let s = all[i]
         floors.push(s.floor)
         top = be.core.max(top, s.floor + s.height)
-        be.light.light_storey(s, room_albedo(s, built[i], kit).view_of(), glows(lamps.view_of(), s).view_of(), sheet,
-            mut texels, cols * sheet.wide, (k % cols) * sheet.wide, (k / cols) * sheet.deep)
+        let mine = glows(lamps.view_of(), s)
+        be.light.light_storey(s, room_faces(s, built[i], kit, mine.view_of()).view_of(), mine.view_of(), sheet,
+            mut texels, cols * sheet.wide, (k % cols) * sheet.wide, (k / cols) * sheet.deep, below)
     }
     .Some(GlowSheets { sheet, cols, rows, floors, top, texels })
 }
 
 fn GlowSheets.upload(g: GlowSheets) -> be.render.Glow needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
-    let map = be.gfx.Gpu.texture((g.cols * g.sheet.wide).to_u32(), (g.rows * g.sheet.deep).to_u32(), .Rgba8, true, false, 1)?
+    let map = be.gfx.Gpu.texture((g.cols * g.sheet.wide).to_u32(), (2 * g.rows * g.sheet.deep).to_u32(), .Rgba8, true, false, 1)?
     be.gfx.Gpu.write_texture(map, g.texels.view_of())?
     be.render.Glow { map, x: g.sheet.x, z: g.sheet.z, cell: g.sheet.cell, wide: g.sheet.wide, deep: g.sheet.deep,
         cols: g.cols, rows: g.rows, floors: g.floors.clone(), top: g.top }

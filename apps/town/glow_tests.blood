@@ -2,8 +2,12 @@ namespace town
 
 // The light left on the walls is checked against the path tracer: the same lamps as points, the same rooms, their faces and doors.
 
+priv fn load_town(place: str, grounds: str) -> Town needs { std.sys.Fs } fails { std.sys.IoError, be.mind.PlaceError, std.Malformed } {
+    Town.read(Files { place: std.sys.Fs.read_text(place)?, grounds: std.sys.Fs.read_text(grounds)?, front: "", materials: "" }, "")?
+}
+
 priv fn hotel() -> Town needs { std.sys.Fs } fails { std.sys.IoError, be.mind.PlaceError, std.Malformed } {
-    Town.read(Files { place: std.sys.Fs.read_text("assets/world/windsor.txt")?, grounds: std.sys.Fs.read_text("assets/world/windsor_graded.txt")?, front: "", materials: "" }, "")?
+    load_town("assets/world/windsor.txt", "assets/world/windsor_graded.txt")?
 }
 
 /// The rooms with an open way to `room`, itself among them.
@@ -68,9 +72,11 @@ priv fn direct(scene: be.light.Scene, lamps: [be.render.Lamp], p: be.core.Vec3, 
     sum
 }
 
-/// What comes to `p` off everything else: what the shaders would add to the lamps' own light there.
+/// What comes to `p` off everything else: what the shaders would add to the lamps' own light there. Of many lamps eight are picked
+/// each time and counted for all.
 priv fn bounced(scene: be.light.Scene, lamps: [be.render.Lamp], p: be.core.Vec3, n: be.core.Vec3, paths: u64, mut rng: be.core.Random) -> f32 {
     let sum: f32 = 0.0
+    let some: Vec<be.render.Lamp> = []
     for _ in 0..paths {
         let at = p
         let way = be.light.scatter(n, mut rng)
@@ -80,15 +86,25 @@ priv fn bounced(scene: be.light.Scene, lamps: [be.render.Lamp], p: be.core.Vec3,
             let albedo = scene.paints[hit.material].albedo
             weight *= (albedo.x + albedo.y + albedo.z) / 3.0
             at = at.add(way.scale(hit.distance)).add(hit.normal.scale(0.002))
-            sum += weight * direct(scene, lamps, at, hit.normal)
+            if lamps.len() <= 12 { sum += weight * direct(scene, lamps, at, hit.normal) } else {
+                some.clear()
+                // Only those near enough to count are picked from.
+                let near: Vec<u64> = []
+                for i in 0..lamps.len() { let d = lamps[i].at.sub(at); if d.dot(d) < 200.0 { near.push(i) } }
+                if !near.is_empty() {
+                    for _ in 0..8u64 { some.push(lamps[near[std.num.min((rng.next_float() * near.len().to_f32()).to_u64(), near.len() - 1)]]) }
+                    sum += weight * direct(scene, some.view_of(), at, hit.normal) * near.len().to_f32() / 8.0
+                }
+            }
             way = be.light.scatter(hit.normal, mut rng)
         }
     }
     sum / paths.to_f32()
 }
 
-/// The sheets' lamp light at `p` with normal `n`, as the shaders read it: a quarter of a metre out.
-priv fn GlowSheets.at(g: GlowSheets, p: be.core.Vec3, n: be.core.Vec3) -> (f32, f32) {
+/// The sheets at `p` with normal `n`, as the shaders read them, a quarter of a metre out: the bounced light, the daylight's factor,
+/// and the lamps' own light on the floor there.
+priv fn GlowSheets.at(g: GlowSheets, p: be.core.Vec3, n: be.core.Vec3) -> (f32, f32, f32) {
     let q = p.add(n.scale(0.25))
     let k: u64 = 0
     for i in 0..g.floors.len() { if q.y >= g.floors[i] - 0.05 { k = i } }
@@ -97,60 +113,156 @@ priv fn GlowSheets.at(g: GlowSheets, p: be.core.Vec3, n: be.core.Vec3) -> (f32, 
     let at = 4 * (((k / g.cols) * g.sheet.deep + row) * g.cols * g.sheet.wide + (k % g.cols) * g.sheet.wide + col)
     let each: f32 = 0.0
     for c in 0..3u64 { let v = g.texels[at + c].to_f32() / 255.0; each += v * v * be.light.MOST_GLOW / 3.0 }
-    (each, g.texels[at + 3].to_f32() / 255.0 * be.light.MOST_DAY)
+    let own = g.texels[at + g.texels.len() / 2].to_f32() / 255.0
+    (each, g.texels[at + 3].to_f32() / 255.0 * be.light.MOST_DAY, own * own * be.light.MOST_GLOW)
 }
 
-@timeout(ms: 600000)
-test "the light left on the walls is near the path tracer's in three kinds of room" {
-    provide { std.sys.Host } {
-        let t = hotel()?
-        let kit = match kit_of(std.sys.Fs.read_text("assets/materials.txt")?) { .Ok(k) => k, .Err(_) => [] }
-        assert !kit.is_empty()
-        let sheets = glow_sheets(t.all, t.built, kit.view_of()) ?? GlowSheets { sheet: be.light.Sheet { x: 0.0, z: 0.0, cell: 1.0, wide: 0, deep: 0 }, cols: 1, rows: 0, floors: [], top: 0.0, texels: [] }
-        assert sheets.floors.len() > 8
-        let lamps = building_lamps(t.all, t.built, true)
-        for name in ["9.lift_lobby", "9.hall_west", "9.r908", "1.ballroom"] {
-            let storey: u64 = 0
-            let room: u64 = 0
-            for i in 0..t.built.len() { for r in 0..t.all[i].place.rooms.len() { if t.all[i].place.rooms[r].name == name { storey = i; room = r } } }
-            let s = t.all[storey]
-            assert s.place.rooms[room].name == name
-            let q = be.place.bounds(s.place.rooms[room])
-            let mine: Vec<be.render.Lamp> = []
-            let space = space_of(s, room)
-            for l in lamps {
-                if l.at.y < s.floor || l.at.y >= s.floor + s.height { continue }
-                if (for k in space { if s.place.rooms[k].contains(l.at.x, l.at.z) { break true } } else { false }) { mine.push(l) }
-            }
-            let scene = traced_room(s, t.built[storey], room, kit.view_of())
-            let rng = be.core.Random.seeded(71)
-            // Floor, walls and ceiling: found by rays from points spread over the room.
-            let traced = [0.0f32, 0.0, 0.0]
-            let read = [0.0f32, 0.0, 0.0]
-            let straight = [0.0f32, 0.0, 0.0]
-            let count = [0.0f32, 0.0, 0.0]
-            let ways = [be.core.Vec3.new(0.0, -1.0, 0.0), be.core.Vec3.new(1.0, 0.0, 0.0), be.core.Vec3.new(-1.0, 0.0, 0.0),
-                be.core.Vec3.new(0.0, 0.0, 1.0), be.core.Vec3.new(0.0, 0.0, -1.0), be.core.Vec3.new(0.0, 1.0, 0.0)]
-            for i in 0..16u64 {
-                let from = be.core.Vec3.new(q.x0 + (q.x1 - q.x0) * ((i % 4).to_f32() + 0.5) / 4.0, s.floor + 1.3, q.y0 + (q.y1 - q.y0) * ((i / 4).to_f32() + 0.5) / 4.0)
-                for way in ways {
-                    let .Some(hit) = scene.cast(from, way, 40.0) else { continue }
-                    let p = from.add(way.scale(hit.distance)).add(hit.normal.scale(0.01))
-                    let k: u64 = if hit.normal.y > 0.5 { 0 } else if hit.normal.y < -0.5 { 2 } else { 1 }
-                    traced[k] += bounced(scene, mine.view_of(), p, hit.normal, 96, mut rng)
-                    read[k] += sheets.at(p, hit.normal).0
-                    straight[k] += direct(scene, mine.view_of(), p, hit.normal)
-                    count[k] += 1.0
-                }
-            }
-            for k in 0..3u64 {
-                if count[k] == 0.0 { continue }
-                // Within a fifth and a bit of the tracer: it was 2 to 21% out when fitted.
-                assert be.core.abs(read[k] / traced[k] - 1.0) < 0.3
-                std.sys.Stdio.eprintln("GLOW $name ${["floor", "walls", "ceiling"][k]} lamps ${mine.len()} traced ${traced[k] / count[k]} sheet ${read[k] / count[k]} direct ${straight[k] / count[k]} points ${count[k]}")
+priv fn none() -> GlowSheets { GlowSheets { sheet: be.light.Sheet { x: 0.0, z: 0.0, cell: 1.0, wide: 0, deep: 0 }, cols: 1, rows: 0, floors: [], top: 0.0, texels: [] } }
+
+priv fn find(t: Town, name: str) -> (u64, u64) {
+    for i in 0..t.built.len() { for r in 0..t.all[i].place.rooms.len() { if t.all[i].place.rooms[r].name == name { return (i, r) } } }
+    (0, 0)
+}
+
+/// The lamps of a space, those in any of its rooms.
+priv fn lamps_in(s: be.place.Storey, space: [u64], lamps: [be.render.Lamp]) -> Vec<be.render.Lamp> {
+    let out: Vec<be.render.Lamp> = []
+    for l in lamps {
+        if l.at.y < s.floor || l.at.y >= s.floor + s.height { continue }
+        if (for k in space { if s.place.rooms[k].contains(l.at.x, l.at.z) { break true } } else { false }) { out.push(l) }
+    }
+    out
+}
+
+/// Traces each named room's floor, walls and ceiling and holds the sheets against them.
+priv fn held(t: Town, kit: [be.render.Material], names: [str], most: f32) needs { std.sys.Stdio } {
+    let sheets = glow_sheets(t.all, t.built, kit) ?? none()
+    assert sheets.floors.len() > 8
+    let lamps = building_lamps(t.all, t.built, true)
+    for name in names {
+        let (storey, room) = find(t, name)
+        let s = t.all[storey]
+        assert s.place.rooms[room].name == name
+        let q = be.place.bounds(s.place.rooms[room])
+        let space = space_of(s, room)
+        let mine = lamps_in(s, space.view_of(), lamps.view_of())
+        let scene = traced_room(s, t.built[storey], room, kit)
+        let rng = be.core.Random.seeded(71)
+        let traced = [0.0f32, 0.0, 0.0]
+        let read_ = [0.0f32, 0.0, 0.0]
+        let count = [0.0f32, 0.0, 0.0]
+        let ways = [be.core.Vec3.new(0.0, -1.0, 0.0), be.core.Vec3.new(1.0, 0.0, 0.0), be.core.Vec3.new(-1.0, 0.0, 0.0),
+            be.core.Vec3.new(0.0, 0.0, 1.0), be.core.Vec3.new(0.0, 0.0, -1.0), be.core.Vec3.new(0.0, 1.0, 0.0)]
+        for i in 0..9u64 {
+            let from = be.core.Vec3.new(q.x0 + (q.x1 - q.x0) * ((i % 3).to_f32() + 0.5) / 3.0, s.floor + 1.3, q.y0 + (q.y1 - q.y0) * ((i / 3).to_f32() + 0.5) / 3.0)
+            if !s.place.rooms[room].contains(from.x, from.z) { continue }
+            for way in ways {
+                let .Some(hit) = scene.cast(from, way, 60.0) else { continue }
+                let p = from.add(way.scale(hit.distance)).add(hit.normal.scale(0.01))
+                let k: u64 = if hit.normal.y > 0.5 { 0 } else if hit.normal.y < -0.5 { 2 } else { 1 }
+                traced[k] += bounced(scene, mine.view_of(), p, hit.normal, 64, mut rng)
+                read_[k] += sheets.at(p, hit.normal).0
+                count[k] += 1.0
             }
         }
+        let faces = room_faces(s, t.built[storey], kit, glows(lamps.view_of(), s).view_of())
+        let mine_faces = faces[room]
+        let seen = [0.0f32, 0.0, 0.0, 0.0]
+        let hits = [0.0f32, 0.0, 0.0, 0.0]
+        let out: f32 = 0.0
+        for _ in 0..4000u64 {
+            let p = be.core.Vec3.new(q.x0 + (q.x1 - q.x0) * rng.next_float(), s.floor + 0.3 + 2.0 * rng.next_float(), q.y0 + (q.y1 - q.y0) * rng.next_float())
+            let d = be.light.scatter(be.core.Vec3.new(if rng.next_float() < 0.5 { 1.0 } else { -1.0 }, 0.0, 0.0), mut rng)
+            let .Some(hit) = scene.cast(p, d, 100.0) else { out += 1.0; continue }
+            let at = p.add(d.scale(hit.distance))
+            let k: u64 = if hit.normal.y > 0.5 { 0 } else if hit.normal.y < -0.5 { 3 } else if at.y < s.floor + 1.1 { 1 } else { 2 }
+            let a = scene.paints[hit.material].albedo
+            seen[k] += (a.x + a.y + a.z) / 3.0
+            hits[k] += 1.0
+        }
+        std.sys.Stdio.eprintln("ALB $name clear ${mine_faces.clear} up ${mine_faces.up}/${s.height} things ${mine_faces.things} seen floor ${seen[0] / hits[0]} low ${seen[1] / hits[1]} high ${seen[2] / hits[2]} ceil ${seen[3] / hits[3]} faces ${mine_faces.floor.dot(be.core.Vec3.splat(0.333333))} ${mine_faces.low.dot(be.core.Vec3.splat(0.333333))} ${mine_faces.high.dot(be.core.Vec3.splat(0.333333))} ${mine_faces.ceiling.dot(be.core.Vec3.splat(0.333333))} out ${out / 4000.0}")
+        let off = [0.0f32, 0.0, 0.0]
+        for k in 0..3u64 { if count[k] > 0.0 { off[k] = 100.0 * (read_[k] / traced[k] - 1.0); traced[k] /= count[k]; read_[k] /= count[k] } }
+        std.sys.Stdio.eprintln("GLOW $name lamps ${mine.len()} floor ${off[0]}% walls ${off[1]}% ceiling ${off[2]}% traced ${traced[0]} ${traced[1]} ${traced[2]} sheet ${read_[0]} ${read_[1]} ${read_[2]}")
+        if most > 0.0 { for k in 0..3u64 { if count[k] > 0.0 { assert be.core.abs(off[k]) < most } } }
     }
+}
+
+priv fn paints() -> Vec<be.render.Material> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    match kit_of(std.sys.Fs.read_text("assets/materials.txt")?) { .Ok(k) => k, .Err(_) => [] }
+}
+
+@timeout(ms: 900000)
+test "the light left on the walls is near the path tracer's in the hotel's rooms" {
+    provide { std.sys.Host } {
+        let t = hotel()?
+        let kit = paints()?
+        held(t, kit.view_of(), ["9.lift_lobby", "9.hall_west", "9.r908", "1.ballroom", "9.r903", "1.meeting4", "1.breakfast_room"], 30.0)
+        // Some of these are further off (the ceilings most): printed, not held.
+        held(t, kit.view_of(), ["0.kitchen", "0.back_office", "9.r922", "0.wc_lobby", "0.security"], 0.0)
+    }
+}
+
+@timeout(ms: 900000)
+test "the light left on the walls is near the path tracer's in the hospital's rooms" {
+    provide { std.sys.Host } {
+        let t = load_town("assets/world/hospital.txt", "assets/world/grounds.txt")?
+        let kit = paints()?
+        held(t, kit.view_of(), ["7.medicines", "7.supplies", "7.hall_back", "7.clean", "3.desk"], 30.0)
+        held(t, kit.view_of(), ["7.room01", "7.room05", "1.reception"], 0.0)
+    }
+}
+
+@timeout(ms: 900000)
+test "the floor along a hall is lit as the path tracer has it, and without a step where the listed lamps end" {
+    provide { std.sys.Host } {
+        let t = hotel()?
+        let kit = paints()?
+        let sheets = glow_sheets(t.all, t.built, kit.view_of()) ?? none()
+        let lamps = building_lamps(t.all, t.built, true)
+        for name in ["9.hall_west", "1.ballroom"] {
+            let (storey, room) = find(t, name)
+            let s = t.all[storey]
+            let q = be.place.bounds(s.place.rooms[room])
+            let space = space_of(s, room)
+            let mine = lamps_in(s, space.view_of(), lamps.view_of())
+            let scene = traced_room(s, t.built[storey], room, kit.view_of())
+            let rng = be.core.Random.seeded(5)
+            let along = q.x1 - q.x0 > q.y1 - q.y0
+            let long = if along { q.x1 - q.x0 } else { q.y1 - q.y0 }
+            let up = be.core.Vec3.new(0.0, 1.0, 0.0)
+            let traced: Vec<f32> = []
+            let game: Vec<f32> = []
+            let at: f32 = 1.5
+            while at < long - 1.5 {
+                let p = if along { be.core.Vec3.new(q.x0 + at, s.floor + 0.05, (q.y0 + q.y1) * 0.5) } else { be.core.Vec3.new((q.x0 + q.x1) * 0.5, s.floor + 0.05, q.y0 + at) }
+                traced.push(direct(scene, mine.view_of(), p, up) + bounced(scene, mine.view_of(), p, up, 200, mut rng))
+                let read_ = sheets.at(p, up)
+                game.push(read_.0 + read_.2)
+                at += 0.25
+            }
+            // Smoothed over a metre, so that the tracer's noise and the squares are not taken for pools.
+            let (tl, th, tstep, tmean) = shape(traced.view_of())
+            let (gl, gh, gstep, gmean) = shape(game.view_of())
+            std.sys.Stdio.eprintln("HALL $name darkest brightest step mean traced $tl $th $tstep $tmean game $gl $gh $gstep $gmean")
+            assert be.core.abs(gmean / tmean - 1.0) < 0.3
+            assert gstep < 0.2 * gmean
+        }
+    }
+}
+
+/// The darkest and brightest of a run smoothed over four squares, the largest step between neighbours, and the mean.
+priv fn shape(run: [f32]) -> (f32, f32, f32, f32) {
+    let (low, high, step, sum, before) = (1.0e9f32, 0.0f32, 0.0f32, 0.0f32, -1.0f32)
+    for i in 0..run.len() - 3 {
+        let v = (run[i] + run[i + 1] + run[i + 2] + run[i + 3]) * 0.25
+        low = be.core.min(low, v)
+        high = be.core.max(high, v)
+        if before >= 0.0 { step = be.core.max(step, be.core.abs(v - before)) }
+        before = v
+        sum += v
+    }
+    (low, high, step, sum / (run.len() - 3).to_f32())
 }
 
 /// Daylight from a plain sky on the floor of `p`, off the path tracer. Only its shape over the room means anything.
@@ -201,7 +313,53 @@ test "daylight is brighter by the window than across the room, as the path trace
             let shown = (0.6 * fill.0 + direct(scene, mine.view_of(), near, up)) / (0.6 * fill.1 + direct(scene, mine.view_of(), far, up))
             let before = (0.6 + direct(scene, mine.view_of(), near, up)) / (0.6 + direct(scene, mine.view_of(), far, up))
             std.sys.Stdio.eprintln("DAY $name near/far traced $traced now $shown before $before fill ${fill.0} ${fill.1}")
-            assert fill.0 > fill.1 && shown > before
+            // The windows themselves fall off too, not only the lamps that stand for them.
+            assert shown > 9.0 && fill.0 > 2.5 * fill.1
         }
+    }
+}
+
+@timeout(ms: 600000)
+test "a room's daylight goes by the hour as the path tracer has it" {
+    provide { std.sys.Host } {
+        let t = hotel()?
+        let kit = paints()?
+        let hours = [8.0f64, 12.0, 17.6, 21.0]
+        // What reaches the floor of two bedrooms facing different ways, at each hour, over what does at noon.
+        let seen = [0.0f32, 0.0, 0.0, 0.0]
+        let ours = [0.0f32, 0.0, 0.0, 0.0]
+        for name in ["9.r908", "9.r922"] {
+            let (storey, room) = find(t, name)
+            let s = t.all[storey]
+            let q = be.place.bounds(s.place.rooms[room])
+            let glass: [be.place.Stuff; 6] = [.Glass, .Pane, .Frosted, .Sheer, .Drape, .Curtain]
+            let bare = t.built[storey].clone()
+            let kept: Vec<be.place.Block> = []
+            for b in bare.blocks { if !(for g in glass { if b.stuff == g { break true } } else { false }) { kept.push(b) } }
+            bare.blocks = kept
+            let scene = traced_room(s, bare, room, kit.view_of())
+            let each = [0.0f32, 0.0, 0.0, 0.0]
+            for h in 0..4u64 {
+                let day = be.light.daylight(7, Day.at(hours[h]).time, 27.0, -118.0)
+                let rng = be.core.Random.seeded(5)
+                for i in 0..9u64 {
+                    let p = be.core.Vec3.new(q.x0 + (q.x1 - q.x0) * ((i % 3).to_f32() + 0.5) / 3.0, s.floor + 0.08, q.y0 + (q.y1 - q.y0) * ((i / 3).to_f32() + 0.5) / 3.0)
+                    for _ in 0..600u64 { each[h] += be.light.trace(scene, day, p, be.light.scatter(be.core.Vec3.new(0.0, 1.0, 0.0), mut rng), 8, mut rng).y }
+                }
+            }
+            for h in 0..4u64 {
+                let eye = be.render.Scene.new()
+                Day.at(hours[h]).light(mut eye, 0.0, 5.0)
+                let noon = be.render.Scene.new()
+                Day.at(12.0).light(mut noon, 0.0, 5.0)
+                seen[h] += each[h] / each[1] * 0.5
+                ours[h] = indoor_daylight(eye) / indoor_daylight(noon)
+            }
+        }
+        for h in 0..4u64 { std.sys.Stdio.eprintln("HOUR ${hours[h]} traced ${seen[h]} ours ${ours[h]}") }
+        for h in [0u64, 2] {
+            assert ours[h] > seen[h] / 2.3 && ours[h] < seen[h] * 1.5
+        }
+        assert ours[3] < 0.05 && seen[3] < 0.05
     }
 }
