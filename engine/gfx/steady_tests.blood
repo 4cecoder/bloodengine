@@ -1,0 +1,228 @@
+/// The engine's own scaler (steady.h) on the real card. Each skips (passes at once) where there is no card, or MetalFX does the work.
+namespace be.gfx
+
+/// A white disc and a thin slanted line on black, in a picture `over` times as wide as the one drawn into, seen `jitter` pixels off:
+/// sharp edges for one sample a pixel to miss. `side` samples each way make the picture they should settle to.
+priv const SCENE: str = """
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 vs(uint v [[vertex_id]]) {
+    float2 p = float2((v << 1) & 2, v & 2);
+    return float4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+float lit(float2 at, float2 disc, float busy) {
+    // Busy: a grey disc over a chequer, whose colours a neighbourhood's box has room for.
+    if (busy > 0.5) return distance(at, disc) < 7.0 ? 0.5 : float((int(floor(at.x / 3.0)) + int(floor(at.y / 3.0))) & 1);
+    if (distance(at, disc) < 7.0) return 1.0;
+    return abs(at.y - 6.0 - at.x * 0.23) < 0.6 ? 1.0 : 0.0;
+}
+// `k`: the jitter, where the disc is; `m`: how many big pixels to a drawn one, samples each way, and whether busy.
+fragment float4 fs(float4 pos [[position]], constant float4& k [[buffer(0)]], constant float4& m [[buffer(1)]]) {
+    float sum = 0.0;
+    int side = int(m.y);
+    for (int y = 0; y < side; y++) for (int x = 0; x < side; x++) {
+        float2 off = (float2(x, y) + 0.5) / float(side) - 0.5;
+        sum += lit((pos.xy + off - k.xy) * m.x, k.zw, m.z);
+    }
+    float c = sum / float(side * side);
+    return float4(c, c, c, 1.0);
+}
+// How far the disc has come, where it is now: `k` is its place now and before, in the big picture's pixels.
+fragment float2 fs_move(float4 pos [[position]], constant float4& k [[buffer(0)]]) {
+    return distance(pos.xy * 1.5, k.xy) < 7.0 ? (k.zw - k.xy) / float2(60.0, 36.0) : float2(0.0);
+}
+fragment float4 fs_copy(float4 pos [[position]], texture2d<float> img [[texture(0)]]) { return img.read(uint2(pos.xy)); }
+"""
+
+priv const SMALL_W: u32 = 40
+priv const SMALL_H: u32 = 24
+priv const BIG_W: u32 = 60
+priv const BIG_H: u32 = 36
+
+@derive(Copy)
+priv struct Rig { color: Texture, depth: Texture, motion: Texture, clean: Texture, shown: Texture, draw: Pipeline, copy: Pipeline }
+
+priv fn can() -> bool needs { Gpu, Native } {
+    try { Gpu.open()?; Native.can_steady() == 2 } catch { GpuError { .. } => false }
+}
+
+priv fn rig() -> Rig needs { Gpu } fails { GpuError } {
+    let draw = PipelineDesc.new(SCENE, "vs", "fs")
+    draw.color = .Some(.Rgba8)
+    let copy = PipelineDesc.new(SCENE, "vs", "fs_copy")
+    copy.color = .Some(.Rgba8)
+    Rig {
+        color: Gpu.texture(SMALL_W, SMALL_H, .Rgba8, true, true, 1)?
+        depth: Gpu.texture(SMALL_W, SMALL_H, .Depth32f, true, true, 1)?
+        motion: Gpu.texture(SMALL_W, SMALL_H, .Rg16f, true, true, 1)?
+        clean: Gpu.steady_target(BIG_W, BIG_H)?
+        shown: Gpu.texture(BIG_W, BIG_H, .Rgba8, true, true, 1)?
+        draw: Gpu.pipeline(draw)?
+        copy: Gpu.pipeline(copy)?
+    }
+}
+
+priv fn draw(r: Rig, into: Texture, constants: [f32], m: [f32]) needs { Gpu } fails { GpuError } {
+    let pass = Pass.new()
+    pass.color = into
+    Gpu.begin_pass(pass)?
+    Gpu.set_pipeline(r.draw)
+    Gpu.fragment_constants(0, constants)
+    Gpu.fragment_constants(1, m)
+    Gpu.draw(NONE_BUFFER, 0, 3)
+    Gpu.end_pass()
+}
+
+priv fn halton(index: u64, base: u64) -> f32 {
+    let i = index
+    let f: f32 = 1.0
+    let out: f32 = 0.0
+    while i > 0 {
+        f /= base.to_f32()
+        out += f * (i % base).to_f32()
+        i /= base
+    }
+    out
+}
+
+/// One frame of a still camera with the disc at `x`, gathered.
+priv fn frame(r: Rig, n: u64, x: f32, reset: bool) needs { Gpu } fails { GpuError } {
+    let i = n % 32 + 1
+    let jitter = (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
+    let still = Pass.new()
+    still.color = r.motion
+    still.clear_color = .Some((0.0, 0.0, 0.0, 0.0))
+    Gpu.begin_pass(still)?
+    Gpu.end_pass()
+    let far = Pass.new()
+    far.depth = r.depth
+    far.clear_depth = .Some(1.0)
+    far.keep_depth = true
+    Gpu.begin_pass(far)?
+    Gpu.end_pass()
+    draw(r, r.color, [jitter.0, jitter.1, x, 18.0], [1.5, 1.0, 0.0, 0.0])?
+    Gpu.steady(r.color, r.depth, r.motion, r.clean, jitter, reset)?
+    Gpu.finish()
+}
+
+/// One frame of a busy picture with the disc at `x`, having come from `was`, its motion told.
+priv fn busy_frame(r: Rig, mover: Pipeline, n: u64, x: f32, was: f32, reset: bool) needs { Gpu } fails { GpuError } {
+    let i = n % 32 + 1
+    let jitter = (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
+    let moved = Pass.new()
+    moved.color = r.motion
+    Gpu.begin_pass(moved)?
+    Gpu.set_pipeline(mover)
+    Gpu.fragment_constants(0, [x, 18.0, was, 18.0])
+    Gpu.draw(NONE_BUFFER, 0, 3)
+    Gpu.end_pass()
+    draw(r, r.color, [jitter.0, jitter.1, x, 18.0], [1.5, 1.0, 1.0, 0.0])?
+    Gpu.steady(r.color, r.depth, r.motion, r.clean, jitter, reset)?
+    Gpu.finish()
+}
+
+/// The greys of an `Rgba8` picture of the big size.
+priv fn greys(t: Texture) -> Vec<u8> needs { Gpu } fails { GpuError } {
+    let out: Vec<u8> = Vec.filled((BIG_W * BIG_H * 4).to_u64(), 0)
+    Gpu.read_texture(t, mut out)?
+    out
+}
+
+priv fn gathered(r: Rig) -> Vec<u8> needs { Gpu } fails { GpuError } {
+    let pass = Pass.new()
+    pass.color = r.shown
+    Gpu.begin_pass(pass)?
+    Gpu.set_pipeline(r.copy)
+    Gpu.set_texture(0, r.clean)
+    Gpu.draw(NONE_BUFFER, 0, 3)
+    Gpu.end_pass()
+    Gpu.finish()
+    greys(r.shown)?
+}
+
+priv fn truth(r: Rig, x: f32) -> Vec<u8> needs { Gpu } fails { GpuError } {
+    draw(r, r.shown, [0.0, 0.0, x, 18.0], [1.0, 8.0, 0.0, 0.0])?
+    Gpu.finish()
+    greys(r.shown)?
+}
+
+/// How far apart two pictures are, the mean of 255, over the columns from `left` up to `right`.
+priv fn apart(a: [u8], b: [u8], left: u64, right: u64) -> f32 { apart_in(a, b, left, right, 0, BIG_H.to_u64()) }
+
+priv fn apart_in(a: [u8], b: [u8], left: u64, right: u64, top: u64, bottom: u64) -> f32 {
+    let sum: u64 = 0
+    let n: u64 = 0
+    for y in top..bottom {
+        for x in left..right {
+            let i = (y * BIG_W.to_u64() + x) * 4
+            sum += if a[i] > b[i] { (a[i] - b[i]).to_u64() } else { (b[i] - a[i]).to_u64() }
+            n += 1
+        }
+    }
+    sum.to_f32() / n.to_f32()
+}
+
+test "a still picture settles to the supersampled one, closer than any one frame" {
+    provide { Native, Gpu.Metal } {
+        if !can() { return }
+        let r = rig()?
+        frame(r, 0, 20.0, true)?
+        let first = gathered(r)?
+        for n in 1..48u64 { frame(r, n, 20.0, false)? }
+        let settled = gathered(r)?
+        let want = truth(r, 20.0)?
+        let at_first = apart(first, want, 0, 60)
+        let at_last = apart(settled, want, 0, 60)
+        assert at_last < 6.0
+        assert at_last < at_first * 0.6
+    }
+}
+
+test "a disc that has moved leaves no trail after a few frames" {
+    provide { Native, Gpu.Metal } {
+        if !can() { return }
+        let r = rig()?
+        for n in 0..24u64 { frame(r, n, 14.0, n == 0)? }
+        // Gone to the far side, with no motion told: the harshest case, all to be thrown out by what is there now.
+        for n in 24..28u64 { frame(r, n, 46.0, false)? }
+        let got = gathered(r)?
+        let want = truth(r, 46.0)?
+        // Where it was: black but for the line.
+        assert apart(got, want, 6, 22) < 12.0
+    }
+}
+
+test "what a moved disc uncovers over a busy ground is not taken from where the disc was" {
+    provide { Native, Gpu.Metal } {
+        if !can() { return }
+        let r = rig()?
+        let desc = PipelineDesc.new(SCENE, "vs", "fs_move")
+        desc.color = .Some(.Rg16f)
+        let mover = Gpu.pipeline(desc)?
+        for n in 0..20u64 { busy_frame(r, mover, n, 4.0, 4.0, n == 0)? }
+        // Walking across, a disc's half a frame, as a person close by does.
+        busy_frame(r, mover, 20, 14.0, 4.0, false)?
+        busy_frame(r, mover, 21, 24.0, 14.0, false)?
+        busy_frame(r, mover, 22, 34.0, 24.0, false)?
+        let got = gathered(r)?
+        // The same frame with nothing gathered before it: what the uncovered ground must look like.
+        busy_frame(r, mover, 22, 34.0, 24.0, true)?
+        let fresh = gathered(r)?
+        // The patch that the disc stood on a frame before, well inside it.
+        assert apart_in(got, fresh, 20, 26, 15, 22) < 8.0
+    }
+}
+
+test "reset forgets what was gathered" {
+    provide { Native, Gpu.Metal } {
+        if !can() { return }
+        let r = rig()?
+        for n in 0..16u64 { frame(r, n, 14.0, n == 0)? }
+        frame(r, 16, 46.0, true)?
+        let after = gathered(r)?
+        for n in 17..33u64 { frame(r, n, 46.0, false)? }
+        frame(r, 16, 46.0, true)?
+        let alone = gathered(r)?
+        assert after == alone
+    }
+}
