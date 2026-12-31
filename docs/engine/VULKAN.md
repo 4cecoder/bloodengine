@@ -45,8 +45,8 @@ every pixel at once are gone. What doesn't work:
 - `native/window.h`: SDL3 (zlib), loaded while running, makes the window on Wayland or X11. Window passes draw into a picture of
   our own, and `bg_present` copies it to the swapchain, so a resize or a lost surface never reaches a pass. F11 or Alt+Return fills
   the screen. Keys carry macOS's numbers, by where they are on the keyboard. Vsync off takes immediate, else mailbox.
-- `engine/sound/native/sdl.c`: the Mac's mixer, copied from `shim.c` (it is C, so a change there is wanted here too), into SDL3's
-  audio stream. No SDL3 or no device is silence.
+- `engine/sound/native/sdl.c`: `mixer.h`, the mixer the Mac uses too, into SDL3's audio stream. No SDL3 or no device is silence, with
+  one line saying why.
 - SDL is never left to fall back on a driver with no screen (offscreen, dummy, evdev) unless `SDL_VIDEO_DRIVER` names it.
 - With no SDL3 there is no window, one sentence says what to install, and drawing offscreen is as before.
 
