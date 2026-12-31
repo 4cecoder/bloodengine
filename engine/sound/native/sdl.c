@@ -1,6 +1,5 @@
-/* The loudspeakers on Linux: shim.c's mixer, sample for sample, handed to SDL3 (zlib licence, licenses/SDL3-Zlib.txt), which is
- * loaded while running and speaks PipeWire, PulseAudio and ALSA. No SDL3 or no device: silence. A change to the mixing here or in
- * shim.c is wanted in both. */
+/* The loudspeakers on Linux: mixer.h, handed to SDL3 (zlib licence, licenses/SDL3-Zlib.txt), which is
+ * loaded while running and speaks PipeWire, PulseAudio and ALSA. No SDL3 or no device: silence. */
 #if !__has_include(<SDL3/SDL.h>)
 #include "none.c"
 #else
@@ -26,88 +25,28 @@ static int load_sdl(const char *name) {
     return 1;
 }
 
-#define SOUNDS 512
-#define VOICES 48
-#define COMBS 6
-#define LONGEST 4800
-
-typedef struct { float *data; int n; } Sound;
-typedef struct { int sound; double at; float left, right, rate; } Voice;
-
-static Sound sounds[SOUNDS];
-static int loaded = 1;
-static Voice voices[VOICES];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static float wet_goal, wet, size_goal = 1, size = 1;
-
-/* Schroeder's room: echoes of unlike lengths, dulled each time round, then smeared. */
-static const int lengths[COMBS] = { 1427, 1613, 1789, 1951, 2129, 2293 };
-static float comb[2][COMBS][LONGEST], dull[2][COMBS], pass[2][2][700];
-static int where[2][COMBS], when[2][2];
-
-static float room(int ear, float in) {
-    float out = 0;
-    for (int i = 0; i < COMBS; i++) {
-        int n = (int)((lengths[i] + ear * 37) * size);
-        if (n > LONGEST) n = LONGEST;
-        if (where[ear][i] >= n) where[ear][i] = 0;
-        float *c = &comb[ear][i][where[ear][i]];
-        dull[ear][i] += 0.45f * (*c - dull[ear][i]);
-        out += *c;
-        *c = in + 0.78f * dull[ear][i];
-        where[ear][i]++;
-    }
-    out /= COMBS;
-    for (int i = 0; i < 2; i++) {
-        int n = (i ? 241 : 613) + ear * 11;
-        if (when[ear][i] >= n) when[ear][i] = 0;
-        float *p = &pass[ear][i][when[ear][i]];
-        float was = *p;
-        *p = out + 0.6f * was;
-        out = was - 0.6f * *p;
-        when[ear][i]++;
-    }
-    return out;
-}
-
-/* `n` frames of left and right, one after the other; `n` is no more than CHUNK. */
-#define CHUNK 512
-static void mix(float *out, int n) {
-    float l[CHUNK], r[CHUNK];
-    memset(l, 0, (size_t)n * 4); memset(r, 0, (size_t)n * 4);
-    /* A game that is just adding a sound isn't waited for longer than that takes. */
-    pthread_mutex_lock(&lock);
-    for (int v = 0; v < VOICES; v++) {
-        Voice *o = &voices[v];
-        if (!o->sound) continue;
-        Sound s = sounds[o->sound];
-        for (int i = 0; i < n; i++) {
-            int k = (int)o->at;
-            if (k + 1 >= s.n) { o->sound = 0; break; }
-            float f = (float)(o->at - k), x = s.data[k] + (s.data[k + 1] - s.data[k]) * f;
-            l[i] += x * o->left; r[i] += x * o->right;
-            o->at += o->rate;
-        }
-    }
-    float goal = wet_goal;
-    size += (size_goal - size) * 0.2f;
-    pthread_mutex_unlock(&lock);
-    for (int i = 0; i < n; i++) {
-        wet += (goal - wet) * 0.0002f;
-        float a = l[i], b = r[i];
-        out[2 * i] = tanhf(a + wet * room(0, a)); out[2 * i + 1] = tanhf(b + wet * room(1, b));
-    }
-}
+#define LOCK() pthread_mutex_lock(&lock)
+#define UNLOCK() pthread_mutex_unlock(&lock)
+#include "mixer.h"
 
 static SDL_AudioStream *stream;
 static long mixed;
+
+/* mixer.h makes each ear's samples apart; SDL wants them in turn. No more than CHUNK frames at once. */
+#define CHUNK 512
+static void interleaved(float *out, int n) {
+    float l[CHUNK], r[CHUNK];
+    bs_mix(l, r, (uint32_t)n);
+    for (int i = 0; i < n; i++) { out[2 * i] = l[i]; out[2 * i + 1] = r[i]; }
+}
 
 static void SDLCALL fill(void *me, SDL_AudioStream *to, int wanted, int total) {
     (void)me; (void)total;
     float out[2 * CHUNK];
     for (int left = wanted / 8; left > 0; left -= CHUNK) {
         int n = left < CHUNK ? left : CHUNK;
-        mix(out, n);
+        interleaved(out, n);
         p_SDL_PutAudioStreamData(to, out, n * 8);
         __atomic_add_fetch(&mixed, n, __ATOMIC_RELAXED);
     }
@@ -160,38 +99,6 @@ static int open_from(const char *library) {
 
 int bs_open(void) { return open_from("libSDL3.so.0"); }
 
-int bs_load(const float *data, int n) {
-    if (loaded >= SOUNDS || n < 2) return 0;
-    float *mine = malloc((size_t)n * 4);
-    if (!mine) return 0;
-    memcpy(mine, data, (size_t)n * 4);
-    pthread_mutex_lock(&lock);
-    sounds[loaded] = (Sound){ mine, n };
-    int id = loaded++;
-    pthread_mutex_unlock(&lock);
-    return id;
-}
-
-void bs_play(int id, float gain, float pan, float rate) {
-    if (id <= 0 || id >= loaded || rate <= 0) return;
-    pthread_mutex_lock(&lock);
-    /* When all are busy, the one nearest its end makes way. */
-    int best = 0; double least = 1e18;
-    for (int v = 0; v < VOICES; v++) {
-        double left = voices[v].sound ? sounds[voices[v].sound].n - voices[v].at : -1;
-        if (left < least) { least = left; best = v; }
-    }
-    float a = (pan + 1) * 0.785398f;
-    voices[best] = (Voice){ id, 0, gain * cosf(a) * 1.414f, gain * sinf(a) * 1.414f, rate };
-    pthread_mutex_unlock(&lock);
-}
-
-void bs_room(float w, float s) {
-    pthread_mutex_lock(&lock);
-    wet_goal = w; size_goal = s < 0.3f ? 0.3f : s > 2 ? 2 : s;
-    pthread_mutex_unlock(&lock);
-}
-
 /* For the tests: an SDL built with drivers that only pretend. */
 static int f_inits;
 static const char *SDLCALL f_hint(const char *a) { (void)a; return NULL; }
@@ -215,7 +122,7 @@ int bs_probe(int what, const int *in, int n, int *out, int m) {
         bs_play(id, in[0] / 1000.0f, in[1] / 1000.0f, in[2] / 1000.0f);
         bs_room(in[3] / 1000.0f, 1);
         wet = in[3] / 1000.0f;
-        mix(got, m / 2);
+        interleaved(got, m / 2);
         for (int i = 0; i < m / 2 * 2; i++) out[i] = (int)lrintf(got[i] * 1000);
         return 1;
     }
