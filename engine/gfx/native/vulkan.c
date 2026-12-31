@@ -263,6 +263,7 @@ static VkCommandBuffer need_cb(void) {
     return s->cb;
 }
 /* Gives the card what has been recorded, uploads first. With `wait` it is done on return and the slot can go on being used. */
+static VkSemaphore wait_on, then_raise;
 static void submit(int wait) {
     Slot *s = &slots[frame_no % FRAMES];
     if (!s->cb_open && !s->up_open) return;
@@ -277,8 +278,13 @@ static void submit(int wait) {
     }
     s->timed = s->cb_open;
     s->up_open = s->cb_open = 0;
+    const VkPipelineStageFlags from = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = n, .pCommandBuffers = list };
-    if (vkQueueSubmit(queue, 1, &info, s->fence) != VK_SUCCESS) { lost = 1; fprintf(stderr, "graphics: the card refused a frame\n"); return; }
+    if (wait_on) { info.waitSemaphoreCount = 1; info.pWaitSemaphores = &wait_on; info.pWaitDstStageMask = &from; }
+    if (then_raise) { info.signalSemaphoreCount = 1; info.pSignalSemaphores = &then_raise; }
+    VkResult sent = vkQueueSubmit(queue, 1, &info, s->fence);
+    wait_on = then_raise = VK_NULL_HANDLE;
+    if (sent != VK_SUCCESS) { lost = 1; fprintf(stderr, "graphics: the card refused a frame\n"); return; }
     s->in_flight = 1;
     if (wait) settle(s);
 }
@@ -391,6 +397,7 @@ static int able(VkPhysicalDevice g) {
         && f.features.shaderInt64 && f.features.dualSrcBlend && f.features.samplerAnisotropy && f.features.shaderSampledImageArrayDynamicIndexing;
 }
 
+static int can_show; /* the card has swapchains */
 static int start(void) {
     if (getenv("BG_NONE")) { fail("no graphics device (BG_NONE)"); return 0; }
     void *h = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -405,10 +412,24 @@ static int start(void) {
         .pfnUserCallback = complain };
     VkInstanceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
     int validate = getenv("BG_VALIDATE") != NULL;
+    /* What a window would need is asked for wherever it is to be had; nothing offscreen uses it. */
+    const char *exts[8];
+    uint32_t next = 0;
+    PFN_vkEnumerateInstanceExtensionProperties list = (PFN_vkEnumerateInstanceExtensionProperties)vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceExtensionProperties");
+    VkExtensionProperties have[64];
+    uint32_t nh = 64;
+    if (list && list(NULL, &nh, have) >= VK_SUCCESS) {
+        /* The last is a surface nobody sees: the window tests use it. */
+        static const char *const want[5] = { "VK_KHR_surface", "VK_KHR_wayland_surface", "VK_KHR_xlib_surface", "VK_KHR_xcb_surface", "VK_EXT_headless_surface" };
+        for (int w = 0; w < 5; w++)
+            for (uint32_t i = 0; i < nh; i++)
+                if (!strcmp(have[i].extensionName, want[w])) { exts[next++] = want[w]; break; }
+    }
     if (validate) {
         info.enabledLayerCount = 1; info.ppEnabledLayerNames = &validation;
-        info.enabledExtensionCount = 1; info.ppEnabledExtensionNames = &debug;
+        exts[next++] = debug;
     }
+    info.enabledExtensionCount = next; info.ppEnabledExtensionNames = exts;
     if (!create || create(&info, NULL, &instance) != VK_SUCCESS) { fail("no Vulkan instance"); return 0; }
 #define IGET(f) f = (PFN_##f)vkGetInstanceProcAddr(instance, #f);
     INSTANCE_CALLS(IGET)
@@ -445,6 +466,13 @@ static int start(void) {
     VkPhysicalDeviceFeatures2 f = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12,
         .features = { .shaderInt64 = 1, .dualSrcBlend = 1, .samplerAnisotropy = 1, .shaderSampledImageArrayDynamicIndexing = 1 } };
     VkDeviceCreateInfo di = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q };
+    static const char *const chain = "VK_KHR_swapchain";
+    static VkExtensionProperties of_card[512];
+    uint32_t nc = 512;
+    PFN_vkEnumerateDeviceExtensionProperties card = (PFN_vkEnumerateDeviceExtensionProperties)vkGetInstanceProcAddr(instance, "vkEnumerateDeviceExtensionProperties");
+    if (card && card(gpu, NULL, &nc, of_card) >= VK_SUCCESS)
+        for (uint32_t i = 0; i < nc && !can_show; i++) can_show = !strcmp(of_card[i].extensionName, chain);
+    if (can_show) { di.enabledExtensionCount = 1; di.ppEnabledExtensionNames = &chain; }
     if (vkCreateDevice(gpu, &di, NULL, &dev) != VK_SUCCESS) { fail("the graphics device could not be opened"); return 0; }
 #define DGET(f) f = (PFN_##f)vkGetDeviceProcAddr(dev, #f);
     DEVICE_CALLS(DGET)
@@ -488,13 +516,6 @@ int bg_init(void) {
     blank_depth = bg_texture(1, 1, 5, 1, 1);
     return 1;
 }
-
-/* ---- windows: not yet ---- */
-int bg_window(int w, int h, const unsigned char *title, int flags) { (void)w; (void)h; (void)title; (void)flags; fail("there is no window on this system yet"); return 0; }
-void bg_poll(float *st, unsigned char *keys) { (void)st; (void)keys; }
-void bg_close(void) {}
-void bg_hold_mouse(int on) { (void)on; }
-void bg_sharpness(float most) { (void)most; }
 
 /* ---- buffers ---- */
 int bg_buffer(int size, int dynamic) {
@@ -973,13 +994,27 @@ static void build(Pipe *p, VkPipelineCache cache) {
 }
 
 /* ---- passes ---- */
+#include "window.h"
+static int window_picture(void) {
+#if HAS_SDL
+    if (W.win) W.drawn = 1;
+    return W.win ? W.screen : 0;
+#else
+    return 0;
+#endif
+}
+
 int bg_pass_begin(int color, int resolve, int depth, const float *clear, int flags) {
     if (!bg_init()) return 0;
     if (in_pass) { fail("a pass is already open"); return 0; }
+    if (flags & 8) {
+        int screen = window_picture();
+        if (!screen) { fail("no window to draw to"); return 0; }
+        if (color) resolve = screen; else color = screen;
+    }
     Tex *ct = get(&texs, color), *rt = get(&texs, resolve), *dt = get(&texs, depth);
     if (color && (!ct || !ct->target)) { fail("missing colour target"); return 0; }
     if (resolve && (!rt || !rt->target)) { fail("missing resolve target"); return 0; }
-    if (flags & 8) { fail("no window to draw to"); return 0; }
     if (depth && (!dt || !dt->target)) { fail("missing depth target"); return 0; }
     if (!color && resolve) { ct = rt; rt = NULL; }
     if (!ct && !dt) { fail("a pass with nothing to draw to"); return 0; }
@@ -1210,10 +1245,44 @@ void bg_present(void) {
     if (in_pass) bg_pass_end();
     if (state <= 0) return;
     Slot *s = &slots[frame_no % FRAMES];
+#if HAS_SDL
+    if (W.win && W.drawn) { W.drawn = 0; show(); next_frame(); return; }
+#endif
     if (!s->cb_open) return;
     submit(0);
     next_frame();
 }
+int bg_window(int w, int h, const unsigned char *title, int flags) {
+#if HAS_SDL
+    if (!bg_init()) return 0;
+    return open_the_window(w, h, (const char *)title, flags);
+#else
+    (void)w; (void)h; (void)title; (void)flags;
+    return load_sdl("");
+#endif
+}
+void bg_poll(float *st, unsigned char *keys) {
+#if HAS_SDL
+    look(st, keys);
+#else
+    (void)st; (void)keys;
+#endif
+}
+void bg_close(void) {
+#if HAS_SDL
+    shut_window();
+#endif
+}
+void bg_hold_mouse(int on) {
+#if HAS_SDL
+    if (!W.win) return;
+    W.hands.held = on && W.hands.focused;
+    p_SDL_SetWindowRelativeMouseMode(W.win, W.hands.held != 0);
+#else
+    (void)on;
+#endif
+}
+void bg_sharpness(float most) { if (most > 0) sharpness = most; }
 void bg_finish(void) {
     if (in_pass) bg_pass_end();
     if (state <= 0) return;

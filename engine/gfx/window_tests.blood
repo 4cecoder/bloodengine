@@ -1,0 +1,114 @@
+/// The Linux window's workings, with nothing opened: events fed to the same code SDL's go to, and a window that isn't there drawn into
+/// through a real swapchain. On a Mac there is nothing here to look into, and these pass over.
+namespace be.gfx
+
+extern service Probe {
+    fn run(what: i32, @ptr data: [i32], n: i32, @ptr mut out: [i32], m: i32) -> i32 = "bg_window_probe"
+}
+
+/// (what happened, a, b) for each: see window.h.
+priv fn after(events: [i32]) -> Option<Vec<i32>> needs { Probe } {
+    let out: Vec<i32> = Vec.filled(264, 0)
+    if Probe.run(0, events, events.len().to_i32(), mut out, 264) == 0 { .None } else { .Some(out) }
+}
+
+/// SDL's key numbers to macOS's, which is what `KEY_W` and its like are.
+test "keys arrive with the numbers the Mac gives them" {
+    provide { std.sys.Host, Probe } {
+        // W, A, S, D, E, Escape, Space, left arrow, up arrow, C, Z, minus, equals.
+        let pairs: [(i32, u64)] = [(26, 13), (4, 0), (22, 1), (7, 2), (8, 14), (41, 53), (44, 49), (80, 123), (82, 126), (6, 8), (29, 6), (45, 27), (46, 24)]
+        for (sdl, mac) in pairs {
+            if after([1, sdl, 0]) is .Some(o) {
+                assert o[8 + mac] == 3
+                let set: u64 = 0
+                for i in 0..256 { if o[8 + i] != 0 { set += 1 } }
+                assert set == 1
+            }
+        }
+        // A key we don't pass on changes nothing.
+        if after([1, 70, 0]) is .Some(o) { for i in 0..256 { assert o[8 + i] == 0 } }
+    }
+}
+
+test "a key is pressed once however long it repeats, and either Control is Control" {
+    provide { std.sys.Host, Probe } {
+        if after([1, 26, 0, 10, 0, 0, 1, 26, 1]) is .Some(o) { assert o[8 + 13] == 1 }
+        if after([1, 26, 0, 2, 26, 0]) is .Some(o) { assert o[8 + 13] == 2 }
+        if after([1, 224, 0, 1, 228, 0, 2, 224, 0]) is .Some(o) { assert o[8 + 59] & 1 == 1 }
+        if after([1, 224, 0, 1, 228, 0, 2, 224, 0, 2, 228, 0]) is .Some(o) { assert o[8 + 59] & 1 == 0 }
+        if after([1, 225, 0]) is .Some(o) { assert o[7] == 1 }
+        if after([1, 225, 0, 2, 225, 0]) is .Some(o) { assert o[7] == 0 }
+    }
+}
+
+test "the mouse moves, clicks and turns its wheel, and another window taking over lets go of everything" {
+    provide { std.sys.Host, Probe } {
+        if after([8, 0, 0, 3, 1, 0, 3, 3, 0, 5, 7, -2, 5, 1, 1, 6, 2, 0]) is .Some(o) {
+            assert o[1] == 3 && o[2] == 8 && o[3] == -1 && o[4] == 2 && o[5] == 1
+        }
+        if after([3, 1, 0, 3, 3, 0, 4, 1, 0, 5, 7, 7, 10, 0, 0]) is .Some(o) { assert o[1] == 2 && o[2] == 0 && o[3] == 0 }
+        if after([8, 0, 0, 1, 26, 0, 1, 225, 0, 3, 1, 0, 7, 0, 0]) is .Some(o) {
+            assert o[1] == 0 && o[5] == 0 && o[7] == 0 && o[8 + 13] & 1 == 0
+        }
+        if after([9, 0, 0]) is .Some(o) { assert o[0] == 1 }
+        // F11, and Alt with Return, ask for the whole screen; Return alone doesn't.
+        if after([1, 68, 0, 1, 68, 1, 1, 226, 0, 1, 40, 0, 2, 226, 0, 1, 40, 0]) is .Some(o) { assert o[6] == 2 }
+    }
+}
+
+test "a picture is the window's points by no more pixels a point than asked for" {
+    provide { std.sys.Host, Probe } {
+        let cases: [([i32], [i32])] = [([800, 500, 100, 800], [800, 500, 100]), ([800, 500, 200, 800], [1600, 1000, 200])
+            ([800, 500, 200, 100], [800, 500, 100]), ([801, 501, 150, 800], [1202, 752, 150]), ([0, 0, 200, 800], [1, 1, 200])]
+        for (asked, got) in cases {
+            let out: Vec<i32> = Vec.filled(3, 0)
+            if Probe.run(1, asked, 4, mut out, 3) != 0 { assert out == got }
+        }
+    }
+}
+
+test "a swapchain's troubles each get their cure" {
+    provide { std.sys.Host, Probe } {
+        // Success, suboptimal, out of date, surface lost, device lost.
+        let cases: [(i32, i32)] = [(0, 0), (1000001003, 1), (-1000001004, 1), (-1000000000, 2), (-4, 3)]
+        for (answer, cure) in cases {
+            let out: Vec<i32> = [9]
+            if Probe.run(2, [answer], 1, mut out, 1) != 0 { assert out[0] == cure }
+        }
+    }
+}
+
+test "with no SDL3 to load, one sentence says what to install and drawing goes on" {
+    provide { std.sys.Host, Probe, Native, Gpu.Metal } {
+        let out: Vec<i32> = [0]
+        if !have_device() || Probe.run(3, [0], 0, mut out, 1) == 0 { return }
+        let why: Vec<u8> = Vec.filled(200, 0)
+        let n = Native.error(mut why).to_u64()
+        let said = std.text.from_utf8_slice(why.slice(0, n)) catch { std.Malformed { .. } => "" }
+        assert said.contains("install SDL3")
+        let t = Gpu.texture(4, 4, .Rgba8, true, true, 1)?
+        assert t.id != 0
+    }
+}
+
+/// The window that isn't there: opened at 400 by 300 points on a screen of two pixels a point, painted green, made 350 by 200, its
+/// sharpness capped, its surface lost, its swapchain outdated, the mouse held, F11, the focus lost, the card giving up, closed.
+test "a window that isn't there is painted, resized, loses its surface and closes" {
+    provide { std.sys.Host, Probe } {
+        let o: Vec<i32> = Vec.filled(24, 0)
+        if Probe.run(4, [0], 0, mut o, 24) == 0 { return }
+        assert o[0] == 1
+        assert o[1] == 800 && o[2] == 600 && o[3] == 800 && o[4] == 600
+        assert o[5] == 5
+        // Green reached the picture that's shown.
+        assert o[6] == 255000
+        assert o[7] == 700 && o[8] == 400 && o[9] == 700 && o[10] == 400
+        // The pointer is told in the picture's pixels.
+        assert o[11] == 20
+        assert o[12] == 350 && o[13] == 100
+        assert o[14] == 2 && o[15] == 3
+        assert o[16] == 3
+        assert o[17] == 1 && o[18] == 1 && o[19] == 0 && o[20] == 0
+        assert o[21] == 1 && o[22] == 1 && o[23] == 1
+    }
+}
