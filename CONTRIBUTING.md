@@ -3,7 +3,8 @@
 Thanks for looking. Blood Engine is early, and small, careful help is welcome.
 
 **You don't need a Mac.** On Linux you can work on people's minds, physics, netcode, the world and the tests; only pictures need one. Open a
-pull request and GitHub checks, builds and tests it on both systems. A maintainer takes the pictures for a change that can be seen.
+pull request and GitHub checks, builds and tests it on Linux in a few minutes. A maintainer runs every test on both
+systems, and takes the pictures for a change that can be seen.
 
 ## Ways to help
 
@@ -34,6 +35,7 @@ The one map of the repository. Inside `engine/`, the folder table in the [README
 | Folder | What it holds |
 |---|---|
 | `engine/` | The engine, one package per part (`be.core`, `be.physics`, ...). No game rules |
+| `game/` | Rio's own parts of the game, one package per subject (`rio.streets`, ...) |
 | `apps/` | Programs you can run: `apps/town` is the game, the rest are demos of one part each |
 | `assets/` | Data the game reads: the world, scripts, scans, sounds, clips, materials |
 | `docs/` | These pages. Start at [docs/README.md](docs/README.md) |
@@ -81,9 +83,13 @@ The one map of the repository. Inside `engine/`, the folder table in the [README
   a sentence and tests for every package. `tools/ci/structure_list.txt` holds what was already over, and only gets shorter.
 - **Docs**, below.
 
+A pull request also runs `tools/ci/tests.sh quick`: every test but those marked `@tag("slow")`. A test that takes over 5 seconds gets
+that mark. `tools/ci/tests.sh all` runs every one, on the maintainers' machines before a change is published and on a Mac after it
+(`mac.yml`). A change to documents alone builds nothing.
+
 Weekly, not on each change: the tests of the graphics and file readers under AddressSanitizer and UBSan (memory leaks are off: the
-system's own libraries leak), the `fuzz:` tests for two minutes each (`blood test --fuzz 120s -k 'fuzz:'`), and
-`tools/ci/opinions.sh scanner`, `bindgen` or `coverage`, other people's tools pinned by commit, which never fail anything.
+system's own libraries leak), the `fuzz:` tests for ten seconds each, and `tools/ci/opinions.sh scanner` and `bindgen`, other people's tools pinned by
+commit, which never fail anything. `tools/ci/deep.sh` fuzzes for longer and measures which lines the tests reach.
 
 ## Checking the docs
 

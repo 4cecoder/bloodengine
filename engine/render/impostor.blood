@@ -1,0 +1,357 @@
+/// Far trees: pictures of the full model from eight sides at two heights, taken on the card when the model is first wanted, and one
+/// square a tree turned to the eye. A new plant gets its far picture from its model, with nothing to author. The octahedral impostor's
+/// idea (Cigolle et al. 2014 for the maps; blended views after Brucks) with the views laid on a ring, since trees are seen from near
+/// the ground. Original code.
+namespace be.render
+
+/// A cell of an atlas in pixels, and how many sides and heights there are. 8 by 2 of them, colour and normals, are 2.1 MB a tree
+/// with their smaller sizes.
+const CARD_W:u32=96
+const CARD_H:u32=128
+const CARD_SIDES:u32=8
+const CARD_HEIGHTS:u32=2
+
+/// One atlas of `parts` (one tree: its trunk, twigs and leaves): colour (`normals` false) or normals, both times the coverage.
+priv fn photograph(parts:[Foliage],low:f32,high:f32,wide:f32,normals:bool) -> be.gfx.Texture needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let w=CARD_W*CARD_SIDES
+    let h=CARD_H*CARD_HEIGHTS
+    let atlas=be.gfx.Gpu.texture_mipped(w,h,.Rgba8)?
+    let many=be.gfx.Gpu.texture(w,h,.Rgba8,false,true,4)?
+    let depth=be.gfx.Gpu.texture(w,h,.Depth32f,false,true,4)?
+    let desc=be.gfx.PipelineDesc.new(BAKE_MSL,"vs_bake",if normals { "fs_bake_normal" } else { "fs_bake_colour" })
+    desc.color=.Some(.Rgba8)
+    desc.depth_format=.Some(.Depth32f)
+    desc.samples=4
+    desc.depth=.Less
+    desc.depth_write=true
+    let pipe=be.gfx.Gpu.pipeline(desc)?
+    let pass=be.gfx.Pass.new()
+    pass.color=many
+    pass.resolve=atlas
+    pass.depth=depth
+    pass.clear_color=.Some((0.0,0.0,0.0,0.0))
+    pass.clear_depth=.Some(1.0)
+    be.gfx.Gpu.begin_pass(pass)?
+    be.gfx.Gpu.set_pipeline(pipe)
+    for part in parts {
+        be.gfx.Gpu.set_vertices(0,part.points,0)
+        be.gfx.Gpu.vertex_constants(1,[(low+high)*0.5,wide,(high-low)*0.5,0.0])
+        let kind:[f32]=[if part.scan { 1.0 } else { 0.0 },if part.leaf { 1.0 } else { 0.0 },0.0,0.0]
+        be.gfx.Gpu.fragment_constants(1,kind)
+        // A batch of plain geometry has no picture, but the shader has a place for one.
+        be.gfx.Gpu.set_texture(14,if part.scan { part.colour } else { be.gfx.NONE_TEXTURE })
+        be.gfx.Gpu.instances(part.indices,part.count,CARD_SIDES*CARD_HEIGHTS)
+    }
+    be.gfx.Gpu.end_pass()
+    be.gfx.Gpu.mipmaps(atlas)?
+    be.gfx.Gpu.free_texture(many)
+    be.gfx.Gpu.free_texture(depth)
+    atlas
+}
+
+/// The far tree made from `parts`, the batches of one full model. Not inside a pass.
+pub fn Foliage.card(parts:[Foliage]) -> Foliage needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if parts.is_empty() { fail be.gfx.GpuError { why:"a far tree needs a model" } }
+    let low=parts[0].low
+    let high=parts[0].high
+    let wide=parts[0].wide
+    for p in parts { low=be.core.min(low,p.low); high=be.core.max(high,p.high); wide=be.core.max(wide,p.wide) }
+    let indices:[u32]=[0,1,2,2,1,3]
+    let elements=be.gfx.Gpu.buffer(indices.len()*4,false)?
+    be.gfx.Gpu.write_u32(elements,0,indices)?
+    // No corners of its own: the shader makes the square's from their numbers. The buffer is there to be freed with the rest.
+    let points=be.gfx.Gpu.buffer(16,false)?
+    let copies=be.gfx.Gpu.buffer(CARD_STEMS*32,true)?
+    let colour=photograph(parts,low,high,wide,false)?
+    let normal=photograph(parts,low,high,wide,true)?
+    let reach=(wide*wide+be.core.max(high*high,low*low)).sqrt()
+    Foliage { points,indices:elements,copies,count:6,reach,low,high,wide,card:true,colour,normal,plain_lit:!parts[0].scan }
+}
+
+/// Another batch with `card`'s pictures and its own places, for a model that is placed two ways.
+pub fn Foliage.again(card:Foliage) -> Foliage needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    if !card.card || card.fixed { fail be.gfx.GpuError { why:"not a far tree" } }
+    let indices:[u32]=[0,1,2,2,1,3]
+    let elements=be.gfx.Gpu.buffer(indices.len()*4,false)?
+    be.gfx.Gpu.write_u32(elements,0,indices)?
+    let b=card
+    b.points=be.gfx.Gpu.buffer(16,false)?
+    b.indices=elements
+    b.copies=be.gfx.Gpu.buffer(CARD_STEMS*32,true)?
+    b.borrowed=true
+    b.lent=false
+    b.live=0
+    b
+}
+
+/// The card's memory a far tree's two pictures take, smaller sizes and all: 0 for a batch that has none of its own. The graphics
+/// layer counts buffers only.
+pub fn Foliage.picture_bytes(b:Foliage) -> f64 {
+    if !b.card || b.borrowed || b.fixed { return 0.0 }
+    let w:u64=(CARD_W*CARD_SIDES).to_u64()
+    let h:u64=(CARD_H*CARD_HEIGHTS).to_u64()
+    let texels:u64=0
+    loop {
+        texels+=w*h
+        if w==1 && h==1 { break }
+        w=std.num.max(w/2,1)
+        h=std.num.max(h/2,1)
+    }
+    (texels*8).to_f64()
+}
+
+/// Where the cells are and how each looks: shared by the taking and the drawing, so that they can't disagree.
+const VIEW_MSL:str = """
+// The height a view looks down from: the first from a walker's eye, the second from a hill or a window.
+float card_tilt(float row) { return row < 0.5 ? 0.10 : 0.70; }
+// Half the height of a cell of that row, in metres at size 1: the crown's width shows under a tilted eye.
+float card_half(float row, float wide, float half_) { float e = card_tilt(row); return half_ * cos(e) + wide * sin(e); }
+float3 card_towards(float side, float row) {
+    float a = side * 0.7853981634, e = card_tilt(row);
+    return float3(sin(a) * cos(e), sin(e), cos(a) * cos(e));
+}
+"""
+
+const BAKE_MSL:str = """
+#include <metal_stdlib>
+using namespace metal;
+$VIEW_MSL
+struct PlantVertex { float4 point; float4 normal; float4 colour; };
+struct BakeOut { float4 clip [[position]]; float3 n; float3 uvi; float high; };
+
+vertex BakeOut vs_bake(uint vid [[vertex_id]], uint iid [[instance_id]], device const PlantVertex* corners [[buffer(0)]],
+                       constant float4& box [[buffer(5)]]) {
+    PlantVertex v = corners[vid];
+    float side = float(iid % 8u), row = float(iid / 8u);
+    float3 d = card_towards(side, row);
+    float a = side * 0.7853981634;
+    float3 right = float3(cos(a), 0.0, -sin(a));
+    float3 up = cross(d, right);
+    float3 q = v.point.xyz - float3(0.0, box.x, 0.0);
+    float x = dot(q, right) / max(box.y, 0.01), y = dot(q, up) / max(card_half(row, box.y, box.z), 0.01);
+    float reach = 2.0 * (box.y + box.z) + 0.01;
+    BakeOut o;
+    float u = (side + 0.5 + 0.5 * x) / 8.0, down = (row + 0.5 - 0.5 * y) / 2.0;
+    o.clip = float4(u * 2.0 - 1.0, 1.0 - down * 2.0, 0.5 - dot(q, d) / reach, 1.0);
+    o.n = v.normal.xyz;
+    if (dot(o.n, d) < 0.0) o.n = -o.n;
+    o.uvi = v.colour.xyz;
+    o.high = v.colour.w;
+    return o;
+}
+
+struct BakeFrag { float4 colour [[color(0)]]; uint mask [[sample_mask]]; };
+constexpr sampler card_leaf(filter::linear, mip_filter::linear, address::repeat);
+
+// Colour as the full tree's shader has it before any light, as its square root, since leaves are dark.
+fragment BakeFrag fs_bake_colour(BakeOut in [[stage_in]], constant float4& kind [[buffer(1)]], texture2d<float> tex [[texture(14)]]) {
+    bool pictured = kind.x > 0.5, leaf = kind.y > 0.5;
+    float3 albedo = in.uvi;
+    float cover = 1.0;
+    if (pictured) {
+        float4 c = tex.sample(card_leaf, in.uvi.xy, bias(-1.0));
+        albedo = c.rgb;
+        if (leaf) {
+            cover = saturate((c.a - 0.45) / max(fwidth(c.a), 1e-3) + 0.5);
+            albedo *= float3(0.96, 1.02, 0.92);
+            albedo = mix(float3(dot(albedo, float3(0.3, 0.5, 0.2))) * float3(1.04, 1.0, 0.88), albedo, 0.66);
+            albedo *= float3(0.97, 1.02, 1.03);
+            albedo *= mix(0.6, 1.0, smoothstep(0.15, 0.95, in.uvi.z));
+        }
+    } else {
+        albedo *= mix(0.6, 1.0, 0.55 + 0.45 * in.high);
+    }
+    BakeFrag out;
+    out.colour = float4(sqrt(max(albedo, float3(0.0))), 1.0);
+    uint count = uint(clamp(cover * 4.0 + 0.5, 0.0, 4.0));
+    out.mask = count >= 4 ? 0xFu : ((1u << count) - 1u);
+    return out;
+}
+
+fragment BakeFrag fs_bake_normal(BakeOut in [[stage_in]], constant float4& kind [[buffer(1)]], texture2d<float> tex [[texture(14)]]) {
+    float cover = 1.0;
+    // The engine's own geometry has leaves and stalks in one batch: what's greener than it is red is leaf.
+    bool leaf = kind.x > 0.5 ? kind.y > 0.5 : in.uvi.g > in.uvi.r;
+    if (kind.x > 0.5) {
+        float4 c = tex.sample(card_leaf, in.uvi.xy, bias(-1.0));
+        if (kind.y > 0.5) cover = saturate((c.a - 0.45) / max(fwidth(c.a), 1e-3) + 0.5);
+    }
+    BakeFrag out;
+    // The fourth number says leaf (1) or wood (a half): over the coverage in the colour atlas, the share of each.
+    out.colour = float4(normalize(in.n) * 0.5 + 0.5, leaf ? 1.0 : 0.5);
+    uint count = uint(clamp(cover * 4.0 + 0.5, 0.0, 4.0));
+    out.mask = count >= 4 ? 0xFu : ((1u << count) - 1u);
+    return out;
+}
+"""
+
+pub const CARD_MSL:str = """
+$VIEW_MSL
+constexpr sampler card_s(filter::linear, mip_filter::linear, address::clamp_to_edge);
+struct CardOut { float4 clip [[position]]; float3 world; float2 place; float view; float tilt; float tint; float fade; float2 turn; float3 box; float plain; };
+
+CardOut card_vertex(uint vid, PlantPose p, float3 from, float3 watch, float4 clock_p, float4 box, bool upright) {
+    float2x2 rot = float2x2(p.turn.xy, float2(-p.turn.y, p.turn.x));
+    // A standing wood (box.w from 2) is sunk and grown the further off it is: seen from outside a wood is its crowns, closed, and the
+    // forest's models stand on long bare trunks. By the eye's distance, so that nothing jumps.
+    // What stands alone (a tint of 16 and up) is left as it is.
+    float standing = box.w >= 1.5 && p.turn.w < 15.9 ? smoothstep(90.0, 260.0, distance(p.root.xz, watch.xz)) : 0.0;
+    p.root.y -= 0.45 * (box.x + box.z) * p.root.w * standing;
+    p.root.w *= 1.0 + 0.2 * standing;
+    float3 middle = p.root.xyz + float3(0.0, box.x * p.root.w, 0.0);
+    float3 d = normalize(from);
+    float3 right = normalize(float3(d.z, 0.0, -d.x) + float3(1e-5, 0.0, 0.0));
+    // For the sun's view the square stands upright through the trunk: tilted to face a high sun it would lie over its own foot and
+    // shade it.
+    float3 up = upright ? float3(0.0, 1.0, 0.0) : cross(d, right);
+    float2 c = float2((vid & 1u) != 0u ? 1.0 : -1.0, (vid & 2u) != 0u ? 1.0 : -1.0);
+    float wide = box.y, half_ = max(card_half(0.0, box.y, box.z), card_half(1.0, box.y, box.z));
+    CardOut o;
+    o.place = c * float2(wide, half_);
+    o.world = middle + (right * o.place.x * (1.0 + 0.45 * standing) + up * o.place.y) * p.root.w;
+    // The crown sways as the full tree does (`scan_vertex`): the foot stays.
+    float a = clock_p.x * 1.257, ph = p.turn.z;
+    float gust = 1.0 + 0.4 * (0.65 * sin(1.4 * a + ph) + 0.35 * sin(2.94 * a + ph + 1.73));
+    float along = 0.04 * (0.60 * gust + 0.40 * (0.5 + 0.5 * sin(a + ph + 0.37)) + 0.25 * sin(a + ph + 0.37));
+    float high = saturate((o.world.y - p.root.y) / max((box.x + box.z) * p.root.w, 0.01));
+    o.world.x += along * (o.world.y - p.root.y) * high * 0.6;
+    // Which way the eye is, in the tree's own turn.
+    float2 flat_ = float2(p.turn.x * d.x + p.turn.y * d.z, -p.turn.y * d.x + p.turn.x * d.z);
+    o.view = fract(atan2(flat_.x, flat_.y) / 6.2831853) * 8.0;
+    o.tilt = saturate((asin(clamp(d.y, -1.0, 1.0)) - 0.10) / 0.60);
+    o.tint = p.turn.w;
+    o.turn = p.turn.xy;
+    o.box = float3(box.y, box.z, box.w >= 1.5 ? 1.0 : 0.0);
+    o.plain = fmod(box.w, 2.0);
+    o.fade = plant_fade(p.root.xyz, watch, clock_p.z, clock_p.w);
+    o.clip = float4(2.0, 2.0, 2.0, 1.0);
+    return o;
+}
+
+vertex CardOut vs_card(uint vid [[vertex_id]], uint iid [[instance_id]], device const PlantPose* places [[buffer(1)]],
+                       constant Frame& f [[buffer(4)]], constant float4& clock_p [[buffer(5)]], constant float4& watch [[buffer(6)]],
+                       constant float4& box [[buffer(7)]]) {
+    PlantPose p = places[iid];
+    CardOut o = card_vertex(vid, p, f.cam.xyz - p.root.xyz - float3(0.0, box.x * p.root.w, 0.0), watch.xyz, clock_p, box, false);
+    if (o.fade != 0.0) o.clip = on_screen(f, o.world);
+    return o;
+}
+
+// The sun's view: the picture taken from the side the sun is on.
+vertex CardOut vs_card_shadow(uint vid [[vertex_id]], uint iid [[instance_id]], device const PlantPose* places [[buffer(1)]],
+                              constant Frame& f [[buffer(4)]], constant float4& clock_p [[buffer(5)]], constant float4& watch [[buffer(6)]],
+                              constant float4& box [[buffer(7)]]) {
+    CardOut o = card_vertex(vid, places[iid], f.sun_dir.xyz, watch.xyz, clock_p, box, true);
+    if (o.fade != 0.0) o.clip = f.light_view_proj * float4(o.world, 1.0);
+    return o;
+}
+
+// The two nearest sides blended, at one of the two heights by the pixel's own number. Both are times their coverage.
+float4 card_sample(texture2d<float> atlas, CardOut in, float pick) {
+    // A standing wood takes one picture a tree, the same in every pixel and every frame: mixed by the pixel, a far tree never settled
+    // and stood against the sky as half of each.
+    if (in.box.z > 0.5) pick = 0.5;
+    float row = in.tilt > pick ? 1.0 : 0.0;
+    float2 q = in.place / float2(max(in.box.x, 0.01), max(card_half(row, in.box.x, in.box.y), 0.01));
+    float2 uv = float2(q.x, -q.y) * 0.5 + 0.5;
+    if (any(uv < 0.0) || any(uv > 1.0)) return float4(0.0);
+    // Never into the next cell, at any of the smaller sizes that are looked at.
+    uv = clamp(uv, float2(0.02), float2(0.98));
+    float view = in.box.z > 0.5 ? floor(in.view + 0.5) : in.view;
+    float side = floor(view), part = view - side;
+    float2 base = float2(uv.x, (uv.y + row) * 0.5);
+    float4 one = atlas.sample(card_s, float2((fmod(side, 8.0) + base.x) * 0.125, base.y), bias(-0.5));
+    if (in.box.z > 0.5) return one;
+    float4 two = atlas.sample(card_s, float2((fmod(side + 1.0, 8.0) + base.x) * 0.125, base.y), bias(-0.5));
+    // A short crossing: a long one shows both at once, a faint second trunk beside the first.
+    return mix(one, two, smoothstep(0.38, 0.62, part));
+}
+
+fragment void fs_card_shadow(CardOut in [[stage_in]], texture2d<float> tex [[texture(14)]]) {
+    float pick = fract(52.9829189 * fract(dot(floor(in.clip.xy), float2(0.06711056, 0.00583715))));
+    plant_cut(in.fade, in.clip.xy, 0.0);
+    if (card_sample(tex, in, pick).a < 0.25 + 0.5 * pick) discard_fragment();
+}
+
+fragment ScanFrag fs_card(CardOut in [[stage_in]], constant Frame& f [[buffer(0)]], depth2d<float> map [[texture(0)]],
+                          texture2d<float> shades [[texture(2)]], texture2d<float> tex [[texture(14)]], texture2d<float> nor [[texture(15)]],
+                          texture2d<float> heaven [[texture(3)]]) {
+    plant_cut(in.fade, in.clip.xy, f.still.x);
+    float dither = fract(52.9829189 * fract(dot(in.clip.xy + f.still.x, float2(0.06711056, 0.00583715))));
+    float pick = fract(dither * 7.13 + 0.31);
+    float4 c = card_sample(tex, in, pick);
+    // The pictures' coverage is the share of the pixel that leaves fill: kept as that share, so a far crown is as dense as a near one.
+    float cover = saturate((c.a - 0.08) * 1.25);
+    // Far off, a crown's small gaps close: each pixel takes in many, and what is behind is as dark as they are.
+    cover = saturate(cover * (1.0 + 2.0 * smoothstep(130.0, 300.0, distance(f.cam.xz, in.world.xz))));
+    uint count = uint(clamp(cover * 4.0 + dither - 0.02, 0.0, 4.0));
+    if (f.still.y > 0.5) count = cover > dither ? 4u : 0u;
+    if (in.box.z > 0.5) {
+        // A far wood's tree is there or it isn't. A small picture's coverage is its leaves averaged with the sky between them, which
+        // drawn as a share left dust: cut at a level instead, and lower the further off, so that crowns close as a wood's do from
+        // outside.
+        float level = mix(0.40, 0.16, smoothstep(60.0, 180.0, distance(f.cam.xz, in.world.xz)));
+        cover = saturate((c.a - level) / max(fwidth(c.a), 0.04) + 0.5);
+        count = f.still.y > 0.5 ? (cover > 0.5 ? 4u : 0u) : uint(cover * 4.0 + 0.5);
+    }
+    if (count == 0u) discard_fragment();
+    float4 nc = card_sample(nor, in, pick);
+    float3 albedo = c.rgb / max(c.a, 0.01);
+    albedo *= albedo;
+    float3 n = nc.rgb / max(c.a, 0.01) * 2.0 - 1.0;
+    n.xz = float2(in.turn.x * n.x - in.turn.y * n.z, in.turn.y * n.x + in.turn.x * n.z);
+    float3 v = normalize(f.cam.xyz - in.world), l = f.sun_dir.xyz;
+    n = normalize(n + v * 0.05);
+    bool leaf = nc.a > 0.75 * c.a;
+    float look = floor(in.tint / 4.0 + 0.01);
+    float tint = in.tint - 4.0 * look;
+    albedo *= tint;
+    look = fmod(look, 4.0);
+    if (leaf && in.plain < 0.5) {
+        albedo *= 0.72 + 0.20 * fract(in.tint * 61.0);
+        if (look > 0.5) {
+            float petal = step(0.3, fract(sin(dot(floor(in.place * 6.0), float2(12.9898, 78.233))) * 43758.5453));
+            // Sprays of 17 cm are under two pixels farther off, and showed as blocks: their share of the crown instead.
+            petal = mix(petal, 0.7, smoothstep(15.0, 45.0, distance(f.cam.xz, in.world.xz)));
+            float3 flower = look < 1.5 ? float3(0.70, 0.46, 0.03) : float3(0.40, 0.06, 0.20);
+            albedo = mix(albedo, flower * (0.55 + 2.0 * albedo.g) * tint, petal * 0.9);
+        }
+    }
+    if (in.plain < 0.5) albedo *= mix(float3(1.0), float3(1.05, 1.0, 0.90), saturate(fract(in.tint * 97.0) * 1.3 - 0.35));
+    // One look at the sun's map, stepped towards the sun so that the tree's own square doesn't shade it.
+    float4 lp = f.light_view_proj * float4(in.world + l * 2.5, 1.0);
+    float2 uv = float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    float sh = 1.0;
+    // The sun's map doesn't reach most of a standing wood.
+    if (in.box.z < 0.5 && all(uv > 0.0) && all(uv < 1.0) && lp.z < 1.0) sh = sun_map(map, uv, lp.z - 0.03 / f.shadow.x, 0.0) * near_lit(map, uv, lp.z - 0.03 / f.shadow.x, f);
+    float ndl = dot(n, l);
+    // The crown's own shade: leaves turned from the sun have others between them and it.
+    float inner = leaf ? smoothstep(-0.5, 0.7, ndl) : 1.0;
+    float shl = leaf ? mix(0.3, 1.0, sh * mix(0.45, 1.0, inner)) : sh;
+    float past_cloud = cloud_shade(in.world, f);
+    float3 sun = f.sun_color.rgb * shl * past_cloud;
+    // In a wood seen whole, a low sun reaches few crowns: the others stand between.
+    float low = in.box.z > 0.5 ? mix(0.45, 1.0, smoothstep(0.1, 0.75, l.y)) : 1.0;
+    sun *= low;
+    if (in.box.z > 0.5) albedo *= 0.85;
+    float front = saturate(ndl), wrap = saturate(ndl * 0.5 + 0.5);
+    float behind = leaf ? pow(saturate(dot(-v, l)), 1.5) * 0.7 + saturate(-ndl) * 0.6 + 0.10 : 0.0;
+    float3 amb = ambient_at(in.world, n, f) * (in.box.z > 0.5 ? 1.0 : soft_shade(in.clip.xy, shades, f));
+    float3 col;
+    if (in.plain < 0.5) {
+        if (leaf) amb *= float3(1.10, 1.28, 1.05) * 0.9;
+        float3 trans = albedo * float3(1.55, 1.85, 0.7) * behind;
+        float3 through = f.sun_color.rgb * past_cloud * mix(0.45, 1.0, sh) * 0.85 * low * low;
+        col = albedo * (sun * mix(front, wrap, leaf ? 0.5 : 0.0) + amb) + through * trans * 0.95;
+    } else {
+        col = albedo * (sun * saturate(ndl * 0.85 + 0.15) + amb);
+        if (leaf) col += albedo * float3(1.35, 1.4, 0.4) * f.sun_color.rgb * past_cloud * mix(0.45, 1.0, sh) * saturate(-ndl) * 0.4;
+    }
+    // The same air as the ground behind it: with a plainer haze far crowns stood out clear and yellow against a hazed wood.
+    col = fog(col, in.world, f, heaven);
+    ScanFrag out;
+    out.mask = count >= 4u ? 0xFu : ((1u << count) - 1u);
+    out.colour = float4(finish(col, in.clip.xy, f), 1.0);
+    return out;
+}
+"""

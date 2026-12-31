@@ -494,37 +494,6 @@ Surf surface_at(int id, float2 p, float3 base, float rough, float w, float2 fq) 
     return s;
 }
 
-// The trees of a slope as the eye meets them: round crowns standing on the ground through `p` (normal `n`), looked at along `v` (towards the eye).
-// `lit` gets the crown's own normal; the result is how high up a crown the eye lands (0 in the dark between them), and a number for the tree.
-float2 crowns(float3 p, float3 n, float3 v, float size, thread float3& lit, thread float3& hit) {
-    float2 fall = -n.xz / max(n.y, 0.25), g = p.xz / size;
-    // What hides this place stands between it and the eye: look around it, and once more a tree nearer.
-    float2 way = v.xz / max(length(v.xz), 0.001);
-    float best = -1e9, tone = 0.5, high = 0.25;
-    lit = n; hit = p;
-    for (int k = 0; k < 2; k++) {
-        float2 gi = floor(g + way * (float(k) * 1.7));
-        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-            float2 c = gi + float2(x, y);
-            float own = hash21(c + 31.7), big = hash21(c + 11.9);
-            float2 at = (c + 0.5 + 0.42 * (float2(hash21(c), hash21(c + 57.3)) * 2.0 - 1.0)) * size - p.xz;
-            float r = size * (0.66 + 0.30 * big * big);
-            float3 q = float3(-at.x, -(dot(at, fall) + size * (0.05 + 0.50 * big)), -at.y);
-            // A crown is flatter than a ball.
-            float3 e = float3(1.0, 1.15, 1.0), qe = q * e, ve = v * e;
-            float a = dot(ve, ve), b = dot(qe, ve), d = b * b - a * (dot(qe, qe) - r * r);
-            if (d <= 0.0) continue;
-            float t = (-b + sqrt(d)) / a;
-            if (t > best && t > -r) {
-                best = t; tone = own;
-                float3 m = (qe + ve * t) / r;
-                high = saturate(0.55 + 0.45 * m.y); lit = normalize(m * e); hit = p + v * t;
-            }
-        }
-    }
-    return float2(high, tone);
-}
-
 // Gneiss in sheets: broad patches, and ledges that run across the face and break off.
 float rock_grain(float2 q) {
     float2 k = q + 9.0 * (float2(noise2(q * 0.021), noise2(q * 0.027 + 5.0)) - 0.5);
@@ -1055,13 +1024,40 @@ void land_use(int use, float path, float deep, float3 p, float2 spot, float far,
     if (path > 0.0) c = mix(c, float3(0.265, 0.220, 0.150) * mix(soil, stones, 0.4) * speck, path);
 }
 
+// The ground the hospital keeps clear for its view (`be.land.campus_view`, which this must match): how far outside it `m` on the map is.
+float campus_view(float2 m, float y) {
+    if (m.x < 2300.0 || m.x > 2700.0 || m.y < -2700.0 || m.y > -2100.0) return 100.0;
+    float wobble = 17.0 * sin(m.x * 0.043 + m.y * 0.019) + 11.0 * sin(m.y * 0.067 - m.x * 0.031) + 6.0 * sin(m.x * 0.17 + m.y * 0.13);
+    float t = (m.x - 2100.0) / 545.0;
+    float across = max(-2500.0 + 122.0 * t - m.y, m.y + 2500.0 - 220.0 * t);
+    float out_ = max(max(2330.0 - m.x, m.x - 2650.0), max(across, 17.0 - y)) - 8.0 + 0.3 * wobble;
+    float2 drive[6] = { float2(2410.0, -2630.0), float2(2450.0, -2390.0), float2(2470.0, -2250.0), float2(2520.0, -2190.0), float2(2570.0, -2205.0), float2(2620.0, -2280.0) };
+    for (int i = 1; i < 6; i++) {
+        float2 d = drive[i] - drive[i - 1];
+        float along = saturate(dot(m - drive[i - 1], d) / dot(d, d));
+        out_ = min(out_, distance(m, drive[i - 1] + along * d) - 13.0 + 0.2 * wobble);
+    }
+    return out_;
+}
+
+// The footpath worn up the cleared slope and the scar where it slid (`be.land.slope_path`, `slope_slide`, which these must match).
+float slope_path(float2 m) {
+    if (m.x < 2336.0 || m.x > 2640.0) return 100.0;
+    float t = (m.x - 2100.0) / 545.0;
+    return abs(m.y - (-2500.0 + 171.0 * t + 5.0 + 2.6 * sin(m.x * 0.11) + 1.1 * sin(m.x * 0.31)));
+}
+float slope_slide(float2 m) {
+    float2 q = (m - float2(2425.0, -2414.0)) / float2(27.0, 10.0);
+    return (length(q) - 1.0 + 0.30 * sin(m.x * 0.6 + m.y * 0.9) * sin(m.y * 0.47 - m.x * 0.13)) * 10.0;
+}
+
 // Whether ground is drawn as what the map of uses calls it: open land it names, flat enough to be that. What it says nothing of it
 // calls scrub (2), the shore's bare sand too, so where the town marks beach, scrub stays beach.
 bool named_land(int use, float steep, float hard, float beachy) {
     return use > 0 && use != 3 && use != 14 && steep < 0.2 && hard < 0.999 && !(use == 2 && beachy > 0.5);
 }
 
-void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread float& rough, thread float3& n, SandMaps sm, GroundMaps gm, float3 eye, float4 lie, float lot, int use, float path, float deep) {
+void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread float& rough, thread float3& n, SandMaps sm, GroundMaps gm, float3 eye, float4 lie, float lot, int use, float path, float deep, thread float& canopy) {
     float w = max(length(dfdx(p)), length(dfdy(p)));
     n = normalize(n);
     float steep = 1.0 - n.y;
@@ -1089,23 +1085,25 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
 
     float woods = smoothstep(0.010, 0.05, steep + 0.05 * (big - 0.35) + 0.03 * (mid - 0.5)) * smoothstep(3.0, 9.0, sea);
     float seen = 1.0 - smoothstep(2.0, 7.0, w), hump = 0.62, tone = 0.5;
-    float3 crown = n, on = p;
+    float3 crown = n;
     // Where the town has trees standing (the mask's fourth number, under the tall ones, within the window about the eye) it is wood,
     // however gently the ground lies: the ground between and behind the trunks is then dark litter and crowns, not lawn.
     if (gm.grass_a.get_width() > 4 && far < 75.0)
         woods = max(woods, smoothstep(0.08, 0.34, gm.mask.sample(mask_sampler, p.xz / 160.0).a) * (1.0 - smoothstep(62.0, 75.0, far)));
     bool treed = woods > 0.01 && far > 25.0;
+    // Painted as a canopy seen whole, light and dark with no outlines: trees that stand (the town's far pictures) give the shapes, and
+    // painted round crowns beside them showed as balls.
     if (treed && seen > 0.01) {
-        // Leaves stick out of a crown's edge every way.
-        float2 ragged = 1.3 * (float2(noise2(p.xz * 1.3), noise2(p.xz * 1.3 + 71.0)) - 0.5) * (1.0 - smoothstep(0.3, 1.5, w));
-        float2 top = crowns(p + float3(ragged.x, 0.0, ragged.y), n, v, 7.5, crown, on);
-        hump = top.x; tone = top.y;
+        // The height is mixed in only a little: where the ground falls away along the z it was mixed with, at as many metres for one
+        // down as it was weighted by, the noise stood still up the slope and was drawn as upright strokes (0.8: a 50 degree face).
+        float2 g = p.xz + float2(0.0, 0.25 * p.y);
+        hump = saturate(noise2(g / 7.0) * 1.1 + noise2(g / 2.7 + 9.0) * 0.6 - 0.35);
+        tone = noise2(g / 11.0 + 31.0);
     }
-    // Clumps of leaves on a crown, light and dark.
+    // Clumps of leaves, light and dark.
     float leafy = 1.0 - smoothstep(0.5, 1.6, w), tuft = 0.5;
     if (leafy > 0.01 && treed) {
-        // Sprays of leaves: lumps on the crown's own surface, each lit on its upper side and dark beneath.
-        float2 a = float2(on.x + 0.6 * on.z, on.y * 1.2 - 0.5 * on.z), b2 = float2(on.z - 0.6 * on.x, on.y * 1.2 + 0.5 * on.x);
+        float2 a = float2(p.x + 0.6 * p.z, p.y * 1.2 - 0.5 * p.z), b2 = float2(p.z - 0.6 * p.x, p.y * 1.2 + 0.5 * p.x);
         float s0 = noise2(a * 0.95) + noise2(b2 * 0.95 + 9.0), s1 = noise2(a * 0.95 + float2(0, 0.45)) + noise2(b2 * 0.95 + 9.0 + float2(0, 0.45));
         float fine = noise2(a * 3.1) + noise2(b2 * 3.1 + 5.0);
         tuft = mix(0.5, saturate(0.5 + 1.1 * (s0 - s1) + 0.30 * (s0 - 1.0) + 0.40 * (fine - 1.0)), leafy);
@@ -1117,6 +1115,9 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
     // Deep between the crowns it's dark; from afar that's all one.
     leaf *= mix(0.78, 0.38 + 0.72 * smoothstep(0.15, 0.95, hump), seen) * (0.35 + 1.30 * tuft);
     leaf *= 0.82 + 0.36 * big;
+    // Toward the mean colour of the far pictures of the trees as measured from across the town, by day and at dusk, so that what
+    // stands and what is painted between and behind it read as one canopy.
+    leaf *= float3(1.10, 1.15, 0.75);
     float3 grass = mix(float3(0.062, 0.088, 0.024), float3(0.145, 0.135, 0.058), smoothstep(0.38, 0.68, mid * 0.5 + big * 0.5)) * (0.75 + 0.5 * small);
 
     // What the plots are laid with: from the metre map close by, from the land's own map beyond it.
@@ -1153,6 +1154,30 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
     // Bushes hold on in the ledges.
     bare *= 1.0 - 0.8 * smoothstep(0.56, 0.66, cloud2(p.xz * 0.075 + 3.0)) * (1.0 - smoothstep(0.42, 0.62, steep));
     float dirt = smoothstep(0.25, 0.33, steep + 0.24 * (mid - 0.5) + 0.10 * (small - 0.5)) * smoothstep(0.50, 0.66, big) * (1.0 - bare);
+    // The hospital's view: a mown slope, the grass in bands the way it is cut, with its clumps of low bushes.
+    float2 on_map = float2(lie.x * p.x - lie.y * p.z, lie.y * p.x + lie.x * p.z) + lie.zw;
+    float kept = 1.0 - smoothstep(-2.0, 2.0, campus_view(on_map, sea));
+    if (kept > 0.0) {
+        // Guinea grass gone rank: the ground between and under the tufts, green turning to straw, in streaks down the fall of the
+        // slope and with no outlines a bush could be read into. The tufts and bushes that stand give the shapes.
+        float clump = noise2(on_map * float2(0.45, 0.8)) * 0.6 + noise2(on_map * 1.9 + 7.0) * 0.4;
+        float broad = noise2(on_map / float2(37.0, 13.0) + 17.0) * 0.65 + mid * 0.35;
+        float3 mown = mix(float3(0.050, 0.070, 0.020), float3(0.128, 0.120, 0.046), smoothstep(0.35, 0.68, broad));
+        mown *= 0.62 + 0.76 * mix(0.5, clump, 1.0 - smoothstep(0.6, 2.5, w)) + 0.10 * (small - 0.5);
+        // The path, trodden to pale earth with a ragged edge, and the slide's red soil, darker in the runnels the rain cut.
+        float trodden = 1.0 - smoothstep(0.35, 1.0 + 0.5 * w, slope_path(on_map) + 0.5 * (small - 0.5));
+        mown = mix(mown, float3(0.200, 0.135, 0.078) * (0.85 + 0.3 * small), trodden);
+        float scar = 1.0 - smoothstep(-1.5, 1.0 + w, slope_slide(on_map) + 2.0 * (noise2(on_map * 0.7) - 0.5));
+        float3 red = float3(0.235, 0.078, 0.033) * (0.72 + 0.56 * noise2(on_map * float2(0.12, 1.4)));
+        mown = mix(mown, red, scar);
+        grass = mix(grass, mown, kept);
+        woods *= 1.0 - kept;
+        dirt *= 1.0 - kept;
+        bare *= 1.0 - 0.8 * kept;
+    }
+    // The hill under the hospital is earth, graded and grown over: its steep faces are not granite.
+    float2 hill = abs(on_map - float2(2430.0, -2350.0));
+    bare *= 1.0 - 0.85 * (1.0 - smoothstep(-20.0, 20.0, max(hill.x - 150.0, hill.y - 210.0)));
     float3 litter = mix(float3(0.060, 0.040, 0.024), float3(0.040, 0.055, 0.020), smoothstep(0.4, 0.6, small)) * (0.7 + 0.6 * noise2(p.xz * 9.0));
     float near = 1.0 - smoothstep(25.0, 90.0, far);
     if (used) dirt = 0.0;
@@ -1202,6 +1227,7 @@ void wild(float3 p, float3 v, float sea, float far, thread float3& base, thread 
         base = mix(base, sb, sand); rough = mix(rough, sr, sand); n = normalize(mix(n, sn, sand));
     }
     float tree = woods * (1.0 - bare) * (1.0 - 0.6 * dirt) * (1.0 - near) * (1.0 - sand);
+    canopy = tree;
     n = normalize(mix(n, normalize(crown + 0.5 * n), 0.85 * seen * tree));
     // Slabs and ledges: the grain's own slope, along the face and up it.
     float e = max(w, 0.3), k = bare * (1.0 - smoothstep(3.0, 16.0, w));

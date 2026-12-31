@@ -11,6 +11,7 @@ and the card's) are only judged against the accepted build, run in turns with th
 Even so the count moves with the state of the machine: one binary took 43 and, some hours later and short of memory, 52. So the last build
 that passed is kept, with what it took; when `work` is over, both builds are run again in turns, so that they meet the same machine, and the
 limits move by as much as the kept one's own numbers did. (Run one after the other, two builds of the very same files failed, once each.)
+A kept build that today's files are too new for is not compared with: this build is judged by the limits alone, and takes its place if it passes.
 `goals` are where the numbers have to get to (60 pictures a second); missing one is said, and is not a failure until it is met once.
 """
 import json, pathlib, re, shutil, subprocess, sys
@@ -46,16 +47,23 @@ def read(text):
 NEEDED = ["assets/human/body.behuman", "assets/human/body_lod.belod", "assets/human/body_throng.belod", "assets/human/faces.benet", "assets/anim/ual.beanim"]
 
 
+class DidNotFinish(SystemExit):
+    """A build that didn't get through the scenes. Uncaught, it ends the gate as any failure does."""
+
+
 def run(binary):
     missing = [f for f in NEEDED if not (ROOT / f).exists()]
     if missing:
         sys.exit("PERFORMANCE GATE FAILED: the town isn't whole without " + ", ".join(missing))
     args = [str(pathlib.Path(binary).resolve()), "--place", "assets/world/windsor.txt", "--grounds", "assets/world/windsor_graded.txt",
             "--script", str(HERE / "scenes.txt")]
-    done = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=300)
+    try:
+        done = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise DidNotFinish(f"the game did not finish its scenes: {e}") from e
     seen = read(done.stdout + done.stderr)
     if done.returncode or not seen:
-        sys.exit("the game did not finish its scenes:\n" + (done.stdout + done.stderr)[-1500:])
+        raise DidNotFinish("the game did not finish its scenes:\n" + (done.stdout + done.stderr)[-1500:])
     return seen
 
 
@@ -127,6 +135,22 @@ def in_turns(now, then, mine, kept, rounds=2):
     return {n: {**got, **{k: fresh[n][k] for k in WORK}, **{k: min(got[k], fresh[n][k]) for k in TIMES}} for n, got in now.items()}, drift(then, beside), beside
 
 
+def compared(now, then, mine, kept, rounds):
+    """`in_turns`, unless the kept build can't run: then that is said, `now` stays as it was and there is nothing beside it. Only scenes the
+    kept build was accepted with are compared: an older one doesn't know what a newer scene asks of it."""
+    def old():
+        try:
+            return kept()
+        except DidNotFinish as e:
+            raise LookupError(str(e)) from e
+    try:
+        now, slower, beside = in_turns(now, then, mine, old, rounds)
+    except LookupError as e:
+        print("the last build that passed can't run with today's files, so nothing is compared with it:\n  " + str(e).strip().replace("\n", "\n  ")[-600:])
+        return now, {}, None
+    return now, slower, {n: v for n, v in beside.items() if n in then}
+
+
 def moved(limits, by):
     scenes = {n: {k: v * by.get(n, {}).get(k, 1.0) for k, v in one.items() if not isinstance(v, str)} for n, one in limits["scenes"].items()}
     return {**limits, "scenes": scenes}
@@ -188,6 +212,20 @@ def test():
     again, by, beside = in_turns(card(12.5)(), {"street": one}, card(10.0), card(10.0), 1)
     assert judge(again, moved(limits, by), beside) == [], (again, beside)
     print("ok: a slower card is judged beside the kept build")
+    # A kept build that today's files are too new for gives no comparison, and no end to the gate; this build not finishing still ends it.
+    def broken():
+        raise DidNotFinish("no surface called Silvered")
+    new = {"street": {**one, "work": 57}}
+    assert compared(new, {"street": one}, card(10), broken, 2) == (new, {}, None)
+    try:
+        compared(new, {"street": one}, broken, card(10), 1)
+    except DidNotFinish:
+        pass
+    else:
+        raise AssertionError("a build that doesn't finish passed")
+    both = lambda: {**card(10)(), "drive": dict(one)}
+    assert list(compared(new, {"street": one}, both, both, 1)[2]) == ["street"], "a scene the kept build never had is not compared"
+    print("ok: a kept build that can't run is passed over")
 
 
 def main(args):
@@ -228,11 +266,12 @@ def main(args):
         print("card over what was accepted, so the last build that passed is run beside: " + ", ".join(warm))
     worked = any(f": {k} " in b for b in bad for k in WORK)
     if then and (warm or worked):
-        now, slower, beside = in_turns(now, then, lambda: run(args[0]), lambda: run(KEPT / "accepted"), 2 if worked else 1)
+        now, slower, beside = compared(now, then, lambda: run(args[0]), lambda: run(KEPT / "accepted"), 2 if worked else 1)
         before = before or beside
-        print("work, both builds in turns:", ", ".join(f"{n} {got['work']:.1f}" for n, got in now.items()))
-        print("the machine, by the last build that passed:", ", ".join(f"{n} x{v['work']:.2f}" for n, v in slower.items()))
-        print("card, both builds in turns:", ", ".join(f"{n} {got['card_ms']:.1f} and {before[n]['card_ms']:.1f}" for n, got in now.items() if n in before))
+        if beside:
+            print("work, both builds in turns:", ", ".join(f"{n} {got['work']:.1f}" for n, got in now.items()))
+            print("the machine, by the last build that passed:", ", ".join(f"{n} x{v['work']:.2f}" for n, v in slower.items()))
+            print("card, both builds in turns:", ", ".join(f"{n} {got['card_ms']:.1f} and {before[n]['card_ms']:.1f}" for n, got in now.items() if n in before))
         bad = judge(now, moved(limits, slower), before)
     if bad:
         sys.exit("PERFORMANCE GATE FAILED\n  " + "\n  ".join(bad))

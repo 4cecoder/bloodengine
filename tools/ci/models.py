@@ -58,7 +58,7 @@ def faults(files):
 
 def main():
     packages = {}
-    for top in ("engine", "apps"):
+    for top in ("engine", "game", "apps"):
         for path in sorted((ROOT / top).rglob("*_tests.blood")):
             packages.setdefault(path.parent, {})[str(path.relative_to(ROOT))] = path.read_text()
     found = [line for files in packages.values() for line in faults(files)]

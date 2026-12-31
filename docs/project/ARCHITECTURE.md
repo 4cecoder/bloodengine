@@ -24,6 +24,8 @@ The engine holds nothing about Rio, the hotel or the hospital. A game package th
 - **Its own tests**, that run without the rest of the game.
 - **Deciding apart from drawing.** What players share is worked out in one place, with no card; how it looks is worked out from that.
 - **Names say the subject**, not the kind of code: `kiosk`, never `utils`, `common` or `helpers`.
+- **A type and its methods live together.** Blood finds `value.name()` only in the type's own package: a function another package hangs on a
+  type is called `Type.name(value)`, so there is no adding to a type from outside.
 
 ## Adding something
 
@@ -40,5 +42,6 @@ What was over a limit when the check came in is on a list that may only get shor
 ## Where it stands
 
 - The engine's packages keep to the layers. Some functions in them are still far too long: tools/ci/structure_list.txt says which.
-- The game is still one package, `apps/town`: 85 files, of which 65 use each other in a ring. It is being taken apart into `game/`, a
-  package at a time, from the edges in. Until then `game/` doesn't exist.
+- The game is mostly still one package, `apps/town`: 80 files, most of which use each other in a ring. It is being taken apart into `game/`, a
+  package at a time, from the edges in: `streets`, `land`, `bridges`, `furniture` and `facades` are out. The ring breaks only when the
+  ground's queries leave `Landscape`, which holds every subject's data.

@@ -91,7 +91,7 @@ everything held and 1 if not.
 | `drinks KIND FILL TILT AGE CHILL ...` | A still life of vessels on a table (beer, cola, can, coconut, bottle), each so full and so tipped. |
 | `props X Y Z` | Rows of balls of each material, to judge them by. |
 | `time N [face D]` | The graphics card's time for a frame here, over N frames. |
-| `time all [NAME] [N] [passes]` | Walks N frames as in play and prints one `MEASURE` line, which the speed gate reads; `passes` adds each drawing pass. |
+| `time all [NAME] [N] [passes]`, `time all NAME N speed V` | Walks N frames as in play and prints one `MEASURE` line, which the speed gate reads; `passes` adds each drawing pass, and `speed` goes at V metres a second as in a car. |
 | `time cpu [N]` | The processor's time a frame by stage, walking. |
 | `time what` | Where the triangles of this picture are. |
 | `time passes [N]` | Each drawing pass alone on the card. |
@@ -111,14 +111,14 @@ everything held and 1 if not.
 | `throng sipat N K DIST [WHERE]` | Beside the Nth drinker at a bar, at the Kth moment (0 to 5) of a sip; WHERE is `chair`, `stool` or `terrace`. |
 | `throng fillat N FRACTION STAGE [DIST] [SEAT] [STRAW] [EYE]` | Like `sipat`, for a glass so full (0 to 1) with the sip at STAGE (0 down, 1 up, 2 at the lips). |
 | `throng grip OBJECT N K [VIEW] [HAND]` | The Nth person standing about held still with a drink, phone or bag, at the Kth moment of a sip. |
-| `help [markdown]` | Lists the commands. |
+| `help` | Lists the commands. |
 
 A line with a command that isn't in the table, or with the wrong things after it, stops the script and says what was expected.
 `--size WxH` sets the size of pictures. In a test, use `Script.act` and `Town.step` directly: see `apps/town/town_tests.blood`.
 
 To add a command: a function in the file of its subject under `apps/town/script/`, and a line in the list in
 `apps/town/script/table.blood`. One that needs the graphics card or files also takes a name in `Device` and a line in
-`Script.on_device`. The table above is that list (`help markdown` prints it), and a test fails when they differ.
+`Script.on_device`. The table above is that list: `tools/ci/commands.py --write` makes it anew, and `static.sh` fails when they differ.
 
 Never open a window to test something: whoever is at the screen may be playing in theirs.
 

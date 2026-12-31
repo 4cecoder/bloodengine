@@ -9,7 +9,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 OUT = 'out/live'
 NOW = OUT + '/now'
 KEEP = OUT + '/keep'
-SOURCES = ['apps/town', 'engine']
+SOURCES = ['apps/town', 'game', 'engine']
 # What decides how things move and act shows at the next picture. The rest makes what's drawn, which has to be made again to show.
 ACTS_TOWN = {'passersby', 'play', 'game', 'care', 'rounds', 'ride', 'company', 'shift', 'clinical_day', 'pace', 'day', 'balance', 'loose', 'impact', 'flight'}
 ACTS_ENGINE = {'life', 'mind', 'crowd', 'movement', 'drive', 'fly', 'traffic', 'anim', 'ik', 'physics', 'sound', 'weather', 'state', 'net'}
@@ -36,7 +36,7 @@ def words(changed):
         name = q[-1][:-len('.blood')]
         if q[0] == 'engine' and q[1] in CARD: out |= {'world', 'shaders'}
         elif q[0] == 'engine' and q[1] not in ACTS_ENGINE: out.add('world')
-        elif q[0] == 'apps' and name not in ACTS_TOWN: out.add('world')
+        elif q[0] in ('apps', 'game') and name not in ACTS_TOWN: out.add('world')
     return sorted(out, reverse=True)
 
 
