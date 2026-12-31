@@ -1,0 +1,132 @@
+/// The throng drawn: a few people of flat pieces, each where and in the colours its place says. Passes at once with no graphics card.
+namespace viewer
+
+/// The pieces of the body: part, lowest and highest point. Each is 0.3 across and faces +Z. The forehead and the chest are skin where
+/// sweat shines, the shin is skin where it doesn't.
+priv const PIECES: [(u32, f32, f32); 7] = [(0, 1.55, 1.68), (1, 1.72, 1.82), (0, 1.2, 1.37), (2, 1.02, 1.16), (3, 0.62, 0.92), (0, 0.22, 0.46), (4, 0.0, 0.16)]
+priv const FOREHEAD: u64 = 0
+priv const CHEST: u64 = 2
+
+/// How far up each cycle holds the body.
+priv const RISE: f32 = 0.3
+
+priv fn throng_kind() -> be.render.ThrongKind needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let m = be.render.ThrongMesh.new()
+    for k in 0..PIECES.len() {
+        let (part, low, high) = PIECES[k]
+        let first = m.len().to_u32()
+        for (x, y) in [(-0.15f32, low), (0.15, low), (0.15, high), (-0.15, high)] { m.push(v3(x, y, 0.05), part, v3(0.0, 0.0, 1.0), [0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]) }
+        for i in [0u32, 1, 2, 0, 2, 3] { m.indices.push(first + i) }
+    }
+    // Three cycles of one joint, which hold the body still, each higher than the one before.
+    let matrices: Vec<f32> = []
+    for c in 0..3u64 {
+        for _ in 0..be.render.THRONG_FRAMES {
+            for x in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, RISE * c.to_f32(), 0.0, 0.0, 1.0, 0.0] { matrices.push(x) }
+        }
+    }
+    be.render.ThrongKind.new(m, m, 1, 3, matrices, 0.95, 1.4)?
+}
+
+priv fn dressed(x: f32, sweat: f32, cycle: u32) -> be.render.ThrongPlace {
+    let at = v3(x, 0.0, 0.0)
+    // Yellow skin, blue hair, green top, red legs, cyan shoes.
+    be.render.ThrongPlace { at, was_at: at, heading: 0.0, sweat, cycle, skin: 0xc0c000, hair: 0x0000c0, top: 0x00c000, bottom: 0xc00000, shoes: 0x00c0c0 }
+}
+
+priv fn throng_camera() -> be.render.Camera {
+    let c = be.render.Camera.orbiting(v3(0.0, 1.1, 0.0), 5.0)
+    c.pitch = 0.0
+    c.yaw = 0.0
+    c
+}
+
+priv fn drawn(people: [be.render.ThrongPlace]) -> Vec<u8> needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let t = be.render.Throng.new([throng_kind()?])?
+    for p in people { t.add(0, be.render.LIST_NEAR, p) }
+    t.flush()?
+    let s = bare_scene()
+    // The sun behind the eye, so that whatever is glossier throws more of it back.
+    s.sun.toward = v3(0.0, 0.12, 1.0).normalize()
+    s.throng = .Some(t)
+    render(s, throng_camera())?
+}
+
+/// Whether the pixel at `(x, y)` on the plane of the pieces is mostly of the channels in `on`.
+priv fn coloured(px: [u8], x: f32, y: f32, on: [bool; 3]) -> bool {
+    let at = pixel_of(throng_camera(), v3(x, y, 0.05))
+    let least: f32 = 255.0
+    let most: f32 = 0.0
+    for c in 0..3u64 {
+        let v = channel(px, at, c)
+        if on[c] { least = be.core.min(least, v) } else { most = be.core.max(most, v) }
+    }
+    least > most + 20.0
+}
+
+priv fn same(a: [u8], b: [u8], x: f32, y: f32) -> bool {
+    let at = pixel_of(throng_camera(), v3(x, y, 0.05))
+    for c in 0..3u64 { if be.core.abs(channel(a, at, c) - channel(b, at, c)) > 2.0 { return false } }
+    true
+}
+
+priv fn colours(part: u32) -> [bool; 3] {
+    match part { 0 => [true, true, false], 1 => [false, false, true], 2 => [false, true, false], 3 => [true, false, false], _ => [false, true, true] }
+}
+
+@timeout(ms: 400000)
+test "the throng stands where its places say, in their colours, their builds, headings and cycles" {
+    provide { be.gfx.Metal } {
+        if !have_device() { return }
+        let empty = drawn([])?
+        // One as baked; one broad in the hips; one broad in the shoulders, in the second cycle; one turned and smaller, in the third.
+        let hips = dressed(-0.5, 0.0, 0)
+        hips.hip = 1.6
+        let shoulders = dressed(0.5, 0.0, 1)
+        shoulders.shoulder = 1.6
+        let turned = dressed(1.5, 0.0, 2)
+        turned.heading = -1.2
+        turned.scale = 0.8
+        let px = drawn([dressed(-1.5, 0.0, 0), hips, shoulders, turned])?
+        for (x, rise, scale) in [(-1.5f32, 0.0f32, 1.0f32), (-0.5, 0.0, 1.0), (0.5, RISE, 1.0), (1.47, 2.0 * RISE, 0.8)] {
+            for (part, low, high) in PIECES { assert coloured(px, x, ((low + high) * 0.5 + rise) * scale, colours(part)) }
+        }
+        // Past a piece's side there is sky, but for the broad hips, at the top of the legs, and the broad shoulders, at the top of the chest.
+        assert same(px, empty, -1.5 + 0.19, 0.9) && same(px, empty, -1.5 + 0.19, 1.34)
+        assert coloured(px, -0.5 + 0.19, 0.9, colours(3)) && same(px, empty, -0.5 + 0.19, 1.34)
+        assert coloured(px, 0.5 + 0.19, 1.34 + RISE, colours(0)) && same(px, empty, 0.5 + 0.19, 0.9 + RISE)
+        // Turned, it is narrow, and nothing is left where its right side would be.
+        assert same(px, empty, 1.5 + 0.1, (0.77 + 2.0 * RISE) * 0.8)
+    }
+}
+
+@timeout(ms: 400000)
+test "sweat makes the forehead and the chest shine, by how much of it there is, and changes nothing else" {
+    provide { be.gfx.Metal } {
+        if !have_device() { return }
+        for cycle in [0u32, 1, 2] {
+            let rise = RISE * cycle.to_f32()
+            let dry = drawn([dressed(0.0, 0.0, cycle)])?
+            let half = drawn([dressed(0.0, 0.5, cycle)])?
+            let full = drawn([dressed(0.0, 1.0, cycle)])?
+            for k in 0..PIECES.len() {
+                let (part, low, high) = PIECES[k]
+                let y = (low + high) * 0.5 + rise
+                assert coloured(dry, 0.0, y, colours(part))
+                if k == FOREHEAD || k == CHEST {
+                    let at = pixel_of(throng_camera(), v3(0.0, y, 0.05))
+                    assert light(half, at) > light(dry, at) + 3.0
+                    assert light(full, at) > light(half, at) + 3.0
+                } else {
+                    assert same(dry, half, 0.0, y) && same(dry, full, 0.0, y)
+                }
+            }
+            // The outline is the same: sweat moves nobody, and picks no other cycle.
+            let empty = drawn([])?
+            for i in 0..(W.to_u64() * H.to_u64()) {
+                let at = (i % W.to_u64(), i / W.to_u64())
+                assert (light(dry, at) == light(empty, at)) == (light(full, at) == light(empty, at))
+            }
+        }
+    }
+}
