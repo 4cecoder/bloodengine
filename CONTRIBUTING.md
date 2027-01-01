@@ -20,6 +20,7 @@ The full list is in [AGENTS.md](AGENTS.md). The ones you will meet first:
 - Put `~/.blood/bin` on your PATH. Before a commit: `tools/ci/static.sh` and `blood test --release` in full. A second
   `blood test` in the same folder cancels the first. What the first of those looks at is under [Checks](#checks).
 - Tests come with the code.
+- A new package starts with `tools/new package NAME "One sentence."` (the engine) or `tools/new package rio.NAME "One sentence."` (the game), which passes every check as it stands.
 - Anything that players share must give the same bits on every machine: use `be.core` for maths, hashes and random numbers, and no clocks.
 - Port only from code under MIT, Apache 2.0, BSD, CC0 or CC BY. Put the licence in `licenses/` and a row in the README table.
 - Never open a game window to test: see [docs/start/HARNESS.md](docs/start/HARNESS.md).
@@ -78,6 +79,8 @@ The one map of the repository. Inside `engine/`, the folder table in the [README
   errors and runs clang's analyzer. Without the Vulkan, shaderc and SDL3 headers it says so and reads less; GitHub fetches them.
 - **Leaks.** Home folders, keys, tokens and private e-mail addresses in the lines a change adds.
 - **Models.** A test that reads `assets/human` must first pass over where it is missing, as it is in a fresh clone.
+- **How it's put together** ([ARCHITECTURE](docs/project/ARCHITECTURE.md)): layers, no loops, functions to 100 lines, files to 800, and
+  a sentence and tests for every package. `tools/ci/structure_list.txt` holds what was already over, and only gets shorter.
 - **Docs**, below.
 
 A pull request also runs `tools/ci/tests.sh quick`: every test but those marked `@tag("slow")`. A test that takes over 5 seconds gets

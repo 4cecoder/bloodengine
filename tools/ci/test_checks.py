@@ -1,10 +1,22 @@
 #!/usr/bin/env python3
-"""Tests of lint.py and leaks.py."""
+"""Tests of the check scripts, and of how tools/lto.py chooses a compiler."""
+import pathlib
+import struct
+import sys
+import tempfile
+import zlib
 import unittest
+from unittest import mock
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+import commands
 import leaks
 import lint
+import lto
 import models
+import same_bits
+import structure
 
 
 def finding(rule, severity, path="a.blood", line=1):
@@ -89,6 +101,126 @@ class Models(unittest.TestCase):
         self.assertEqual(len(self.found(helper, 'test "t" {\n    body()?\n}\n')), 1)
         guarded = 'fn body() -> u8 {\n    %s\n    %s\n}\n' % (self.SKIP, self.OPEN)
         self.assertEqual(self.found(guarded, 'test "t" {\n    body()?\n    %s\n}\n' % self.OPEN), [])
+
+
+class Structure(unittest.TestCase):
+    def package(self, folder, name, deps=(), said="/// What it is.\n", test=True):
+        listed = ", ".join(f'Dep {{ name: "{d}", caps: [] }}' for d in deps)
+        files = {f"{folder}/package.blood": f'{said}Package {{\n    name: "{name}"\n    deps: [{listed}]\n}}\n'}
+        if test:
+            files[f"{folder}/a_tests.blood"] = 'test "t" { assert true }\n'
+        return files
+
+    def test_a_sound_tree_passes(self):
+        files = {**self.package("engine/core", "be.core"), **self.package("engine/a", "be.a", ["be.core"]),
+                 **self.package("apps/x", "x", ["be.a"])}
+        self.assertEqual(structure.measure(files), ({}, []))
+
+    def test_layers_and_loops(self):
+        files = {**self.package("engine/core", "be.core", ["be.a"]), **self.package("engine/a", "be.a", ["x"]),
+                 **self.package("apps/x", "x", ["be.a"])}
+        faults = structure.measure(files)[1]
+        self.assertIn("be.core depends on be.a", faults[1] + faults[0])
+        self.assertTrue(any("be.a depends on x" in f for f in faults))
+        self.assertTrue(any("loop: be.a -> x -> be.a" in f for f in faults))
+
+    def test_sentence_and_tests_are_asked_for(self):
+        files = self.package("engine/a", "be.a", said="/// One. Two.\n", test=False)
+        self.assertEqual(structure.measure(files)[0], {("sentence", "engine/a"): 2, ("tests", "engine/a"): 0})
+        said = "/// `be.a`: cars, e.g. taxis.\n///\n/// More. And more.\n"
+        self.assertEqual(structure.measure(self.package("engine/a", "be.a", said=said))[0], {})
+
+    def test_long_functions_and_files_but_not_tables_or_shader_text(self):
+        body = "    let a = 1\n" * 99
+        files = self.package("engine/a", "be.a")
+        files["engine/a/f.blood"] = 'pub fn A.long(x: str) -> u64 needs { std.sys.Fs } fails { E } {\n%s    "}"\n}\nfn short() { 1 }\n' % body
+        files["engine/a/t.blood"] = "const T: [u8] = [\n" + "    0\n" * 900 + "]\n"
+        files["engine/a/s.blood"] = 'fn shader() -> str {\n    """\n' + "{ fn x\n" * 900 + '    """\n}\n'
+        self.assertEqual(structure.measure(files)[0], {("function", "engine/a/f.blood A.long"): 102})
+        files["engine/a/f.blood"] = "fn a() {\n}\n" * 401
+        self.assertEqual(structure.measure(files)[0], {("file", "engine/a/f.blood"): 802})
+
+    def test_the_list_only_shrinks(self):
+        was = structure.read_list("# why\nfunction 120 a/f.blood f\nfile 900 a/f.blood\n")
+        over = {("function", "a/f.blood f"): 121}
+        said = structure.judge(over, was)
+        self.assertTrue("may not grow" in said[0] and "Delete the line" in said[1])
+        self.assertEqual(len(structure.judge({}, was)), 2)
+        self.assertEqual(structure.judge(was, was), [])
+        self.assertEqual(structure.grown(was, {("function", "b/g.blood f"): 110}), [])
+        self.assertEqual(structure.grown(was, {("function", "a/f.blood Town.f"): 120}), [])
+        self.assertEqual(len(structure.grown(was, {("function", "a/f.blood f"): 130, ("function", "a/f.blood g"): 101})), 2)
+
+
+    def test_what_belongs_in_a_list_is_not_left_out_of_it(self):
+        head = "fn Script.{0}(mut s: Script, ws: [str]) -> Result<str, str> {{ .Ok(\"\") }}\n"
+        files = {
+            "apps/town/script/move.blood": head.format("hop") + head.format("skip"),
+            "apps/town/script/table.blood": 'fn more_commands() { [Command { name: "hop", does: .Here(Script.hop) }] }\nfn commands() { [] }\n',
+            "engine/place/pieces.blood": "priv fn legs(mut out: Vec<Block>) {}\nfn stool(mut out: Vec<Block>) { legs(mut out) }\n// stool(b)\n",
+        }
+        said = structure.unlisted(files)
+        self.assertEqual([f.split(" is ")[0] for f in said],
+                         ["apps/town/script/move.blood: skip", "apps/town/script/table.blood: more_commands", "engine/place/pieces.blood: stool"])
+        self.assertIn("`Command { .. }`", said[0])
+        files["engine/place/furniture.blood"] = 'fn furniture_at() { match k { "stool" => stool(mut b) } }\n'
+        files["apps/town/script/table.blood"] += "fn on() { s.skip(ws); all(more_commands()) }\n"
+        self.assertEqual(structure.unlisted(files), [])
+
+
+class Linking(unittest.TestCase):
+    def tool(self, folder, name, says):
+        path = pathlib.Path(folder) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\necho '{says}'\n", encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def test_a_clang_is_taken_only_with_a_linker_of_its_version(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(lto.shutil, "which", return_value=None):
+            old = self.tool(folder, "21/clang", "clang version 21.1.8")
+            lld = self.tool(folder, "21/ld.lld", "LLD 21.1.3 (compatible with GNU linkers)")
+            new = self.tool(folder, "22/clang", "clang version 22.1.8")
+            self.assertEqual(lto.pair(None, [new, old]), (old, lld, 21))
+            self.assertEqual(lto.pair(new, [new, old]), (old, lld, 21))
+            newer = self.tool(folder, "23/clang", "clang version 23.0.0")
+            self.tool(folder, "23/ld.lld", "LLD 23.0.0")
+            self.assertEqual(lto.pair(old, [old, newer])[2], 21, "the one asked for, if it can")
+            self.assertEqual(lto.pair(None, [old, newer])[2], 23)
+            self.assertIsNone(lto.pair(new, [new]))
+
+
+class SameBits(unittest.TestCase):
+    def png(self, rows):
+        def chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+        head = struct.pack(">IIBBBBB", len(rows[0][1]) // 3, len(rows), 8, 2, 0, 0, 0)
+        data = zlib.compress(b"".join(bytes([filtered]) + bytes(row) for filtered, row in rows))
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", data) + chunk(b"IEND", b"")
+
+    def test_pictures_are_the_same_only_within_two_levels(self):
+        plain = self.png([(0, [10, 20, 30, 40, 50, 60]), (0, [11, 21, 31, 41, 51, 61])])
+        # The same picture, written with each row filter in turn: from the row above, and from the left.
+        for filtered in [(2, [1, 1, 1, 1, 1, 1]), (1, [11, 21, 31, 30, 30, 30])]:
+            other = self.png([(0, [10, 20, 30, 40, 50, 60]), filtered])
+            self.assertEqual(same_bits.pixels(other), same_bits.pixels(plain))
+        self.assertTrue(same_bits.same_file(plain, self.png([(0, [12, 20, 30, 40, 50, 60]), (0, [11, 21, 31, 41, 51, 59])])))
+        self.assertFalse(same_bits.same_file(plain, self.png([(0, [13, 20, 30, 40, 50, 60]), (0, [11, 21, 31, 41, 51, 61])])))
+        self.assertFalse(same_bits.same_file(plain, None))
+        self.assertFalse(same_bits.same_file(b"one", b"two"))
+
+
+class Commands(unittest.TestCase):
+    def test_the_page_s_table_is_made_from_the_list(self):
+        source = 'fn a() { [\n    Command { name: "go", args: "X | Y Z", does: .Here(Script.go), help: "Goes, \\"far\\"." }\n] }\n'
+        made = commands.table(source)
+        self.assertEqual(made.split("\n")[2], '| `go X`, `go Y Z` | Goes, "far". |')
+        page = "before\n" + commands.HEADING + "| `old` | Gone. |\n\nafter\n"
+        self.assertEqual(commands.with_table(page, made), "before\n" + made + "\nafter\n")
+
+    def test_a_command_it_cannot_read_is_not_left_out(self):
+        with self.assertRaises(ValueError):
+            commands.table('    Command { name: "go", args: "",\n does: .Here(Script.go), help: "x" }\n')
 
 
 if __name__ == "__main__":

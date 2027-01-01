@@ -1,0 +1,88 @@
+/// What is done to the picture once it is drawn.
+namespace be.render
+
+/// The picture made small, for reflections and glare to read next time.
+fn Renderer.downsample(r: Renderer, scene: Scene, writing: be.gfx.Texture) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let dp = be.gfx.Pass.new()
+    dp.color = r.small
+    be.gfx.Gpu.label("downsample")
+    be.gfx.Gpu.begin_pass(dp)?
+    be.gfx.Gpu.set_pipeline(r.down)
+    be.gfx.Gpu.set_texture(0, writing)
+    be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+    be.gfx.Gpu.end_pass()
+    if scene.probe != 3 { be.gfx.Gpu.mipmaps(r.small)? }
+}
+
+/// The frames so far gathered into one clean picture, by how the camera and what moves have gone since the last.
+fn Renderer.gather(mut r: Renderer, scene: Scene, camera: Camera, seen: Vec<bool>, consts: Vec<f32>, from_: Viewer, writing: be.gfx.Texture, nudge: (f32, f32), all_faces: bool) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let aspect = r.width.to_f32() / std.num.max(r.height, 1).to_f32()
+    let at = camera.position()
+    let turn = camera.projection(aspect).mul(camera.turned())
+    let past: Vec<f32> = []
+    // Worked out between the two eyes, not from the middle of the map, for the sake of the last few digits.
+    push_matrix(mut past, (if all_faces { turn } else { r.last_turn.mul(be.core.Float4x4.translate(at.sub(r.last_at))) }))
+    let mp = be.gfx.Pass.new()
+    mp.color = r.motion
+    be.gfx.Gpu.label("motion")
+    be.gfx.Gpu.begin_pass(mp)?
+    be.gfx.Gpu.set_pipeline(r.move_pass)
+    be.gfx.Gpu.set_texture(0, r.depth)
+    be.gfx.Gpu.fragment_constants(0, consts)
+    be.gfx.Gpu.fragment_constants(1, past)
+    be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+    be.gfx.Gpu.end_pass()
+    r.movers(scene, seen, consts, past, from_)?
+    be.gfx.Gpu.steady(writing, r.depth, r.motion, r.clean, nudge, all_faces)?
+    r.last_turn = turn
+    r.drawn += 1
+}
+
+/// The bright parts of the picture, spread into a halo.
+fn Renderer.glare_passes(r: Renderer) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let bp = be.gfx.Pass.new()
+    bp.color = r.bright
+    be.gfx.Gpu.label("glare")
+    be.gfx.Gpu.begin_pass(bp)?
+    be.gfx.Gpu.set_pipeline(r.bright_pass)
+    be.gfx.Gpu.set_texture(0, r.small)
+    be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+    be.gfx.Gpu.end_pass()
+    be.gfx.Gpu.mipmaps(r.bright)?
+    let hp = be.gfx.Pass.new()
+    hp.color = r.halo
+    be.gfx.Gpu.begin_pass(hp)?
+    be.gfx.Gpu.set_pipeline(r.halo_pass)
+    be.gfx.Gpu.set_texture(0, r.bright)
+    be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+    be.gfx.Gpu.end_pass()
+}
+
+/// The finished picture, enlarged where it was drawn smaller, into the texture or the window.
+fn Renderer.show(r: Renderer, writing: be.gfx.Texture, glare: bool) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let shown = [r.shown_w.to_f32(), r.shown_h.to_f32(), if glare { 1.0 } else { 0.0 }, 0.0]
+    if r.offscreen && (r.inner != 1.0 || r.still) {
+        let up = be.gfx.Pass.new()
+        up.color = r.out
+        be.gfx.Gpu.label("enlarge")
+        be.gfx.Gpu.begin_pass(up)?
+        be.gfx.Gpu.set_pipeline(if r.still { r.copy_out } else { r.up_out })
+        be.gfx.Gpu.set_texture(0, if r.still { r.clean } else { writing })
+        be.gfx.Gpu.fragment_constants(0, shown)
+        if r.still { be.gfx.Gpu.set_texture(1, r.halo) }
+        be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+        be.gfx.Gpu.end_pass()
+    }
+    if r.offscreen { be.gfx.Gpu.finish() } else {
+        let show = be.gfx.Pass.new()
+        show.window = true
+        be.gfx.Gpu.begin_pass(show)?
+        be.gfx.Gpu.set_pipeline(if r.inner != 1.0 && !r.still { r.up_win } else { r.present })
+        be.gfx.Gpu.fragment_constants(0, shown)
+        if r.still { be.gfx.Gpu.set_texture(1, r.halo) }
+        be.gfx.Gpu.set_texture(0, if r.still { r.clean } else { writing })
+        be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3)
+        be.gfx.Gpu.end_pass()
+        be.gfx.Gpu.present()
+    }
+}

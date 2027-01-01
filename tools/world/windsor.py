@@ -372,7 +372,7 @@ def rooftop():
 
 # ---- keeping doorways clear ------------------------------------------------------------------------------------------------
 
-# What each kind takes of the floor: back, front, left and right in its own frame (+x is the way it faces). Read off hotel.blood;
+# What each kind takes of the floor: back, front, left and right in its own frame (+x is the way it faces). Read off hotel*.blood;
 # the test "nothing stands in the way of a door" is what it has to agree with.
 # begin extents
 EXT = {

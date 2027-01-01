@@ -22,9 +22,7 @@ envelopes, level ground and diagnostic lights. No Metal or finished town lightin
 * `Landscape.alleys.points` exposes activities, sounds and lamps. `Point.active` takes sun height and the grid.
   These are inputs for future behaviour, playback and lighting. `Grid.customers` maps parcel keys to service nodes.
   Follow `parent` towards zero or set `failed` and use `live`. Feeders and underground links are inferred.
-  Cable drawings and perched birds are disabled for the Mac cut. To test, run
-  `git apply tools/alleys/wires.patch`, set `OVERHEAD` in `apps/town/alleys.blood` to `true` and rebuild town.
-  Only enable the two together. The Metal catenary, crossings, support alignment and tree clearances need inspection.
+  Cables are drawn, and birds sit on them; there is nothing to switch on.
 * Mains rows are 20 bytes each, with x, z, downstream index, invert in mm and customer key. Pressurised and
   gravity services share trenches with independent closures. `be.alley.runoff` returns excess per inlet.
   The model uses inferred connections to mapped water, with no treatment plant, pumps or live water coupling yet.

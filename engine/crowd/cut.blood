@@ -1,0 +1,149 @@
+/// Cutting cloth from a body: which of its triangles a garment takes, and what is known of each corner of them.
+namespace be.crowd
+
+fn cut_with(m: be.human.Model, sk: Skeleton, average: be.human.Shape, keep: [u32], indices: [u32], c: Cutting, crisp: bool) -> Pattern {
+    let (points, zones, t) = measure(m, sk, average, keep, true)
+    let n = points.len()
+    let out = Pattern { from: [], stands: [], indices: [], parts: Vec.filled(GARMENTS, (0u32, 0u32)), shift: [], ease: [], hem: [], opening: [], leg: [], starts: [], next: [], rounds: Vec.filled(GARMENTS, 0u64), round: [], shoes: 0, shoe: c.shoe, open_a: [], open_b: [], snug: [], edge: [], seam_at: [], seam_axis: [], seam_radius: [], armhole: [], ring_z: [], cut_of: [], zone: [], chest: t.chest, hips_y: t.hips.y, straight: c.bottom != .Brief }
+    let garments: Vec<u64> = [UNDER]
+    if c.bottom != .Brief { garments.push(TROUSERS) }
+    if c.top != .Bare { garments.push(SHIRT) }
+    if c.coat { garments.push(OUTER) }
+    for g in garments { out.cut_garment(g, points, zones, t, indices, c, crisp) }
+    out.shoes = out.from.len()
+    let uppers: Vec<u32> = []
+    let soles: Vec<u32> = []
+    out.build_feet(m, average, points, zones, c, mut uppers, mut soles)
+    if c.shoe != .Trainer { out.strap_feet(c.shoe, mut uppers) }
+    for (slot, lot) in [(SHOES, uppers), (SOLES, soles)] {
+        out.parts[slot] = (out.indices.len().to_u32(), lot.len().to_u32())
+        for i in lot { out.indices.push(i) }
+    }
+    out.link_neighbours()
+    out.find_openings(points, n, garments)
+    out
+}
+
+/// A vertex outside the edge is pulled along the triangle edge to its best inside neighbour, to where the measure is nought, so that
+/// the cloth ends on the line itself (moving it by the measure along one direction left the curved and slanted edges off the line by
+/// centimetres). Returns that neighbour for each vertex, or all ones.
+fn pull_towards(far: [(f32, be.core.Vec3)], indices: [u32], crisp: bool) -> Vec<u32> {
+    let pull: Vec<u32> = Vec.filled(far.len(), 0xffffffff)
+    if !crisp {
+        for i in 0..indices.len() / 3 {
+            let tri: [u32; 3] = [indices[i * 3], indices[i * 3 + 1], indices[i * 3 + 2]]
+            let some = false
+            let bad = false
+            for k in tri { let f = far[k.to_u64()].0; if f > 0.0 { some = true }; if f < -0.5 { bad = true } }
+            if !some || bad { continue }
+            for k in tri {
+                let v = k.to_u64()
+                if far[v].0 >= 0.0 { continue }
+                for a in tri {
+                    let q = a.to_u64()
+                    if far[q].0 > 0.0 && (pull[v] == 0xffffffff || far[q].0 > far[pull[v].to_u64()].0) { pull[v] = a }
+                }
+            }
+        }
+    }
+    pull
+}
+
+/// One garment: every triangle with some cloth on it, with a vertex of its own for each place it touches.
+fn Pattern.cut_garment(mut out: Pattern, g: u64, points: [be.core.Vec3], zones: [Zone], t: Tape, indices: [u32], c: Cutting, crisp: bool) {
+    let n = points.len()
+    let far: Vec<(f32, be.core.Vec3)> = []
+    for v in 0..n { far.push(inside(g, zones[v], points[v], t, c)) }
+    let mine: Vec<u32> = Vec.filled(n, 0xffffffff)
+    let pull = pull_towards(far, indices, crisp)
+    let first = out.indices.len().to_u32()
+    for i in 0..indices.len() / 3 {
+        let tri: [u32; 3] = [indices[i * 3], indices[i * 3 + 1], indices[i * 3 + 2]]
+        let some = false
+        let bad = false
+        for k in tri { let f = far[k.to_u64()].0; if f > (if crisp { -0.10 } else { 0.0 }) { some = true }; if f < (if crisp { -0.999 } else { -0.5 }) { bad = true } }
+        if !some || bad { continue }
+        for k in tri {
+            let v = k.to_u64()
+            if mine[v] == 0xffffffff {
+                mine[v] = out.from.len().to_u32()
+                out.add_vertex(g, v, far, pull, points, zones, t, c, crisp)
+            }
+            out.indices.push(mine[v])
+        }
+    }
+    out.parts[g] = (first, out.indices.len().to_u32() - first)
+    // Coarser cloth spreads further each time.
+    out.rounds[g] = (16.0 * std.f32.sqrt(n.to_f32() / 60000.0)).to_u64() + 2
+}
+
+/// What is kept of one place on the body for one garment: how it is cut, sewn and hung there.
+fn Pattern.add_vertex(mut out: Pattern, g: u64, v: u64, far: [(f32, be.core.Vec3)], pull: [u32], points: [be.core.Vec3], zones: [Zone], t: Tape, c: Cutting, crisp: bool) {
+    let (f, way) = far[v]
+    out.from.push(v.to_u32())
+    out.hem.push(f <= 0.0)
+    out.edge.push(be.core.clamp(f, 0.0, 0.5))
+    out.opening.push(way.y > 0.5)
+    out.cut_of.push(g.to_u32())
+    out.zone.push(zones[v])
+    let up_axis = be.core.Vec3.new(0.0, 1.0, 0.0)
+    let arm_side: u64 = if (points[v].x > 0.0) == (t.shoulder[0].x > 0.0) { 0 } else { 1 }
+    let limb_here = zones[v] == .Arm || zones[v] == .Forearm
+    if limb_here {
+        let axis = (if zones[v] == .Arm { t.elbow[arm_side].sub(t.shoulder[arm_side]) } else { t.wrist[arm_side].sub(t.elbow[arm_side]) }).normalize()
+        // The seam runs along the underside of the arm.
+        let under = up_axis.neg().sub(axis.scale(axis.dot(up_axis.neg()))).normalize()
+        out.seam_axis.push(axis)
+        out.seam_at.push(under)
+        out.seam_radius.push(0.045)
+    } else {
+        out.seam_axis.push(up_axis)
+        out.seam_at.push(be.core.Vec3.new(if points[v].x > 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0))
+        out.seam_radius.push(match zones[v] { .Thigh => 0.085, .Shin => 0.055, .Foot => 0.05, _ => 0.15 })
+    }
+    let sleeved = g == OUTER || g == SHIRT && c.top != .Vest && c.top != .Dress
+    out.armhole.push(if sleeved { armhole_at(points[v], limb_here, t.shoulder[arm_side]) } else { 1.0 })
+    out.ring_z.push(if g == TROUSERS || g == UNDER { t.hips.z } else { t.neck.z })
+    out.shift.push(if f < 0.0 && !crisp {
+        if pull[v] != 0xffffffff {
+            // Where along the edge to the inside neighbour the measure itself reaches nought (the measure is curved, so not by interpolating it).
+            let a = pull[v].to_u64()
+            let lo: f32 = 0.0
+            let hi: f32 = 1.0
+            for _ in 0..10u64 {
+                let mid = 0.5 * (lo + hi)
+                if inside(g, zones[a], points[v].add(points[a].sub(points[v]).scale(mid)), t, c).0 > 0.0 { hi = mid } else { lo = mid }
+            }
+            points[a].sub(points[v]).scale(hi)
+        } else { way.scale(f) }
+    } else { be.core.Vec3.ZERO })
+    let p = points[v]
+    let z = zones[v]
+    let limb = z == .Arm || z == .Forearm
+    // Cloth hangs looser towards its lower hem; sleeves are wider than the arm; a coat stands well off the shirt.
+    let low = be.core.saturate((t.neck.y - 0.12 - p.y) / 0.45)
+    let room = if g == UNDER { 0.0035 }
+        else if g == SHIRT { (if limb { 0.014 } else if c.top == .Vest { 0.004 + (0.009 + 0.002 * low) * be.core.saturate((t.neck.y - 0.03 - p.y) / 0.10) } else { match c.top_fit { .Loose => 0.016 + 0.020 * low, _ => 0.009 + 0.002 * low } }) * (if c.top == .Vest && p.y > t.neck.y - 0.03 { 1.0 } else { fit_scale(c.top_fit) }) }
+        else if g == OUTER { (if limb { 0.030 } else { 0.030 + 0.025 * low }) }
+        else { (0.012 + 0.030 * be.core.saturate((t.hips.y - 0.05 - p.y) / 0.5)) * fit_scale(c.bottom_fit) }
+    // A T-shirt lies on the shoulder and the outer deltoid, like a real one hung from its shoulder seam: 3 mm there, its usual ease from 17 cm under the neck.
+    let hung = if g == SHIRT && c.top != .Vest && (z == .Torso || z == .Arm) && be.core.abs(p.x) > 0.07 { be.core.smoothstep(t.neck.y - 0.17, t.neck.y - 0.10, p.y) } else { 0.0 }
+    out.ease.push(room * (1.0 - hung) + 0.003 * hung)
+    out.leg.push(z == .Thigh || z == .Shin || z == .Hips)
+}
+
+/// Who is next to whom.
+fn Pattern.link_neighbours(mut out: Pattern) {
+    let count = out.from.len()
+    let counts: Vec<u32> = Vec.filled(count + 1, 0)
+    for i in 0..out.indices.len() { counts[out.indices[i].to_u64() + 1] += 2 }
+    for v in 0..count { counts[v + 1] += counts[v] }
+    out.starts = counts.clone()
+    out.next = Vec.filled(out.indices.len() * 2, 0)
+    for i in 0..out.indices.len() / 3 {
+        for k in 0..3u64 {
+            let v = out.indices[i * 3 + k].to_u64()
+            for other in [(k + 1) % 3, (k + 2) % 3] { out.next[counts[v].to_u64()] = out.indices[i * 3 + other]; counts[v] += 1 }
+        }
+    }
+}

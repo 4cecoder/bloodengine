@@ -1,0 +1,195 @@
+/// Drawing the picture: one function for each kind of thing in it.
+namespace be.render
+
+/// The picture itself: the sky, then what is solid from near to far, what grows, the water, and last what is seen through.
+fn Renderer.main_pass(mut r: Renderer, scene: Scene, camera: Camera, consts: Vec<f32>, from_: Viewer, seen: Vec<bool>, writing: be.gfx.Texture, shut: bool) needs { be.gfx.Gpu } fails { be.gfx.GpuError } {
+    let pass = be.gfx.Pass.new()
+    pass.color = if r.still { writing } else { r.colour }
+    pass.depth = r.depth
+    pass.keep_depth = r.still
+    pass.clear_color = .Some((0.0, 0.0, 0.0, 1.0))
+    pass.clear_depth = .Some(1.0)
+    if !r.still { pass.resolve = writing }
+    be.gfx.Gpu.label("main")
+    be.gfx.Gpu.begin_pass(pass)?
+    be.gfx.Gpu.set_pipeline(r.sky)
+    be.gfx.Gpu.set_texture(4, r.heaven.before)
+    be.gfx.Gpu.set_texture(3, r.heaven.map)
+    be.gfx.Gpu.fragment_constants(0, consts)
+    // The cracks of a shut lift show a dark shaft.
+    if !shut { be.gfx.Gpu.draw(be.gfx.NONE_BUFFER, 0, 3) }
+    be.gfx.Gpu.set_texture(0, r.shadow_map)
+    be.gfx.Gpu.set_texture(2, r.shades)
+    be.gfx.Gpu.set_texture(7, if scene.relief is .Some(l) { l.map } else { r.grain })
+        be.gfx.Gpu.set_texture(52, if scene.relief is .Some(l) { l.uses } else { r.grain })
+    be.gfx.Gpu.set_texture(8, if scene.fabrics is .Some(t) { t } else { r.grain })
+    // What `mirror` reads: the last picture, this one's depth, the environment cube.
+    be.gfx.Gpu.set_texture(4, r.small)
+    be.gfx.Gpu.set_texture(5, r.half_depth)
+    be.gfx.Gpu.set_texture(6, r.cube)
+    r.photographs(scene)
+    // Nearest first, so that the card needn't colour what turns out to be behind something.
+    let order: Vec<(i64, u64)> = []
+    let eye = camera.position()
+    for i in 0..scene.objects.len() {
+        if !seen[i] { continue }
+        let o = scene.objects[i]
+        let far: f32 = if o.floor { 1.0e9 } else if o.mesh.ball is .Some(b) { be.core.Vec3.new(o.model.c3.x, o.model.c3.y, o.model.c3.z).add(b.0).sub(eye).length() - b.1 } else { 0.0 }
+        order.push(((far * 1000.0).to_i64(), i))
+    }
+    order.sort_by_key({ k => k.0 })
+    r.draw_solids(scene, consts, from_, order)
+    r.draw_cutouts(scene, consts, order)
+    if scene.throng is .Some(t) { t.draw_lit(r.throng, consts) }
+    r.draw_greenery(scene, consts, from_, eye, shut)
+    r.draw_water(scene, consts, eye, shut)
+    r.draw_glass(scene, consts, from_, order)
+    be.gfx.Gpu.end_pass()
+}
+
+/// Each thing seen, in the order given, with the pipelines its parts ask for.
+fn Renderer.draw_solids(mut r: Renderer, scene: Scene, consts: Vec<f32>, from_: Viewer, order: Vec<(i64, u64)>) needs { be.gfx.Gpu } {
+    let bare = false
+    for (_, i) in order {
+        let o = scene.objects[i]
+        let posed = o.mesh.is_posed()
+        be.gfx.Gpu.set_pipeline(if o.floor { r.floor } else if posed { r.lit_posed } else if scene.probe == 5 { r.lit_cut } else { r.lit })
+        be.gfx.Gpu.vertex_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        be.gfx.Gpu.vertex_constants(1, model_constants(o))
+        if o.floor { be.gfx.Gpu.set_bias(0.0, 0.0) }
+        if scene.cross && !o.coarse.is_empty() && !posed && !o.floor && !o.mesh.has(.Skin) && !o.mesh.has(.Hair) && !o.mesh.has(.Eyes) {
+            let (level, share) = o.crossing(from_)
+            if share < 1.0 { r.cross(o, level, share); continue }
+        }
+        o.draw(from_, .Lit)
+        if o.has(.City) {
+            be.gfx.Gpu.set_pipeline(r.city)
+            o.draw(from_, .City)
+        }
+        if o.mesh.has(.Paint) {
+            be.gfx.Gpu.set_pipeline(if posed { r.paint_posed } else { r.paint })
+            o.draw(from_, .Paint)
+        }
+        if o.mesh.has(.Eyes) {
+            be.gfx.Gpu.set_pipeline(if posed { r.eye_posed } else { r.eye })
+            o.mesh.draw(.Eyes)
+        }
+        if o.mesh.has(.Skin) {
+            be.gfx.Gpu.set_pipeline(if posed { r.skin_posed } else { r.skin })
+            be.gfx.Gpu.set_texture(1, r.grain)
+            o.mesh.draw(.Skin)
+        }
+        if o.mesh.has(.Hair) {
+            be.gfx.Gpu.set_pipeline(r.hair)
+            bare = put_beard(o, bare)
+            // Pulled a little towards the eye, so that the paint under the hair never loses to the skin it lies on.
+            be.gfx.Gpu.set_bias(-40.0, -2.0)
+            be.gfx.Gpu.set_texture(1, r.hair_atlas)
+            o.mesh.draw(.Hair)
+            be.gfx.Gpu.set_bias(0.0, 0.0)
+        }
+    }
+}
+
+/// What has holes in it: after what's solid, which can then hide it.
+fn Renderer.draw_cutouts(r: Renderer, scene: Scene, consts: Vec<f32>, order: Vec<(i64, u64)>) needs { be.gfx.Gpu } {
+    // After what's solid, which they can then hide behind.
+    be.gfx.Gpu.set_pipeline(r.lit_cut)
+    be.gfx.Gpu.vertex_constants(0, consts)
+    be.gfx.Gpu.fragment_constants(0, consts)
+    for (_, i) in order {
+        let o = scene.objects[i]
+        if !o.mesh.has(.Cut) { continue }
+        be.gfx.Gpu.vertex_constants(1, model_constants(o))
+        o.mesh.draw(.Cut)
+    }
+    be.gfx.Gpu.set_pipeline(r.city_cut)
+    be.gfx.Gpu.vertex_constants(0, consts)
+    be.gfx.Gpu.fragment_constants(0, consts)
+    for (_, i) in order {
+        let o = scene.objects[i]
+        if !o.mesh.has(.CityCut) { continue }
+        be.gfx.Gpu.vertex_constants(1, model_constants(o))
+        o.mesh.draw(.CityCut)
+    }
+}
+
+/// Trees and plants, and the grass or sward on the ground.
+fn Renderer.draw_greenery(r: Renderer, scene: Scene, consts: Vec<f32>, from_: Viewer, eye: be.core.Vec3, shut: bool) needs { be.gfx.Gpu } {
+    if !shut && scene.plants && !scene.foliage.is_empty() {
+        be.gfx.Gpu.set_pipeline(r.foliage)
+        be.gfx.Gpu.vertex_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        let view = sides(consts, 0, false)
+        for batch in scene.foliage { if !batch.scan && !batch.card && batch.shows(view) { batch.draw(scene.time, from_.eye) } }
+        // Scanned plants: their own pictures, and a coverage mask out of the leaves' alpha.
+        be.gfx.Gpu.set_pipeline(r.scan)
+        be.gfx.Gpu.vertex_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        for batch in scene.foliage { if batch.scan && batch.shows(view) { batch.draw(scene.time, from_.eye) } }
+        be.gfx.Gpu.set_pipeline(r.card)
+        be.gfx.Gpu.vertex_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        for batch in scene.foliage { if batch.card && batch.shows(view) { batch.draw(scene.time, from_.eye) } }
+    }
+    let lawn_: Option<Lawn> = if shut { .None } else { scene.lawn }
+    if lawn_ is .Some(lawn) {
+        let scanned: Option<Sward> = if lawn.terrain { scene.sward } else { .None }
+        be.gfx.Gpu.set_pipeline(if scanned is .Some(_) { r.sward } else { r.grass })
+        be.gfx.Gpu.vertex_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        if scanned is .Some(s) { s.draw(scene.time, scene.treads, eye, scene.grass_near) } else { lawn.draw(scene.time, scene.treads, eye, if lawn.terrain { scene.grass_near } else { 0.0 }) }
+        // The watered lawns' blades, about the eye: the scans keep to the ground left to itself.
+        if scanned is .Some(_) {
+            be.gfx.Gpu.set_pipeline(r.grass)
+            be.gfx.Gpu.vertex_constants(0, consts)
+            be.gfx.Gpu.fragment_constants(0, consts)
+            lawn.draw(scene.time, scene.treads, eye, scene.grass_near)
+        }
+        if scene.fringe is .Some(edge) {
+            be.gfx.Gpu.set_pipeline(r.fringe)
+            be.gfx.Gpu.vertex_constants(0, consts)
+            be.gfx.Gpu.fragment_constants(0, consts)
+            edge.draw()
+        }
+    }
+}
+
+/// The sea and the rivers.
+fn Renderer.draw_water(r: Renderer, scene: Scene, consts: Vec<f32>, eye: be.core.Vec3, shut: bool) needs { be.gfx.Gpu } {
+    let sea_: Option<Sea> = if shut { .None } else { scene.sea }
+    if sea_ is .Some(sea) {
+        be.gfx.Gpu.set_pipeline(r.sea)
+        be.gfx.Gpu.vertex_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        be.gfx.Gpu.set_texture(3, r.heaven.map)
+        sea.draw(eye, scene.time)
+    }
+    if !shut && !scene.rivers.is_empty() {
+        be.gfx.Gpu.set_pipeline(r.river)
+        be.gfx.Gpu.vertex_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(0, consts)
+        be.gfx.Gpu.fragment_constants(1, [scene.time, 0.0, 0.0, 0.0])
+        be.gfx.Gpu.set_texture(0, r.shadow_map)
+        be.gfx.Gpu.set_texture(3, r.heaven.map)
+        let view = sides(consts, 0, false)
+        for w in scene.rivers {
+            if !ball_in_view(w.ball.0, w.ball.1, view) { continue }
+            w.draw()
+        }
+    }
+}
+
+/// What's seen through goes over all that, the farthest first. It hides nothing, so the depth stays as it is.
+fn Renderer.draw_glass(r: Renderer, scene: Scene, consts: Vec<f32>, from_: Viewer, order: Vec<(i64, u64)>) needs { be.gfx.Gpu } {
+    be.gfx.Gpu.set_pipeline(r.glass)
+    be.gfx.Gpu.vertex_constants(0, consts)
+    be.gfx.Gpu.fragment_constants(0, consts)
+    for j in 0..order.len() {
+        let o = scene.objects[order[order.len() - 1 - j].1]
+        if o.mesh.is_posed() || !o.mesh.has(.Glass) { continue }
+        be.gfx.Gpu.vertex_constants(1, model_constants(o))
+        o.draw(from_, .Glass)
+    }
+}

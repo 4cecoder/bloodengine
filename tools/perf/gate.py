@@ -1,5 +1,6 @@
 """The performance gate: is this build within its budgets, and no slower than the last one accepted?
 
+  tools/build OUT                             first: the game as players get it (tools/lto.py), where the limits were taken from it
   gate.py BINARY [--against ACCEPTED_BINARY]   exits 1 and says why if not
                                               (without --against, a slow card brings in the last build that passed)
   gate.py BINARY --accept "why"                writes what it measured as the new limits
@@ -14,10 +15,12 @@ limits move by as much as the kept one's own numbers did. (Run one after the oth
 A kept build that today's files are too new for is not compared with: this build is judged by the limits alone, and takes its place if it passes.
 `goals` are where the numbers have to get to (60 pictures a second); missing one is said, and is not a failure until it is met once.
 """
-import json, pathlib, re, shutil, subprocess, sys
+import json, pathlib, re, shutil, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+sys.path.insert(0, str(HERE.parent))
+import lto
 # Another card and processor: Linux has limits of its own and keeps its own accepted build.
 MAC = sys.platform == "darwin"
 FILE = HERE / ("budgets.json" if MAC else "budgets_linux.json")
@@ -25,6 +28,8 @@ KEPT = pathlib.Path.home() / ".cache" / ("bloodengine" if MAC else "bloodengine-
 COUNTS = ["draws", "triangles", "held_mb", "sent_kb"]
 WORK = ["work", "work_slow", "work_worst"]
 TIMES = ["cpu_ms", "card_ms"]
+# The parts of a frame's work, for saying which grew: told, never judged.
+STAGES = [s + "_work" for s in ("simulation", "follow", "rooms", "crowd", "encoding")]
 SLACK = {"counts": 1.03, "sent_kb": 1.08, "work": 1.05, "work_slow": 1.1, "work_worst": 1.6, "times": 1.15}
 # How far over the accepted card time a build may be before the kept one is run beside it.
 CARD_LOOK = 1.05
@@ -73,9 +78,16 @@ def best(runs):
     for name in runs[0]:
         out[name] = dict(runs[-1][name])
         for k, v in runs[0][name].items():
-            if k.endswith("_ms") or k in WORK:
+            if k.endswith("_ms") or k in WORK or k in STAGES:
                 out[name][k] = min(r[name][k] for r in runs)
     return out
+
+
+def grown(got, kept):
+    """Which stages take more work than in the kept build, the most first: "; encoding +0.55". Nothing if either doesn't say."""
+    more = sorted(((got[k] - kept[k], k) for k in STAGES if k in got and k in kept), reverse=True)
+    said = ", ".join(f"{k.removesuffix('_work')} +{by:.2f}" for by, k in more if by >= 0.05)
+    return "; " + said if said else ""
 
 
 def judge(now, limits, before=None):
@@ -94,7 +106,8 @@ def judge(now, limits, before=None):
         for k in WORK if got["work"] and limit["work"] else []:
             if got[k] > limit[k] * limits["slack"][k] + 0.5:
                 where = f" (in {got['worst_stage']}, frame {got['worst_frame']:.0f}; the crowd's longest job was {got.get('crowd_job', '?')})" if k == "work_worst" else ""
-                bad.append(f"{name}: {k} {got[k]:.1f}, limit {limit[k]:.1f}{where}")
+                stages = grown(got, (before or {}).get(name, {})) if k == "work" else ""
+                bad.append(f"{name}: {k} {got[k]:.1f}, limit {limit[k]:.1f}{where}{stages}")
         for k in TIMES if before and name in before else []:
             if got[k] > before[name][k] * limits["slack"]["times"] + 0.5:
                 bad.append(f"{name}: {k} {got[k]:.1f}, and {before[name][k]:.1f} for the accepted build beside it")
@@ -132,7 +145,7 @@ def in_turns(now, then, mine, kept, rounds=2):
     for go, into in [(kept, theirs), (mine, ours), (mine, ours), (kept, theirs)][:2 * rounds]:
         into.append(go())
     fresh, beside = best(ours), best(theirs)
-    return {n: {**got, **{k: fresh[n][k] for k in WORK}, **{k: min(got[k], fresh[n][k]) for k in TIMES}} for n, got in now.items()}, drift(then, beside), beside
+    return {n: {**got, **{k: fresh[n][k] for k in WORK + STAGES if k in fresh[n]}, **{k: min(got[k], fresh[n][k]) for k in TIMES}} for n, got in now.items()}, drift(then, beside), beside
 
 
 def compared(now, then, mine, kept, rounds):
@@ -159,11 +172,50 @@ def moved(limits, by):
 def keep(binary, now):
     KEPT.mkdir(parents=True, exist_ok=True)
     shutil.copy2(binary, KEPT / "accepted")
+    lto.note_path(KEPT / "accepted").unlink(missing_ok=True)
+    if lto.note_path(binary).exists():
+        shutil.copy2(lto.note_path(binary), lto.note_path(KEPT / "accepted"))
     (KEPT / "accepted.json").write_text(json.dumps(now))
 
 
+def kind(binary):
+    """What sort of build this is, as a limits file's "built" says it: "lto" for the game as players get it, "plain" for any other."""
+    return "lto" if lto.why_not(binary) is None else "plain"
+
+
+def refused(binaries, built):
+    """Why these can't be judged against limits taken from a `built` build, or None. A plain build takes some per cent more work than
+    what is shipped, by an amount that moves with any function: neither says anything about the other."""
+    if built == "lto" and (why := [w for b in binaries if (w := lto.why_not(b))]):
+        return "PERFORMANCE GATE FAILED\n  " + "\n  ".join(why)
+    if len({kind(b) for b in binaries}) > 1:
+        return "PERFORMANCE GATE FAILED\n  only builds of one kind are compared: " + ", ".join(f"{b} is {kind(b)}" for b in binaries)
+    return None
+
+
+def kept_numbers(binary):
+    """What the last build that passed took, if it is still there and is a build of the same kind as this one."""
+    build, numbers = KEPT / "accepted", KEPT / "accepted.json"
+    if not build.exists() or not numbers.exists():
+        return {}
+    if kind(build) != kind(binary):
+        print(f"the last build that passed is {kind(build)} and this one {kind(binary)}, so they aren't compared")
+        return {}
+    return json.loads(numbers.read_text())
+
+
+def accepted(old, now, why, built):
+    """The limits file with `now` accepted, saying what kind of build it was taken from."""
+    new = {**old, "slack": SLACK, "scenes": {n: {k: got[k] for k in COUNTS + WORK + TIMES} for n, got in now.items()},
+           "why": (old.get("why", []) + [why])[-20:]}
+    new.pop("built", None)
+    if built == "lto":
+        new = {"built": built, **new}
+    return new
+
+
 def table(now):
-    keys = WORK + ["card_ms", "cpu_ms", "cpu_slow_ms", "cpu_worst_ms", "first_ms", "crowd_job", "crowd_job_ms", "worst_stage", "worst_frame"] + COUNTS + [k + "_ms" for k in ("simulation", "follow", "rooms", "crowd", "encoding")]
+    keys = WORK + ["card_ms", "cpu_ms", "cpu_slow_ms", "cpu_worst_ms", "first_ms", "crowd_job", "crowd_job_ms", "worst_stage", "worst_frame"] + COUNTS + [k + "_ms" for k in ("simulation", "follow", "rooms", "crowd", "encoding")] + STAGES
     rows = [["", *now]] + [[k, *(str(now[n].get(k, "")) for n in now)] for k in keys]
     wide = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     return "\n".join("  ".join(c.ljust(w) for c, w in zip(r, wide)) for r in rows)
@@ -190,6 +242,12 @@ def test():
     assert unmeasured({"street": none, "beach": one}) == ["street"] and judge({"street": none}, limits) == []
     assert judge({"street": {**one, "work": 61}}, {"slack": SLACK, "scenes": {"street": none}}) == []
     assert drift({"street": none}, {"street": one})["street"]["work"] == 1.0
+    # Work that is over says which stage it went to, beside the kept build, the most first.
+    was = {**one, "encoding_work": 8.0, "crowd_work": 17.5, "rooms_work": 1.0}
+    is_ = {**one, "work": 56, "encoding_work": 8.55, "crowd_work": 17.9, "rooms_work": 1.0}
+    assert judge({"street": is_}, limits, {"street": was}) == ["street: work 56.0, limit 50.0; encoding +0.55, crowd +0.40"]
+    assert judge({"street": is_}, limits, {"street": one}) == ["street: work 56.0, limit 50.0"], "a kept build from before stages were said"
+    assert best([{"a": {"rooms_work": 2.0}}, {"a": {"rooms_work": 3.0}}]) == {"a": {"rooms_work": 2.0}}
     print("ok: the gate's own rules")
     # The machine slows by a sixth after the first look. The same build still passes, measured in turns; one that is a tenth worse still fails.
     def on(slow, own):
@@ -226,19 +284,41 @@ def test():
     both = lambda: {**card(10)(), "drive": dict(one)}
     assert list(compared(new, {"street": one}, both, both, 1)[2]) == ["street"], "a scene the kept build never had is not compared"
     print("ok: a kept build that can't run is passed over")
+    with tempfile.TemporaryDirectory() as folder:
+        game, plain = pathlib.Path(folder) / "town", pathlib.Path(folder) / "plain"
+        game.write_bytes(b"a game")
+        plain.write_bytes(b"a plain game")
+        lto.note(game, "a compiler", 3)
+        # Limits from plain builds (a file that doesn't say) judge either kind; limits from the optimised game judge only that.
+        assert refused([plain], None) is None and refused([game], None) is None
+        assert refused([game], "lto") is None
+        assert "no note" in refused([plain], "lto") and "tools/build" in refused([plain], "lto")
+        assert "one kind" in refused([game, plain], None) and refused([game, plain], "lto")
+        assert accepted({"why": []}, {}, "w", kind(game))["built"] == "lto"
+        assert "built" not in accepted({"built": "lto", "why": []}, {}, "w", kind(plain))
+        game.write_bytes(b"another game")
+        assert "not the file" in refused([game], "lto")
+        lto.note(game, "a compiler", 0)
+        assert "without link-time optimisation" in lto.why_not(game, mac=False) and lto.why_not(game, mac=True)
+        lto.note(game, "Apple's", 0, ignored="Apple's ld kept nothing")
+        assert lto.why_not(game, mac=True) is None and lto.why_not(game, mac=False)
+    print("ok: limits from the optimised game judge only that, and only builds of one kind are compared")
 
 
 def main(args):
     if "--test" in args:
         return test()
+    old = json.loads(FILE.read_text()) if FILE.exists() else {}
+    # --accept takes what it is given and writes down its kind.
+    built = None if "--accept" in args else old.get("built")
+    if why := refused([args[0]] + ([args[args.index("--against") + 1]] if "--against" in args else []), built):
+        sys.exit(why)
+    if "--accept" not in args and built != "lto":
+        print("these limits were taken from plain builds; make it with tools/build and --accept to move on")
     if "--accept" in args:
         why = args[args.index("--accept") + 1]
         now = best([run(args[0]), run(args[0])])
-        old = json.loads(FILE.read_text()) if FILE.exists() else {"why": []}
-        old["slack"] = SLACK
-        old["scenes"] = {n: {k: got[k] for k in COUNTS + WORK + TIMES} for n, got in now.items()}
-        old["why"] = (old["why"] + [why])[-20:]
-        FILE.write_text(json.dumps(old, indent=2) + "\n")
+        FILE.write_text(json.dumps(accepted(old, now, why, kind(args[0])), indent=2) + "\n")
         print(table(now))
         return print("accepted:", why)
     limits = json.loads(FILE.read_text())
@@ -260,7 +340,7 @@ def main(args):
                 print(f"goal not met yet: {name} {k} {got[k]:.1f}, goal {goal}")
     bad = judge(now, limits, before)
     slower = {}
-    then = json.loads((KEPT / "accepted.json").read_text()) if (KEPT / "accepted.json").exists() else {}
+    then = kept_numbers(args[0])
     warm = card_over(now, limits, then) if not before else []
     if warm:
         print("card over what was accepted, so the last build that passed is run beside: " + ", ".join(warm))
