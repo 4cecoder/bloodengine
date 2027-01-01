@@ -1,0 +1,140 @@
+/// Reads the bake and sets everything out on the land, with the supply strung up (`rio.wires`).
+namespace rio.alleys
+
+/// The head of the bake of what hangs about the alleys: its models, and where its `n` records start.
+struct Dressing { a: Alleys, first: u64, n: u64, wires: rio.wires.Wires }
+
+priv fn dressing(b:Vec<u8>) -> Dressing fails { be.land.BadMap } {
+    if b.len()<53 { fail be.land.BadMap {} }
+    let a=Alleys {}
+    let count=be.core.u32_at(b,0)
+    let n=be.core.u32_at(b,4)
+    let i:u64=53
+    for _ in 0..count {
+        if i+16>b.len() { fail be.land.BadMap {} }
+        let j=i
+        while j<i+16 && b[j]!=0 { j+=1 }
+        let name=std.text.from_utf8(b.slice(i,j)) ?? ""
+        if name.is_empty() { fail be.land.BadMap {} }
+        a.power.push(match name {
+            "meter" | "transformer" | "pole" | "span" | "high" | "drop" | "bird" | "tower" | "mast" | "cabinet" | "substation" | "water_tower" | "dish" | "aerial" => true
+            _ => false
+        })
+        a.small.push(name=="fallen" || (!a.small.is_empty() && a.small[a.small.len()-1]))
+        a.names.push(name)
+        i+=16
+        for _ in 0..3 {
+            if i+4>b.len() { fail be.land.BadMap {} }
+            a.offsets.push(i)
+            i+=4+be.core.u32_at(b,i)*19
+        }
+    }
+    if i+36*n!=b.len() { fail be.land.BadMap {} }
+    let wires=rio.wires.models(a.names)
+    Dressing { a, first:i, n, wires }
+}
+
+pub fn dress(ground: rio.land.Land, paving: rio.streets.StreetPlan, lots: Vec<rio.facades.Parcel>, front: rio.beachfront.Front, move b:Vec<u8>) -> Alleys fails { be.land.BadMap } {
+    let d=dressing(b)?
+    let grid=rio.wires.string_up(ground,paving,lots,b,d.first,d.n,d.wires)
+    dress_with(ground,front,b,d,grid)?
+}
+
+/// As `dress`, the wires tried against the houses on as many cores as there are.
+pub fn dress_spread(ground: rio.land.Land, paving: rio.streets.StreetPlan, lots: Vec<rio.facades.Parcel>, front: rio.beachfront.Front, move b:Vec<u8>) -> Alleys needs { std.tasks.Tasks } fails { be.land.BadMap } {
+    let d=dressing(b)?
+    let grid=rio.wires.string_up_spread(ground,paving,lots,b,d.first,d.n,d.wires)
+    dress_with(ground,front,b,d,grid)?
+}
+
+/// Everything set out on the land, given the supply that was strung up.
+priv fn dress_with(ground: rio.land.Land, front: rio.beachfront.Front,move b:Vec<u8>,move laid:Dressing,move grid:rio.wires.Supply) -> Alleys fails { be.land.BadMap } {
+    let Dressing { a, first: i, n, wires } = move laid
+    let count=a.names.len()
+    // Where the high lines end: at their pylons.
+    let pylons:Vec<(f32,f32)> = []
+    for k in 0..n {
+        let r=i+36*k
+        if a.names[be.core.u32_at(b,r)]!="high" { continue }
+        let (x,z,turn,long)=(be.core.metres_at(b,r+4),be.core.metres_at(b,r+8),be.core.metres_at(b,r+12)*0.001,be.core.metres_at(b,r+28)*0.1)
+        if rio.beachfront.under_sea_front(ground,front,x,z,turn,long) { continue }
+        pylons.push((x,z))
+        pylons.push((x+be.core.cos(turn)*long,z+be.core.sin(turn)*long))
+    }
+    a.grid.parent.push(0)
+    a.grid.failed=Vec.filled<bool>(n+1,false)
+    for node in 1..=n {
+        let model=be.core.u32_at(b,i)
+        let x=be.core.metres_at(b,i+4)
+        let z=be.core.metres_at(b,i+8)
+        let angle=be.core.metres_at(b,i+12)*0.001-ground.turn
+        let h=be.core.metres_at(b,i+16)*0.1
+        let parent=be.core.u32_at(b,i+20)
+        let key=be.core.u32_at(b,i+24)
+        let scale=be.core.metres_at(b,i+28)*0.1
+        // What `string_up` found: poles out of the road with their arms square to the lines, and cables from pole to pole or not at all.
+        let kept=true
+        let ends:(f32,f32)=(0.0,0.0)
+        if grid.placed.contains(node) {
+            let q=grid.placed.get(node) ?? rio.wires.Strung {}
+            x=q.x; z=q.z; angle=q.turn-ground.turn; scale=q.long; kept=q.kept; ends=(q.near,q.far)
+        }
+        // A bird sits on a wire that's there, across it, or isn't about.
+        if a.names[model]=="bird" {
+            if grid.perches.contains(parent) { let w=grid.perches.get(parent) ?? (0.0,0.0,0.0,0.0); x=w.0; z=w.1; h=w.2; angle=w.3-ground.turn+1.5707964 } else { kept=false }
+        }
+        if a.names[model]=="high" && rio.beachfront.under_sea_front(ground,front,x,z,be.core.metres_at(b,i+12)*0.001,scale) { kept=false }
+        if a.names[model]=="mast" && rio.beachfront.under_sea_front(ground,front,x,z,0.0,0.0) { kept=false; a.beacons.push((x,z)) }
+        // A pylon without a line isn't there.
+        if a.names[model]=="tower" {
+            kept=false
+            for e in pylons { if be.core.abs(e.0-x)+be.core.abs(e.1-z)<3.0 { kept=true } }
+        }
+        if parent>=node || model>=count || be.core.abs(x)>6000.0 || be.core.abs(z)>6000.0 { fail be.land.BadMap {} }
+        a.grid.parent.push(parent)
+        if key!=0 { a.grid.customers.insert(key,node) }
+        let p=ground.local(be.core.Vec3.new(x,0.0,z))
+        let c=be.core.cos(angle)
+        let s=be.core.sin(angle)
+        let y=ground.height(p.x,p.z)+h
+        if ground.grade.datum>70.0 && p.x>10.9 && p.x<43.1 && p.z>204.6 && p.z<209.3 { y=landing(ground.grade,p.x)+h }
+        if a.names[model]=="sump" || a.names[model]=="pipejoint" { y=h }
+        let rise=if scale>1.01 { ground.height(p.x+c*scale,p.z+s*scale)-ground.height(p.x,p.z)+
+            (if a.names[model]=="drop" { -3.13 } else { 0.0 }) } else { 0.0 }
+        let f=Fixture { at:be.core.level_at(p,y),c,s,scale,rise,model,node,near:ends.0,far:ends.1 }
+        if kept && be.alley.activity(a.names[model]) is .Some(use_) {
+            let at=f.at
+            match use_ {
+                .Lamp => {
+                    if a.names[model]=="pole" || a.names[model]=="transformer" { at=at.add(be.core.Vec3.new(-2.0*s,8.95,2.0*c)) }
+                }
+                .Smoke | .Sweep | .Unload | .Hang | .Play | .Chat | .Feed => {
+                    at=be.core.Vec3.new(p.x-s,ground.height(p.x-s,p.z+c),p.z+c)
+                }
+                _ => {}
+            }
+            a.points.push(be.alley.Point { at,use_,node })
+        }
+        if kept { a.file(p,f) }
+        i+=36
+    }
+    for s in grid.joins {
+        if !s.kept { continue }
+        let p=ground.local(be.core.Vec3.new(s.x,0.0,s.z))
+        let angle=s.turn-ground.turn
+        let (c,q)=(be.core.cos(angle),be.core.sin(angle))
+        a.file(p,Fixture { at:be.core.level_at(p,ground.height(p.x,p.z)),c,s:q,scale:s.long,rise:ground.height(p.x+c*s.long,p.z+q*s.long)-ground.height(p.x,p.z),
+            model:wires.span,node:0,near:s.near,far:s.far })
+    }
+    // A line from the nearest pole to each house that has a meter.
+    for d in grid.drops {
+        let from_=ground.local(be.core.Vec3.new(d.x,0.0,d.z))
+        a.file(from_,Fixture { at:be.core.level_at(from_,ground.height(from_.x,from_.z)+rio.wires.DROP_FROM),c:be.core.cos(d.turn-ground.turn),s:be.core.sin(d.turn-ground.turn),
+            scale:d.long,rise:d.rise,model:wires.drop,node:d.node })
+    }
+    if ground.grade.datum>70.0 {
+        a.points.push(be.alley.Point { at:be.core.Vec3.new(33.0,-2.0,4.0),use_:.Echo,node:0 })
+    }
+    a.data=b
+    a
+}

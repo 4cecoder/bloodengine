@@ -43,7 +43,7 @@ What was over a limit when the check came in is on a list that may only get shor
 - The engine's packages keep to the layers. Some functions in them are far too long.
 - The game is mostly still one package, `apps/town`: 55 files, of which 45 use each other in a ring (counted from the compiler's lists of
   callers, tests apart). It is being taken apart into `game/`: `streets`, `land`, `bridges`, `furniture`, `facades`, `sites`, `traffic`,
-  `beachfront`, `homes`, `condos`, `hospital` and `wires` are out. The ground is `rio.land.Land` now, and many of the town's functions take it and their own data. The ring stays while subjects' files
+  `beachfront`, `homes`, `condos`, `hospital`, `wires` and `alleys` are out. The ground is `rio.land.Land` now, and many of the town's functions take it and their own data. The ring stays while subjects' files
   name `Landscape`, which holds every subject's data, or `Town`, which holds it.
 - Moving code to a package can change what a plain build inlines, and so its work per frame: judge a move by thin-LTO builds of before
   and after.
