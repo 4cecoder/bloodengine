@@ -8,7 +8,7 @@ const COMBED: u64 = 3
 priv const EVERY_STRAND: f32 = 5.0
 
 /// Steps of growing and packing a picture's hair may take at most, counted so that a picture does the same work in every run.
-const HAIR_STEPS: u64 = 1
+pub const HAIR_STEPS: u64 = 3
 
 /// Whether there is room in this picture for another step. With no `hair_ms` hair is all grown at once.
 fn Crowd.hair_may(c: Crowd, until: u64) -> bool { c.hair_ms <= 0.0 || (c.hair_left > 0 && std.perf.now_ns() < until) }
@@ -23,7 +23,7 @@ fn Crowd.hair_at(mut c: Crowd, i: u64, want: u64) -> be.render.Mesh needs { be.g
     let until = c.spare.until(began, (c.hair_ms * 1000000.0).to_u64())
     if !c.people[i].combed[want] && c.hair_may(until) {
         if c.people[i].growing.is_empty() && c.people[i].packing.is_empty() {
-            if growing_for(s, c.people[i], want) is .Some(g) { c.people[i].growing.push(g) } else { let sent = packing_for(c.people[i], want, be.human.Groom {}); c.people[i].packing.push(sent) }
+            if growing_for(s, c.people[i], want) is .Some(g) { c.people[i].roots = c.people[i].look.hair; c.people[i].growing.push(g) } else { c.people[i].roots = c.people[i].look.hair; let sent = packing_for(c.people[i], want, be.human.Groom {}); c.people[i].packing.push(sent) }
         }
         while !c.people[i].growing.is_empty() && c.hair_may(until) {
             let grown = c.people[i].growing.pop() ?? break
@@ -39,9 +39,13 @@ fn Crowd.hair_at(mut c: Crowd, i: u64, want: u64) -> be.render.Mesh needs { be.g
             c.stats.hair_steps += 1
             if c.people[i].packing[0].step()? is .Some(mesh) {
                 let lod = c.people[i].packing[0].lod
+                c.people[i].brows[lod] = c.people[i].packing[0].brows()
                 c.people[i].packing.clear()
                 c.people[i].hair[lod] = mesh
                 c.people[i].combed[lod] = true
+                c.people[i].lent[lod] = false
+                // It may have become somebody else's while it grew.
+                c.dye(i, lod)
                 // At once means the level that was asked for, not one that was on its way.
                 if c.hair_ms <= 0.0 && lod != want { return c.hair_at(i, want)? }
             }
@@ -54,6 +58,85 @@ fn Crowd.hair_at(mut c: Crowd, i: u64, want: u64) -> be.render.Mesh needs { be.g
     s.nothing.clone()
 }
 
+/// The hair person `i` has at a level, in the colour and grey of who they are now.
+fn Crowd.dye(mut c: Crowd, i: u64, level: u64) {
+    if !c.people[i].combed[level] { return }
+    let hair = c.people[i].look.hair
+    for k in 0..c.people[i].hair[level].parts.len() {
+        if c.people[i].hair[level].parts[k].hair is .Some(was) {
+            let look = was
+            let brow = k < c.people[i].brows[level].len() && c.people[i].brows[level][k]
+            c.people[i].hair[level].parts[k].material = dyed(if brow { be.human.brow_colour(hair) } else { hair }, 0.64)
+            look.grey = be.core.min(c.people[i].look.person.grey, 0.92)
+            c.people[i].hair[level].parts[k].hair = .Some(look)
+        }
+    }
+}
+
+/// Grows the hair of everybody who has none yet, on as many cores as there are, for the two levels that are seen from a few metres on. Those
+/// with the same head wear the same hair. Without this whoever comes near is bald at first: a head takes some hundred frames a level.
+pub fn Crowd.comb_all(mut c: Crowd) needs { be.gfx.Gpu, std.tasks.Tasks } fails { be.gfx.GpuError } {
+    let first: Vec<u64> = []
+    let of: Vec<u64> = []
+    for i in 0..c.people.len() {
+        let same: Option<u64> = .None
+        for k in 0..first.len() { if alike(c.people[first[k]], c.people[i]) { same = .Some(k); break } }
+        of.push(same ?? first.len())
+        if same is .None { first.push(i) }
+    }
+    let s = c.shared
+    for level in [1u64, 2] {
+        let at: u64 = 0
+        while at < first.len() {
+            let end = std.num.min(at + HEADS, first.len())
+            let lot: Vec<Person> = []
+            for k in at..end { lot.push(c.people[first[k]].clone()) }
+            let grown = std.tasks.par_map(lot, |p| grown_for(s, p, level))
+            for k in at..end {
+                let w = packing_for(lot[k - at], level, grown[k - at].clone())
+                w.roots = lot[k - at].look.hair
+                let made: Option<be.render.Mesh> = .None
+                while made is .None { made = w.step()? }
+                let .Some(mesh) = made else { return }
+                c.combs.push(mesh.clone())
+                for i in 0..c.people.len() {
+                    if of[i] != k || c.people[i].combed[level] { continue }
+                    c.people[i].hair[level] = mesh.clone()
+                    c.people[i].brows[level] = w.brows()
+                    c.people[i].combed[level] = true
+                    c.people[i].lent[level] = true
+                    c.dye(i, level)
+                }
+            }
+            // Between one lot and the next the window is heard.
+            be.gfx.Gpu.label("load:pulse")
+            at = end
+        }
+    }
+}
+
+/// How many people have no hair made yet at any level, for tests.
+pub fn Crowd.hairless(c: Crowd) -> u64 {
+    let n: u64 = 0
+    for p in c.people { if !p.combed[0] && !p.combed[1] && !p.combed[2] { n += 1 } }
+    n
+}
+
+/// The colour of the hair person `id` has at a level: of its last part, as the brows come first.
+pub fn Crowd.hair_base(c: Crowd, id: u64, level: u64) -> be.core.Vec3 { let parts = c.people[id].hair[level].parts.clone(); parts[parts.len() - 1].material.base }
+
+/// How many heads are grown between one hearing of the window and the next.
+priv const HEADS: u64 = 12
+
+/// Whether the same hair grows on both: the same person's head, cut and hat.
+priv fn alike(a: Person, b: Person) -> bool { a.look.seed == b.look.seed && a.look.cut == b.look.cut && a.look.cap == b.look.cap && a.look.hat == b.look.hat && a.legs == b.legs }
+
+priv fn grown_for(s: Shared, p: Person, level: u64) -> be.human.Groom {
+    let .Some(w) = growing_for(s, p, level) else { return be.human.Groom {} }
+    while !w.step(s.m, p.neutral, p.look.person) {}
+    w.taken()
+}
+
 /// Cuts everyone's hair off, so that it grows again: to time that.
 pub fn Crowd.shear(mut c: Crowd) { for i in 0..c.people.len() { c.shave(i) } }
 
@@ -61,9 +144,10 @@ pub fn Crowd.shear(mut c: Crowd) { for i in 0..c.people.len() { c.shave(i) } }
 fn Crowd.shave(mut c: Crowd, i: u64) {
     let nothing = c.shared.nothing.clone()
     for level in 0..LEVELS {
-        if c.people[i].combed[level] { c.leaving.push(c.people[i].hair[level].clone()) }
+        if c.people[i].combed[level] && !c.people[i].lent[level] { c.leaving.push(c.people[i].hair[level].clone()) }
         c.people[i].hair[level] = nothing.clone()
         c.people[i].combed[level] = false
+        c.people[i].lent[level] = false
     }
     c.people[i].growing.clear()
     for w in c.people[i].packing { for m in w.mesh { c.leaving.push(m.clone()) } }
@@ -72,7 +156,9 @@ fn Crowd.shave(mut c: Crowd, i: u64) {
 
 priv fn packing_for(p: Person, level: u64, move g: be.human.Groom) -> Packing {
     let seen = if p.look.cap || p.look.hat { under_the_hat(g, p.look.hat, p.hatted) } else { g }
-    packing(p.look.cut, p.look.person.grey, p.look.seed, level, seen)
+    let w = packing(p.look.cut, p.look.person.grey, p.look.seed, level, seen)
+    w.roots = p.roots
+    w
 }
 
 priv fn growing_for(s: Shared, p: Person, level: u64) -> Option<be.human.Growth> { be.human.growing(s.m, p.neutral, p.look.person, p.look.cut, level, p.look.seed, p.look.hair) }
@@ -115,6 +201,8 @@ pub struct Packing {
     stage: u64
     at: u64
     first: u32
+    /// The colour it was grown in: a part of another is brows.
+    roots: u32 = 0
     lo: be.core.Vec3
     hi: be.core.Vec3
     /// The most points or corners sent in one step.
@@ -132,6 +220,13 @@ pub fn packing(cut: be.human.Cut, grey: f32, seed: u32, lod: u64, move g: be.hum
     }
     let far = be.core.Vec3.new(1.0e9, 1.0e9, 1.0e9)
     Packing { groom: g, lod, look, colours: [], parts: [], indices: [], stage: 0, at: 0, first: 0, lo: far, hi: far.scale(-1.0), most: 0, mesh: [] }
+}
+
+/// Which of its parts are brows, in the order of the mesh's.
+fn Packing.brows(w: Packing) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for c in w.colours { out.push(c != w.roots) }
+    out
 }
 
 /// Goes on with it; the mesh when it is all there.
