@@ -571,7 +571,8 @@ void bg_instances(int index, int count, int copies) {
                    indexBuffer:slot(index) indexBufferOffset:0 instanceCount:copies];
 }
 void bg_draw(int index, int first, int count) {
-    if (!enc) return;
+    // A freed buffer draws nothing, as in `bg_instances`.
+    if (!enc || (index && !getbuf(index))) return;
     tally_draws++; tally_triangles += (double)count / 3;
     tally_pass(label, (double)count / 3);
     // The offset is in bytes, a whole number of indices.
