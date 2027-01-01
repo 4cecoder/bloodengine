@@ -36,7 +36,8 @@ pub const LIST_FADE: u64 = 2
 pub const LIST_SHADOW: u64 = 3
 priv const LISTS: u64 = 4
 
-/// A baked body, in words: for each vertex its place, its part, its normal, its joints (a byte each) and weights (a byte each).
+/// A baked body, in words: for each vertex its place, its part, its normal, its joints (a byte each) and weights (a byte each),
+/// and how much of it goes with an arm.
 pub struct ThrongMesh {
     pub vertices: Vec<u32>
     pub indices: Vec<u32>
@@ -64,12 +65,12 @@ pub fn pack_weights(w: [f32; 4]) -> u32 {
 }
 
 /// Adds a vertex. `joints` are indices into the kind's own list of joints (under 256), and `beard` how much of the skin there is
-/// covered by the hair of a beard, 0 to 1.
-pub fn ThrongMesh.push(mut m: ThrongMesh, at: be.core.Vec3, part: u32, normal: be.core.Vec3, joints: [u64; 4], weights: [f32; 4], beard: f32 = 0.0) {
+/// covered by the hair of a beard, 0 to 1. `arm` is how much of it goes with an arm or a hand, 0 to 1: a build leaves those as they are.
+pub fn ThrongMesh.push(mut m: ThrongMesh, at: be.core.Vec3, part: u32, normal: be.core.Vec3, joints: [u64; 4], weights: [f32; 4], beard: f32 = 0.0, arm: f32 = 0.0) {
     for x in [at.x, at.y, at.z, part.to_f32(), normal.x, normal.y, normal.z, beard] { m.vertices.push(x.to_bits()) }
     m.vertices.push(joints[0].to_u32() | joints[1].to_u32() << 8 | joints[2].to_u32() << 16 | joints[3].to_u32() << 24)
     m.vertices.push(pack_weights(weights))
-    m.vertices.push(0)
+    m.vertices.push(arm.to_bits())
     m.vertices.push(0)
 }
 
@@ -151,8 +152,9 @@ pub fn ThrongKind.free(k: ThrongKind) needs { be.gfx.Gpu } {
 }
 
 /// The build as the card applies it (`th_morph` in the shader), for the processor to apply to a body of the crowd's own: widths at the hips,
-/// waist and shoulders and depth through the torso, by height at rest. `hips` and `shoulders` are the heights of those joints.
-pub fn morph_point(p: be.core.Vec3, shoulder: f32, waist: f32, hip: f32, depth: f32, hips: f32, shoulders: f32) -> be.core.Vec3 {
+/// waist and shoulders and depth through the torso, by height at rest. `hips` and `shoulders` are the heights of those joints, and `arm` is how
+/// much of the point goes with an arm: the arms' joints stay where they are, so a hand moved off them would bend about points outside itself.
+pub fn morph_point(p: be.core.Vec3, shoulder: f32, waist: f32, hip: f32, depth: f32, hips: f32, shoulders: f32, arm: f32 = 0.0) -> be.core.Vec3 {
     let mid = hips + 0.5 * (shoulders - hips)
     let m: f32 = 1.0
     if p.y > hips - 0.4 && p.y <= hips { m = be.core.lerp(1.0, hip, (p.y - (hips - 0.4)) / 0.4) }
@@ -160,7 +162,8 @@ pub fn morph_point(p: be.core.Vec3, shoulder: f32, waist: f32, hip: f32, depth: 
     else if p.y > mid && p.y <= shoulders { m = be.core.lerp(waist, shoulder, (p.y - mid) / (shoulders - mid)) }
     else if p.y > shoulders && p.y < shoulders + 0.2 { m = be.core.lerp(shoulder, 1.0, (p.y - shoulders) / 0.2) }
     let torso = be.core.smoothstep(hips - 0.1, hips + 0.1, p.y) * (1.0 - be.core.smoothstep(shoulders, shoulders + 0.1, p.y))
-    be.core.Vec3 { x: p.x * m, y: p.y, z: p.z * (1.0 + (m - 1.0) * 0.5) * be.core.lerp(1.0, depth, torso) }
+    let wide = be.core.Vec3 { x: p.x * m, y: p.y, z: p.z * (1.0 + (m - 1.0) * 0.5) * be.core.lerp(1.0, depth, torso) }
+    p.add(wide.sub(p).scale(1.0 - arm))
 }
 
 /// A person of the throng, as the card has them. Colours are 0xRRGGBB. `was_*` say where they were and how far through their cycle
@@ -371,7 +374,7 @@ pub fn frame_blend(phase: f32) -> (u64, u64, f32) {
 
 const THRONG_MSL: str = """
 // A baked vertex: place and part, normal and share of beard, joints and weights as bytes.
-struct TVert { float4 a; float4 b; uint j; uint w; float2 pad; };
+struct TVert { float4 a; float4 b; uint j; uint w; float2 pad; }; // pad.x: how much of it goes with an arm
 // A person: at and heading, scale cycle phase fade, four colours, shoes and print edge and design and the phase before, and the move since the picture before.
 // How much someone sweats rides with their cycle, as up to 0.4 more than the whole number: a place is 6 float4 and no more.
 struct TPlace { float4 at; float4 look; float4 c0; float4 c1; float4 was; float4 build; };
@@ -404,8 +407,9 @@ void th_pose(TVert v, device const float4* mats, uint cycle, float phase, float2
 }
 
 // Where it is in the world, turned about y by the heading and scaled.
-// The body's build: widths at the hips, waist and shoulders and depth through the torso, by height at rest, before it is posed.
-float3 th_morph(float3 p, float4 b, float2 kn) {
+// The body's build: widths at the hips, waist and shoulders and depth through the torso, by height at rest, before it is posed. Arms and hands stay on their joints.
+float3 th_morph(float3 p, float4 b, float2 kn, float arm) {
+    float3 own = p;
     float hips = kn.x, sh = kn.y;
     float mid = hips + 0.5 * (sh - hips);
     float m = 1.0;
@@ -416,12 +420,12 @@ float3 th_morph(float3 p, float4 b, float2 kn) {
     float torso = smoothstep(hips - 0.1, hips + 0.1, p.y) * (1.0 - smoothstep(sh, sh + 0.1, p.y));
     p.x *= m;
     p.z *= (1.0 + (m - 1.0) * 0.5) * mix(1.0, b.w, torso);
-    return p;
+    return mix(p, own, arm);
 }
 
 void th_place(TVert v, TPlace pl, device const float4* mats, float4 tp, float phase, float3 at, float heading, thread float3& world, thread float3& n) {
     float3 p, q;
-    v.a.xyz = th_morph(v.a.xyz, pl.build, tp.zw);
+    v.a.xyz = th_morph(v.a.xyz, pl.build, tp.zw, v.pad.x);
     th_pose(v, mats, uint(pl.look.y + 0.5), phase, tp.xy, p, q);
     float c = cos(heading), s = sin(heading);
     p *= pl.look.x;
